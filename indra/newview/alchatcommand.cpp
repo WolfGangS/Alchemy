@@ -159,6 +159,8 @@ bool ALChatCommand::parseCommand(std::string data)
         static LLCachedControl<std::string> sTeleportToCam(gSavedSettings, COMMAND_TELEPORT_TO_CAMERA, "/tp2cam");
         static LLCachedControl<std::string> sHoverHeight(gSavedSettings, COMMAND_HOVER_HEIGHT, "/hover");
         static LLCachedControl<std::string> sAOCommand(gSavedSettings, COMMAND_AO, "/ao");
+        static LLCachedControl<std::string> sSetDebugCommand(gSavedSettings, "AlchemyChatCommandSetDebug", "/setdbg");
+        static LLCachedControl<std::string> sTglDebugCommand(gSavedSettings, "AlchemyChatCommandToggleDebug", "/tgldbg");
 
         if (cmd == utf8str_tolower(sDrawDistanceCommand()))  // dd
         {
@@ -428,6 +430,77 @@ bool ALChatCommand::parseCommand(std::string data)
             gAgent.sendReliableMessage();
             return true;
         }
+
+
+        static LLCachedControl<bool> sPowerfulWizard(gSavedSettings, "AlchemyPowerfulWizard", false);
+
+        if(!sPowerfulWizard) return false;
+
+        if (cmd == "/setdebug")
+        {
+            std::string debugsetting;
+            if(!(input >> debugsetting))
+                return false;github.com-wolfgangs
+            
+            LLControlVariable* control = gSavedSettings.getControl(debugsetting);
+
+            if(control) {
+
+                switch(control->type())
+                {
+                    case TYPE_F32:
+                        {
+                            F32 value;
+                            if(input >> value) {
+                                control->set(value);
+                            }
+                        }
+                        break;
+                    case TYPE_S32:
+                        {
+                            S32 value;
+                            if(input >> value) {
+                                control->set(value);
+                            }
+                        }
+                        break;
+                    case TYPE_U32:
+                        {
+                            U32 value;
+                            if(input >> value) {
+                                control->set(value);
+                            }
+                        }
+                        break;
+                    case TYPE_BOOLEAN:
+                        {
+                            std::string arg;
+                            BOOL value = FALSE;
+                            if (input >> arg)
+                            {
+                                if (arg == "on") value = TRUE;
+                            }
+                            
+                            control->set(value);
+                        }
+                        break;
+                    case TYPE_STRING:
+                        {
+                            std::string value;
+                            if(input >> value) {
+                                control->set(value);
+                            }
+                        }
+                        break;
+            
+                    default:
+                    break;
+            
+                }
+            }
+            return true;
+        }
+
     }
     return false;
 }
