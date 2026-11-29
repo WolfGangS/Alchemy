@@ -1907,21 +1907,21 @@ bool LLVOVolume::updateLOD()
 
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
 
-    bool lod_changed = false;
-
-    if (!LLSculptIDSize::instance().isUnloaded(getVolume()->getParams().getSculptID()))
-    {
-        lod_changed = calcLOD();
-    }
-    else
+    // An object can have its drawable before its volume: createDrawable()
+    // updates the distance, and with it the LOD, of a client-made object
+    // (a local mesh preview) before its first setVolume().
+    const LLVolume* volume = getVolume();
+    if (volume && LLSculptIDSize::instance().isUnloaded(volume->getParams().getSculptID()))
     {
         return false;
     }
 
+    bool lod_changed = calcLOD();
+
     // An LOD-invariant volume is the same at the new LOD, so its faces and
     // its spatial group's buffers stay as they are.
     sNumLODMoves += lod_changed ? 1 : 0;
-    if (lod_changed && !getVolume()->isLODInvariant())
+    if (lod_changed && !(volume && volume->isLODInvariant()))
     {
         gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_VOLUME);
         mLODChanged = true;
