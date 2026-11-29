@@ -264,6 +264,7 @@ if(AL_BUILD_VIEWER)
     alviewcapture.cpp
     algradehistory.cpp
     alhoverglow.cpp
+    alimlistener.cpp
     allegacynotificationwellwindow.cpp
     allightboxdirectory.cpp
     almotionpredictor.cpp
@@ -1158,6 +1159,7 @@ if(AL_BUILD_VIEWER)
     algroupchanges.h
     algroupmembers.h
     alhoverglow.h
+    alimlistener.h
     allegacynotificationwellwindow.h
     allightboxdirectory.h
     almaturitypreference.h
