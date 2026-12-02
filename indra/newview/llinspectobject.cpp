@@ -65,28 +65,29 @@ class LLViewerObject;
 
 // Object Inspector, a small information window used when clicking
 // in the ambient inspector widget for objects in the 3D world.
-class LLInspectObject : public LLInspect
+class LLInspectObject final : public LLInspect
 {
     friend class LLFloaterReg;
 
 public:
+    AL_VIEW_TYPE(LLInspectObject, LLInspect);
     // object_id - Root object ID for which to show information
     // Inspector will be positioned relative to current mouse position
     LLInspectObject(const LLSD& object_id);
     virtual ~LLInspectObject();
 
-    /*virtual*/ BOOL postBuild(void);
+    /*virtual*/ bool postBuild(void) override;
 
     // Because floater is single instance, need to re-parse data on each spawn
     // (for example, inspector about same avatar but in different position)
-    /*virtual*/ void onOpen(const LLSD& avatar_id);
+    /*virtual*/ void onOpen(const LLSD& avatar_id) override;
 
     // Release the selection and do other cleanup
-    /*virtual*/ void onClose(bool app_quitting);
+    /*virtual*/ void onClose(bool app_quitting) override;
 
     // override the inspector mouse leave so timer is only paused if
     // gear menu is not open
-    /* virtual */ void onMouseLeave(S32 x, S32 y, MASK mask);
+    /* virtual */ void onMouseLeave(S32 x, S32 y, MASK mask) override;
 
 private:
     // Refresh displayed data with information from selection manager
@@ -154,7 +155,7 @@ LLInspectObject::~LLInspectObject()
 }
 
 /*virtual*/
-BOOL LLInspectObject::postBuild(void)
+bool LLInspectObject::postBuild(void)
 {
     // The XML file has sample data in it.  Clear that out so we don't
     // flicker when data arrives off network.
@@ -192,7 +193,7 @@ BOOL LLInspectObject::postBuild(void)
             boost::bind(&LLInspectObject::update, this));
     }
 
-    return TRUE;
+    return true;
 }
 
 // Multiple calls to showInstance("inspect_avatar", foo) will provide different
@@ -223,14 +224,14 @@ void LLInspectObject::onOpen(const LLSD& data)
         LLViewerMediaFocus::getInstance()->clearFocus();
 
         LLSelectMgr::instance().deselectAll();
-        mObjectSelection = LLSelectMgr::instance().selectObjectAndFamily(obj,FALSE,TRUE);
+        mObjectSelection = LLSelectMgr::instance().selectObjectAndFamily(obj,false,true);
 
         // Mark this as a transient selection
         struct SetTransient : public LLSelectedNodeFunctor
         {
             bool apply(LLSelectNode* node)
             {
-                node->setTransient(TRUE);
+                node->setTransient(true);
                 return true;
             }
         } functor;
@@ -381,7 +382,7 @@ void LLInspectObject::updateButtons(LLSelectNode* nodep)
     }
 
     // No flash
-    focusFirstItem(FALSE, FALSE);
+    focusFirstItem(false, false);
 }
 
 void LLInspectObject::updateSitLabel(LLSelectNode* nodep)
@@ -559,7 +560,7 @@ void LLInspectObject::updatePrice(LLSelectNode* nodep)
     else if (for_sale)
     {
         LLStringUtil::format_map_t args;
-        args["[AMOUNT]"] = LLResMgr::getMonetaryString(price);
+        args["[AMOUNT]"] = LLResMgr::getInstance()->getMonetaryString(price);
         line = getString("Price", args);
         show_price_icon = true;
     }
@@ -615,7 +616,8 @@ void LLInspectObject::onMouseLeave(S32 x, S32 y, MASK mask)
         return;
     }
 
-    mOpenTimer.unpause();
+    // The base unpauses only while the fade has not begun.
+    LLInspect::onMouseLeave(x, y, mask);
 }
 
 void LLInspectObject::onClickBuy()

@@ -36,6 +36,11 @@
 
 #include "llcompilequeue.h"
 
+#include "alscriptstudio.h"
+
+#include "alscriptenvelope.h"
+#include "alscriptpreprocessor.h"
+#include "alscriptworkspace.h"
 #include "llagent.h"
 #include "llchat.h"
 #include "llfloaterreg.h"
@@ -53,7 +58,6 @@
 #include "lldir.h"
 #include "llnotificationsutil.h"
 #include "llviewerstats.h"
-#include "llfilesystem.h"
 #include "lluictrlfactory.h"
 #include "lltrans.h"
 
@@ -62,9 +66,6 @@
 
 #include "llviewerassetupload.h"
 #include "llcorehttputil.h"
-
-#include "fslslpreproc.h"
-#include "llsdutil.h"
 
 namespace
 {
@@ -107,64 +108,34 @@ namespace
     class HandleScriptUserData
     {
     public:
-        HandleScriptUserData(const std::string &pumpname, LLScriptQueueData* data) :
-            mPumpname(pumpname),
-            mData(data)
+        HandleScriptUserData(const std::string &pumpname) :
+            mPumpname(pumpname)
         { }
-        HandleScriptUserData() = default;
 
         const std::string &getPumpName() const { return mPumpname; }
 
-        LLScriptQueueData* getData() const { return mData; }
-
     private:
         std::string mPumpname;
-        LLScriptQueueData* mData;
     };
 
 
 }
 
-// *NOTE$: A minor specialization of LLScriptAssetUpload, it does not require a buffer
-// (and does not save a buffer to the cache) and it finds the compile queue window and
-// displays a compiling message.
-class LLQueuedScriptAssetUpload : public LLScriptAssetUpload
+///----------------------------------------------------------------------------
+/// Local function declarations, constants, enums, and typedefs
+///----------------------------------------------------------------------------
+
+struct LLScriptQueueData
 {
-public:
-    LLQueuedScriptAssetUpload(LLUUID taskId, LLUUID itemId, LLUUID assetId, TargetType_t targetType,
-            bool isRunning, std::string scriptName, LLUUID queueId, LLUUID exerienceId, taskUploadFinish_f finish) :
-        LLScriptAssetUpload(taskId, itemId, targetType, isRunning,
-            exerienceId, std::string(), finish, nullptr),
-        mScriptName(scriptName),
-        mQueueId(queueId)
-    {
-        setAssetId(assetId);
-    }
+    LLUUID mQueueID;
+    LLUUID mTaskId;
+    LLPointer<LLInventoryItem> mItem;
+    LLHost mHost;
+    LLUUID mExperienceId;
+    std::string mExperiencename;
+    LLScriptQueueData(const LLUUID& q_id, const LLUUID& task_id, LLInventoryItem* item) :
+        mQueueID(q_id), mTaskId(task_id), mItem(new LLInventoryItem(item)) {}
 
-    virtual LLSD prepareUpload()
-    {
-        /* *NOTE$: The parent class (LLScriptAssetUpload will attempt to save
-         * the script buffer into to the cache.  Since the resource is already in
-         * the cache we don't want to do that.  Just put a compiling message in
-         * the window and move on
-         */
-        LLFloaterCompileQueue* queue = LLFloaterReg::findTypedInstance<LLFloaterCompileQueue>("compile_queue", LLSD(mQueueId));
-        if (queue)
-        {
-            queue->addProcessingMessage("CompileQueueCompiling", LLSDMap("SCRIPT", getScriptName()));
-        }
-
-        return LLSDMap("success", LLSD::Boolean(true));
-    }
-
-
-    std::string getScriptName() const { return mScriptName; }
-
-private:
-    void setScriptName(const std::string &scriptName) { mScriptName = scriptName; }
-
-    LLUUID mQueueId;
-    std::string mScriptName;
 };
 
 ///----------------------------------------------------------------------------
@@ -173,9 +144,7 @@ private:
 
 // Default constructor
 LLFloaterScriptQueue::LLFloaterScriptQueue(const LLSD& key) :
-    LLFloater(key),
-    mDone(false),
-    mMono(false)
+    LLFloater(key)
 {
 
 }
@@ -185,12 +154,12 @@ LLFloaterScriptQueue::~LLFloaterScriptQueue()
 {
 }
 
-BOOL LLFloaterScriptQueue::postBuild()
+bool LLFloaterScriptQueue::postBuild()
 {
-    childSetAction("close",onCloseBtn,this);
-    getChildView("close")->setEnabled(FALSE);
+    childSetAction("close", onCloseBtn, this);
+    getChildView("close")->setEnabled(false);
     setVisible(true);
-    return TRUE;
+    return true;
 }
 
 // static
@@ -206,14 +175,14 @@ void LLFloaterScriptQueue::addObject(const LLUUID& id, std::string name)
     mObjectList.push_back(obj);
 }
 
-BOOL LLFloaterScriptQueue::start()
+bool LLFloaterScriptQueue::start()
 {
     std::string buffer;
 
     LLStringUtil::format_map_t args;
     args["[START]"] = mStartString;
-    args["[COUNT]"] = llformat ("%d", mObjectList.size());
-    buffer = getString ("Starting", args);
+    args["[COUNT]"] = llformat("%d", mObjectList.size());
+    buffer = getString("Starting", args);
 
     getChild<LLScrollListCtrl>("queue output")->addSimpleElement(buffer, ADD_BOTTOM);
 
@@ -233,7 +202,7 @@ void LLFloaterScriptQueue::addStringMessage(const std::string &message)
 }
 
 
-BOOL LLFloaterScriptQueue::isDone() const
+bool LLFloaterScriptQueue::isDone() const
 {
     return (mCurrentObjectID.isNull() && (mObjectList.size() == 0));
 }
@@ -247,10 +216,6 @@ LLFloaterCompileQueue::LLFloaterCompileQueue(const LLSD& key)
     setTitle(LLTrans::getString("CompileQueueTitle"));
     setStartString(LLTrans::getString("CompileQueueStart"));
 
-    if(gSavedSettings.getBOOL("AlchemyLSLPreprocessor"))
-    {
-        mLSLProc = std::make_unique<FSLSLPreprocessor>();
-    }
 }
 
 LLFloaterCompileQueue::~LLFloaterCompileQueue()
@@ -265,13 +230,13 @@ void LLFloaterCompileQueue::experienceIdsReceived( const LLSD& content )
     }
 }
 
-BOOL LLFloaterCompileQueue::hasExperience( const LLUUID& id ) const
+bool LLFloaterCompileQueue::hasExperience( const LLUUID& id ) const
 {
     return mExperienceIds.find(id) != mExperienceIds.end();
 }
 
-// //Attempt to record this asset ID.  If it can not be inserted into the set
-// //then it has already been processed so return false.
+// Attempt to record this asset ID.  If it can not be inserted into the set
+// then it has already been processed so return false.
 
 void LLFloaterCompileQueue::handleHTTPResponse(std::string pumpName, const LLSD &expresult)
 {
@@ -306,29 +271,6 @@ void LLFloaterCompileQueue::handleScriptRetrieval(const LLUUID& assetId,
         {
             result["message"] = LLTrans::getString("CompileQueueUnknownFailure");
         }
-
-        delete ((HandleScriptUserData *)userData)->getData();
-    }
-    else if (gSavedSettings.getBOOL("AlchemyLSLPreprocessor"))
-    {
-        LLScriptQueueData* data = ((HandleScriptUserData *)userData)->getData();
-        LLFloaterCompileQueue* queue = LLFloaterReg::findTypedInstance<LLFloaterCompileQueue>("compile_queue", data->mQueueID);
-
-        if (queue && queue->mLSLProc)
-        {
-            LLFileSystem file(assetId, type);
-            {
-                S32 file_length = file.getSize();
-                std::vector<char> script_data(file_length + 1);
-                file.read((U8*)&script_data[0], file_length);
-                // put a EOS at the end
-                script_data[file_length] = 0;
-
-                queue->addProcessingMessage("CompileQueuePreprocessing", LLSD().with("SCRIPT", data->mItem->getName()));
-                queue->mLSLProc->preprocess_script(assetId, data, type, LLStringExplicit(&script_data[0]));
-            }
-        }
-        result["preproc"] = true;
     }
 
     LLEventPumps::instance().post(((HandleScriptUserData *)userData)->getPumpName(), result);
@@ -376,7 +318,8 @@ bool LLFloaterCompileQueue::processScript(LLHandle<LLFloaterCompileQueue> hfloat
     LLCheckedHandle<LLFloaterCompileQueue> floater(hfloater);
     // Dereferencing floater may fail. If they do they throw LLExeceptionStaleHandle.
     // which is caught in objectScriptProcessingQueueCoro
-    bool monocompile = floater->mMono;
+    const std::string requested_target = floater->mCompileTarget;
+    std::string compile_target = requested_target;
 
     // Initial test to see if we can (or should) attempt to compile the script.
     LLInventoryItem *item = dynamic_cast<LLInventoryItem *>(inventory);
@@ -387,10 +330,27 @@ bool LLFloaterCompileQueue::processScript(LLHandle<LLFloaterCompileQueue> hfloat
         return true;
     }
 
+    if (requested_target == "auto-luau")
+    {
+        compile_target =
+            item->getInventorySubType() == SST_LUA ? "luau" : "lsl-luau";
+    }
+    else if (requested_target == "auto")
+    {
+        compile_target = item->getRuntime();
+        if (compile_target.empty())
+        {
+            floater->addStringMessage(
+                "Skipping: " + item->getName() + " (no registered VM)");
+            return true;
+        }
+    }
+
     if (!item->getPermissions().allowModifyBy(gAgent.getID(), gAgent.getGroupID()) ||
         !item->getPermissions().allowCopyBy(gAgent.getID(), gAgent.getGroupID()))
     {
-        floater->addProcessingMessage("CompilePermissions", LLSDMap("ITEM_NAME", item->getName()));
+        std::string buffer = "Skipping: " + item->getName() + "(Permissions)";
+        floater->addStringMessage(buffer);
         return true;
     }
 
@@ -403,7 +363,7 @@ bool LLFloaterCompileQueue::processScript(LLHandle<LLFloaterCompileQueue> hfloat
                 boost::bind(&LLFloaterCompileQueue::handleHTTPResponse, pump.getName(), _1));
 
             result = llcoro::suspendUntilEventOnWithTimeout(pump, QUEUE_INVENTORY_FETCH_TIMEOUT,
-            LLSDMap("timeout", LLSD::Boolean(true)));
+                LLSDMap("timeout", LLSD::Boolean(true)));
         }
         else
         {
@@ -442,17 +402,8 @@ bool LLFloaterCompileQueue::processScript(LLHandle<LLFloaterCompileQueue> hfloat
     }
 
     {
-        HandleScriptUserData userData;
-        if (gSavedSettings.getBOOL("AlchemyLSLPreprocessor"))
-        {
-            // Need to dump some stuff into an LLScriptQueueData struct for the LSL PreProc.
-            LLScriptQueueData* datap = new LLScriptQueueData(hfloater.get()->getKey().asUUID(), object->getID(), experienceId, item);
-            userData = HandleScriptUserData(pump.getName(), datap);
-        }
-        else
-        {
-            userData = HandleScriptUserData(pump.getName(), NULL);
-        }
+        HandleScriptUserData    userData(pump.getName());
+
 
         // request the asset
         gAssetStorage->getInvItemAsset(LLHost(),
@@ -494,31 +445,117 @@ bool LLFloaterCompileQueue::processScript(LLHandle<LLFloaterCompileQueue> hfloat
         return true;
     }
 
-    if (result.has("preproc"))
+    LLUUID assetId = result["asset_id"];
+
+    const bool script_is_lua = item->getInventorySubType() == SST_LUA;
+    const bool target_is_lua = compile_target == "luau";
+    const bool incompatible_language = target_is_lua != script_is_lua;
+
+    // Lua and LSL use different source languages, so do not send an incompatible
+    // script to the compiler. The inventory subtype identifies the source language.
+    if (incompatible_language)
     {
-        // LSL Preprocessor handles it from here on
+        LLStringUtil::format_map_t args;
+        args["[SCRIPT_NAME]"] = inventory->getName();
+        args["[TARGET]"] = compile_target;
+        std::string buffer = floater->getString("SkippingIncompatibleScript", args);
+        floater->addStringMessage(buffer);
+        LL_INFOS("SCRIPTQ") << "Skipping incompatible script: " << inventory->getName()
+            << " (target " << compile_target << ")" << LL_ENDL;
         return true;
     }
 
-    LLUUID assetId = result["asset_id"];
-
-    std::string url = object->getRegion()->getCapability("UpdateScriptTask");
-
+    // Every recompile goes through the workspace, which every save goes
+    // through, so that every editor hears what the compiler said. A script
+    // the preprocessor wrapped, or any script while the preprocessor is on,
+    // is expanded again from its source, so that its includes are fresh;
+    // one whose text is not at hand is fetched by the workspace itself.
     {
-        LLResourceUploadInfo::ptr_t uploadInfo = std::make_shared<LLQueuedScriptAssetUpload>(object->getID(),
-            inventory->getUUID(),
-            assetId,
-            monocompile ? LLScriptAssetUpload::MONO : LLScriptAssetUpload::LSL2,
-            true,
-            inventory->getName(),
-            LLUUID(),
-            experienceId,
-            boost::bind(&LLFloaterCompileQueue::handleHTTPResponse, pump.getName(), _4));
-
-        LLViewerAssetUpload::EnqueueInventoryUpload(url, uploadInfo);
+        const ALScriptRef ref(object->getID(), inventory->getUUID());
+        // A save of it on its way would have the server's text land over
+        // it: left alone. Changes not saved in the studio are not what
+        // compiles: said so.
+        LLStringUtil::format_map_t named;
+        named["[SCRIPT_NAME]"] = inventory->getName();
+        if (ALScriptWorkspace::instance().saving(ref))
+        {
+            floater->addStringMessage(LLTrans::getString("CompileQueueSkippedSaving", named));
+            return true;
+        }
+        if (ALScriptStudio::unsavedIn(ref))
+        {
+            floater->addStringMessage(LLTrans::getString("CompileQueueUnsavedInStudio", named));
+        }
+        const std::string pumpName = pump.getName();
+        // Whether it runs after as it runs now, which the save asks the
+        // region.
+        const std::optional<bool> running;
+        const auto        heard    = [pumpName](const ALScriptCompileResult& compiled) {
+            LLSD out;
+            out["compiled"] = compiled.success;
+            LLSD errors     = LLSD::emptyArray();
+            if (!compiled.error.empty())
+            {
+                errors.append(compiled.error);
+            }
+            for (const std::string& message : compiled.messages)
+            {
+                errors.append(message);
+            }
+            out["errors"] = errors;
+            LLEventPumps::instance().post(pumpName, out);
+        };
+        std::string text;
+        if (!ALScriptWorkspace::readAsset(assetId, item->getType(), text))
+        {
+            ALScriptWorkspace::instance().recompile(ref, compile_target, heard, running,
+                                                    ALScriptSender(ALScriptOrigin::Queue));
+        }
+        else
+        {
+            if (ALPreprocessor::wanted(text, script_is_lua, ALScriptPreprocessor::enabled()) !=
+                ALPreprocessor::Wanted::No)
+            {
+                auto prepared = std::make_shared<ALScriptPrepared>();
+                ALScriptWorkspace::instance().prepare(ref, inventory->getName(), assetId, text, script_is_lua, compile_target,
+                                                      [pumpName, prepared](const ALScriptPrepared& p) {
+                                                          *prepared = p;
+                                                          LLEventPumps::instance().post(pumpName, LLSDMap("prepared", LLSD::Boolean(true)));
+                                                      });
+                result = llcoro::suspendUntilEventOnWithTimeout(pump, QUEUE_INVENTORY_FETCH_TIMEOUT, LLSDMap("timeout", LLSD::Boolean(true)));
+                floater.check();
+                if (result.has("timeout"))
+                {
+                    LLStringUtil::format_map_t args;
+                    args["[OBJECT_NAME]"] = inventory->getName();
+                    floater->addStringMessage(floater->getString("Timeout", args));
+                    return true;
+                }
+                if (!prepared->errors.empty())
+                {
+                    floater->addStringMessage(std::string("Preprocessing of \"") + inventory->getName() + std::string("\" failed:"));
+                    for (const ALScriptDiagnostic& problem : prepared->errors)
+                    {
+                        floater->addStringMessage(std::to_string(problem.line + 1) + ": " + problem.message);
+                    }
+                    return true;
+                }
+                text = prepared->text;
+            }
+            ALScriptSaveOptions options;
+            options.compileTarget = compile_target;
+            options.running       = running;
+            options.experience    = experienceId;
+            options.sender        = ALScriptSender(ALScriptOrigin::Queue);
+            std::string error;
+            if (!ALScriptWorkspace::instance().save(ref, text, options, heard, error))
+            {
+                floater->addStringMessage(std::string("Upload of \"") + inventory->getName() + std::string("\" failed: ") + error);
+                return true;
+            }
+        }
+        result = llcoro::suspendUntilEventOnWithTimeout(pump, QUEUE_INVENTORY_FETCH_TIMEOUT, LLSDMap("timeout", LLSD::Boolean(true)));
     }
-
-    result = llcoro::suspendUntilEventOnWithTimeout(pump, QUEUE_INVENTORY_FETCH_TIMEOUT, LLSDMap("timeout", LLSD::Boolean(true)));
 
     floater.check();
 
@@ -536,13 +573,14 @@ bool LLFloaterCompileQueue::processScript(LLHandle<LLFloaterCompileQueue> hfloat
     {
         std::string buffer = std::string("Compilation of \"") + inventory->getName() + std::string("\" succeeded");
 
+        floater->addStringMessage(buffer);
         LL_INFOS() << buffer << LL_ENDL;
-        floater->addProcessingMessage("CompileSuccess", LLSDMap("SCRIPT", inventory->getName()));
     }
     else
     {
         LLSD compile_errors = result["errors"];
-        floater->addProcessingMessage("CompileFailure", LLSDMap("SCRIPT", inventory->getName()));
+        std::string buffer = std::string("Compilation of \"") + inventory->getName() + std::string("\" failed:");
+        floater->addStringMessage(buffer);
         for (LLSD::array_const_iterator line = compile_errors.beginArray();
             line < compile_errors.endArray(); line++)
         {
@@ -678,7 +716,7 @@ bool LLFloaterRunQueue::runObjectScripts(LLHandle<LLFloaterScriptQueue> hfloater
     msg->nextBlockFast(_PREHASH_Script);
     msg->addUUIDFast(_PREHASH_ObjectID, object->getID());
     msg->addUUIDFast(_PREHASH_ItemID, inventory->getUUID());
-    msg->addBOOLFast(_PREHASH_Running, TRUE);
+    msg->addBOOLFast(_PREHASH_Running, true);
     msg->sendReliable(object->getRegion()->getHost());
 
     return true;
@@ -735,7 +773,7 @@ bool LLFloaterNotRunQueue::stopObjectScripts(LLHandle<LLFloaterScriptQueue> hflo
     msg->nextBlockFast(_PREHASH_Script);
     msg->addUUIDFast(_PREHASH_ObjectID, object->getID());
     msg->addUUIDFast(_PREHASH_ItemID, inventory->getUUID());
-    msg->addBOOLFast(_PREHASH_Running, FALSE);
+    msg->addBOOLFast(_PREHASH_Running, false);
     msg->sendReliable(object->getRegion()->getHost());
 
     return true;
@@ -764,10 +802,6 @@ LLFloaterDeleteQueue::LLFloaterDeleteQueue(const LLSD& key)
 {
     setTitle(LLTrans::getString("DeleteQueueTitle"));
     setStartString(LLTrans::getString("DeleteQueueStart"));
-}
-
-LLFloaterDeleteQueue::~LLFloaterDeleteQueue()
-{
 }
 
 bool LLFloaterDeleteQueue::deleteObjectScripts(LLHandle<LLFloaterScriptQueue> hfloater,
@@ -807,8 +841,13 @@ bool LLFloaterDeleteQueue::startQueue()
 void ObjectInventoryFetcher::inventoryChanged(LLViewerObject* object,
         LLInventoryObject::object_list_t* inventory, S32 serial_num, void* user_data)
 {
+    // Nothing, where the request for it failed: an object with no scripts
+    // to the queue, rather than one it waits on.
     mInventoryList.clear();
-    mInventoryList.assign(inventory->begin(), inventory->end());
+    if (inventory)
+    {
+        mInventoryList.assign(inventory->begin(), inventory->end());
+    }
 
     mPump.post(LLSDMap("changed", LLSD::Boolean(true)));
 
@@ -835,7 +874,7 @@ void LLFloaterScriptQueue::objectScriptProcessingQueueCoro(std::string action, L
             LLInventoryObject::object_list_t inventory;
             if (obj)
             {
-                ObjectInventoryFetcher::ptr_t fetcher = std::make_shared<ObjectInventoryFetcher>(maildrop, obj, nullptr);
+                ObjectInventoryFetcher::ptr_t fetcher(new ObjectInventoryFetcher(maildrop, obj, NULL));
 
                 fetcher->fetchInventory();
 
@@ -902,136 +941,12 @@ void LLFloaterScriptQueue::objectScriptProcessingQueueCoro(std::string action, L
         }
 
         floater->addStringMessage(floater->getString("Done"));
-        floater->getChildView("close")->setEnabled(TRUE);
+        floater->getChildView("close")->setEnabled(true);
     }
-    catch (const LLCheckedHandleBase::Stale &)
+    catch (LLCheckedHandleBase::Stale &)
     {
         // This is expected.  It means that floater has been closed before
         // processing was completed.
         LL_DEBUGS("SCRIPTQ") << "LLExeceptionStaleHandle caught! Floater has most likely been closed." << LL_ENDL;
-    }
-}
-
-class LLScriptAssetUploadWithId: public LLScriptAssetUpload
-{
-public:
-    LLScriptAssetUploadWithId(  LLUUID taskId, LLUUID itemId, TargetType_t targetType,
-        bool isRunning, std::string scriptName, LLUUID queueId, LLUUID exerienceId, std::string buffer, taskUploadFinish_f finish )
-        :  LLScriptAssetUpload( taskId, itemId, targetType,  isRunning, exerienceId, buffer, finish, nullptr),
-        mScriptName(scriptName),
-        mQueueId(queueId)
-    {
-    }
-
-    virtual LLSD prepareUpload()
-    {
-        LLFloaterCompileQueue* queue = LLFloaterReg::findTypedInstance<LLFloaterCompileQueue>("compile_queue", LLSD(mQueueId));
-        if (queue)
-        {
-            queue->addProcessingMessage("CompileQueueCompiling", LLSDMap("SCRIPT", getScriptName()));
-        }
-
-        return LLBufferedAssetUploadInfo::prepareUpload();
-    }
-
-    std::string getScriptName() const { return mScriptName; }
-
-private:
-    void setScriptName(const std::string &scriptName) { mScriptName = scriptName; }
-
-    LLUUID mQueueId;
-    std::string mScriptName;
-};
-
-/*static*/
-void LLFloaterCompileQueue::finishLSLUpload(LLUUID itemId, LLUUID taskId, LLUUID newAssetId, LLSD response, std::string scriptName, LLUUID queueId)
-{
-    LLFloaterCompileQueue* queue = LLFloaterReg::findTypedInstance<LLFloaterCompileQueue>("compile_queue", LLSD(queueId));
-    if (queue)
-    {
-        // Bytecode save completed
-        if (response["compiled"])
-        {
-            queue->addProcessingMessage("CompileSuccess", LLSDMap("SCRIPT", scriptName));
-        }
-        else
-        {
-            LLSD compile_errors = response["errors"];
-            for (LLSD::array_const_iterator line = compile_errors.beginArray();
-                line < compile_errors.endArray(); line++)
-            {
-                std::string str = line->asString();
-                str.erase(std::remove(str.begin(), str.end(), '\n'), str.end());
-                queue->addStringMessage(str);
-            }
-            LL_INFOS() << response["errors"] << LL_ENDL;
-        }
-    }
-}
-
-// This is the callback after the script has been processed by preproc
-// static
-void LLFloaterCompileQueue::scriptPreprocComplete(const LLUUID& asset_id, LLScriptQueueData* data, LLAssetType::EType type, const std::string& script_text)
-{
-    LL_INFOS() << "LLFloaterCompileQueue::scriptPreprocComplete()" << LL_ENDL;
-    if (!data)
-    {
-        return;
-    }
-    LLFloaterCompileQueue* queue = LLFloaterReg::findTypedInstance<LLFloaterCompileQueue>("compile_queue", data->mQueueID);
-
-    if (queue)
-    {
-        std::string filename;
-        std::string uuid_str;
-        asset_id.toString(uuid_str);
-        filename = gDirUtilp->getExpandedFilename(LL_PATH_CACHE,uuid_str) + llformat(".%s",LLAssetType::lookup(type));
-
-        const bool is_running = true;
-        LLViewerObject* object = gObjectList.findObject(data->mTaskId);
-        if (object)
-        {
-            std::string scriptName = data->mItem->getName();
-            const std::string url = object->getRegion() ? object->getRegion()->getCapability("UpdateScriptTask") : std::string();
-            if (!url.empty())
-            {
-                queue->addProcessingMessage("CompileQueuePreprocessingComplete", LLSD().with("SCRIPT", scriptName));
-
-                LLBufferedAssetUploadInfo::taskUploadFinish_f proc = boost::bind(&LLFloaterCompileQueue::finishLSLUpload, _1, _2, _3, _4,
-                    scriptName, data->mQueueID);
-
-                LLResourceUploadInfo::ptr_t uploadInfo( new LLScriptAssetUploadWithId(
-                    data->mTaskId,
-                    data->mItem->getUUID(),
-                    (queue->mMono) ? LLScriptAssetUpload::MONO : LLScriptAssetUpload::LSL2,
-                    is_running,
-                    scriptName,
-                    data->mQueueID,
-                    data->mExperienceId,
-                    script_text,
-                    proc));
-
-                LLViewerAssetUpload::EnqueueInventoryUpload(url, uploadInfo);
-            }
-            else
-            {
-                queue->addStringMessage(LLTrans::getString("CompileQueueServiceUnavailable"));
-            }
-        }
-    }
-    delete data;
-}
-
-// static
-void LLFloaterCompileQueue::scriptLogMessage(LLScriptQueueData* data, std::string message)
-{
-    if (!data)
-    {
-        return;
-    }
-    LLFloaterCompileQueue* queue = LLFloaterReg::findTypedInstance<LLFloaterCompileQueue>("compile_queue", data->mQueueID);
-    if (queue)
-    {
-        queue->addStringMessage(message);
     }
 }

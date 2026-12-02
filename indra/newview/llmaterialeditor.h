@@ -48,14 +48,16 @@ namespace tinygltf
 // todo: Consider making into a notification or just merging with
 // presets. Layout is identical to camera/graphics presets so there
 // is no point in having multiple separate xmls and classes.
-class LLFloaterComboOptions : public LLFloater
+class LLFloaterComboOptions final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterComboOptions, LLFloater);
+
     typedef std::function<void(const std::string&, S32)> combo_callback;
     LLFloaterComboOptions();
 
     virtual ~LLFloaterComboOptions();
-    /*virtual*/ BOOL    postBuild();
+    /*virtual*/ bool    postBuild() override;
 
     static LLFloaterComboOptions* showUI(
         combo_callback callback,
@@ -84,8 +86,10 @@ protected:
     LLTextBox *mComboText;
 };
 
-class LLMaterialEditor : public LLPreview, public LLVOInventoryListener
+class LLMaterialEditor final : public LLPreview, public LLVOInventoryListener
 { public:
+    AL_VIEW_TYPE(LLMaterialEditor, LLPreview);
+
     LLMaterialEditor(const LLSD& key);
     ~LLMaterialEditor();
 
@@ -94,7 +98,7 @@ class LLMaterialEditor : public LLPreview, public LLVOInventoryListener
     void setFromGltfMetaData(const std::string& filename, const  tinygltf::Model& model, S32 index);
 
     // open a file dialog and select a gltf/glb file for import
-    static void importMaterial();
+    static void importMaterial(const LLUUID dest_folder = LLUUID::null);
 
     // for live preview, apply current material to currently selected object
     void applyToSelection();
@@ -105,8 +109,11 @@ class LLMaterialEditor : public LLPreview, public LLVOInventoryListener
     void loadAsset() override;
     // @index if -1 and file contains more than one material,
     // will promt to select specific one
-    static void uploadMaterialFromModel(const std::string& filename, tinygltf::Model& model, S32 index);
-    static void loadMaterialFromFile(const std::string& filename, S32 index = -1);
+    static void uploadMaterialFromModel(const std::string& filename,
+                                        tinygltf::Model& model,
+                                        S32 index,
+                                        const LLUUID& dest_folder_id = LLUUID::null);
+    static void loadMaterialFromFile(const std::string& filename, S32 index = -1, const LLUUID& dest_folder = LLUUID::null);
 
     void onSelectionChanged(); // live overrides selection changes
 
@@ -133,8 +140,6 @@ class LLMaterialEditor : public LLPreview, public LLVOInventoryListener
     void clearTextures();
 
     void onClickSave();
-
-    void getGLTFModel(tinygltf::Model& model);
 
     std::string getEncodedAsset();
 
@@ -164,7 +169,7 @@ class LLMaterialEditor : public LLPreview, public LLVOInventoryListener
     void setAuxItem(const LLInventoryItem* item) override;
 
     // llpanel
-    BOOL postBuild() override;
+    bool postBuild() override;
     void onClickCloseBtn(bool app_quitting = false) override;
 
     void onClose(bool app_quitting) override;
@@ -239,7 +244,7 @@ private:
     static void saveObjectsMaterialAs(const LLGLTFMaterial *render_material, const LLLocalGLTFMaterial *local_material, const LLPermissions& permissions, const LLUUID& object_id /* = LLUUID::null */, const LLUUID& item /* = LLUUID::null */);
 
     static bool updateInventoryItem(const std::string &buffer, const LLUUID &item_id, const LLUUID &task_id);
-    static void createInventoryItem(const std::string &buffer, const std::string &name, const std::string &desc, const LLPermissions& permissions);
+    static void createInventoryItem(const std::string &buffer, const std::string &name, const std::string &desc, const LLPermissions& permissions, const LLUUID& upload_folder);
 
     void setFromGLTFMaterial(LLGLTFMaterial* mat);
     bool setFromSelection();
@@ -249,6 +254,7 @@ private:
     friend class LLMaterialFilePicker;
 
     LLUUID mAssetID;
+    LLUUID mUploadFolder;
 
     LLTextureCtrl* mBaseColorTextureCtrl;
     LLTextureCtrl* mMetallicTextureCtrl;

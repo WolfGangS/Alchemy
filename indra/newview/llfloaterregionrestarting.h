@@ -36,16 +36,18 @@ class LLFloaterRegionRestarting final : public LLFloater,  public LLEventTimer
     friend class LLFloaterReg;
 
 public:
+    AL_VIEW_TYPE(LLFloaterRegionRestarting, LLFloater);
+
     static void close();
     static void updateTime(S32 time);
 
 private:
     LLFloaterRegionRestarting(const LLSD& key);
     virtual ~LLFloaterRegionRestarting();
-    virtual BOOL postBuild();
-    virtual BOOL tick();
-    virtual void refresh();
-    virtual void draw();
+    virtual bool postBuild() override;
+    virtual bool tick() override;
+    virtual void refresh() override;
+    virtual void draw() override;
     virtual void regionChange();
 
     std::string mName;

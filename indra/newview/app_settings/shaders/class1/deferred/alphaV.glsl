@@ -27,11 +27,9 @@
 #define NON_INDEXED 2
 #define NON_INDEXED_NO_COLOR 3
 
-uniform mat3 normal_matrix;
-uniform mat4 texture_matrix0;
-uniform mat4 projection_matrix;
-uniform mat4 modelview_matrix;
-uniform mat4 modelview_projection_matrix;
+// Shared matrix stack + derived matrices, spliced from
+// class1/deferred/matricesBlock.glsl and bound at UB_MATRICES.
+//[ENGINE_BLOCK Matrices]
 
 in vec3 position;
 
@@ -48,10 +46,13 @@ in vec4 diffuse_color;
 in vec2 texcoord0;
 
 #ifdef HAS_SKIN
-mat4 getObjectSkinnedTransform();
+mat3x4 getSkinBlend();
+vec3 skinNormal(mat3x4 b, vec3 n);
+vec4 skinTransformH(mat3x4 b, vec3 pos, mat4 m);
 #else
 #ifdef IS_AVATAR_SKIN
 mat4 getSkinnedTransform();
+vec3 getSkinnedNormal(mat4 trans, vec3 normal);
 #endif
 #endif
 
@@ -65,7 +66,9 @@ out vec4 vertex_color;
 out vec2 vary_texcoord0;
 out vec3 vary_norm;
 
-uniform float near_clip;
+// Linearises an sRGB prim tint for a pass that shades in linear. Defined in
+// deferred/textureUtilV.glsl, which every vertex stage attaches.
+vec4 linearizeVertexTint(vec4 tint);
 
 void main()
 {
@@ -74,13 +77,11 @@ void main()
 
     //transform vertex
 #ifdef HAS_SKIN
-    mat4 trans = getObjectSkinnedTransform();
-    trans = modelview_matrix * trans;
+    mat3x4 skin = getSkinBlend();
 
-    pos = trans * vec4(position.xyz, 1.0);
+    pos = skinTransformH(skin, position.xyz, modelview_matrix);
 
-    norm = position.xyz + normal.xyz;
-    norm = normalize((trans * vec4(norm, 1.0)).xyz - pos.xyz);
+    norm = normalize(mat3(modelview_matrix) * skinNormal(skin, normal.xyz));
     vec4 frag_pos = projection_matrix * pos;
     gl_Position = frag_pos;
 #else
@@ -93,10 +94,7 @@ void main()
     pos.z = dot(trans[2], pos_in);
     pos.w = 1.0;
 
-    norm.x = dot(trans[0].xyz, normal);
-    norm.y = dot(trans[1].xyz, normal);
-    norm.z = dot(trans[2].xyz, normal);
-    norm = normalize(norm);
+    norm = normalize(getSkinnedNormal(trans, normal));
 
     vec4 frag_pos = projection_matrix * pos;
     gl_Position = frag_pos;
@@ -119,20 +117,26 @@ void main()
     vary_position = pos.xyz;
 
 #ifdef USE_VERTEX_COLOR
+    // Tint arrives sRGB. This pass decodes its diffuse on the sampler and shades in linear,
+    // so the tint has to be linearized to match -- FOR_IMPOSTOR included, since the impostor
+    // bake joined that convention. IS_HUD is the remaining exception: it samples raw and
+    // decodes the tinted product in the fragment stage, staying pixel-exact. Guarded on
+    // exactly the condition that leaves LLGLSLShader::mLinearDiffuse false, so the shader and
+    // the bind cannot disagree about which space the multiply happens in.
+#ifdef LINEAR_DIFFUSE
+    vertex_color = linearizeVertexTint(diffuse_color);
+#else
     vertex_color = diffuse_color;
 #endif
-
-#ifdef HAS_SKIN
-    vary_fragcoord.xyz = frag_pos.xyz + vec3(0,0,near_clip);
-#else
-
-#ifdef IS_AVATAR_SKIN
-    vary_fragcoord.xyz = pos.xyz + vec3(0,0,near_clip);
-#else
-    pos = modelview_projection_matrix * vert;
-    vary_fragcoord.xyz = pos.xyz + vec3(0,0,near_clip);
 #endif
 
+// The FS derives a screen UV as vary_fragcoord.xy / vary_fragcoord.z, so z carries clip w:
+// clip.xy / clip.w is the NDC position under either depth convention.
+#if defined(HAS_SKIN) || defined(IS_AVATAR_SKIN)
+    vary_fragcoord.xyz = vec3(frag_pos.xy, frag_pos.w);
+#else
+    pos = modelview_projection_matrix * vert;
+    vary_fragcoord.xyz = vec3(pos.xy, pos.w);
 #endif
 
 }

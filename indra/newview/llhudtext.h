@@ -35,40 +35,57 @@
 #include "v2math.h"
 #include "llrect.h"
 #include "llfontgl.h"
+#include "llfonttextcache.h"
 #include <set>
 #include <vector>
 
 // Renders a 2D text billboard floating at the location specified.
 class LLDrawable;
 class LLHUDText;
+class LLHUDTextScope;
 
 struct lltextobject_further_away
 {
     bool operator()(const LLPointer<LLHUDText>& lhs, const LLPointer<LLHUDText>& rhs) const;
 };
 
-class LLHUDText final : public LLHUDObject
+class LLHUDText : public LLHUDObject
 {
 protected:
     class LLHUDTextSegment
     {
     public:
-        LLHUDTextSegment(LLWString text, const LLFontGL::StyleFlags style, const LLColor4& color, const LLFontGL* font)
+        LLHUDTextSegment(std::string text, const LLFontGL::StyleFlags style, const LLColor4& color, const LLFontGL* font)
         :   mColor(color),
             mStyle(style),
-            mFont(font),
-            mText(std::move(text))
+            mText(std::move(text)),
+            mFont(font)
         {}
         F32 getWidth(const LLFontGL* font);
-        const LLWString& getText() const { return mText; }
-        void clearFontWidthMap() { mFontWidthMap[0].first = nullptr; mFontWidthMap[1].first = nullptr; }
+        const std::string& getText() const { return mText; }
+
+        // Draws this line through the scope, from the same cache the width
+        // came out of -- one piece of text, one place its work is kept.
+        void draw(LLHUDTextScope& scope, const LLFontGL& font, U8 style,
+                  LLFontGL::ShadowType shadow, F32 x_offset, F32 y_offset,
+                  const LLColor4& color) const;
+
+        // Let go of the shaped glyphs, keeping the segment. For text that has
+        // gone off screen and may come back.
+        void releaseGeometry() const { mFontCache.reset(); }
 
         LLColor4                mColor;
         LLFontGL::StyleFlags    mStyle;
         const LLFontGL*         mFont;
     private:
-        LLWString               mText;
-        std::pair<const LLFontGL*, F32> mFontWidthMap[2];
+        std::string             mText;
+
+        // What this segment's text costs to measure and to draw, kept between
+        // frames. A segment is measured once per frame per font to place it
+        // and then drawn, and its text never changes -- segments are rebuilt
+        // wholesale, not edited. The cache notices a font or scale change for
+        // itself, which is what the manual sweep on reshape used to be for.
+        mutable LLFontTextCache mFontCache;
     };
 
 public:
@@ -91,38 +108,51 @@ public:
     void clearString();
 
     // Add text a line at a time, allowing custom formatting
-    void addLine(const std::string &text_utf8, const LLColor4& color, const LLFontGL::StyleFlags style = LLFontGL::NORMAL, const LLFontGL* font = nullptr);
+    void addLine(const std::string &text_utf8, const LLColor4& color, const LLFontGL::StyleFlags style = LLFontGL::NORMAL, const LLFontGL* font = NULL);
 
     // Sets the default font for lines with no font specified
     void setFont(const LLFontGL* font);
     void setColor(const LLColor4 &color);
     void setAlpha(F32 alpha);
-    void setZCompare(const BOOL zcompare);
-    void setDoFade(const BOOL do_fade);
-//  void setVisibleOffScreen(BOOL visible) { mVisibleOffScreen = visible; }
+    void setZCompare(const bool zcompare);
+    void setDoFade(const bool do_fade);
+//  void setVisibleOffScreen(bool visible) { mVisibleOffScreen = visible; }
 
     // mMaxLines of -1 means unlimited lines.
     void setMaxLines(S32 max_lines) { mMaxLines = max_lines; }
     void setFadeDistance(F32 fade_distance, F32 fade_range) { mFadeDistance = fade_distance; mFadeRange = fade_range; }
     void updateVisibility();
-    LLVector2 updateScreenPos(const LLVector2 &offset_target);
+    LLVector2 updateScreenPos(LLVector2 &offset_target);
     void updateSize();
     void setMass(F32 mass) { mMass = llmax(0.1f, mass); }
     void setTextAlignment(ETextAlignment alignment) { mTextAlignment = alignment; }
     void setVertAlignment(EVertAlignment alignment) { mVertAlignment = alignment; }
-    /*virtual*/ void markDead() override;
+    /*virtual*/ void markDead();
     friend class LLHUDObject;
-    /*virtual*/ F32 getDistance() const override { return mLastDistance; }
-    BOOL getVisible() { return mVisible; }
-    BOOL getHidden() const { return mHidden; }
-    void setHidden( BOOL hide ) { mHidden = hide; }
-    void setOnHUDAttachment(BOOL on_hud) { mOnHUDAttachment = on_hud; }
+    /*virtual*/ F32 getDistance() const { return mLastDistance; }
+    bool getVisible() { return mVisible; }
+    bool getHidden() const { return mHidden; }
+    void setHidden( bool hide ) { mHidden = hide; }
+    void setOnHUDAttachment(bool on_hud) { mOnHUDAttachment = on_hud; }
+
+    // Drop what every line of this text has shaped, keeping the lines. Called
+    // when it leaves the screen, so only what is on it holds geometry.
+    void releaseTextGeometry();
+
     void shift(const LLVector3& offset);
 
     static void shiftAll(const LLVector3& offset);
     static void renderAllHUD();
     static void reshape();
-    static void setDisplayText(BOOL flag) { sDisplayText = flag ; }
+    static void setDisplayText(bool flag) { sDisplayText = flag ; }
+
+    // Let go of the lists the per-frame passes keep. They hold references, so
+    // an object text they still name outlives the sweep that marked it dead
+    // and is destroyed at static-destruction time instead -- after the GL
+    // context, while its lines still hold the vertex buffers they shaped.
+    // Called from LLHUDObject::cleanupHUDObjects, which is where every one of
+    // them is marked dead and where the last reference should be dropped.
+    static void releaseTextObjects();
 
 // [RLVa:KB] - Checked: RLVa-2.0.3
     const std::string& getObjectText() const                        { return mObjText; }
@@ -135,21 +165,21 @@ public:
 protected:
     LLHUDText(const U8 type);
 
-    /*virtual*/ void render() override;
+    /*virtual*/ void render();
     void renderText();
     static void updateAll();
     S32 getMaxLines();
 
 private:
     ~LLHUDText();
-    BOOL            mOnHUDAttachment;
-    BOOL            mDoFade;
+    bool            mOnHUDAttachment;
+    bool            mDoFade;
     F32             mFadeRange;
     F32             mFadeDistance;
     F32             mLastDistance;
-    BOOL            mZCompare;
-//  BOOL            mVisibleOffScreen;
-    BOOL            mOffscreen;
+    bool            mZCompare;
+//  bool            mVisibleOffScreen;
+    bool            mOffscreen;
     LLColor4        mColor;
     LLVector3       mScale;
     F32             mWidth;
@@ -168,13 +198,22 @@ private:
     std::vector<LLHUDTextSegment> mTextSegments;
     ETextAlignment  mTextAlignment;
     EVertAlignment  mVertAlignment;
-    BOOL            mHidden;
+    bool            mHidden;
 // [RLVa:KB] - Checked: RLVa-1.0.0
     std::string     mObjText;
 // [/RLVa:KB]
 
-    static BOOL    sDisplayText ;
+    static bool    sDisplayText ;
     static std::set<LLPointer<LLHUDText> > sTextObjects;
+    // The same objects in one run of memory, for the passes that visit all of
+    // them every frame. The set stays the authority on what exists -- it is
+    // what insertion and removal work against, and removal can happen while a
+    // pass is running -- so this is rebuilt from it only when it changes, and
+    // holds its own references so a removal mid-pass cannot pull an object
+    // out from under one.
+    static std::vector<LLPointer<LLHUDText> > sAllTextObjects;
+    static bool sAllTextObjectsDirty;
+    static const std::vector<LLPointer<LLHUDText> >& getAllTextObjects();
     static std::vector<LLPointer<LLHUDText> > sVisibleTextObjects;
     static std::vector<LLPointer<LLHUDText> > sVisibleHUDTextObjects;
     typedef std::set<LLPointer<LLHUDText> >::iterator TextObjectIterator;

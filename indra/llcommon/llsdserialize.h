@@ -44,7 +44,7 @@ protected:
     /**
      * @brief Destructor
      */
-    virtual ~LLSDParser() = default;
+    virtual ~LLSDParser();
 
 public:
     /**
@@ -54,6 +54,17 @@ public:
     {
         PARSE_FAILURE = -1
     };
+
+    /**
+     * @brief The nesting a parse allows when the caller names none.
+     *
+     * A value counts one level and each map or array around it one more.
+     * Real documents stay far inside it -- an inventory fetch 50 folders deep
+     * nests about 155 -- while the notation and binary parsers recurse once
+     * per level, and the tree any of them builds is destroyed and formatted
+     * recursively, so it also bounds the stack a hostile document can take.
+     */
+    static constexpr S32 DEFAULT_MAX_DEPTH = 256;
 
     /**
      * @brief Constructor
@@ -74,14 +85,16 @@ public:
      * @param max_bytes The maximum number of bytes that will be in
      * the stream. Pass in LLSDSerialize::SIZE_UNLIMITED (-1) to set no
      * byte limit.
+     * @param max_depth The deepest nesting to accept; a negative value
+     * means DEFAULT_MAX_DEPTH.
      * @return Returns the number of LLSD objects parsed into
      * data. Returns PARSE_FAILURE (-1) on parse failure.
      */
     S32 parse(std::istream& istr, LLSD& data, llssize max_bytes, S32 max_depth = -1);
 
-    /** Like parse(), but uses a different call (istream.getline()) to read by lines
-     *  This API is better suited for XML, where the parse cannot tell
-     *  where the document actually ends.
+    /** Like parse(), but with no byte budget to enforce, for a stream that
+     *  holds one document and nothing after it. Nesting is held to
+     *  DEFAULT_MAX_DEPTH.
      */
     S32 parseLines(std::istream& istr, LLSD& data);
 
@@ -104,11 +117,11 @@ protected:
      * @param istr The input stream.
      * @param data[out] The newly parse structured data.
      * @param max_depth Max depth parser will check before exiting
-     *  with parse error, -1 - unlimited.
+     *  with parse error.
      * @return Returns the number of LLSD objects parsed into
      * data. Returns PARSE_FAILURE (-1) on parse failure.
      */
-    virtual S32 doParse(std::istream& istr, LLSD& data, S32 max_depth = -1) const = 0;
+    virtual S32 doParse(std::istream& istr, LLSD& data, S32 max_depth) const = 0;
 
     /**
      * @brief Virtual default function for resetting the parser
@@ -196,6 +209,14 @@ protected:
      */
     void account(llssize bytes) const;
 
+    /**
+     * @brief The most bytes a sized value may still claim.
+     *
+     * What is left of the budget, and none once it is spent; or
+     * LLSDSerialize::SIZE_UNLIMITED when the parse has no budget.
+     */
+    llssize sizeBudget() const;
+
 protected:
     /**
      * @brief boolean to set if byte counts should be checked during parsing.
@@ -207,10 +228,6 @@ protected:
      */
     mutable llssize mMaxBytesLeft;
 
-    /**
-     * @brief Use line-based reading to get text
-     */
-    bool mParseLines;
 };
 
 /**
@@ -223,13 +240,13 @@ protected:
     /**
      * @brief Destructor
      */
-    virtual ~LLSDNotationParser() = default;
+    virtual ~LLSDNotationParser();
 
 public:
     /**
      * @brief Constructor
      */
-    LLSDNotationParser() = default;
+    LLSDNotationParser();
 
 protected:
     /**
@@ -244,11 +261,11 @@ protected:
      * @param istr The input stream.
      * @param data[out] The newly parse structured data. Undefined on failure.
      * @param max_depth Max depth parser will check before exiting
-     *  with parse error, -1 - unlimited.
+     *  with parse error.
      * @return Returns the number of LLSD objects parsed into
      * data. Returns PARSE_FAILURE (-1) on parse failure.
      */
-    virtual S32 doParse(std::istream& istr, LLSD& data, S32 max_depth = -1) const;
+    virtual S32 doParse(std::istream& istr, LLSD& data, S32 max_depth) const;
 
 private:
     /**
@@ -321,11 +338,11 @@ protected:
      * @param istr The input stream.
      * @param data[out] The newly parse structured data.
      * @param max_depth Max depth parser will check before exiting
-     *  with parse error, -1 - unlimited.
+     *  with parse error.
      * @return Returns the number of LLSD objects parsed into
      * data. Returns PARSE_FAILURE (-1) on parse failure.
      */
-    virtual S32 doParse(std::istream& istr, LLSD& data, S32 max_depth = -1) const;
+    virtual S32 doParse(std::istream& istr, LLSD& data, S32 max_depth) const;
 
     /**
      * @brief Virtual default function for resetting the parser
@@ -350,13 +367,13 @@ protected:
     /**
      * @brief Destructor
      */
-    virtual ~LLSDBinaryParser() = default;
+    virtual ~LLSDBinaryParser();
 
 public:
     /**
      * @brief Constructor
      */
-    LLSDBinaryParser() = default;
+    LLSDBinaryParser();
 
 protected:
     /**
@@ -371,11 +388,11 @@ protected:
      * @param istr The input stream.
      * @param data[out] The newly parse structured data.
      * @param max_depth Max depth parser will check before exiting
-     *  with parse error, -1 - unlimited.
+     *  with parse error.
      * @return Returns the number of LLSD objects parsed into
      * data. Returns -1 on parse failure.
      */
-    virtual S32 doParse(std::istream& istr, LLSD& data, S32 max_depth = -1) const;
+    virtual S32 doParse(std::istream& istr, LLSD& data, S32 max_depth) const;
 
 private:
     /**
@@ -419,7 +436,7 @@ protected:
     /**
      * @brief Destructor
      */
-    virtual ~LLSDFormatter() = default;
+    virtual ~LLSDFormatter();
 
 public:
     /**
@@ -435,7 +452,7 @@ public:
     /**
      * @brief Constructor
      */
-    LLSDFormatter(bool boolAlpha=false, bool orderedMap=false, const std::string& realFormat="",
+    LLSDFormatter(bool boolAlpha=false, const std::string& realFormat="",
                   EFormatterOptions options=OPTIONS_PRETTY_BINARY);
 
     /**
@@ -482,6 +499,49 @@ public:
 
 protected:
     /**
+     * @brief A block-buffered destination for one format pass.
+     *
+     * A formatter emits a handful of very short pieces per value, and
+     * operator<< builds a sentry for each one. Appending to a buffer and
+     * handing the stream whole blocks costs about a tenth as much per piece,
+     * and keeps integers away from the locale's num_put.
+     */
+    class LL_COMMON_API Sink
+    {
+    public:
+        explicit Sink(std::ostream& ostr);
+        ~Sink();
+
+        Sink(const Sink&) = delete;
+        Sink& operator=(const Sink&) = delete;
+
+        void put(char c)                    { mBuf.push_back(c); checkFlush(); }
+        void put(const char* s, size_t n)   { mBuf.append(s, n); checkFlush(); }
+        void put(const std::string& s)      { mBuf.append(s); checkFlush(); }
+
+        /// Only a string literal binds here, so the length is known and no
+        /// partially filled local buffer can be passed by accident.
+        template <size_t N> void put(const char (&literal)[N]) { put(literal, N - 1); }
+
+        void putInteger(LLSD::Integer value);
+        void putCount(size_t value);
+        void putReal(LLSD::Real value);         ///< shortest round-tripping form
+        void putUUID(const LLSD::UUID& value);
+
+        /// For helpers that append their own escaped output; call checkFlush()
+        /// once they are done.
+        std::string& buffer() { return mBuf; }
+        void checkFlush();
+        void flush();
+
+        std::ios::fmtflags streamFlags() const { return mOstr.flags(); }
+
+    private:
+        std::ostream& mOstr;
+        std::string   mBuf;
+    };
+
+    /**
      * @brief Implementation to format the data. This is called recursively.
      *
      * @param data The data to write.
@@ -498,9 +558,9 @@ protected:
      * @param ostr The destination stream for the data.
      */
     void formatReal(LLSD::Real real, std::ostream& ostr) const;
+    void formatReal(LLSD::Real real, std::string& out) const;
 
     bool mBoolAlpha;
-    bool mOrderedMap;
     std::string mRealFormat;
     EFormatterOptions mOptions;
 };
@@ -516,13 +576,13 @@ protected:
     /**
      * @brief Destructor
      */
-    virtual ~LLSDNotationFormatter() = default;
+    virtual ~LLSDNotationFormatter();
 
 public:
     /**
      * @brief Constructor
      */
-    LLSDNotationFormatter(bool boolAlpha=false, bool orderedMap = false, const std::string& realFormat="",
+    LLSDNotationFormatter(bool boolAlpha=false, const std::string& realFormat="",
                           EFormatterOptions options=OPTIONS_PRETTY_BINARY);
 
     /**
@@ -547,6 +607,12 @@ protected:
      */
     S32 format_impl(const LLSD& data, std::ostream& ostr, EFormatterOptions options,
                     U32 level) const override;
+
+private:
+    /// The recursion proper. The ostream overload above exists to satisfy the
+    /// base class and wraps a Sink of its own.
+    S32 format_impl(const LLSD& data, Sink& sink, EFormatterOptions options,
+                    U32 level) const;
 };
 
 
@@ -560,13 +626,13 @@ protected:
     /**
      * @brief Destructor
      */
-    virtual ~LLSDXMLFormatter() = default;
+    virtual ~LLSDXMLFormatter();
 
 public:
     /**
      * @brief Constructor
      */
-    LLSDXMLFormatter(bool boolAlpha=false, bool orderedMap=false, const std::string& realFormat="",
+    LLSDXMLFormatter(bool boolAlpha=false, const std::string& realFormat="",
                      EFormatterOptions options=OPTIONS_PRETTY_BINARY);
 
     /**
@@ -599,6 +665,14 @@ protected:
      */
     S32 format_impl(const LLSD& data, std::ostream& ostr, EFormatterOptions options,
                     U32 level) const override;
+
+private:
+    /// The recursion proper. The ostream overload above exists to satisfy the
+    /// base class and wraps a Sink of its own.
+    S32 format_impl(const LLSD& data, Sink& sink, EFormatterOptions options,
+                    U32 level) const;
+
+    static void escapeStringTo(std::string& out, const std::string& in);
 };
 
 
@@ -632,13 +706,13 @@ protected:
     /**
      * @brief Destructor
      */
-    virtual ~LLSDBinaryFormatter() = default;
+    virtual ~LLSDBinaryFormatter();
 
 public:
     /**
      * @brief Constructor
      */
-    LLSDBinaryFormatter(bool boolAlpha=false, bool orderedMap = false, const std::string& realFormat="",
+    LLSDBinaryFormatter(bool boolAlpha=false, const std::string& realFormat="",
                         EFormatterOptions options=OPTIONS_PRETTY_BINARY);
 
 protected:
@@ -661,6 +735,13 @@ protected:
      * @param ostr The destination stream for the data.
      */
     void formatString(const std::string& string, std::ostream& ostr) const;
+
+private:
+    /// The recursion proper. The ostream overload above exists to satisfy the
+    /// base class and wraps a Sink of its own.
+    S32 format_impl(const LLSD& data, Sink& sink, EFormatterOptions options,
+                    U32 level) const;
+    void formatString(const std::string& string, Sink& sink) const;
 };
 
 
@@ -813,9 +894,9 @@ public:
         LLPointer<LLSDXMLParser> p = new LLSDXMLParser(emit_errors);
         return p->parse(str, sd, LLSDSerialize::SIZE_UNLIMITED);
     }
-    // Line oriented parser, 30% faster than fromXML(), but can
-    // only be used when you know you have the complete XML
-    // document available in the stream.
+    // Reads the whole document. Equivalent to fromXMLEmbedded() except that it
+    // clears sd before parsing, and it makes no promise about where the stream
+    // is left, so use it when nothing follows the document.
     static S32 fromXMLDocument(LLSD& sd, std::istream& str, bool emit_errors=true)
     {
         LLPointer<LLSDXMLParser> p = new LLSDXMLParser(emit_errors);
@@ -824,7 +905,6 @@ public:
     static S32 fromXML(LLSD& sd, std::istream& str, bool emit_errors=true)
     {
         return fromXMLEmbedded(sd, str, emit_errors);
-//      return fromXMLDocument(sd, str, emit_errors);
     }
 
     /*
@@ -870,9 +950,14 @@ public:
 //dirty little zip functions -- yell at davep
 LL_COMMON_API std::string zip_llsd(LLSD& data);
 
+// The value in LLSD binary, zlib-wrapped as zip_llsd's is, by libdeflate at
+// its strongest level: smaller than zip_llsd's output and slower to make. For
+// blocks whose compressed size is charged, as a mesh asset's LODs are. Empty
+// where it fails.
+LL_COMMON_API std::string zip_llsd_model(const LLSD& data);
+
 
 LL_COMMON_API U8* unzip_llsdNavMesh( bool& valid, size_t& outsize,std::istream& is, S32 size);
-LL_COMMON_API U8* unzip_llsdNavMesh(bool& valid, size_t& outsize, const U8* in, S32 size);
 
 // returns a pointer to the array or past the array if the deprecated header exists
 LL_COMMON_API char* strip_deprecated_header(char* in, llssize& cur_size, llssize* header_size = nullptr);

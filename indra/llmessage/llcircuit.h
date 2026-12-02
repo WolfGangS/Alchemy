@@ -50,6 +50,7 @@ const F32Milliseconds LL_AVERAGED_PING_MIN(100);    // increased to avoid retran
 const U32Milliseconds INITIAL_PING_VALUE_MSEC(1000); // initial value for the ping delay, or for ping delay for an unknown circuit
 
 const TPACKETID LL_MAX_OUT_PACKET_ID = 0x01000000;
+const size_t LL_MAX_RECENT_RELIABLE_PACKETS = 65536; // how many reliable packets a circuit remembers for duplicate suppression
 const int LL_ERR_CIRCUIT_GONE   = -23017;
 const int LL_ERR_TCP_TIMEOUT    = -23016;
 
@@ -68,6 +69,11 @@ const F32 LL_COLLECT_ACK_TIME_MAX = 2.f;
 class LLMessageSystem;
 class LLEncodedDatagramService;
 class LLSD;
+
+namespace ll_test
+{
+    struct CircuitProbe;
+}
 
 //
 // Classes
@@ -100,7 +106,7 @@ public:
     void setRemoteID(const LLUUID& id) { mRemoteID = id; }
     void setRemoteSessionID(const LLUUID& id) { mRemoteSessionID = id; }
 
-    void        setTrusted(BOOL t);
+    void        setTrusted(bool t);
 
     // The local end point ID is used when establishing a trusted circuit.
     // no matching set function for getLocalEndPointID()
@@ -111,9 +117,9 @@ public:
     S32             getPingsInTransit() const           { return mPingsInTransit; }
 
     // ACCESSORS
-    BOOL        isAlive() const;
-    BOOL        isBlocked() const;
-    BOOL        getAllowTimeout() const;
+    bool        isAlive() const;
+    bool        isBlocked() const;
+    bool        getAllowTimeout() const;
     F32Milliseconds getPingDelayAveraged();
     F32Milliseconds getPingInTransitTime();
     U32         getPacketsIn() const;
@@ -122,8 +128,8 @@ public:
     U32         getPacketsOut() const;
     U32         getPacketsLost() const;
     TPACKETID   getPacketOutID() const;
-    BOOL        getTrusted() const;
-    F32         getAgeInSeconds() const;
+    bool        getTrusted() const;
+    F64         getAgeInSeconds() const;
     S32         getUnackedPacketCount() const   { return mUnackedPacketCount; }
     S32         getUnackedPacketBytes() const   { return mUnackedPacketBytes; }
     F64Seconds  getNextPingSendTime() const { return mNextPingSendTime; }
@@ -160,35 +166,41 @@ public:
     friend class LLCircuit;
     friend class LLMessageSystem;
     friend class LLEncodedDatagramService;
+    friend struct ll_test::CircuitProbe;
     friend void crash_on_spaceserver_timeout (const LLHost &host, void *); // HACK, so it has access to setAlive() so it can send a final shutdown message.
 protected:
     TPACKETID       nextPacketOutID();
     void                setPacketInID(TPACKETID id);
-    void                    checkPacketInID(TPACKETID id, BOOL receive_resent);
+    void                    checkPacketInID(TPACKETID id, bool receive_resent);
+    void            recordReliablePacket(TPACKETID packetnum);  // Remember a reliable packet for duplicate suppression
     void            setPingDelay(U32Milliseconds ping);
-    BOOL            checkCircuitTimeout();  // Return FALSE if the circuit is dead and should be cleaned up
+    bool            checkCircuitTimeout();  // Return false if the circuit is dead and should be cleaned up
 
     void            addBytesIn(S32Bytes bytes);
     void            addBytesOut(S32Bytes bytes);
 
     U8              nextPingID()            { mLastPingID++; return mLastPingID; }
 
-    BOOL            updateWatchDogTimers(LLMessageSystem *msgsys);  // Return FALSE if the circuit is dead and should be cleaned up
+    bool            updateWatchDogTimers(LLMessageSystem *msgsys);  // Return false if the circuit is dead and should be cleaned up
 
     void            addReliablePacket(S32 mSocket, U8 *buf_ptr, S32 buf_len, LLReliablePacketParams *params);
-    BOOL            isDuplicateResend(TPACKETID packetnum);
+    // Whether a reliable packet numbered packetnum was handled already: any
+    // number the record holds for a resent packet, and for an unmarked one
+    // only a number handled or seen again moments ago. A duplicate's number
+    // is kept as seen now.
+    bool            checkDuplicate(TPACKETID packetnum, bool resent);
     // Call this method when a reliable message comes in - this will
     // correctly place the packet in the correct list to be acked
     // later. RAack = requested ack
-    BOOL collectRAck(TPACKETID packet_num);
+    bool collectRAck(TPACKETID packet_num);
 
 
     void            setTimeoutCallback(void (*callback_func)(const LLHost &host, void *user_data), void *user_data);
 
 
 
-    void            setAlive(BOOL b_alive);
-    void            setAllowTimeout(BOOL allow);
+    void            setAlive(bool b_alive);
+    void            setAllowTimeout(bool allow);
 
 protected:
     // Identification for this circuit.
@@ -212,12 +224,12 @@ protected:
     void    (*mTimeoutCallback)(const LLHost &host, void *user_data);
     void    *mTimeoutUserData;
 
-    BOOL    mTrusted;                   // Is this circuit trusted?
-    BOOL    mbAllowTimeout;             // Machines can "pause" circuits, forcing them not to be dropped
+    bool    mTrusted;                   // Is this circuit trusted?
+    bool    mbAllowTimeout;             // Machines can "pause" circuits, forcing them not to be dropped
 
-    BOOL    mbAlive;                    // Indicates whether a circuit is "alive", i.e. responded to pings
+    bool    mbAlive;                    // Indicates whether a circuit is "alive", i.e. responded to pings
 
-    BOOL    mBlocked;                   // Blocked is true if the circuit is hosed, i.e. far behind on pings
+    bool    mBlocked;                   // Blocked is true if the circuit is hosed, i.e. far behind on pings
 
     // Not sure what the difference between this and mLastPingSendTime is
     F64Seconds  mPingTime;                  // Time at which a ping was sent.
@@ -238,7 +250,7 @@ protected:
     packet_time_map                         mPotentialLostPackets;
     packet_time_map                         mRecentlyReceivedReliablePackets;
     std::vector<TPACKETID> mAcks;
-    F32 mAckCreationTime; // first ack creation time
+    F64 mAckCreationTime; // first ack creation time, as getAgeInSeconds(): a circuit can live all session
 
     typedef std::map<TPACKETID, LLReliablePacket *> reliable_map;
     typedef reliable_map::iterator                  reliable_iter;
@@ -293,7 +305,7 @@ public:
 
     // ACCESSORS
     LLCircuitData* findCircuit(const LLHost& host) const;
-    BOOL isCircuitAlive(const LLHost& host) const;
+    bool isCircuitAlive(const LLHost& host) const;
 
     // MANIPULATORS
     LLCircuitData   *addCircuitData(const LLHost &host, TPACKETID in_id);

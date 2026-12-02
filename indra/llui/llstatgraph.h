@@ -32,9 +32,11 @@
 #include "v4color.h"
 #include "lltrace.h"
 
-class LLStatGraph : public LLView
+class LLStatGraph final : public LLView
 {
 public:
+    AL_VIEW_TYPE(LLStatGraph, LLView);
+
     struct ThresholdParams : public LLInitParam::Block<ThresholdParams>
     {
         Mandatory<F32>  value;
@@ -99,14 +101,12 @@ public:
     void setMin(const F32 min);
     void setMax(const F32 max);
 
-    virtual void draw();
-
-    /*virtual*/ void setValue(const LLSD& value);
+    void draw() override;
 
 private:
     LLTrace::StatType<LLTrace::CountAccumulator>*   mNewStatFloatp;
 
-    BOOL mPerSec;
+    bool mPerSec;
 
     F32 mValue;
 
@@ -133,9 +133,6 @@ private:
     };
     typedef std::vector<Threshold> threshold_vec_t;
     threshold_vec_t mThresholds;
-    //S32 mNumThresholds;
-    //F32 mThresholds[4];
-    //LLColor4 mThresholdColors[4];
 };
 
 #endif  // LL_LLSTATGRAPH_H

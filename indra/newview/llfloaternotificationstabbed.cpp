@@ -56,13 +56,12 @@ LLFloaterNotificationsTabbed::LLFloaterNotificationsTabbed(const LLSD& key) : LL
 }
 
 //---------------------------------------------------------------------------------
-BOOL LLFloaterNotificationsTabbed::postBuild()
+bool LLFloaterNotificationsTabbed::postBuild()
 {
     mGroupInviteMessageList = getChild<LLNotificationListView>("group_invite_notification_list");
     mGroupNoticeMessageList = getChild<LLNotificationListView>("group_notice_notification_list");
     mTransactionMessageList = getChild<LLNotificationListView>("transaction_notification_list");
     mSystemMessageList = getChild<LLNotificationListView>("system_notification_list");
-    mNotificationsSeparator = std::make_unique<LLNotificationSeparator>();
     mNotificationsSeparator->initTaggedList(LLNotificationListItem::getGroupInviteTypes(), mGroupInviteMessageList);
     mNotificationsSeparator->initTaggedList(LLNotificationListItem::getGroupNoticeTypes(), mGroupNoticeMessageList);
     mNotificationsSeparator->initTaggedList(LLNotificationListItem::getTransactionTypes(), mTransactionMessageList);
@@ -78,14 +77,14 @@ BOOL LLFloaterNotificationsTabbed::postBuild()
     // get a corresponding channel
     mNotificationUpdates.reset(new NotificationTabbedChannel(this));
     initChannel();
-    BOOL rv = LLTransientDockableFloater::postBuild();
+    bool rv = LLTransientDockableFloater::postBuild();
 
     setTitle(getString("title_notification_tabbed_window"));
     return rv;
 }
 
 //---------------------------------------------------------------------------------
-void LLFloaterNotificationsTabbed::setMinimized(BOOL minimize)
+void LLFloaterNotificationsTabbed::setMinimized(bool minimize)
 {
     LLTransientDockableFloater::setMinimized(minimize);
 }
@@ -101,7 +100,7 @@ void LLFloaterNotificationsTabbed::handleReshape(const LLRect& rect, bool by_use
 void LLFloaterNotificationsTabbed::onStartUpToastClick(S32 x, S32 y, MASK mask)
 {
     // just set floater visible. Screen channels will be cleared.
-    setVisible(TRUE);
+    setVisible(true);
 }
 
 //---------------------------------------------------------------------------------
@@ -121,7 +120,7 @@ LLFloaterNotificationsTabbed::~LLFloaterNotificationsTabbed()
 }
 
 //---------------------------------------------------------------------------------
-void LLFloaterNotificationsTabbed::removeItemByID(const LLUUID& id, const std::string& type)
+void LLFloaterNotificationsTabbed::removeItemByID(const LLUUID& id, std::string type)
 {
     if(mNotificationsSeparator->removeItemByID(type, id))
     {
@@ -141,12 +140,12 @@ void LLFloaterNotificationsTabbed::removeItemByID(const LLUUID& id, const std::s
     // hide chiclet window if there are no items left
     if(isWindowEmpty())
     {
-        setVisible(FALSE);
+        setVisible(false);
     }
 }
 
 //---------------------------------------------------------------------------------
-LLPanel * LLFloaterNotificationsTabbed::findItemByID(const LLUUID& id, const std::string& type)
+LLPanel * LLFloaterNotificationsTabbed::findItemByID(const LLUUID& id, std::string type)
 {
     return mNotificationsSeparator->findItemByID(type, id);
 }
@@ -156,7 +155,7 @@ void LLFloaterNotificationsTabbed::initChannel()
 {
     LLNotificationsUI::LLScreenChannelBase* channel = LLNotificationsUI::LLChannelManager::getInstance()->findChannelByID(
         LLNotificationsUI::NOTIFICATION_CHANNEL_UUID);
-    mChannel = dynamic_cast<LLNotificationsUI::LLScreenChannel*>(channel);
+    mChannel = ALViewType::as<LLNotificationsUI::LLScreenChannel>(channel);
     if(NULL == mChannel)
     {
         LL_WARNS() << "LLSysWellWindow::initChannel() - could not get a requested screen channel" << LL_ENDL;
@@ -169,7 +168,7 @@ void LLFloaterNotificationsTabbed::initChannel()
 }
 
 //---------------------------------------------------------------------------------
-void LLFloaterNotificationsTabbed::setVisible(BOOL visible)
+void LLFloaterNotificationsTabbed::setVisible(bool visible)
 {
     if (visible)
     {
@@ -187,7 +186,7 @@ void LLFloaterNotificationsTabbed::setVisible(BOOL visible)
     }
 
     // do not show empty window
-    if (NULL == mNotificationsSeparator || isWindowEmpty()) visible = FALSE;
+    if (NULL == mNotificationsSeparator || isWindowEmpty()) visible = false;
 
     LLTransientDockableFloater::setVisible(visible);
 
@@ -266,7 +265,7 @@ void LLFloaterNotificationsTabbed::updateNotificationCounters()
 }
 
 //---------------------------------------------------------------------------------
-void LLFloaterNotificationsTabbed::addItem(const LLNotificationListItem::Params& p)
+void LLFloaterNotificationsTabbed::addItem(LLNotificationListItem::Params p)
 {
     // do not add clones
     if (mNotificationsSeparator->findItemByID(p.notification_name, p.notification_id))
@@ -341,7 +340,7 @@ void LLFloaterNotificationsTabbed::closeAllOnCurrentTab()
     std::vector<LLPanel*>::iterator iter = items.begin();
     for (; iter != items.end(); ++iter)
     {
-        LLNotificationListItem* notify_item = dynamic_cast<LLNotificationListItem*>(*iter);
+        LLNotificationListItem* notify_item = (*iter)->as<LLNotificationListItem>();
         if (notify_item)
             onItemClose(notify_item);
     }
@@ -355,9 +354,9 @@ void LLFloaterNotificationsTabbed::collapseAllOnCurrentTab()
     std::vector<LLPanel*>::iterator iter = items.begin();
     for (; iter != items.end(); ++iter)
     {
-        LLNotificationListItem* notify_item = dynamic_cast<LLNotificationListItem*>(*iter);
+        LLNotificationListItem* notify_item = (*iter)->as<LLNotificationListItem>();
         if (notify_item)
-            notify_item->setExpanded(FALSE);
+            notify_item->setExpanded(false);
     }
 }
 
@@ -412,7 +411,7 @@ void LLFloaterNotificationsTabbed::onItemClick(LLNotificationListItem* item)
     }
     else
     {
-        item->setExpanded(TRUE);
+        item->setExpanded(true);
     }
 }
 
@@ -491,7 +490,7 @@ bool LLNotificationSeparator::addItem(std::string& tag, LLNotificationListItem* 
 }
 
 //---------------------------------------------------------------------------------
-bool LLNotificationSeparator::removeItemByID(const std::string& tag, const LLUUID& id)
+bool LLNotificationSeparator::removeItemByID(std::string& tag, const LLUUID& id)
 {
     notification_list_map_t::iterator it = mNotificationListMap.find(tag);
     if (it != mNotificationListMap.end())
@@ -522,7 +521,7 @@ U32 LLNotificationSeparator::size() const
 }
 
 //---------------------------------------------------------------------------------
-LLPanel* LLNotificationSeparator::findItemByID(const std::string& tag, const LLUUID& id)
+LLPanel* LLNotificationSeparator::findItemByID(std::string& tag, const LLUUID& id)
 {
     notification_list_map_t::iterator it = mNotificationListMap.find(tag);
     if (it != mNotificationListMap.end())
@@ -546,7 +545,7 @@ void LLNotificationSeparator::getItemsFromList(std::vector<LLNotificationListIte
     std::vector<LLPanel*>::iterator it = list_items.begin();
     for (; it != list_items.end(); ++it)
     {
-        LLNotificationListItem* notify_item = dynamic_cast<LLNotificationListItem*>(*it);
+        LLNotificationListItem* notify_item = (*it)->as<LLNotificationListItem>();
         if (notify_item)
             items.push_back(notify_item);
     }

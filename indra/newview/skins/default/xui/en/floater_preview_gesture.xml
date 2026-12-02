@@ -1,10 +1,8 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <floater
- positioning="centered"
- save_rect="true"
  legacy_header_height="18"
- height="475"
- min_height="475"
+ height="500"
+ min_height="500"
  layout="topleft"
  name="gesture_preview"
  help_topic="gesture_preview"
@@ -107,7 +105,7 @@
      height="20"
      layout="topleft"
      left_delta="104"
-     max_length_bytes="63"
+     max_length_bytes="31"
      name="replace_editor"
      tool_tip="Replace the trigger word(s) with these words. For example, trigger &apos;hello&apos; replace with &apos;howdy&apos; will turn the chat &apos;I wanted to say hello&apos; into &apos;I wanted to say howdy&apos; as well as playing the gesture"
      top_delta="-4"
@@ -147,22 +145,22 @@
      length="1"
      follows="top|left"
      font="SansSerifSmall"
-     height="18"
+     height="10"
      layout="topleft"
      left="10"
      font.style="BOLD"
      name="library_label"
-     top_pad="5"
+     top_delta="25"
      width="100">
         Library:
     </text>
     <scroll_list
      follows="top|left"
-     height="60"
+     height="76"
      layout="topleft"
      left="10"
      name="library_list"
-     top_pad="2"
+     top_delta="15"
      width="180">
         <scroll_list.rows
          name="action_animation"
@@ -191,12 +189,12 @@
      length="1"
      follows="top|left"
      font="SansSerifSmall"
-     height="18"
+     height="10"
      layout="topleft"
      left="10"
      font.style="BOLD"
      name="steps_label"
-     top_pad="50"
+     top_pad="66"
      width="100">
         Steps:
     </text>
@@ -206,7 +204,7 @@
      layout="topleft"
      left="10"
      name="step_list"
-     top_pad="2"
+     top_pad="5"
      width="180" />
     <button
      follows="top|left"
@@ -241,7 +239,7 @@
      layout="topleft"
      left="15"
      name="options_text"
-     top="315"
+     top="340"
      width="205">
 	 (options)
 	 </text>
@@ -251,7 +249,7 @@
      layout="topleft"
      left_delta="15"
      name="animation_list"
-     top="330"
+     top="355"
      width="100"/>
     <combo_box
      follows="top|left"
@@ -259,7 +257,7 @@
      layout="topleft"
      left_delta="0"
      name="sound_list"
-     top="330"
+     top="355"
      width="100" />
     <line_editor
      follows="top|left"
@@ -268,7 +266,7 @@
      left_delta="0"
      max_length_bytes="127"
      name="chat_editor"
-     top="330"
+     top="355"
      width="100" />
     <radio_group
      draw_border="false"
@@ -277,7 +275,7 @@
      layout="topleft"
      left_pad="8"
      name="animation_trigger_type"
-     top="330"
+     top="355"
      width="80">
         <radio_item
          height="16"
@@ -303,7 +301,7 @@
      layout="topleft"
      left="28"
      name="wait_key_release_check"
-     top="330"
+     top="355"
      width="100" />
     <check_box
      follows="top|left"

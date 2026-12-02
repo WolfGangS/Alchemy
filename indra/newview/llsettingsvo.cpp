@@ -34,7 +34,6 @@
 #include <algorithm>
 #include <cstdio>
 #include "lltrace.h"
-#include "llfasttimer.h"
 #include "v3colorutil.h"
 
 #include "llglslshader.h"
@@ -50,7 +49,6 @@
 #include "llviewerinventory.h"
 
 #include "llenvironment.h"
-#include "llsky.h"
 
 #include "llpermissions.h"
 
@@ -60,8 +58,6 @@
 #include "lldrawpoolwater.h"
 
 #include <boost/algorithm/string/replace.hpp>
-#include <boost/iostreams/device/array.hpp>
-#include <boost/iostreams/stream.hpp>
 #include "llinventoryobserver.h"
 #include "llinventorydefines.h"
 #include "llworld.h"
@@ -70,7 +66,7 @@
 
 #undef  VERIFY_LEGACY_CONVERSION
 
-extern BOOL gCubeSnapshot;
+extern bool gCubeSnapshot;
 
 //=========================================================================
 namespace
@@ -134,7 +130,7 @@ void LLSettingsVOBase::createNewInventoryItem(LLSettingsType::type_e stype, cons
 
     create_inventory_settings(gAgent.getID(), gAgent.getSessionID(),
         parent_id, LLTransactionID::tnull,
-        LLSettingsType::getDefaultName(stype), "",
+        LLTrans::getString(LLSettingsType::getDefaultName(stype)), "",
         stype, nextOwnerPerm, cb);
 }
 
@@ -182,7 +178,7 @@ void LLSettingsVOBase::onInventoryItemCreated(const LLUUID &inventoryId, LLSetti
         {
             perm.setMaskEveryone(PERM_COPY);
             pitem->setPermissions(perm);
-            pitem->updateServer(FALSE);
+            pitem->updateServer(false);
         }
     }
     if (!settings)
@@ -228,8 +224,8 @@ void LLSettingsVOBase::updateInventoryItem(const LLSettingsBase::ptr_t &settings
         if (settings->getFlag(LLSettingsBase::FLAG_NOTRANS) && new_item->getPermissions().allowOperationBy(PERM_TRANSFER, gAgent.getID()))
         {
             LLPermissions perm(inv_item->getPermissions());
-            perm.setBaseBits(LLUUID::null, FALSE, PERM_TRANSFER);
-            perm.setOwnerBits(LLUUID::null, FALSE, PERM_TRANSFER);
+            perm.setBaseBits(LLUUID::null, false, PERM_TRANSFER);
+            perm.setOwnerBits(LLUUID::null, false, PERM_TRANSFER);
             new_item->setPermissions(perm);
             need_update |= true;
         }
@@ -241,7 +237,7 @@ void LLSettingsVOBase::updateInventoryItem(const LLSettingsBase::ptr_t &settings
         }
         if (need_update)
         {
-            new_item->updateServer(FALSE);
+            new_item->updateServer(false);
             gInventory.updateItem(new_item);
             gInventory.notifyObservers();
         }
@@ -331,7 +327,7 @@ void LLSettingsVOBase::onAssetDownloadComplete(const LLUUID &asset_id, S32 statu
         std::string buffer(size + 1, '\0');
         file.read((U8 *)buffer.data(), size);
 
-        boost::iostreams::stream<boost::iostreams::array_source> llsdstream(buffer.data(), buffer.size());
+        std::stringstream llsdstream(buffer);
         LLSD llsdsettings;
 
         if (LLSDSerialize::deserialize(llsdsettings, llsdstream, LLSDSerialize::SIZE_UNLIMITED))
@@ -462,7 +458,7 @@ LLSettingsVOSky::LLSettingsVOSky()
 //-------------------------------------------------------------------------
 LLSettingsSky::ptr_t LLSettingsVOSky::buildSky(LLSD settings)
 {
-    const auto& validations = LLSettingsSky::validationList();
+    LLSettingsSky::validation_list_t validations = LLSettingsSky::validationList();
 
     LLSD results = LLSettingsBase::settingValidation(settings, validations);
 
@@ -488,7 +484,7 @@ LLSettingsSky::ptr_t LLSettingsVOSky::buildFromLegacyPreset(const std::string &n
 
     newsettings[SETTING_NAME] = name;
 
-    const auto& validations = LLSettingsSky::validationList();
+    LLSettingsSky::validation_list_t validations = LLSettingsSky::validationList();
     LLSD results = LLSettingsBase::settingValidation(newsettings, validations);
     if (!results["success"].asBoolean())
     {
@@ -538,7 +534,7 @@ LLSettingsSky::ptr_t LLSettingsVOSky::buildDefaultSky()
 
         default_settings[SETTING_NAME] = DEFAULT_SETTINGS_NAME;
 
-        const auto& validations = LLSettingsSky::validationList();
+        LLSettingsSky::validation_list_t validations = LLSettingsSky::validationList();
         LLSD results = LLSettingsBase::settingValidation(default_settings, validations);
         if (!results["success"].asBoolean())
         {
@@ -551,12 +547,12 @@ LLSettingsSky::ptr_t LLSettingsVOSky::buildDefaultSky()
     return skyp;
 }
 
-LLSettingsSky::ptr_t LLSettingsVOSky::buildClone() const
+LLSettingsSky::ptr_t LLSettingsVOSky::buildClone()
 {
     LLSD settings = cloneSettings();
     U32 flags = getFlags();
 
-    const auto& validations = LLSettingsSky::validationList();
+    LLSettingsSky::validation_list_t validations = LLSettingsSky::validationList();
     LLSD results = LLSettingsBase::settingValidation(settings, validations);
     if (!results["success"].asBoolean())
     {
@@ -610,8 +606,8 @@ LLSD LLSettingsVOSky::convertToLegacy(const LLSettingsSky::ptr_t &psky, bool isA
     legacy[SETTING_CLOUD_POS_DENSITY2] = ensure_array_4(settings[SETTING_CLOUD_POS_DENSITY2], 1.0);
     legacy[SETTING_CLOUD_SCALE] = llsd::array(settings[SETTING_CLOUD_SCALE], LLSD::Real(0.0), LLSD::Real(0.0), LLSD::Real(1.0));
     legacy[SETTING_CLOUD_SCROLL_RATE] = settings[SETTING_CLOUD_SCROLL_RATE];
-    legacy[SETTING_LEGACY_ENABLE_CLOUD_SCROLL] = llsd::array(LLSD::Boolean(!is_approx_zero(settings[SETTING_CLOUD_SCROLL_RATE][0].asReal())),
-        LLSD::Boolean(!is_approx_zero(settings[SETTING_CLOUD_SCROLL_RATE][1].asReal())));
+    legacy[SETTING_LEGACY_ENABLE_CLOUD_SCROLL] = llsd::array(LLSD::Boolean(!is_approx_zero((F32)settings[SETTING_CLOUD_SCROLL_RATE][0].asReal())),
+        LLSD::Boolean(!is_approx_zero((F32)settings[SETTING_CLOUD_SCROLL_RATE][1].asReal())));
     legacy[SETTING_CLOUD_SHADOW] = llsd::array(settings[SETTING_CLOUD_SHADOW].asReal(), 0.0f, 0.0f, 1.0f);
     legacy[SETTING_GAMMA] = llsd::array(settings[SETTING_GAMMA], 0.0f, 0.0f, 1.0f);
     legacy[SETTING_GLOW] = ensure_array_4(settings[SETTING_GLOW], 1.0);
@@ -673,18 +669,78 @@ void LLSettingsVOSky::updateSettings()
     // After some A/B comparison of relesae vs EEP, tweak to allow strength to fall below 2
     // at night, for better match. (mSceneLightStrength is a divisor, so lower value means brighter
     // local lights)
-    static LLCachedControl<F32> render_sun_dyn_range(gSavedSettings, "RenderSunDynamicRange");
-    F32 sun_dynamic_range = llmax(render_sun_dyn_range(), 0.0001f);
+    static LLCachedControl<F32> sdr(gSavedSettings, "RenderSunDynamicRange", 1.f);
+    F32 sun_dynamic_range = llmax(sdr(), 0.0001f);
     mSceneLightStrength = 2.0f * (0.75f + sun_dynamic_range * dp);
 
-    gSky.setSunAndMoonDirectionsCFR(sun_direction, moon_direction);
-    gSky.setSunTextures(getSunTextureId(), getNextSunTextureId());
-    gSky.setMoonTextures(getMoonTextureId(), getNextMoonTextureId());
-    gSky.setCloudNoiseTextures(getCloudNoiseTextureId(), getNextCloudNoiseTextureId());
-    gSky.setBloomTextures(getBloomTextureId(), getNextBloomTextureId());
+    ALSky& sky = gPipeline.mSky;
+    sky.setSunDirectionCFR(sun_direction);
+    sky.setSunTextures(getSunTextureId(), getNextSunTextureId());
+    sky.setMoonTextures(getMoonTextureId(), getNextMoonTextureId());
+    sky.setCloudNoiseTextures(getCloudNoiseTextureId(), getNextCloudNoiseTextureId());
+    sky.setBloomTextures(getBloomTextureId(), getNextBloomTextureId());
 
-    gSky.setSunScale(getSunScale());
-    gSky.setMoonScale(getMoonScale());
+    sky.setSunScale(getSunScale());
+    sky.setMoonScale(getMoonScale());
+}
+
+// A sky colour as an irradiance pass takes it under RenderDesaturateIrradiance: grey at its
+// lightness, so the sky does not tint the probes' irradiance.
+static LLColor3 irradiance_grey(const LLColor3& color)
+{
+    F32 h, s, l;
+    color.calcHSL(&h, &s, &l);
+    return LLColor3(l, l, l);
+}
+
+void draw_color(LLShaderUniforms* shader, const LLColor3& col, S32 shader_key)
+{
+    // always identify as a radiance pass if desaturating irradiance is disabled
+    static LLCachedControl<bool> desaturate_irradiance(gSavedSettings, "RenderDesaturateIrradiance", true);
+
+    LLColor3 color = col;
+
+    if (desaturate_irradiance && gCubeSnapshot && !gPipeline.mReflectionMapManager.isRadiancePass())
+    { // maximize and remove tinting if this is an irradiance map render pass and the parameter feeds into the sky background color
+        switch (shader_key)
+        {
+        case LLShaderMgr::BLUE_HORIZON:
+        case LLShaderMgr::BLUE_DENSITY:
+            color = irradiance_grey(color);
+            break;
+        }
+    }
+
+    //_WARNS("RIDER") << "pushing '" << (*it).first << "' as " << color << LL_ENDL;
+    shader->uniform3fv(shader_key, LLVector3(color.mV));
+}
+
+inline void draw_real(LLShaderUniforms* shader, F32 value, S32 shader_key)
+{
+    shader->uniform1f(shader_key, value);
+}
+
+void LLSettingsVOSky::applyToUniforms(void* ptarget)
+{
+    LLShaderUniforms* shader = &((LLShaderUniforms*)ptarget)[LLGLSLShader::SG_ANY];
+
+    draw_color(shader, getBlueDensity(), LLShaderMgr::BLUE_DENSITY);
+    draw_color(shader, getBlueHorizon(), LLShaderMgr::BLUE_HORIZON);
+    draw_real(shader, getHazeDensity(), LLShaderMgr::HAZE_DENSITY);
+    draw_real(shader, getHazeHorizon(), LLShaderMgr::HAZE_HORIZON);
+    draw_real(shader, getDensityMultiplier(), LLShaderMgr::DENSITY_MULTIPLIER);
+    draw_real(shader, getDistanceMultiplier(), LLShaderMgr::DISTANCE_MULTIPLIER);
+    draw_color(shader, getCloudPosDensity2(), LLShaderMgr::CLOUD_POS_DENSITY2);
+    draw_real(shader, getCloudScale(), LLShaderMgr::CLOUD_SCALE);
+    draw_real(shader, getCloudShadow(), LLShaderMgr::CLOUD_SHADOW);
+    draw_real(shader, getCloudVariance(), LLShaderMgr::CLOUD_VARIANCE);
+    draw_color(shader, getGlow(), LLShaderMgr::GLOW);
+    draw_real(shader, getMaxY(), LLShaderMgr::MAX_Y);
+    draw_real(shader, getMoonBrightness(), LLShaderMgr::MOON_BRIGHTNESS);
+    draw_real(shader, getSkyMoistureLevel(), LLShaderMgr::MOISTURE_LEVEL);
+    draw_real(shader, getSkyDropletRadius(), LLShaderMgr::DROPLET_RADIUS);
+    draw_real(shader, getSkyIceLevel(), LLShaderMgr::ICE_LEVEL);
+    draw_real(shader, getReflectionProbeAmbiance(), LLShaderMgr::REFLECTION_PROBE_AMBIANCE);
 }
 
 void LLSettingsVOSky::applySpecial(void *ptarget, bool force)
@@ -705,26 +761,18 @@ void LLSettingsVOSky::applySpecial(void *ptarget, bool force)
     shader->uniform3fv(LLViewerShaderMgr::LIGHTNORM, light_direction);
 
     // Legacy? SETTING_CLOUD_SCROLL_RATE("cloud_scroll_rate")
-    LLVector4 vect_c_p_d1(mSettings[SETTING_CLOUD_POS_DENSITY1]);
+    LLVector4 vect_c_p_d1(mCloudPosDensity1.mV[0], mCloudPosDensity1.mV[1], mCloudPosDensity1.mV[2]);
     LLVector4 cloud_scroll( LLEnvironment::instance().getCloudScrollDelta() );
 
     // SL-13084 EEP added support for custom cloud textures -- flip them horizontally to match the preview of Clouds > Cloud Scroll
     // Keep in Sync!
     // * indra\newview\llsettingsvo.cpp
-    // * indra\newview\app_settings\shaders\class2\windlight\cloudsV.glsl
-    // * indra\newview\app_settings\shaders\class1\deferred\cloudsV.glsl
+    // * indra\newview\app_settings\shaders\class1\deferred\skyCloudsF.glsl
     cloud_scroll[0] = -cloud_scroll[0];
     vect_c_p_d1 += cloud_scroll;
     shader->uniform3fv(LLShaderMgr::CLOUD_POS_DENSITY1, LLVector3(vect_c_p_d1.mV));
 
     LLSettingsSky::ptr_t psky = LLEnvironment::instance().getCurrentSky();
-
-    // TODO -- make these getters return vec3s
-    LLVector3 sun_light_color = LLVector3(psky->getSunlightColor().mV);
-    LLVector3 moon_light_color = LLVector3(psky->getMoonlightColor().mV);
-
-    shader->uniform3fv(LLShaderMgr::SUNLIGHT_COLOR, sun_light_color);
-    shader->uniform3fv(LLShaderMgr::MOONLIGHT_COLOR, moon_light_color);
 
     shader->uniform3fv(LLShaderMgr::CLOUD_COLOR, LLVector3(psky->getCloudColor().mV));
 
@@ -735,40 +783,67 @@ void LLSettingsVOSky::applySpecial(void *ptarget, bool force)
 
     F32 g = getGamma();
 
-    static LLCachedControl<bool> should_auto_adjust(gSavedSettings, "RenderSkyAutoAdjustLegacy", true);
+    const bool hdr = LLPipeline::hdrEnabled();
+    static LLCachedControl<bool> should_auto_adjust(gSavedSettings, "RenderSkyAutoAdjustLegacy", false);
     static LLCachedControl<F32> auto_adjust_ambient_scale(gSavedSettings, "RenderSkyAutoAdjustAmbientScale", 0.75f);
     static LLCachedControl<F32> auto_adjust_hdr_scale(gSavedSettings, "RenderSkyAutoAdjustHDRScale", 2.f);
     static LLCachedControl<F32> auto_adjust_blue_horizon_scale(gSavedSettings, "RenderSkyAutoAdjustBlueHorizonScale", 1.f);
     static LLCachedControl<F32> auto_adjust_blue_density_scale(gSavedSettings, "RenderSkyAutoAdjustBlueDensityScale", 1.f);
     static LLCachedControl<F32> auto_adjust_sun_color_scale(gSavedSettings, "RenderSkyAutoAdjustSunColorScale", 1.f);
     static LLCachedControl<F32> sunlight_scale(gSavedSettings, "RenderSkySunlightScale", 1.5f);
+    static LLCachedControl<F32> sunlight_hdr_scale(gSavedSettings, "RenderHDRSkySunlightScale", 1.5f);
     static LLCachedControl<F32> ambient_scale(gSavedSettings, "RenderSkyAmbientScale", 1.5f);
+    static LLCachedControl<F32> tonemap_mix_setting(gSavedSettings, "RenderTonemapMix", 1.f);
 
-    shader->uniform1f(LLShaderMgr::SKY_SUNLIGHT_SCALE, sunlight_scale);
+    // sky is a "classic" sky following pre SL 7.0 shading
+    bool classic_mode = psky->canAutoAdjust() && !should_auto_adjust();
+
+    if (!classic_mode)
+    {
+        psky->setTonemapMix(tonemap_mix_setting);
+    }
+
+    shader->uniform1f(LLShaderMgr::SKY_SUNLIGHT_SCALE, hdr ? sunlight_hdr_scale : sunlight_scale);
     shader->uniform1f(LLShaderMgr::SKY_AMBIENT_SCALE, ambient_scale);
+    // classic_mode is a compile-time program variant now; sClassicMode is what selectVariant()
+    // reads to pick the CLASSIC_MODE=1 clone.
+    LLRender::sClassicMode = classic_mode;
+    // The sky's pass has no classic variant: it takes the classic sky's gain on the lit screen, which the soften
+    // pass's classic variant gives what it lights (softenLightF.glsl's writeColor), as a uniform.
+    shader->uniform1f(LLShaderMgr::SKY_CLASSIC_SCALE, classic_mode ? 1.1f : 1.f);
 
     F32 probe_ambiance = getReflectionProbeAmbiance();
 
-    if (irradiance_pass)
+    // The blue density the block carries: applyToUniforms', grey in an irradiance pass as it
+    // pushes it, unless auto-adjust scales it below.
+    LLColor3 blue_density = getBlueDensity();
+
+    // The ambient every program's atmospherics take (the Environment block's, below).
+    LLColor3 shader_ambient = ambient;
+
+    static LLCachedControl<bool> desaturate_irradiance(gSavedSettings, "RenderDesaturateIrradiance", true);
+    if (irradiance_pass && desaturate_irradiance)
     { // during an irradiance map update, disable ambient lighting (direct lighting only) and desaturate sky color (avoid tinting the world blue)
-        shader->uniform3fv(LLShaderMgr::AMBIENT, LLVector3::zero.mV);
+        shader_ambient = LLColor3::black;
+        blue_density   = irradiance_grey(blue_density);
     }
     else
     {
         if (psky->getReflectionProbeAmbiance() != 0.f)
         {
-            shader->uniform3fv(LLShaderMgr::AMBIENT, LLVector3(ambient.mV));
-            shader->uniform1f(LLShaderMgr::SKY_HDR_SCALE, sqrtf(g)*2.0); // use a modifier here so 1.0 maps to the "most desirable" default and the maximum value doesn't go off the rails
+            shader->uniform1f(LLShaderMgr::SKY_HDR_SCALE, sqrtf(g)*2.0f); // use a modifier here so 1.0 maps to the "most desirable" default and the maximum value doesn't go off the rails
+
+            // Low quality setting
+            if (!LLPipeline::sReflectionProbesEnabled)
+                probe_ambiance = DEFAULT_AUTO_ADJUST_PROBE_AMBIANCE;
         }
         else if (psky->canAutoAdjust() && should_auto_adjust)
         { // auto-adjust legacy sky to take advantage of probe ambiance
-            shader->uniform3fv(LLShaderMgr::AMBIENT, (ambient * auto_adjust_ambient_scale).mV);
+            shader_ambient = ambient * auto_adjust_ambient_scale;
             shader->uniform1f(LLShaderMgr::SKY_HDR_SCALE, auto_adjust_hdr_scale);
             LLColor3 blue_horizon = getBlueHorizon() * auto_adjust_blue_horizon_scale;
-            LLColor3 blue_density = getBlueDensity() * auto_adjust_blue_density_scale;
-            sun_light_color = sun_light_color * auto_adjust_sun_color_scale;
+            blue_density = getBlueDensity() * auto_adjust_blue_density_scale;
 
-            shader->uniform3fv(LLShaderMgr::SUNLIGHT_COLOR, sun_light_color.mV);
             shader->uniform3fv(LLShaderMgr::BLUE_DENSITY, blue_density.mV);
             shader->uniform3fv(LLShaderMgr::BLUE_HORIZON, blue_horizon.mV);
 
@@ -777,7 +852,6 @@ void LLSettingsVOSky::applySpecial(void *ptarget, bool force)
         else
         {
             shader->uniform1f(LLShaderMgr::SKY_HDR_SCALE, 1.f);
-            shader->uniform3fv(LLShaderMgr::AMBIENT, LLVector3(ambient.mV));
         }
     }
 
@@ -787,6 +861,86 @@ void LLSettingsVOSky::applySpecial(void *ptarget, bool force)
     shader->uniform1f(LLShaderMgr::SUN_MOON_GLOW_FACTOR, getSunMoonGlowFactor());
     shader->uniform1f(LLShaderMgr::DENSITY_MULTIPLIER, getDensityMultiplier());
     shader->uniform1f(LLShaderMgr::DISTANCE_MULTIPLIER, getDistanceMultiplier());
+
+    // The WindLight haze's terms that take nothing per pixel, worked here once rather than at every
+    // pixel of every lit pass, in the arithmetic the shaders did them in. Keep in step with
+    // calcAtmosphericVars (windlight/atmosphericsFuncs.glsl), windlight/windlightDomeF.glsl and deferred/skyCloudsF.glsl.
+    {
+        const F32 haze_density = getHazeDensity();
+
+        // The extinction the haze's transparency is worked from, and each density's share of it.
+        // Floored as the shaders floored it, so a channel with both densities 0 does not weigh
+        // 0 / 0. The densities are validated non-negative; the absolute values are the sky's.
+        LLVector3 haze_extinction;
+        LLVector3 blue_weight;
+        LLVector3 haze_weight;
+        for (S32 c = 0; c < 3; ++c)
+        {
+            haze_extinction.mV[c] = llmax(fabsf(blue_density.mV[c]) + fabsf(haze_density), 1e-6f);
+            blue_weight.mV[c]     = blue_density.mV[c] / haze_extinction.mV[c];
+            haze_weight.mV[c]     = haze_density / haze_extinction.mV[c];
+        }
+        shader->uniform3fv(LLShaderMgr::HAZE_EXTINCTION, haze_extinction);
+        shader->uniform3fv(LLShaderMgr::BLUE_WEIGHT, blue_weight);
+        shader->uniform3fv(LLShaderMgr::HAZE_WEIGHT, haze_weight);
+
+        // The sun's, moon's and ambient light every program's atmospherics take, decided here and
+        // nowhere else. Lit geometry takes LLPipeline's light 0, the settings' colour held to
+        // [0, 1] (getLitLightColors), the sun's scaled when auto-adjust brightens a legacy sky,
+        // and attenuated on its way down: light_atten over the sine of the light's elevation,
+        // lightnorm's y (OGL order). The sky dome and the clouds take the settings' colour as it
+        // is, or under a classic sky the lit one, as the legacy renderer's sky did. Every one
+        // takes the ambient decided above. LLEnvironment::packAtmosphericTerms works the rest.
+        LLColor3 lit_sun;
+        LLColor3 lit_moon;
+        psky->getLitLightColors(lit_sun, lit_moon);
+        if (should_auto_adjust && psky->canAutoAdjust())
+        {
+            lit_sun *= auto_adjust_sun_color_scale();
+        }
+
+        const bool sun_up              = getIsSunUp();
+        const F32 density_mult         = getDensityMultiplier();
+        const F32 above_horizon_factor = 1.f / llmax(1e-6f, light_direction.mV[1]);
+        const F32 cloud_shadow         = getCloudShadow();
+        LLColor3 sunlit = sun_up ? lit_sun : lit_moon;
+        LLColor3 tmp_ambient;
+        for (S32 c = 0; c < 3; ++c)
+        {
+            const F32 light_atten = (blue_density.mV[c] + haze_density * 0.25f) * (density_mult * getMaxY());
+            sunlit.mV[c]     *= expf(-light_atten * above_horizon_factor);
+            // more ambient under more cloud
+            tmp_ambient.mV[c] = shader_ambient.mV[c] + (1.f - shader_ambient.mV[c]) * cloud_shadow * 0.5f;
+        }
+        shader->uniform3fv(LLShaderMgr::ATMOS_SUNLIT, sunlit.mV);
+        shader->uniform3fv(LLShaderMgr::ATMOS_AMBIENT, tmp_ambient.mV);
+
+        const LLColor3 sky_sun  = classic_mode ? (sun_up ? lit_sun : lit_moon) : psky->getSunlightColor();
+        const LLColor3 sky_moon = classic_mode ? lit_moon : psky->getMoonlightColor();
+        // The dome's light: the moon's at 0.7 to match the legacy colour
+        const LLColor3 sky_light = sun_up ? sky_sun : sky_moon * 0.7f;
+        shader->uniform3fv(LLShaderMgr::SKY_SUNLIGHT, sky_sun.mV);
+        shader->uniform3fv(LLShaderMgr::SKY_LIGHT, sky_light.mV);
+        shader->uniform3fv(LLShaderMgr::SKY_AMBIENT, shader_ambient.mV);
+
+        // The dome's and the clouds': the light's extinction per unit of its path, which each pixel
+        // takes over its own ray; the clouds' sun, which takes it over twice the light's
+        // elevation; and the dome's ambient raised under cloud, unclamped above 1 as the dome
+        // has it.
+        const F32 cloud_factor = 1.f / llmax(1e-6f, light_direction.mV[1] * 2.f);
+        LLVector3 sky_light_atten;
+        LLColor3  cloud_sunlight;
+        LLColor3  sky_ambient_below;
+        for (S32 c = 0; c < 3; ++c)
+        {
+            sky_light_atten.mV[c]   = (blue_density.mV[c] + haze_density * 0.25f) * (density_mult * getMaxY());
+            cloud_sunlight.mV[c]    = sky_sun.mV[c] * expf(-sky_light_atten.mV[c] * cloud_factor);
+            sky_ambient_below.mV[c] = shader_ambient.mV[c] + llmax(0.f, 1.f - shader_ambient.mV[c]) * cloud_shadow * 0.5f;
+        }
+        shader->uniform3fv(LLShaderMgr::SKY_LIGHT_ATTEN, sky_light_atten);
+        shader->uniform3fv(LLShaderMgr::CLOUD_SUNLIGHT, cloud_sunlight.mV);
+        shader->uniform3fv(LLShaderMgr::SKY_AMBIENT_BELOW, sky_ambient_below.mV);
+    }
 
     shader->uniform1f(LLShaderMgr::GAMMA, g);
 }
@@ -828,8 +982,6 @@ const LLSettingsSky::parammapping_t& LLSettingsVOSky::getParameterMap() const
         param_map[SETTING_SKY_ICE_LEVEL] = DefaultParam(LLShaderMgr::ICE_LEVEL, sky_defaults[SETTING_SKY_ICE_LEVEL]);
 
         param_map[SETTING_REFLECTION_PROBE_AMBIANCE] = DefaultParam(LLShaderMgr::REFLECTION_PROBE_AMBIANCE, sky_defaults[SETTING_REFLECTION_PROBE_AMBIANCE]);
-// AdvancedAtmospherics TODO
-// Provide mappings for new shader params here
     }
 
     return param_map;
@@ -853,7 +1005,7 @@ LLSettingsVOWater::LLSettingsVOWater() :
 
 LLSettingsWater::ptr_t LLSettingsVOWater::buildWater(LLSD settings)
 {
-    const auto& validations = LLSettingsWater::validationList();
+    LLSettingsWater::validation_list_t validations = LLSettingsWater::validationList();
     LLSD results = LLSettingsWater::settingValidation(settings, validations);
     if (!results["success"].asBoolean())
     {
@@ -875,7 +1027,7 @@ LLSettingsWater::ptr_t LLSettingsVOWater::buildFromLegacyPreset(const std::strin
     }
 
     newsettings[SETTING_NAME] = name;
-    const auto& validations = LLSettingsWater::validationList();
+    LLSettingsWater::validation_list_t validations = LLSettingsWater::validationList();
     LLSD results = LLSettingsWater::settingValidation(newsettings, validations);
     if (!results["success"].asBoolean())
     {
@@ -924,7 +1076,7 @@ LLSettingsWater::ptr_t LLSettingsVOWater::buildDefaultWater()
 
         default_settings[SETTING_NAME] = DEFAULT_SETTINGS_NAME;
 
-        const auto& validations = LLSettingsWater::validationList();
+        LLSettingsWater::validation_list_t validations = LLSettingsWater::validationList();
         LLSD results = LLSettingsWater::settingValidation(default_settings, validations);
         if (!results["success"].asBoolean())
         {
@@ -938,11 +1090,11 @@ LLSettingsWater::ptr_t LLSettingsVOWater::buildDefaultWater()
     return waterp;
 }
 
-LLSettingsWater::ptr_t LLSettingsVOWater::buildClone() const
+LLSettingsWater::ptr_t LLSettingsVOWater::buildClone()
 {
     LLSD settings = cloneSettings();
     U32 flags = getFlags();
-    const auto& validations = LLSettingsWater::validationList();
+    LLSettingsWater::validation_list_t validations = LLSettingsWater::validationList();
     LLSD results = LLSettingsWater::settingValidation(settings, validations);
     if (!results["success"].asBoolean())
     {
@@ -977,6 +1129,12 @@ LLSD LLSettingsVOWater::convertToLegacy(const LLSettingsWater::ptr_t &pwater)
 }
 //-------------------------------------------------------------------------
 //-------------------------------------------------------------------------
+
+void LLSettingsVOWater::applyToUniforms(void*)
+{
+
+}
+
 void LLSettingsVOWater::applySpecial(void *ptarget, bool force)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
@@ -987,7 +1145,7 @@ void LLSettingsVOWater::applySpecial(void *ptarget, bool force)
     LLShaderUniforms* shader = &((LLShaderUniforms*)ptarget)[group];
 
     {
-        F32 water_height = gAgent.getRegion() ? gAgent.getRegion()->getWaterHeight() : DEFAULT_WATER_HEIGHT;
+        F32 water_height = env.getWaterHeight();
 
         if (LLViewerCamera::instance().cameraUnderWater())
         { // when the camera is under water, use the water height at the camera position
@@ -997,29 +1155,28 @@ void LLSettingsVOWater::applySpecial(void *ptarget, bool force)
                 water_height = region->getWaterHeight();
             }
         }
-#if 1
+
         //transform water plane to eye space
-        glh::vec3f norm(0.f, 0.f, 1.f);
-        glh::vec3f p(0.f, 0.f, water_height);
+        const LLMatrix4a& mat = LLViewerCamera::getCurrent().getModelview();
+        LLMatrix4a normal_mat;
+        normal_mat.setNormalMatrix(mat);
 
-        glh::matrix4f mat(gGLModelView.getF32ptr());
-        glh::matrix4f invtrans = mat.inverse().transpose();
-        invtrans.m[3] = invtrans.m[7] = invtrans.m[11] = 0.f;
-        glh::vec3f enorm;
-        glh::vec3f ep;
-        invtrans.mult_matrix_vec(norm, enorm);
-        enorm.normalize();
-        mat.mult_matrix_vec(p, ep);
+        // a plane by a point on it and its normal, carried into eye space
+        auto eye_plane = [&](const LLVector4a& norm, const LLVector4a& p)
+        {
+            LLVector4a enorm, ep;
+            normal_mat.rotate(norm, enorm);
+            enorm.normalize3();
+            mat.affineTransform(p, ep);
+            return LLVector4(enorm[0], enorm[1], enorm[2], -ep.dot3(enorm).getF32());
+        };
 
-        LLVector4 waterPlane(enorm.v[0], enorm.v[1], enorm.v[2], -ep.dot(enorm));
+        const LLVector4 waterPlane = eye_plane(LLVector4a(0.f, 0.f, 1.f, 0.f), LLVector4a(0.f, 0.f, water_height, 1.f));
 
-        norm = glh::vec3f(gPipeline.mHeroProbeManager.mMirrorNormal.mV);
-        p    = glh::vec3f(gPipeline.mHeroProbeManager.mMirrorPosition.mV);
-        invtrans.mult_matrix_vec(norm, enorm);
-        enorm.normalize();
-        mat.mult_matrix_vec(p, ep);
-
-        LLVector4 mirrorPlane(enorm.v[0], enorm.v[1], enorm.v[2], -ep.dot(enorm));
+        const LLVector3& mirror_normal = gPipeline.mHeroProbeManager.mMirrorNormal;
+        const LLVector3& mirror_position = gPipeline.mHeroProbeManager.mMirrorPosition;
+        const LLVector4 mirrorPlane = eye_plane(LLVector4a(mirror_normal.mV[0], mirror_normal.mV[1], mirror_normal.mV[2], 0.f),
+                                                LLVector4a(mirror_position.mV[0], mirror_position.mV[1], mirror_position.mV[2], 1.f));
 
         LLDrawPoolAlpha::sWaterPlane = waterPlane;
 
@@ -1027,58 +1184,8 @@ void LLSettingsVOWater::applySpecial(void *ptarget, bool force)
         shader->uniform4fv(LLShaderMgr::CLIP_PLANE, mirrorPlane.mV);
         LLVector4 light_direction = env.getClampedLightNorm();
 
-        if (gPipeline.mHeroProbeManager.isMirrorPass())
-        {
-            shader->uniform1f(LLShaderMgr::MIRROR_FLAG, 1);
-        }
-        else
-        {
-            shader->uniform1f(LLShaderMgr::MIRROR_FLAG, 0);
-        }
-#else
-        //transform water plane to eye space
-        LLVector4a enorm(0.f, 0.f, 1.f);
-        LLVector4a ep(0.f, 0.f, water_height);
-
-        const LLMatrix4a& mat = get_current_modelview();
-        LLMatrix4a invtrans = mat;
-        invtrans.invert();
-        invtrans.transpose();
-        invtrans.getF32ptr()[3] = invtrans.getF32ptr()[7] = invtrans.getF32ptr()[11] = 0.f;
-
-        invtrans.perspectiveTransform(enorm, enorm);
-        enorm.normalize3fast();
-        mat.affineTransform(ep, ep);
-
-        ep.setAllDot3(ep, enorm);
-        ep.negate();
-        enorm.copyComponent<3>(ep);
-
-        LLDrawPoolAlpha::sWaterPlane = LLVector4(enorm.getF32ptr());
-
-        norm = glh::vec3f(gPipeline.mHeroProbeManager.mMirrorNormal.mV);
-        p    = glh::vec3f(gPipeline.mHeroProbeManager.mMirrorPosition.mV);
-        invtrans.mult_matrix_vec(norm, enorm);
-        enorm.normalize();
-        mat.mult_matrix_vec(p, ep);
-
-        LLVector4 mirrorPlane(enorm.v[0], enorm.v[1], enorm.v[2], -ep.dot(enorm));
-
-        shader->uniform4fv(LLShaderMgr::WATER_WATERPLANE, enorm.getF32ptr());
-
-        shader->uniform4fv(LLShaderMgr::CLIP_PLANE, mirrorPlane.mV);
-        LLVector4 light_direction = env.getClampedLightNorm();
-
-        if (gPipeline.mHeroProbeManager.isMirrorPass())
-        {
-            shader->uniform1f(LLShaderMgr::MIRROR_FLAG, 1);
-        }
-        else
-        {
-            shader->uniform1f(LLShaderMgr::MIRROR_FLAG, 0);
-        }
-#endif
-        F32 waterFogKS = 1.f / llmax(light_direction.mV[2], WATER_FOG_LIGHT_CLAMP);
+        // lightnorm is OGL order (y, z, x): the light's elevation is [1], not [2]
+        F32 waterFogKS = 1.f / llmax(light_direction.mV[1], WATER_FOG_LIGHT_CLAMP);
 
         shader->uniform1f(LLShaderMgr::WATER_FOGKS, waterFogKS);
 
@@ -1093,7 +1200,7 @@ void LLSettingsVOWater::applySpecial(void *ptarget, bool force)
 
         shader->uniform3fv(LLShaderMgr::WATER_FOGCOLOR_LINEAR, linearColor3(fog_color).mV);
 
-        F32 blend_factor = env.getCurrentWater()->getBlendFactor();
+        F32 blend_factor = (F32)env.getCurrentWater()->getBlendFactor();
         shader->uniform1f(LLShaderMgr::BLEND_FACTOR, blend_factor);
 
         // update to normal lightnorm, water shader itself will use rotated lightnorm as necessary
@@ -1110,8 +1217,6 @@ void LLSettingsVOWater::updateSettings()
     LLDrawPoolWater* pwaterpool = (LLDrawPoolWater*)gPipeline.getPool(LLDrawPool::POOL_WATER);
     if (pwaterpool)
     {
-        pwaterpool->setTransparentTextures(getTransparentTextureID(), getNextTransparentTextureID());
-        pwaterpool->setOpaqueTexture(GetDefaultOpaqueTextureAssetId());
         pwaterpool->setNormalMaps(getNormalMapID(), getNextNormalMapID());
     }
 }
@@ -1134,7 +1239,7 @@ LLSettingsVODay::LLSettingsVODay():
 
 LLSettingsDay::ptr_t LLSettingsVODay::buildDay(LLSD settings)
 {
-    const auto& validations = LLSettingsDay::validationList();
+    LLSettingsDay::validation_list_t validations = LLSettingsDay::validationList();
     LLSD results = LLSettingsDay::settingValidation(settings, validations);
     if (!results["success"].asBoolean())
     {
@@ -1232,7 +1337,7 @@ LLSettingsDay::ptr_t LLSettingsVODay::buildFromLegacyPreset(const std::string &n
 
     newsettings[SETTING_FRAMES] = frames;
 
-    const auto& validations = LLSettingsDay::validationList();
+    LLSettingsDay::validation_list_t validations = LLSettingsDay::validationList();
     LLSD results = LLSettingsDay::settingValidation(newsettings, validations);
     if (!results["success"].asBoolean())
     {
@@ -1313,7 +1418,7 @@ LLSettingsDay::ptr_t LLSettingsVODay::buildFromLegacyMessage(const LLUUID &regio
         ( SETTING_FRAMES, frames )
         ( SETTING_TYPE, "daycycle" );
 
-    const auto& validations = LLSettingsDay::validationList();
+    LLSettingsSky::validation_list_t validations = LLSettingsDay::validationList();
     LLSD results = LLSettingsDay::settingValidation(newsettings, validations);
     if (!results["success"].asBoolean())
     {
@@ -1342,7 +1447,7 @@ LLSettingsDay::ptr_t LLSettingsVODay::buildDefaultDayCycle()
         default_settings = LLSettingsDay::defaults();
         default_settings[SETTING_NAME] = DEFAULT_SETTINGS_NAME;
 
-        const auto& validations = LLSettingsDay::validationList();
+        LLSettingsDay::validation_list_t validations = LLSettingsDay::validationList();
         LLSD results = LLSettingsDay::settingValidation(default_settings, validations);
         if (!results["success"].asBoolean())
         {
@@ -1359,7 +1464,7 @@ LLSettingsDay::ptr_t LLSettingsVODay::buildDefaultDayCycle()
 
 LLSettingsDay::ptr_t LLSettingsVODay::buildFromEnvironmentMessage(LLSD settings)
 {
-    const auto& validations = LLSettingsDay::validationList();
+    LLSettingsDay::validation_list_t validations = LLSettingsDay::validationList();
     LLSD results = LLSettingsDay::settingValidation(settings, validations);
     if (!results["success"].asBoolean())
     {
@@ -1412,11 +1517,11 @@ void LLSettingsVODay::combineIntoDayCycle(LLSettingsDay::ptr_t pday, LLSettingsB
 }
 
 
-LLSettingsDay::ptr_t LLSettingsVODay::buildClone() const
+LLSettingsDay::ptr_t LLSettingsVODay::buildClone()
 {
     LLSD settings = cloneSettings();
 
-    const auto& validations = LLSettingsDay::validationList();
+    LLSettingsDay::validation_list_t validations = LLSettingsDay::validationList();
     LLSD results = LLSettingsDay::settingValidation(settings, validations);
     if (!results["success"].asBoolean())
     {
@@ -1426,23 +1531,26 @@ LLSettingsDay::ptr_t LLSettingsVODay::buildClone() const
 
     LLSettingsDay::ptr_t dayp = std::make_shared<LLSettingsVODay>(settings);
 
-    U32 flags = getFlags();
-    if (flags)
+    dayp->setName(getName());
+
+    if (U32 flags = getFlags())
+    {
         dayp->setFlags(flags);
+    }
 
     dayp->initialize();
     return dayp;
 }
 
-LLSettingsDay::ptr_t LLSettingsVODay::buildDeepCloneAndUncompress() const
+LLSettingsDay::ptr_t LLSettingsVODay::buildDeepCloneAndUncompress()
 {
     // no need for SETTING_TRACKS or SETTING_FRAMES, so take base LLSD
-    LLSD settings = llsd_clone(mSettings);
+    LLSD settings = llsd_clone(getSettings());
 
     U32 flags = getFlags();
     LLSettingsDay::ptr_t day_clone = std::make_shared<LLSettingsVODay>(settings);
 
-    for (S32 i = 0; i < LLSettingsDay::TRACK_MAX; ++i)
+    for (U32 i = 0; i < LLSettingsDay::TRACK_MAX; ++i)
     {
         const LLSettingsDay::CycleTrack_t& track = getCycleTrackConst(i);
         LLSettingsDay::CycleTrack_t::const_iterator iter = track.begin();

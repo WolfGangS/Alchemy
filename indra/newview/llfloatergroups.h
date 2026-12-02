@@ -40,8 +40,9 @@
 
 #include "lluuid.h"
 #include "llfloater.h"
+#include "llevent.h"
+
 #include <map>
-#include <boost/function.hpp>
 #include <boost/signals2.hpp>
 
 class LLUICtrl;
@@ -53,6 +54,8 @@ class LLFloaterGroupPicker;
 class LLFloaterGroupPicker final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterGroupPicker, LLFloater);
+
     LLFloaterGroupPicker(const LLSD& seed);
     ~LLFloaterGroupPicker();
 
@@ -60,11 +63,7 @@ public:
     typedef boost::signals2::signal<void (LLUUID id)> signal_t;
     void setSelectGroupCallback(const signal_t::slot_type& cb) { mGroupSelectSignal.connect(cb); }
     void setPowersMask(U64 powers_mask);
-    BOOL postBuild();
-
-    // implementation of factory policy
-    static LLFloaterGroupPicker* findInstance(const LLSD& seed);
-    static LLFloaterGroupPicker* createInstance(const LLSD& seed);
+    bool postBuild() override;
 
     // for cases like inviting avatar to group we don't want the none option
     void removeNoneOption();
@@ -83,21 +82,23 @@ protected:
     static instance_map_t sInstances;
 };
 
-class LLPanelGroups : public LLPanel, public LLOldEvents::LLSimpleListener
+class LLPanelGroups final : public LLPanel, public LLOldEvents::LLSimpleListener
 {
 public:
+    AL_VIEW_TYPE(LLPanelGroups, LLPanel);
+
     LLPanelGroups();
     virtual ~LLPanelGroups();
 
     //LLEventListener
-    /*virtual*/ bool handleEvent(LLPointer<LLOldEvents::LLEvent> event, const LLSD& userdata);
+    /*virtual*/ bool handleEvent(LLPointer<LLOldEvents::LLEvent> event, const LLSD& userdata) override;
 
     // clear the group list, and get a fresh set of info.
     void reset();
 
 protected:
     // initialize based on the type
-    BOOL postBuild();
+    bool postBuild() override;
 
     // highlight_id is a group id to highlight
     void enableButtons();
@@ -109,8 +110,6 @@ protected:
     static void onBtnIM(void* userdata);
     static void onBtnLeave(void* userdata);
     static void onBtnSearch(void* userdata);
-    static void onBtnVote(void* userdata);
-    static void onDoubleClickGroup(void* userdata);
 
     void create();
     void activate();
@@ -118,10 +117,6 @@ protected:
     void startIM();
     void leave();
     void search();
-    void callVote();
-
-    static bool callbackLeaveGroup(const LLSD& notification, const LLSD& response);
-
 };
 
 

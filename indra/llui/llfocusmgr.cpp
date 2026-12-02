@@ -33,29 +33,52 @@
 const F32 FOCUS_FADE_TIME = 0.3f;
 
 LLFocusableElement::LLFocusableElement()
-:   mFocusLostCallback(NULL),
-    mFocusReceivedCallback(NULL),
-    mFocusChangedCallback(NULL),
-    mTopLostCallback(NULL)
 {
 }
 
-// virtual
-BOOL LLFocusableElement::handleKey(KEY key, MASK mask, BOOL called_from_parent)
+LLFocusableElement::FocusCallbacks::~FocusCallbacks()
 {
-    return FALSE;
+    auto free_signal = [](focus_signal_t*& signal)
+        {
+            if (signal)
+            {
+                signal->disconnect_all_slots();
+                delete signal;
+                signal = nullptr;
+            }
+        };
+
+    free_signal(mFocusLost);
+    free_signal(mFocusReceived);
+    free_signal(mFocusChanged);
+    free_signal(mTopLost);
+}
+
+LLFocusableElement::FocusCallbacks& LLFocusableElement::focusCallbacks()
+{
+    if (!mFocusCallbacks)
+    {
+        mFocusCallbacks = new FocusCallbacks();
+    }
+    return *mFocusCallbacks;
 }
 
 // virtual
-BOOL LLFocusableElement::handleKeyUp(KEY key, MASK mask, BOOL called_from_parent)
+bool LLFocusableElement::handleKey(KEY key, MASK mask, bool called_from_parent)
 {
-    return FALSE;
+    return false;
 }
 
 // virtual
-BOOL LLFocusableElement::handleUnicodeChar(llwchar uni_char, BOOL called_from_parent)
+bool LLFocusableElement::handleKeyUp(KEY key, MASK mask, bool called_from_parent)
 {
-    return FALSE;
+    return false;
+}
+
+// virtual
+bool LLFocusableElement::handleUnicodeChar(llwchar uni_char, bool called_from_parent)
+{
+    return false;
 }
 
 // virtual
@@ -73,60 +96,64 @@ bool LLFocusableElement::wantsReturnKey() const
 // virtual
 LLFocusableElement::~LLFocusableElement()
 {
-    delete mFocusLostCallback;
-    delete mFocusReceivedCallback;
-    delete mFocusChangedCallback;
-    delete mTopLostCallback;
+    delete mFocusCallbacks;
+    mFocusCallbacks = nullptr;
 }
 
 void LLFocusableElement::onFocusReceived()
 {
-    if (mFocusReceivedCallback) (*mFocusReceivedCallback)(this);
-    if (mFocusChangedCallback) (*mFocusChangedCallback)(this);
+    if (!mFocusCallbacks) return;
+    if (mFocusCallbacks->mFocusReceived) (*mFocusCallbacks->mFocusReceived)(this);
+    if (mFocusCallbacks->mFocusChanged) (*mFocusCallbacks->mFocusChanged)(this);
 }
 
 void LLFocusableElement::onFocusLost()
 {
-    if (mFocusLostCallback) (*mFocusLostCallback)(this);
-    if (mFocusChangedCallback) (*mFocusChangedCallback)(this);
+    if (!mFocusCallbacks) return;
+    if (mFocusCallbacks->mFocusLost) (*mFocusCallbacks->mFocusLost)(this);
+    if (mFocusCallbacks->mFocusChanged) (*mFocusCallbacks->mFocusChanged)(this);
 }
 
 void LLFocusableElement::onTopLost()
 {
-    if (mTopLostCallback) (*mTopLostCallback)(this);
+    if (mFocusCallbacks && mFocusCallbacks->mTopLost) (*mFocusCallbacks->mTopLost)(this);
 }
 
-BOOL LLFocusableElement::hasFocus() const
+bool LLFocusableElement::hasFocus() const
 {
     return gFocusMgr.getKeyboardFocus() == this;
 }
 
-void LLFocusableElement::setFocus(BOOL b)
+void LLFocusableElement::setFocus(bool b)
 {
 }
 
 boost::signals2::connection LLFocusableElement::setFocusLostCallback( const focus_signal_t::slot_type& cb)
 {
-    if (!mFocusLostCallback) mFocusLostCallback = new focus_signal_t();
-    return mFocusLostCallback->connect(cb);
+    focus_signal_t*& signal = focusCallbacks().mFocusLost;
+    if (!signal) signal = new focus_signal_t();
+    return signal->connect(cb);
 }
 
 boost::signals2::connection LLFocusableElement::setFocusReceivedCallback(const focus_signal_t::slot_type& cb)
 {
-    if (!mFocusReceivedCallback) mFocusReceivedCallback = new focus_signal_t();
-    return mFocusReceivedCallback->connect(cb);
+    focus_signal_t*& signal = focusCallbacks().mFocusReceived;
+    if (!signal) signal = new focus_signal_t();
+    return signal->connect(cb);
 }
 
 boost::signals2::connection LLFocusableElement::setFocusChangedCallback(const focus_signal_t::slot_type& cb)
 {
-    if (!mFocusChangedCallback) mFocusChangedCallback = new focus_signal_t();
-    return mFocusChangedCallback->connect(cb);
+    focus_signal_t*& signal = focusCallbacks().mFocusChanged;
+    if (!signal) signal = new focus_signal_t();
+    return signal->connect(cb);
 }
 
 boost::signals2::connection LLFocusableElement::setTopLostCallback(const focus_signal_t::slot_type& cb)
 {
-    if (!mTopLostCallback) mTopLostCallback = new focus_signal_t();
-    return mTopLostCallback->connect(cb);
+    focus_signal_t*& signal = focusCallbacks().mTopLost;
+    if (!signal) signal = new focus_signal_t();
+    return signal->connect(cb);
 }
 
 
@@ -144,14 +171,16 @@ struct LLFocusMgr::Impl
 LLFocusMgr gFocusMgr;
 
 LLFocusMgr::LLFocusMgr()
-:   mLockedView( NULL ),
-    mMouseCaptor( NULL ),
-    mKeyboardFocus( NULL ),
-    mLastKeyboardFocus( NULL ),
-    mDefaultKeyboardFocus( NULL ),
-    mKeystrokesOnly(FALSE),
-    mTopCtrl( NULL ),
-    mAppHasFocus(TRUE),   // Macs don't seem to notify us that we've gotten focus, so default to true
+:   mLockedView( nullptr ),
+    mMouseCaptor( nullptr ),
+    mMouseCaptorView( nullptr ),
+    mKeyboardFocus( nullptr ),
+    mKeyboardFocusView( nullptr ),
+    mLastKeyboardFocus( nullptr ),
+    mDefaultKeyboardFocus( nullptr ),
+    mKeystrokesOnly(false),
+    mTopCtrl( nullptr ),
+    mAppHasFocus(true),   // Macs don't seem to notify us that we've gotten focus, so default to true
     mImpl(new LLFocusMgr::Impl)
 {
 }
@@ -160,22 +189,22 @@ LLFocusMgr::~LLFocusMgr()
 {
     mImpl->mFocusHistory.clear();
     delete mImpl;
-    mImpl = NULL;
+    mImpl = nullptr;
 }
 
 void LLFocusMgr::releaseFocusIfNeeded( LLView* view )
 {
     if( childHasMouseCapture( view ) )
     {
-        setMouseCapture( NULL );
+        setMouseCapture( nullptr );
     }
 
     if( childHasKeyboardFocus( view ))
     {
         if (view == mLockedView)
         {
-            mLockedView = NULL;
-            setKeyboardFocus( NULL );
+            mLockedView = nullptr;
+            setKeyboardFocus( nullptr );
         }
         else
         {
@@ -183,10 +212,10 @@ void LLFocusMgr::releaseFocusIfNeeded( LLView* view )
         }
     }
 
-    LLUI::getInstance()->removePopup(view);
+    if(LLUI::instanceExists()) LLUI::getInstance()->removePopup(view);
 }
 
-void LLFocusMgr::setKeyboardFocus(LLFocusableElement* new_focus, BOOL lock, BOOL keystrokes_only)
+void LLFocusMgr::setKeyboardFocus(LLFocusableElement* new_focus, bool lock, bool keystrokes_only)
 {
     // notes if keyboard focus is changed again (by onFocusLost/onFocusReceived)
     // making the rest of our processing unnecessary since it will already be
@@ -194,11 +223,15 @@ void LLFocusMgr::setKeyboardFocus(LLFocusableElement* new_focus, BOOL lock, BOOL
     static bool focus_dirty;
     focus_dirty = false;
 
+    // Asked once per focus change. Everything that asks afterwards reads the
+    // view kept beside the element.
+    LLView* new_focus_view = new_focus ? new_focus->asView() : nullptr;
+
     if (mLockedView &&
-        (new_focus == NULL ||
+        (new_focus == nullptr ||
             (new_focus != mLockedView
-            && new_focus->isFocusView()
-            && !static_cast<LLView*>(new_focus)->hasAncestor(mLockedView))))
+            && new_focus_view
+            && !new_focus_view->hasAncestor(mLockedView))))
     {
         // don't allow focus to go to anything that is not the locked focus
         // or one of its descendants
@@ -211,18 +244,23 @@ void LLFocusMgr::setKeyboardFocus(LLFocusableElement* new_focus, BOOL lock, BOOL
     {
         mLastKeyboardFocus = mKeyboardFocus;
         mKeyboardFocus = new_focus;
+        mKeyboardFocusView = new_focus_view;
+
+        // A view that died with focus, or under it, can tell nothing, and its
+        // dead handle would stay at the chain's root end, where the ancestors
+        // the old focus shares with the new are looked for: none would be
+        // found, and every view above the old focus would be told it lost a
+        // focus it still has.
+        mImpl->mCachedKeyboardFocusList.remove_if([](const LLHandle<LLView>& handle) { return handle.isDead(); });
 
         // list of the focus and it's ancestors
         view_handle_list_t old_focus_list = mImpl->mCachedKeyboardFocusList;
         view_handle_list_t new_focus_list;
 
         // walk up the tree to root and add all views to the new_focus_list
-        if (mKeyboardFocus && mKeyboardFocus->isFocusView())
+        for (LLView* ctrl = mKeyboardFocusView; ctrl; ctrl = ctrl->getParent())
         {
-            for (LLView* ctrl = static_cast<LLView*>(mKeyboardFocus); ctrl; ctrl = ctrl->getParent())
-            {
-                new_focus_list.push_back(ctrl->getHandle());
-            }
+            new_focus_list.push_back(ctrl->getHandle());
         }
 
         // remove all common ancestors since their focus is unchanged
@@ -270,30 +308,27 @@ void LLFocusMgr::setKeyboardFocus(LLFocusableElement* new_focus, BOOL lock, BOOL
 
         // If we've got a default keyboard focus, and the caller is
         // releasing keyboard focus, move to the default.
-        if (mDefaultKeyboardFocus != NULL && mKeyboardFocus == NULL)
+        if (mDefaultKeyboardFocus != nullptr && mKeyboardFocus == nullptr)
         {
-            mDefaultKeyboardFocus->setFocus(TRUE);
+            mDefaultKeyboardFocus->setFocus(true);
         }
 
-        if (mKeyboardFocus && mKeyboardFocus->isFocusView())
+        LLView* focus_subtree = mKeyboardFocusView;
+        LLView* viewp = mKeyboardFocusView;
+        // find root-most focus root
+        while(viewp)
         {
-            LLView* focus_subtree = static_cast<LLView*>(mKeyboardFocus);
-            LLView* viewp = static_cast<LLView*>(mKeyboardFocus);
-            // find root-most focus root
-            while (viewp)
+            if (viewp->isFocusRoot())
             {
-                if (viewp->isFocusRoot())
-                {
-                    focus_subtree = viewp;
-                }
-                viewp = viewp->getParent();
+                focus_subtree = viewp;
             }
+            viewp = viewp->getParent();
+        }
 
-            if (focus_subtree)
-            {
-                LLView* focused_view = static_cast<LLView*>(mKeyboardFocus);
-                mImpl->mFocusHistory[focus_subtree->getHandle()] = focused_view ? focused_view->getHandle() : LLHandle<LLView>();
-            }
+
+        if (focus_subtree)
+        {
+            mImpl->mFocusHistory[focus_subtree->getHandle()] = mKeyboardFocusView ? mKeyboardFocusView->getHandle() : LLHandle<LLView>();
         }
     }
 
@@ -306,40 +341,32 @@ void LLFocusMgr::setKeyboardFocus(LLFocusableElement* new_focus, BOOL lock, BOOL
 }
 
 
-// Returns TRUE is parent or any descedent of parent has keyboard focus.
-BOOL LLFocusMgr::childHasKeyboardFocus(const LLView* parent ) const
+// Returns true is parent or any descedent of parent has keyboard focus.
+bool LLFocusMgr::childHasKeyboardFocus(const LLView* parent ) const
 {
-    if (!mKeyboardFocus || !mKeyboardFocus->isFocusView())
-        return FALSE;
-
-    LLView* focus_view = static_cast<LLView*>(mKeyboardFocus);
+    LLView* focus_view = mKeyboardFocusView;
     while( focus_view )
     {
         if( focus_view == parent )
         {
-            return TRUE;
+            return true;
         }
         focus_view = focus_view->getParent();
     }
-    return FALSE;
+    return false;
 }
 
-// Returns TRUE is parent or any descedent of parent is the mouse captor.
-BOOL LLFocusMgr::childHasMouseCapture( const LLView* parent ) const
+// Returns true is parent or any descedent of parent is the mouse captor.
+bool LLFocusMgr::childHasMouseCapture( const LLView* parent ) const
 {
-    if( mMouseCaptor && dynamic_cast<LLView*>(mMouseCaptor) != NULL )
+    for (LLView* captor_view = mMouseCaptorView; captor_view; captor_view = captor_view->getParent())
     {
-        LLView* captor_view = (LLView*)mMouseCaptor;
-        while( captor_view )
+        if( captor_view == parent )
         {
-            if( captor_view == parent )
-            {
-                return TRUE;
-            }
-            captor_view = captor_view->getParent();
+            return true;
         }
     }
-    return FALSE;
+    return false;
 }
 
 void LLFocusMgr::removeKeyboardFocusWithoutCallback( const LLFocusableElement* focus )
@@ -348,29 +375,35 @@ void LLFocusMgr::removeKeyboardFocusWithoutCallback( const LLFocusableElement* f
     // in order to unlock it
     if (focus == mLockedView)
     {
-        mLockedView = NULL;
+        mLockedView = nullptr;
     }
 
     if( mKeyboardFocus == focus )
     {
-        mKeyboardFocus = NULL;
+        mKeyboardFocus = nullptr;
+        mKeyboardFocusView = nullptr;
+        // Nothing is told it lost focus, so nothing is left as having it: the
+        // next change of focus starts from no chain. Left, the chain's views
+        // die (this is called from destructors) and their dead handles stay
+        // at its root end for good, where every later change looks for the
+        // ancestors it shares with the old focus -- so it would find none,
+        // and tell every view above the old focus that it lost focus,
+        // whatever still had it.
+        mImpl->mCachedKeyboardFocusList.clear();
     }
 }
 
 bool LLFocusMgr::keyboardFocusHasAccelerators() const
 {
-    if (mKeyboardFocus && mKeyboardFocus->isFocusView())
+    LLView* focus_view = mKeyboardFocusView;
+    while( focus_view )
     {
-        LLView* focus_view = static_cast<LLView*>(mKeyboardFocus);
-        while (focus_view)
+        if(focus_view->hasAccelerators())
         {
-            if (focus_view->hasAccelerators())
-            {
-                return true;
-            }
-
-            focus_view = focus_view->getParent();
+            return true;
         }
+
+        focus_view = focus_view->getParent();
     }
     return false;
 }
@@ -381,6 +414,7 @@ void LLFocusMgr::setMouseCapture( LLMouseHandler* new_captor )
     {
         LLMouseHandler* old_captor = mMouseCaptor;
         mMouseCaptor = new_captor;
+        mMouseCaptorView = dynamic_cast<LLView*>(new_captor);
 
         if (LLView::sDebugMouseHandling)
         {
@@ -406,23 +440,24 @@ void LLFocusMgr::removeMouseCaptureWithoutCallback( const LLMouseHandler* captor
 {
     if( mMouseCaptor == captor )
     {
-        mMouseCaptor = NULL;
+        mMouseCaptor = nullptr;
+        mMouseCaptorView = nullptr;
     }
 }
 
 
-BOOL LLFocusMgr::childIsTopCtrl( const LLView* parent ) const
+bool LLFocusMgr::childIsTopCtrl( const LLView* parent ) const
 {
     LLView* top_view = (LLView*)mTopCtrl;
     while( top_view )
     {
         if( top_view == parent )
         {
-            return TRUE;
+            return true;
         }
         top_view = top_view->getParent();
     }
-    return FALSE;
+    return false;
 }
 
 
@@ -446,23 +481,33 @@ void LLFocusMgr::removeTopCtrlWithoutCallback( const LLUICtrl* top_view )
 {
     if( mTopCtrl == top_view )
     {
-        mTopCtrl = NULL;
+        mTopCtrl = nullptr;
     }
+}
+
+LLUICtrl* LLFocusMgr::getKeyboardFocusCtrl() const
+{
+    return (mKeyboardFocusView && mKeyboardFocusView->isCtrl()) ? static_cast<LLUICtrl*>(mKeyboardFocusView) : nullptr;
 }
 
 void LLFocusMgr::lockFocus()
 {
-    mLockedView = (mKeyboardFocus && mKeyboardFocus->isFocusView() && static_cast<LLView*>(mKeyboardFocus)->isCtrl()) ? static_cast<LLUICtrl*>(mKeyboardFocus) : nullptr;
+    mLockedView = getKeyboardFocusCtrl();
 }
 
 void LLFocusMgr::unlockFocus()
 {
-    mLockedView = NULL;
+    mLockedView = nullptr;
 }
 
 F32 LLFocusMgr::getFocusFlashAmt() const
 {
     return clamp_rescale(mFocusFlashTimer.getElapsedTimeF32(), 0.f, FOCUS_FADE_TIME, 1.f, 0.f);
+}
+
+S32 LLFocusMgr::getFocusFlashWidth() const
+{
+    return ll_round(lerp(1.f, 2.f, getFocusFlashAmt()));
 }
 
 LLColor4 LLFocusMgr::getFocusColor() const
@@ -482,7 +527,7 @@ void LLFocusMgr::triggerFocusFlash()
     mFocusFlashTimer.reset();
 }
 
-void LLFocusMgr::setAppHasFocus(BOOL focus)
+void LLFocusMgr::setAppHasFocus(bool focus)
 {
     if (!mAppHasFocus && focus)
     {
@@ -492,7 +537,7 @@ void LLFocusMgr::setAppHasFocus(BOOL focus)
     // release focus from "top ctrl"s, which generally hides them
     if (!focus)
     {
-        LLUI::getInstance()->clearPopups();
+        if(LLUI::instanceExists()) LLUI::getInstance()->clearPopups();
     }
     mAppHasFocus = focus;
 }
@@ -508,7 +553,7 @@ LLView* LLFocusMgr::getLastFocusForGroup(LLView* subtree_root) const
             return found_it->second.get();
         }
     }
-    return NULL;
+    return nullptr;
 }
 
 void LLFocusMgr::clearLastFocusForGroup(LLView* subtree_root)

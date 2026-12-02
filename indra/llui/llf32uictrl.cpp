@@ -37,15 +37,17 @@
 
 LLF32UICtrl::LLF32UICtrl(const Params& p)
 :   LLUICtrl(p),
-    mInitialValue(p.initial_value().asReal()),
+    mInitialValue((F32)p.initial_value().asReal()),
     mMinValue(p.min_value),
     mMaxValue(p.max_value),
     mIncrement(p.increment)
 {
-    mViewModel->setValue(p.initial_value);
+    viewModel()->setValue(p.initial_value);
 }
 
 F32 LLF32UICtrl::getValueF32() const
 {
-    return mViewModel->getValue().asReal();
+    // Not getValue(): this class overrides it to return getValueF32(), so
+    // asking it here is asking this function.
+    return (F32)viewModel()->getValue().asReal();
 }

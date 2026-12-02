@@ -34,12 +34,14 @@ class LLFloaterPreviewTrash final
 : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterPreviewTrash, LLFloater);
+
     static void show();
     static bool isVisible();
 
     LLFloaterPreviewTrash(const LLSD& key);
     ~LLFloaterPreviewTrash();
-    /*virtual*/ BOOL    postBuild();
+    bool postBuild() override;
 
 protected:
     void onClickEmpty();

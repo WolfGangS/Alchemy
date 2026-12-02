@@ -72,7 +72,7 @@ LL_COMMON_API std::string ll_stream_notation_sd(const LLSD& sd);
 //Returns false if the test is of same type but values differ in type
 //Otherwise, returns true
 
-LL_COMMON_API BOOL compare_llsd_with_template(
+LL_COMMON_API bool compare_llsd_with_template(
     const LLSD& llsd_to_test,
     const LLSD& template_llsd,
     LLSD& resultant_llsd);
@@ -85,7 +85,7 @@ LL_COMMON_API BOOL compare_llsd_with_template(
 // (3) The element of an array with exactly one element is taken as a template
 //     for *all* the elements of the test array.  If the template array is of
 //     different size, compare_llsd_with_template() semantics apply.
-bool filter_llsd_with_template(
+LL_COMMON_API bool filter_llsd_with_template(
     const LLSD & llsd_to_test,
     const LLSD & template_llsd,
     LLSD & resultant_llsd);
@@ -192,8 +192,8 @@ namespace llsd
  * By implication, if path.isUndefined() or otherwise equivalent to an empty
  * LLSD::Array, drill[_ref]() returns 'blob' as is.
  */
-LLSD  drill(const LLSD& blob, const LLSD& path);
-LLSD& drill_ref(  LLSD& blob, const LLSD& path);
+LL_COMMON_API LLSD   drill(const LLSD& blob, const LLSD& path);
+LL_COMMON_API LLSD& drill_ref(LLSD& blob, const LLSD& path);
 
 }
 
@@ -535,12 +535,41 @@ private:
 // when encountered in a map. A key name of "*" can be specified as a wild card
 // and will specify the default behavior.  If no wild card is given and the clone
 // encounters a name not in the filter, that value will be skipped.
-LLSD llsd_clone(LLSD value, LLSD filter = LLSD());
+LL_COMMON_API LLSD llsd_clone(LLSD value, LLSD filter = LLSD());
 
 // Creates a shallow copy of a map or array.  If passed any other type of LLSD
 // object it simply returns that value.  See llsd_clone for a description of
 // the filter parameter.
-LLSD llsd_shallow(LLSD value, LLSD filter = LLSD());
+LL_COMMON_API LLSD llsd_shallow(LLSD value, LLSD filter = LLSD());
+
+// llsd_diff_from_default() and llsd_overlay_on_default() are inverses, used to
+// store an LLSD value compactly as its differences from a known default.
+//
+// llsd_diff_from_default(value, defaults) returns the parts of 'value' that
+// differ from 'defaults'.  When both are maps they are compared recursively,
+// key by key:
+//   - entries equal to the default (per llsd_equals()) are omitted
+//   - entries whose key is not in 'defaults' are included whole
+//   - entries in 'defaults' whose key is missing from 'value' are included
+//     as undefined, marking the removal
+// The result is a map, empty when 'value' matches 'defaults'.  When either
+// argument is not a map, the two are compared atomically: the result is
+// undefined if they are equal, otherwise 'value'.  Arrays are always compared
+// atomically, so a change to one element stores the whole array.
+//
+// llsd_overlay_on_default(diff, defaults) rebuilds the full value: when both
+// are maps it returns a copy of 'defaults' with each entry of 'diff' laid over
+// it recursively, where an undefined entry erases that key.  An undefined
+// 'diff' returns 'defaults'; any other non-map 'diff' is returned as is.  A
+// map 'diff' needn't come from llsd_diff_from_default(): a full value
+// overlays to itself, so either form can be read back.
+//
+// For any 'value', llsd_overlay_on_default(llsd_diff_from_default(value, d), d)
+// equals 'value', with two exceptions: an undefined value inside a map (or an
+// undefined 'value' itself) cannot be represented, since undefined means
+// "removed" (or "unchanged" at the top level).
+LL_COMMON_API LLSD llsd_diff_from_default(const LLSD& value, const LLSD& defaults);
+LL_COMMON_API LLSD llsd_overlay_on_default(const LLSD& diff, const LLSD& defaults);
 
 namespace llsd
 {
@@ -552,6 +581,100 @@ inline
 LLSD shallow(LLSD value, LLSD filter=LLSD()) { return llsd_shallow(value, filter); }
 
 } // namespace llsd
+
+/*****************************************************************************
+*   LLSDParam<std::vector<T>>
+*****************************************************************************/
+// Given an LLSD array, return a const std::vector<T>&, where T is a type
+// supported by LLSDParam. Bonus: if the LLSD value is actually a scalar,
+// return a single-element vector containing the converted value.
+template <typename T>
+class LLSDParam<std::vector<T>>: public LLSDParamBase
+{
+public:
+    LLSDParam(const LLSD& array)
+    {
+        // treat undefined "array" as empty vector
+        if (array.isDefined())
+        {
+            // what if it's a scalar?
+            if (! array.isArray())
+            {
+                v.push_back(LLSDParam<T>(array));
+            }
+            else                        // really is an array
+            {
+                // reserve space for the array entries
+                v.reserve(array.size());
+                for (const auto& item : llsd::inArray(array))
+                {
+                    v.push_back(LLSDParam<T>(item));
+                }
+            }
+        }
+    }
+
+    operator const std::vector<T>&() const { return v; }
+
+private:
+    std::vector<T> v;
+};
+
+
+/*****************************************************************************
+ *   toArray(), toMap()
+ *****************************************************************************/
+namespace llsd
+{
+
+// For some T convertible to LLSD, given std::vector<T> myVec,
+// toArray(myVec) returns an LLSD array whose entries correspond to the
+// items in myVec.
+// For some U convertible to LLSD, given function U xform(const T&),
+// toArray(myVec, xform) returns an LLSD array whose every entry is
+// xform(item) of the corresponding item in myVec.
+// toArray() actually works with any container<C> usable with range
+// 'for', not just std::vector.
+// (Once we get C++20 we can use std::identity instead of this default lambda.)
+template<typename C, typename FUNC>
+LLSD toArray(const C& container, FUNC&& func = [](const auto& arg) { return arg; })
+{
+    LLSD array;
+    for (const auto& item : container)
+    {
+        array.append(std::forward<FUNC>(func)(item));
+    }
+    return array;
+}
+
+// For some T convertible to LLSD, given std::map<std::string, T> myMap,
+// toMap(myMap) returns an LLSD map whose entries correspond to the
+// (key, value) pairs in myMap.
+// For some U convertible to LLSD, given function
+// std::pair<std::string, U> xform(const std::pair<std::string, T>&),
+// toMap(myMap, xform) returns an LLSD map whose every entry is
+// xform(pair) of the corresponding (key, value) pair in myMap.
+// toMap() actually works with any container usable with range 'for', not
+// just std::map. It need not even be an associative container, as long as
+// you pass an xform function that returns std::pair<std::string, U>.
+// (Once we get C++20 we can use std::identity instead of this default lambda.)
+template<typename C, typename FUNC>
+LLSD toMap(const C& container, FUNC&& func = [](const auto& arg) { return arg; })
+{
+    LLSD map;
+    for (const auto& pair : container)
+    {
+        const auto& [key, value] = std::forward<FUNC>(func)(pair);
+        map[key] = value;
+    }
+    return map;
+}
+
+} // namespace llsd
+
+/*****************************************************************************
+ *   boost::hash<LLSD>
+ *****************************************************************************/
 
 // Specialization for generating a hash value from an LLSD block.
 namespace boost
@@ -597,16 +720,19 @@ struct hash<LLSD>
         }
         case LLSD::TypeMap:
         {
-            const auto& sdmap(s.asMap());
-            boost::hash_unordered_range(seed, sdmap.begin(), sdmap.end());
+            for (LLSD::map_const_iterator itm = s.beginMap(); itm != s.endMap(); ++itm)
+            {
+                boost::hash_combine(seed, (*itm).first);
+                boost::hash_combine(seed, (*itm).second);
+            }
             break;
         }
         case LLSD::TypeArray:
-        {
-            const auto& ar(s.asArray());
-            boost::hash_range(seed, ar.begin(), ar.end());
+            for (LLSD::array_const_iterator ita = s.beginArray(); ita != s.endArray(); ++ita)
+            {
+                boost::hash_combine(seed, (*ita));
+            }
             break;
-        }
         case LLSD::TypeUndefined:
         default:
             break;
@@ -625,7 +751,7 @@ namespace LL
 *****************************************************************************/
 // validate incoming LLSD blob, and return an LLSD array suitable to pass to
 // the function of interest
-LLSD apply_llsd_fix(size_t arity, const LLSD& args);
+LL_COMMON_API LLSD apply_llsd_fix(size_t arity, const LLSD& args);
 
 // Derived from https://stackoverflow.com/a/20441189
 // and https://en.cppreference.com/w/cpp/utility/apply .

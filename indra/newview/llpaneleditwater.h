@@ -44,6 +44,8 @@ class LLPanelSettingsWater : public LLSettingsEditPanel
     LOG_CLASS(LLPanelSettingsWater);
 
 public:
+    AL_VIEW_TYPE(LLPanelSettingsWater, LLSettingsEditPanel);
+
                             LLPanelSettingsWater();
 
     virtual void            setSettings(const LLSettingsBase::ptr_t &settings) override   { setWater(std::static_pointer_cast<LLSettingsWater>(settings)); }
@@ -58,15 +60,17 @@ protected:
 // *RIDER* In this case this split is unecessary since there is only a single
 // tab page for water settings at this point.  However more may be added in the
 // future and I want to reinforce the pattern used for sky/atmosphere tabs.
-class LLPanelSettingsWaterMainTab : public LLPanelSettingsWater
+class LLPanelSettingsWaterMainTab final : public LLPanelSettingsWater
 {
     LOG_CLASS(LLPanelSettingsWaterMainTab);
 
 public:
+    AL_VIEW_TYPE(LLPanelSettingsWaterMainTab, LLPanelSettingsWater);
+
                             LLPanelSettingsWaterMainTab();
 
-    virtual BOOL            postBuild() override;
-    virtual void            setEnabled(BOOL enabled) override;
+    virtual bool            postBuild() override;
+    virtual void            setEnabled(bool enabled) override;
 
 protected:
     virtual void            refresh() override;
@@ -78,20 +82,20 @@ private:
 //     LLSlider *              mSldUnderWaterMod;
     LLTextureCtrl *         mTxtNormalMap;
 
-    void                    onFogColorChanged(LLColor3 col);
-    void                    onFogDensityChanged(F32 val);
-    void                    onFogUnderWaterChanged(F32 val);
-    void                    onNormalMapChanged(LLUUID val);
+    void                    onFogColorChanged();
+    void                    onFogDensityChanged();
+    void                    onFogUnderWaterChanged();
+    void                    onNormalMapChanged();
 
-    void                    onLargeWaveChanged(LLVector2 val);
-    void                    onSmallWaveChanged(LLVector2 val);
+    void                    onLargeWaveChanged();
+    void                    onSmallWaveChanged();
 
     void                    onNormalScaleChanged();
-    void                    onFresnelScaleChanged(F32 val);
-    void                    onFresnelOffsetChanged(F32 val);
-    void                    onScaleAboveChanged(F32 val);
-    void                    onScaleBelowChanged(F32 val);
-    void                    onBlurMultipChanged(F32 val);
+    void                    onFresnelScaleChanged();
+    void                    onFresnelOffsetChanged();
+    void                    onScaleAboveChanged();
+    void                    onScaleBelowChanged();
+    void                    onBlurMultipChanged();
 };
 
 

@@ -27,12 +27,13 @@
 #ifndef LL_LLFIXEDBUFFER_H
 #define LL_LLFIXEDBUFFER_H
 
-#include "timer.h"
+#include "lltimer.h"
 #include <deque>
 #include <string>
 #include "llstring.h"
 #include "llthread.h"
 #include "llerrorcontrol.h"
+#include "llcoros.h"
 
 //  fixed buffer implementation
 class LL_COMMON_API LLFixedBuffer : public LLLineBuffer
@@ -43,9 +44,8 @@ public:
 
     LLTimer mTimer;
     U32     mMaxLines;
-    std::deque<LLWString>   mLines;
+    std::deque<std::string> mLines;
     std::deque<F32>         mAddTimes;
-    std::deque<S32>         mLineLengths;
 
     /*virtual*/ void clear(); // Clear the buffer, and reset it.
 
@@ -55,10 +55,9 @@ public:
 
 protected:
     void removeExtraLines();
-    void addWLine(const LLWString& line);
 
 protected:
-    LLMutex mMutex ;
+    LLCoros::Mutex mMutex ;
 };
 
 #endif //LL_FIXED_BUFFER_H

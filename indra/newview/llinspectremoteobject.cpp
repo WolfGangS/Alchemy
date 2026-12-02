@@ -29,8 +29,7 @@
 #include "llinspectremoteobject.h"
 #include "llinspect.h"
 #include "llmutelist.h"
-#include "llfloaterblocked.h"
-//#include "llpanelblockedlist.h"
+#include "alfloaterblocked.h"
 #include "llslurl.h"
 #include "lltrans.h"
 #include "llui.h"
@@ -47,16 +46,17 @@
 // Remote Object Inspector, a small information window used to
 // display information about potentially-remote objects. Used
 // to display details about objects sending messages to the user.
-class LLInspectRemoteObject : public LLInspect
+class LLInspectRemoteObject final : public LLInspect
 {
     friend class LLFloaterReg;
 
 public:
+    AL_VIEW_TYPE(LLInspectRemoteObject, LLInspect);
     LLInspectRemoteObject(const LLSD& object_id);
     virtual ~LLInspectRemoteObject() {};
 
-    /*virtual*/ BOOL postBuild(void);
-    /*virtual*/ void onOpen(const LLSD& avatar_id);
+    /*virtual*/ bool postBuild(void) override;
+    /*virtual*/ void onOpen(const LLSD& avatar_id) override;
 
     void onClickMap();
     void onClickBlock();
@@ -90,7 +90,7 @@ LLInspectRemoteObject::LLInspectRemoteObject(const LLSD& sd) :
 }
 
 /*virtual*/
-BOOL LLInspectRemoteObject::postBuild(void)
+bool LLInspectRemoteObject::postBuild(void)
 {
     // hook up the inspector's buttons
     getChild<LLUICtrl>("map_btn")->setCommitCallback(
@@ -100,7 +100,7 @@ BOOL LLInspectRemoteObject::postBuild(void)
     getChild<LLUICtrl>("close_btn")->setCommitCallback(
         boost::bind(&LLInspectRemoteObject::onClickClose, this));
 
-    return TRUE;
+    return true;
 }
 
 /*virtual*/
@@ -139,8 +139,7 @@ void LLInspectRemoteObject::onClickBlock()
 {
     LLMute mute(mObjectID, mName, LLMute::OBJECT);
     LLMuteList::getInstance()->add(mute);
-    LLFloaterBlocked::showMuteAndSelect(mute.mID);
-    //LLPanelBlockedList::showPanelAndSelect(mute.mID);
+    ALFloaterBlocked::showMuteAndSelect(mute.mID);
     closeFloater();
 }
 

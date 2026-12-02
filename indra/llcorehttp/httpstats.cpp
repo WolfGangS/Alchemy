@@ -35,8 +35,13 @@ HTTPStats::HTTPStats()
 }
 
 
+HTTPStats::~HTTPStats()
+{
+}
+
 void HTTPStats::resetStats()
 {
+    LLCoros::LockType lock(mStatsMutex);
     mResutCodes.clear();
     mDataDown.reset();
     mDataUp.reset();
@@ -46,6 +51,7 @@ void HTTPStats::resetStats()
 
 void HTTPStats::recordResultCode(S32 code)
 {
+    LLCoros::LockType lock(mStatsMutex);
     std::map<S32, S32>::iterator it;
 
     it = mResutCodes.find(code);
@@ -66,9 +72,9 @@ namespace
         F32 value = bytes;
         int suffix = 0;
 
-        while ((value > 1024.f) && (suffix < 3))
+        while ((value > 1024.0) && (suffix < 3))
         {
-            value /= 1024.f;
+            value /= 1024.0;
             ++suffix;
         }
 
@@ -82,6 +88,7 @@ namespace
 
 void HTTPStats::dumpStats()
 {
+    LLCoros::LockType lock(mStatsMutex);
     std::stringstream out;
 
     out << "HTTP DATA SUMMARY" << std::endl;

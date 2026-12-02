@@ -39,8 +39,10 @@ class LLPanelTipToast : public LLToastPanel
 {
     LOG_CLASS(LLPanelTipToast);
 public:
+    AL_VIEW_TYPE(LLPanelTipToast, LLToastPanel);
+
     LLPanelTipToast(const LLNotificationPtr& notification): LLToastPanel(notification) {}
-    BOOL postBuild() final;
+    bool postBuild() override;
 private:
     void onMessageTextClick();
     void onPanelClick(S32 x, S32 y, MASK mask);

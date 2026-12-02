@@ -41,8 +41,10 @@
  */
 class LLToastPanel : public LLPanel {
 public:
+    AL_VIEW_TYPE(LLToastPanel, LLPanel);
+
     LLToastPanel(const LLNotificationPtr&);
-    virtual ~LLToastPanel() = default;
+    virtual ~LLToastPanel() = 0;
 
     virtual std::string getTitle();
     virtual const std::string& getNotificationName();
@@ -70,6 +72,8 @@ class LLCheckBoxCtrl;
 class LLCheckBoxToastPanel : public LLToastPanel
 {
 public:
+    AL_VIEW_TYPE(LLCheckBoxToastPanel, LLToastPanel);
+
     LLCheckBoxToastPanel(const LLNotificationPtr& p_ntf);
     virtual ~LLCheckBoxToastPanel() {};
 

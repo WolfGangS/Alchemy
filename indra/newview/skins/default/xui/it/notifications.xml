@@ -557,21 +557,11 @@ L'oggetto potrebbe essere troppo lontano oppure essere stato cancellato.</notifi
 	<notification name="SaveNotecardFailObjectNotFound">Non è possibile salvare la notecard perchè non è stato trovato l'oggetto o l'inventario associato.
 L'oggetto potrebbe essere troppo lontano oppure essere stato cancellato.</notification>
 	<notification name="SaveNotecardFailReason">C'è stato un problema salvando la notecard a causa del seguente motivo: [REASON].  Riprova a salvare la notecard più tardi.</notification>
-	<notification name="ScriptCannotUndo">
-		Non è stato possibile annullare tutti i cambiamenti nella tua versione dello script.
-Vuoi ripristinare l'ultima versione salvata sul server?
-(**Attenzione** Questa operazione non è reversibile)
-		<usetemplate name="okcancelbuttons" notext="Annulla" yestext="OK"/>
-	</notification>
-	<notification name="SaveScriptFailObjectNotFound">Non è stato possibile salvare lo script perchè l'oggetto che lo contiene non è stato trovato.
-L'oggetto potrebbe essere troppo lontano oppure essere stato cancellato.</notification>
 	<notification name="StartRegionEmpty">
 		La tua Regione di inizio non è stata definita.
 Per scegliere il luogo dove vuoi trovarti all'accesso, digita il nome della regione nel campo del luogo di partenza oppure scegli La mia ultima Ubicazione o Casa mia.
 		<usetemplate name="okbutton" yestext="OK"/>
 	</notification>
-	<notification name="CouldNotStartStopScript">Non è stato possibile lanciare o fermare lo script perchè l'oggetto che lo contiene non è stato trovato.
-L'oggetto potrebbe essere troppo lontano oppure essere stato cancellato.</notification>
 	<notification name="CannotDownloadFile">Non è stato possibile scaricare il file</notification>
 	<notification label="" name="MediaFileDownloadUnsupported">
 		Hai richiesto il download di un file, cosa che non è supportata in [SECOND_LIFE].
@@ -586,13 +576,6 @@ Visitare [_URL] per ulteriori informazioni?
 		<usetemplate ignoretext="L'hardware di questo computer non è compatibile" name="okcancelignore" notext="No" yestext="Si"/>
 	</notification>
 	<notification name="RunLauncher">Non avviare direttamente il viewer eseguibile. Aggiorna le scorciatoie attuali per avviare invece il Launcher_SL.</notification>
-	<notification name="OldGPUDriver">
-		È probabile che ci sia un driver aggiornato per il processore grafico. L'aggiornamento dei driver della grafica può migliorare le prestazioni in maniera significativa.
-
-    Visitare [URL] per cercare un aggiornamento del driver?
-		<url name="url">[URL]</url>
-		<usetemplate ignoretext="Driver grafica obsoleto" name="okcancelignore" notext="No" yestext="Sì"/>
-	</notification>
 	<notification name="UnknownGPU">
 		Il tuo sistema utilizza una scheda grafica che [APP_NAME] non riconosce.
 Questo succede spesso con un nuovo hardware che non è stato ancora testato con [APP_NAME].  Probabilmente tutto andrà bene, ma devi riconfigurare le tue impostazioni grafiche.
@@ -854,10 +837,6 @@ Dovrai reimpostare il nome e le opzioni del nuovo terreno.
 Unisci il terreno?
 		<usetemplate name="okcancelbuttons" notext="Annulla" yestext="OK"/>
 	</notification>
-	<notification name="ConfirmNotecardSave">
-		Questa notecard deve essere salvata prima che l'elemento possa essere copiato o visualizzato. Salva la notecard?
-		<usetemplate name="okcancelbuttons" notext="Annulla" yestext="OK"/>
-	</notification>
 	<notification name="ConfirmItemCopy">
 		Copia questo elemento nel tuo inventario?
 		<usetemplate name="okcancelbuttons" notext="Annulla" yestext="Copia"/>
@@ -1115,7 +1094,6 @@ Controlla la tua connessione Internet e riprova fra qualche minuto, oppure clicc
 		Il tuo avatar apparirà fra un attimo.
 
 Usa le frecce per muoverti.
-Premi F1 in qualunque momento per la guida o per apprendere altre cose di [SECOND_LIFE].
 Scegli un avatar maschile o femminile. Puoi sempre cambiare idea più tardi.
 		<usetemplate name="okcancelbuttons" notext="Femminile" yestext="Maschile"/>
 	</notification>
@@ -1454,7 +1432,6 @@ più del limite [LIMIT].
 	<notification label="Manda un messaggio a tutti nella tua proprietà" name="MessageEstate">
 		Scrivi un annuncio breve che verrà mandato a tutti quelli che sono in questo momento nella tua proprietà.
 		<form name="form">
-			<input name="message"/>
 			<button name="OK" text="OK"/>
 			<button name="Cancel" text="Annulla"/>
 		</form>
@@ -1699,7 +1676,6 @@ Pubblica questo annuncio adesso per [AMOUNT]L$?
 	<notification label="Manda un messaggio a tutti in questa regione" name="MessageRegion">
 		Scrivi un breve annuncio che verrà mandato a tutti in questa regione.
 		<form name="form">
-			<input name="message"/>
 			<button name="OK" text="OK"/>
 			<button name="Cancel" text="Annulla"/>
 		</form>
@@ -1776,7 +1752,6 @@ Confermi di voler procedere all'acquisto?
 Confermi di voler procedere all'acquisto?
 Ridigita la tua password e premi OK.
 		<form name="form">
-			<input name="message"/>
 			<button name="ConfirmPurchase" text="OK"/>
 			<button name="Cancel" text="Annulla"/>
 		</form>
@@ -2048,9 +2023,6 @@ Questo potrebbe incidere sulla tua password.</notification>
 	<notification name="IMAcrossParentEstates">Impossibile inviare IM tra proprietà principali diverse.</notification>
 	<notification name="TransferInventoryAcrossParentEstates">Impossibile trasferire l'inventario tra proprietà principali diverse.</notification>
 	<notification name="UnableToLoadNotecard">Impossibile caricare la notecard in questo momento.</notification>
-	<notification name="ScriptMissing">Script non trovato nel database.</notification>
-	<notification name="ScriptNoPermissions">Permessi insufficenti per visualizzare lo script.</notification>
-	<notification name="UnableToLoadScript">Impossibile caricare lo script. Riprova.</notification>
 	<notification name="IncompleteInventory">Il contenuto che stai offrendo per il momento non è localmente disponibile. Prova a rioffrire gli oggetti fra un minuto.</notification>
 	<notification name="CannotModifyProtectedCategories">Non è possibile modificare le categorie protette.</notification>
 	<notification name="CannotRemoveProtectedCategories">Non è possibile rimuovere le categorie protette.</notification>
@@ -2528,10 +2500,10 @@ Per sicurezza, verranno bloccati per alcuni secondi.</notification>
 Il pulsante verrà visualizzato quando lo spazio sarà sufficiente.</notification>
 	<notification name="ShareNotification">Scegli i residenti con i quali condividere.</notification>
 	<notification name="MeshUploadErrorDetails">[LABEL] caricamento fallito: [MESSAGE]
-[DETAILS]Vedi SecondLife.log per ulteriori dettagli</notification>
+[DETAILS]Vedi Alchemy.log per ulteriori dettagli</notification>
 	<notification name="MeshUploadError">[LABEL] caricamento fallito: [MESSAGE] 
 
-Vedi SecondLife.log per ulteriori dettagli</notification>
+Vedi Alchemy.log per ulteriori dettagli</notification>
 	<notification name="MeshUploadPermError">Errore durante la richiesta di autorizzazione al caricamento del reticolo.</notification>
 	<notification name="RegionCapabilityRequestError">Non è stata ottenuta la capacità della regione '[CAPABILITY]'.</notification>
 	<notification name="ShareItemsConfirmation">
@@ -2542,7 +2514,6 @@ Vedi SecondLife.log per ulteriori dettagli</notification>
 Con i seguenti residenti:
 
 &lt;nolink&gt;[RESIDENTS]&lt;/nolink&gt;
-		<usetemplate name="okcancelbuttons" notext="Annulla" yestext="OK"/>
 	</notification>
 	<notification name="ShareFolderConfirmation">
 		Si può condividere solo una cartella alla volta.
@@ -2812,12 +2783,8 @@ Vuoi continuare?
 		L'oggetto selezionato influenza il navmesh.  Se lo si trasforma in un percorso flessibile verrà rimosso dal navmesh.
 		<usetemplate ignoretext="L'oggetto selezionato influenza il navmesh.  Se lo si trasforma in un percorso flessibile verrà rimosso dal navmesh." name="okcancelignore" notext="Annulla" yestext="OK"/>
 	</notification>
-	<global name="UnsupportedGLRequirements">Non sembra che tu abbia i requisiti hardware adeguati per [APP_NAME]. [APP_NAME] richiede una scheda grafica OpenGL con supporto multitexture. Se ne hai una in dotazione, accertati di avere i driver, i service pack e i patch più recenti per la scheda grafica e per il sistema operativo.
-
-Se continui ad avere problemi, visita la pagina [SUPPORT_SITE].</global>
 	<global name="UnsupportedCPUAmount">796</global>
 	<global name="UnsupportedRAMAmount">510</global>
-	<global name="UnsupportedGPU">- La tua scheda grafica non soddisfa i requisiti minimi.</global>
 	<global name="UnsupportedRAM">- La memoria del tuo sistema non soddisfa i requisiti minimi.</global>
 	<global name="You can only set your 'Home Location' on your land or at a mainland Infohub.">Se sei proprietario di un appezzamento di terreno, puoi definirlo come la tua posizione iniziale.
 In alternativa, puoi guardare sulla mappa e trovare luoghi segnalati come &quot;Infohub&quot;.</global>

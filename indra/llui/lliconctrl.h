@@ -46,6 +46,8 @@ class LLIconCtrl
 : public LLUICtrl
 {
 public:
+    AL_VIEW_TYPE(LLIconCtrl, LLUICtrl);
+
     struct Params : public LLInitParam::Block<Params, LLUICtrl::Params>
     {
         Optional<LLUIImage*>    image;
@@ -71,18 +73,18 @@ public:
     virtual ~LLIconCtrl();
 
     // llview overrides
-    virtual void    draw();
+    virtual void    draw() override;
 
     // llview overrides
-    virtual BOOL handleHover(S32 x, S32 y, MASK mask);
+    virtual bool handleHover(S32 x, S32 y, MASK mask) override;
 
     // lluictrl overrides
-    void onVisibilityChange(BOOL new_visibility);
-    virtual void    setValue(const LLSD& value );
+    void onVisibilityChange(bool new_visibility) override;
+    virtual void    setValue(const LLSD& value ) override;
 
     std::string getImageName() const;
 
-    void            setColor(const LLColor4& color) { mColor = color; }
+    void            setColor(const LLUIColor& color) override { mColor = color; }
     void            setImage(LLPointer<LLUIImage> image) { mImagep = image; }
     const LLPointer<LLUIImage> getImage() { return mImagep; }
 

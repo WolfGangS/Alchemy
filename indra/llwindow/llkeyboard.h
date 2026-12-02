@@ -27,11 +27,9 @@
 #ifndef LL_LLKEYBOARD_H
 #define LL_LLKEYBOARD_H
 
+#include <functional>
 #include <map>
-#include <boost/function.hpp>
-#include <boost/unordered/unordered_flat_map.hpp>
 
-#include "llstringtable.h"
 #include "lltimer.h"
 #include "indra_constants.h"
 
@@ -42,8 +40,48 @@ enum EKeystate
     KEYSTATE_UP
 };
 
-typedef boost::function<bool(EKeystate keystate)> LLKeyFunc;
-typedef std::string (LLKeyStringTranslatorFunc)(std::string_view label);
+
+struct LLKeyPressState
+{
+    LLKeyPressState(EKeystate state, F32 value)
+        :
+        mState(state),
+        mValue(value),
+        mElapsedTime(0.0),
+        mElapsedFrames(0),
+        mRepeat(false),
+        mAnalog(false)
+    {
+        mUp = mState == KEYSTATE_UP;
+        mLevel = mState == KEYSTATE_LEVEL;
+        mDown = mState == KEYSTATE_DOWN;
+    }
+    LLKeyPressState(bool up, bool level, bool down, F32 value)
+        :
+        mUp(up),
+        mLevel(level),
+        mDown(down),
+        mValue(value),
+        mElapsedTime(0.0),
+        mElapsedFrames(0),
+        mRepeat(false),
+        mAnalog(false)
+    {
+        mState = mDown ? KEYSTATE_DOWN : ( mLevel ? KEYSTATE_LEVEL : KEYSTATE_UP );
+    }
+    EKeystate mState;
+    F32 mValue;
+    F32 mElapsedTime;
+    S32 mElapsedFrames;
+    bool mRepeat;
+    bool mUp;
+    bool mLevel;
+    bool mDown;
+    bool mAnalog;
+};
+
+typedef std::function<bool(const LLKeyPressState& keystate)> LLKeyFunc;
+typedef std::string (LLKeyStringTranslatorFunc)(std::string_view);
 
 enum EKeyboardInsertMode
 {
@@ -56,6 +94,25 @@ class LLWindowCallbacks;
 class LLKeyboard
 {
 public:
+#ifdef LL_SDL_WINDOW
+    // linux relies on SDL which uses U32 for its native key type
+    typedef U32 NATIVE_KEY_TYPE;
+#else
+    // on non-linux platforms we can get by with a smaller native key type
+    typedef U16 NATIVE_KEY_TYPE;
+#endif
+
+    // Controls whether the numpad emits distinct KEY_PAD_* codes (so it can
+    // drive avatar/camera independently of the arrow keys and digit row) or
+    // is aliased onto them. Driven by the "NumpadControl" setting; the integer
+    // values line up so the S32 setting casts straight to this enum.
+    typedef enum e_numpad_distinct
+    {
+        ND_NEVER,       // numpad behaves like the normal arrow/digit keys
+        ND_NUMLOCK_OFF, // numpad is distinct when NumLock is off
+        ND_NUMLOCK_ON   // numpad is always distinct (for keyboards with no NumLock)
+    } ENumpadDistinct;
+
     LLKeyboard();
     virtual ~LLKeyboard();
 
@@ -64,43 +121,46 @@ public:
 
 
     F32             getCurKeyElapsedTime()  { return getKeyDown(mCurScanKey) ? getKeyElapsedTime( mCurScanKey ) : 0.f; }
-    F32             getCurKeyElapsedFrameCount()    { return getKeyDown(mCurScanKey) ? (F32)getKeyElapsedFrameCount( mCurScanKey ) : 0.f; }
-    BOOL            getKeyDown(const KEY key) { return mKeyLevel[key]; }
-    BOOL            getKeyRepeated(const KEY key) { return mKeyRepeated[key]; }
+    S32             getCurKeyElapsedFrameCount()    { return getKeyDown(mCurScanKey) ? getKeyElapsedFrameCount( mCurScanKey ) : 0; }
+    KEY             getCurScanKey() { return mCurScanKey; }
+    bool            getKeyDown(const KEY key) { return mKeyLevel[key]; }
+    bool            getKeyRepeated(const KEY key) { return mKeyRepeated[key]; }
 
-    BOOL            translateKey(const U32 os_key, KEY *translated_key);
-    U32             inverseTranslateKey(const KEY translated_key);
-    BOOL            handleTranslatedKeyUp(KEY translated_key, U32 translated_mask);     // Translated into "Linden" keycodes
-    BOOL            handleTranslatedKeyDown(KEY translated_key, U32 translated_mask);   // Translated into "Linden" keycodes
+    bool            translateKey(const NATIVE_KEY_TYPE os_key, KEY *translated_key);
+    NATIVE_KEY_TYPE inverseTranslateKey(const KEY translated_key);
+    bool            handleTranslatedKeyUp(KEY translated_key, MASK translated_mask);     // Translated into "Linden" keycodes
+    bool            handleTranslatedKeyDown(KEY translated_key, MASK translated_mask);   // Translated into "Linden" keycodes
 
-
-    virtual BOOL    handleKeyUp(const U32 key, MASK mask) = 0;
-    virtual BOOL    handleKeyDown(const U32 key, MASK mask) = 0;
-
-#ifdef LL_DARWIN
-    // We only actually use this for OS X.
-    virtual void    handleModifier(MASK mask) = 0;
-#endif // LL_DARWIN
+    virtual bool    handleKeyUp(const NATIVE_KEY_TYPE key, MASK mask);
+    virtual bool    handleKeyDown(const NATIVE_KEY_TYPE key, MASK mask);
 
     // Asynchronously poll the control, alt, and shift keys and set the
     // appropriate internal key masks.
     virtual void    resetMaskKeys() = 0;
     virtual void    scanKeyboard() = 0;                                                         // scans keyboard, calls functions as necessary
     // Mac must differentiate between Command = Control for keyboard events
-    // and Command != Control for mouse events.
-    virtual MASK    currentMask(BOOL for_mouse_event) = 0;
+    // and Command != Control for mouse events. A key's mask on the Mac has
+    // Command as MASK_CONTROL and its own Control key as MASK_MAC_CONTROL.
+    virtual MASK    currentMask(bool for_mouse_event) = 0;
+    // A mask with the Mac's Control key read as MASK_CONTROL, for whoever
+    // does not tell it from Command: the in-world bindings, which either key
+    // has always worked. The same mask anywhere else.
+    static MASK     foldMacControl(MASK mask) { return (mask & MASK_MAC_CONTROL) ? ((mask & ~MASK_MAC_CONTROL) | MASK_CONTROL) : mask; }
     virtual KEY     currentKey() { return mCurTranslatedKey; }
 
     EKeyboardInsertMode getInsertMode() { return mInsertMode; }
     void toggleInsertMode();
 
-    static BOOL     maskFromString(std::string_view str, MASK *mask);       // False on failure
-    static BOOL     keyFromString(const std::string& str, KEY *key);            // False on failure
+    static bool     maskFromString(const std::string& str, MASK *mask);     // False on failure
+    static bool     keyFromString(const std::string& str, KEY *key);            // False on failure
     static std::string stringFromKey(KEY key, bool translate = true);
     static std::string stringFromMouse(EMouseClickType click, bool translate = true);
     static std::string stringFromAccelerator( MASK accel_mask ); // separated for convinience, returns with "+": "Shift+" or "Shift+Alt+"...
     static std::string stringFromAccelerator( MASK accel_mask, KEY key );
     static std::string stringFromAccelerator(MASK accel_mask, EMouseClickType click);
+
+    e_numpad_distinct getNumpadDistinct() { return mNumpadDistinct; }
+    void setNumpadDistinct(e_numpad_distinct val) { mNumpadDistinct = val; }
 
     void setCallbacks(LLWindowCallbacks *cbs) { mCallbacks = cbs; }
     F32             getKeyElapsedTime( KEY key );  // Returns time in seconds since key was pressed.
@@ -110,22 +170,25 @@ public:
 
 protected:
     void            addKeyName(KEY key, const std::string& name);
+    virtual MASK    updateModifiers(const MASK mask) { return mask; }
 
 protected:
-    boost::unordered_flat_map<U32, KEY> mTranslateKeyMap;       // Map of translations from OS keys to Linden KEYs
-    boost::unordered_flat_map<KEY, U32> mInvTranslateKeyMap;    // Map of translations from Linden KEYs to OS keys
+    std::map<NATIVE_KEY_TYPE, KEY>  mTranslateKeyMap;       // Map of translations from OS keys to Linden KEYs
+    std::map<KEY, NATIVE_KEY_TYPE>  mInvTranslateKeyMap;    // Map of translations from Linden KEYs to OS keys
     LLWindowCallbacks *mCallbacks;
 
     LLTimer         mKeyLevelTimer[KEY_COUNT];  // Time since level was set
     S32             mKeyLevelFrameCount[KEY_COUNT]; // Frames since level was set
-    BOOL            mKeyLevel[KEY_COUNT];       // Levels
-    BOOL            mKeyRepeated[KEY_COUNT];    // Key was repeated
-    BOOL            mKeyUp[KEY_COUNT];          // Up edge
-    BOOL            mKeyDown[KEY_COUNT];        // Down edge
+    bool            mKeyLevel[KEY_COUNT];       // Levels
+    bool            mKeyRepeated[KEY_COUNT];    // Key was repeated
+    bool            mKeyUp[KEY_COUNT];          // Up edge
+    bool            mKeyDown[KEY_COUNT];        // Down edge
     KEY             mCurTranslatedKey;
     KEY             mCurScanKey;        // Used during the scanKeyboard()
 
     static LLKeyStringTranslatorFunc*   mStringTranslator;  // Used for l10n + PC/Mac/Linux accelerator labeling
+
+    e_numpad_distinct mNumpadDistinct;
 
     EKeyboardInsertMode mInsertMode;
 

@@ -47,12 +47,14 @@
     <text
       name="lbl name part"
       left="0"
+      top_pad="1"
       follows="top|left|right"
       right="-1">
       Enter part of the name:
     </text>
     <line_editor
       left="0"
+      top_pad="9"
       follows="left|top|right"
       name="edit"
       height="18"
@@ -87,32 +89,32 @@
         imgoverlay_label_space="3"
         pad_left="3"/>
       <icons_combo_box.item
+        label="Adult"
         name="Adult"
         value="42">
         <item.columns
-          halign="left"
-          type="icontext"
-          label="Adult"
+          halign="center"
+          type="icon"
           value="Parcel_R_Light"
           width="20"/>
       </icons_combo_box.item>
       <icons_combo_box.item
+        label="Moderate"
         name="Mature"
         value="21">
         <item.columns
-          halign="left"
-          type="icontext"
-          label="Moderate"
+          halign="center"
+          type="icon"
           value="Parcel_M_Light"
           width="20"/>
       </icons_combo_box.item>
       <icons_combo_box.item
+        label="General"
         name="PG"
         value="13">
         <item.columns
-          halign="left"
-          type="icontext"
-          label="General"
+          halign="center"
+          type="icon"
           value="Parcel_PG_Light"
           width="20"/>
       </icons_combo_box.item>
@@ -121,7 +123,7 @@
       draw_heading="true"
       left="0"
       right="-1"
-      height="239"
+      height="236"
       top_pad="4"
       follows="all" 
       column_padding="5"
@@ -132,11 +134,9 @@
         name="maturity"
         label=""/>
       <columns
-        user_resize="true"
         name="experience_name"
         label="Name"/>
       <columns
-        user_resize="true"
         name="owner"
         label="Owner"/>
     </scroll_list>

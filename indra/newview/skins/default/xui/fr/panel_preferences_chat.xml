@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <panel label="Chat écrit" name="chat">
-    <tab_container name="chat_tab_container">
-		<panel label="General" name="chat_pref_general"  />
-    </tab_container>
+	<panel name="general_chat_settings">
+		<check_box name="bubble_text_chat" left_delta="45"/>
+	</panel>
 </panel>

@@ -3,7 +3,7 @@
 	<string name="MicrosoftLocale">polish</string>
 	<string name="MacLocale">pl_PL.UTF-8</string>
 	<string name="macOSLocale">pl_PL.UTF-8</string>
-    <string name="DarwinLocale">pl_PL.UTF-8</string>
+	<string name="DarwinLocale">pl_PL.UTF-8</string>
 	<string name="LinuxLocale">pl_PL.UTF-8</string>
 	<string name="TimeHour">hour,datetime,slt</string>
 	<string name="TimeMin">min,datetime,slt</string>
@@ -11,7 +11,6 @@
 	<string name="TimeYear">year,datetime,slt</string>
 	<string name="TimeDay">day,datetime,slt</string>
 	<string name="TimeMonth">mthnum,datetime,slt</string>
-	<string name="TimeMth">mth,datetime,slt</string>
 	<string name="TimeWeek">wkday,datetime,slt</string>
 	<string name="TimeAMPM">ampm,datetime,slt</string>
 	<string name="TimeHour12">hour12,datetime,slt</string>

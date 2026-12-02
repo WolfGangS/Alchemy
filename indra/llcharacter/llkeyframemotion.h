@@ -32,24 +32,36 @@
 //-----------------------------------------------------------------------------
 
 #include <string>
+#include <vector>
+
+#include <boost/unordered/unordered_flat_map.hpp>
 
 #include "llassetstorage.h"
 #include "llbboxlocal.h"
 #include "llhandmotion.h"
 #include "lljointstate.h"
 #include "llmotion.h"
+#include "llpointer.h"
 #include "llquaternion.h"
+#include "llrefcount.h"
 #include "v3dmath.h"
 #include "v3math.h"
 #include "llbvhconsts.h"
-#include "llsortedvector.h"
-
-#include "boost/unordered/unordered_flat_map.hpp"
 
 class LLKeyframeDataCache;
 class LLDataPacker;
 
-#define MIN_REQUIRED_PIXEL_AREA_KEYFRAME (40.f)
+// Below this the controller fades the motion out and stops updating it, and
+// the joints keep the pose they were left in -- so this is the size at which
+// an avatar stops moving and stands still instead. Six pixels on a side is
+// small enough that there is nothing left to see standing still.
+//
+// It was briefly 500, the same as head turning, on the reasoning that the one
+// motion writing most of the skeleton should not outlast the cheap ones. That
+// is twenty-two pixels on a side, which is an avatar you can make out in a
+// crowd, and freezing it is the most visible thing this subsystem can do. The
+// cost belongs somewhere the eye cannot find it.
+constexpr F32 MIN_REQUIRED_PIXEL_AREA_KEYFRAME = 40.f;
 #define MAX_CHAIN_LENGTH (4)
 
 const S32 KEYFRAME_MOTION_VERSION = 1;
@@ -58,22 +70,6 @@ const S32 KEYFRAME_MOTION_SUBVERSION = 0;
 //-----------------------------------------------------------------------------
 // class LLKeyframeMotion
 //-----------------------------------------------------------------------------
-
-namespace LLKeyframeMotionLerp
-{
-    template<typename T>
-    inline T lerp(F32 t, const T& before, const T& after)
-    {
-        return ::lerp(before, after, t);
-    }
-
-    template<>
-    inline LLQuaternion lerp(F32 t, const LLQuaternion& before, const LLQuaternion& after)
-    {
-        return nlerp(t, before, after);
-    }
-}
-
 class LLKeyframeMotion :
     public LLMotion
 {
@@ -105,9 +101,9 @@ public:
     //-------------------------------------------------------------------------
 
     // motions must specify whether or not they loop
-    virtual BOOL getLoop() {
+    virtual bool getLoop() {
         if (mJointMotionList) return mJointMotionList->mLoop;
-        else return FALSE;
+        else return false;
     }
 
     // motions must report their total duration
@@ -154,19 +150,19 @@ public:
     virtual LLMotionInitStatus onInitialize(LLCharacter *character);
 
     // called when a motion is activated
-    // must return TRUE to indicate success, or else
+    // must return true to indicate success, or else
     // it will be deactivated
-    virtual BOOL onActivate();
+    virtual bool onActivate();
 
     // called per time step
-    // must return TRUE while it is active, and
-    // must return FALSE when the motion is completed.
-    virtual BOOL onUpdate(F32 time, U8* joint_mask);
+    // must return true while it is active, and
+    // must return false when the motion is completed.
+    virtual bool onUpdate(F64 time, U8* joint_mask);
 
     // called when a motion is deactivated
     virtual void onDeactivate();
 
-    virtual void setStopTime(F32 time);
+    virtual void setStopTime(F64 time);
 
     static void onLoadComplete(const LLUUID& asset_uuid,
                                LLAssetType::EType type,
@@ -174,14 +170,14 @@ public:
 
 public:
     U32     getFileSize();
-    BOOL    serialize(LLDataPacker& dp) const;
-    BOOL    deserialize(LLDataPacker& dp, const LLUUID& asset_id, bool allow_invalid_joints = true);
-    BOOL    isLoaded() { return mJointMotionList != NULL; }
+    bool    serialize(LLDataPacker& dp) const;
+    bool    deserialize(LLDataPacker& dp, const LLUUID& asset_id, bool allow_invalid_joints = true);
+    bool    isLoaded() { return mJointMotionList.notNull(); }
     bool    dumpToFile(const std::string& name);
 
 
     // setters for modifying a keyframe animation
-    void setLoop(BOOL loop);
+    void setLoop(bool loop);
 
     F32 getLoopIn() {
         return (mJointMotionList) ? mJointMotionList->mLoopInPoint : 0.f;
@@ -192,6 +188,8 @@ public:
     }
 
     void setLoopIn(F32 in_point);
+    // Recomputes every curve's loop tail from the current loop settings.
+    void setupLoopSeams();
 
     void setLoopOut(F32 out_point);
 
@@ -230,7 +228,7 @@ protected:
             mEaseInStopTime(0.f),
             mEaseOutStartTime(0.f),
             mEaseOutStopTime(0.f),
-            mUseTargetOffset(FALSE),
+            mUseTargetOffset(false),
             mConstraintType(CONSTRAINT_TYPE_POINT),
             mConstraintTargetType(CONSTRAINT_TARGET_TYPE_BODY),
             mSourceConstraintVolume(0),
@@ -250,7 +248,7 @@ protected:
         F32                     mEaseInStopTime;
         F32                     mEaseOutStartTime;
         F32                     mEaseOutStopTime;
-        BOOL                    mUseTargetOffset;
+        bool                    mUseTargetOffset;
         EConstraintType         mConstraintType;
         EConstraintTargetType   mConstraintTargetType;
     };
@@ -262,7 +260,7 @@ protected:
     {
     public:
         JointConstraint(JointConstraintSharedData* shared_data);
-        ~JointConstraint() = default;
+        ~JointConstraint();
 
         JointConstraintSharedData*  mSharedData;
         F32                         mWeight;
@@ -270,7 +268,7 @@ protected:
         LLVector3                   mPositions[MAX_CHAIN_LENGTH];
         F32                         mJointLengths[MAX_CHAIN_LENGTH];
         F32                         mJointLengthFractions[MAX_CHAIN_LENGTH];
-        BOOL                        mActive;
+        bool                        mActive;
         LLVector3d                  mGroundPos;
         LLVector3                   mGroundNorm;
         LLJoint*                    mSourceVolume;
@@ -278,7 +276,7 @@ protected:
         F32                         mFixupDistanceRMS;
     };
 
-    void applyKeyframes(F32 time);
+    void applyKeyframes(F32 time, const U8* joint_mask);
 
     void applyConstraints(F32 time, U8* joint_mask);
 
@@ -290,91 +288,79 @@ protected:
 
     void applyConstraint(JointConstraint* constraintp, F32 time, U8* joint_mask);
 
-    BOOL    setupPose();
+    bool    setupPose();
 
 public:
     enum AssetStatus { ASSET_LOADED, ASSET_FETCHED, ASSET_NEEDS_FETCH, ASSET_FETCH_FAILED, ASSET_UNDEFINED };
 
     enum InterpolationType { IT_STEP, IT_LINEAR, IT_SPLINE };
 
-    template<typename T>
-    struct Curve
+    //-------------------------------------------------------------------------
+    // KeyCurve
+    //-------------------------------------------------------------------------
+    // One channel of one joint: its keys sorted by time and unique in it, the
+    // times in an array of their own so a search reads nothing else. A curve
+    // is shared by every avatar playing the animation, so the cursor that
+    // makes a run of nearby samples cheap belongs to the caller.
+    template <typename T>
+    class KeyCurve
     {
-        struct Key
-        {
-            Key() = default;
-            Key(F32 time, const T& value) { mTime = time; mValue = value; }
-            F32         mTime = 0;
-            T           mValue;
-        };
+    public:
+        // Adds a key, or replaces the one already at this time.
+        void setKey(F32 time, const T& value);
 
-        T interp(F32 u, Key& before, Key& after)
-        {
-            switch (mInterpolationType)
-            {
-            case IT_STEP:
-                return before.mValue;
-            default:
-            case IT_LINEAR:
-            case IT_SPLINE:
-                return LLKeyframeMotionLerp::lerp(u, before.mValue, after.mValue);
-            }
-        }
+        U32 getNumKeys() const { return static_cast<U32>(mTimes.size()); }
+        F32 getKeyTime(U32 index) const { return mTimes[index]; }
+        const T& getKeyValue(U32 index) const { return mValues[index]; }
 
-        T getValue(F32 time, F32 duration)
-        {
-            if (mKeys.empty())
-            {
-                return T();
-            }
+        // The nearest key outside the keyed range, the key itself on one,
+        // otherwise the two neighbours blended.
+        T getValue(F32 time) const;
+        // The same, remembering where the sample landed so that the next one
+        // nearby is placed in a compare or two. Any cursor is safe to pass,
+        // including a stale one.
+        T getValue(F32 time, U32& cursor) const;
 
-            T value;
-            typename key_map_t::iterator right = std::lower_bound(mKeys.begin(), mKeys.end(), time, [](const auto& a, const auto& b) { return a.first < b; });
-            if (right == mKeys.end())
-            {
-                // Past last key
-                --right;
-                value = right->second.mValue;
-            }
-            else if (right == mKeys.begin() || right->first == time)
-            {
-                // Before first key or exactly on a key
-                value = right->second.mValue;
-            }
-            else
-            {
-                // Between two keys
-                typename key_map_t::iterator left = right; --left;
-                F32 index_before = left->first;
-                F32 index_after = right->first;
-                Key& pos_before = left->second;
-                Key& pos_after = right->second;
-                if (right == mKeys.end())
-                {
-                    pos_after = mLoopInKey;
-                    index_after = duration;
-                }
+        // Where a looping animation goes when its keys run out before its loop
+        // does: the stretch from the last key to the loop out point leads back
+        // to the pose the loop starts from, rather than holding still and then
+        // arriving there in one frame. Called with the loop off, or with a
+        // loop that ends on a key, it takes the tail away again.
+        void setLoopSeam(bool looping, F32 loop_in_time, F32 loop_out_time);
 
-                F32 u = (time - index_before) / (index_after - index_before);
-                value = interp(u, pos_before, pos_after);
-            }
-            return value;
-        }
+        InterpolationType   mInterpolationType = IT_LINEAR;
 
-        InterpolationType   mInterpolationType = LLKeyframeMotion::IT_LINEAR;
-        S32                 mNumKeys = 0;
-        typedef LLSortedVector<F32, Key> key_map_t;
-        key_map_t           mKeys;
-        Key                 mLoopInKey;
-        Key                 mLoopOutKey;
+    private:
+        // The first key at or after the time, or the key count when none is.
+        U32 findKey(F32 time, U32 hint) const;
+
+        std::vector<F32>    mTimes;
+        std::vector<T>      mValues;
+
+        T                   mLoopInValue {};
+        F32                 mLoopOutTime = 0.f;
+        bool                mLoopSeam = false;
     };
 
-    typedef Curve<LLVector3> ScaleCurve;
-    typedef ScaleCurve::Key ScaleKey;
-    typedef Curve<LLQuaternion> RotationCurve;
-    typedef RotationCurve::Key RotationKey;
-    typedef Curve<LLVector3> PositionCurve;
-    typedef PositionCurve::Key PositionKey;
+    // Held in the vector forms, which is what a joint state takes: a sample
+    // goes from the curve into a joint state once per channel per joint per
+    // playing motion per frame, and through the scalar types that was a store
+    // on the way out of the blend and a load on the way into the state.
+    typedef KeyCurve<LLVector4a>    ScaleCurve;
+    typedef KeyCurve<LLQuaternion2> RotationCurve;
+    typedef KeyCurve<LLVector4a>    PositionCurve;
+
+    //-------------------------------------------------------------------------
+    // KeyCursors
+    //-------------------------------------------------------------------------
+    // Where a joint's three channels were last sampled, kept by the motion
+    // instance playing them.
+    struct KeyCursors
+    {
+        U32 mScale = 0;
+        U32 mRotation = 0;
+        U32 mPosition = 0;
+    };
 
     //-------------------------------------------------------------------------
     // JointMotion
@@ -389,18 +375,23 @@ public:
         U32             mUsage;
         LLJoint::JointPriority  mPriority;
 
-        void update(LLJointState* joint_state, F32 time, F32 duration);
+        void update(LLJointState* joint_state, F32 time, KeyCursors& cursors);
     };
 
     //-------------------------------------------------------------------------
     // JointMotionList
     //-------------------------------------------------------------------------
-    class JointMotionList
+    // Held by the cache and by every motion playing it, so it goes when the
+    // last of them lets go rather than when the first of them does.
+    class JointMotionList : public LLRefCount
     {
     public:
-        std::vector<JointMotion*> mJointMotionArray;
+        // The joints an animation writes, in one block. Every playing
+        // instance walks all of them every frame, and one heap allocation
+        // each turned that walk into a chase across the heap.
+        std::vector<JointMotion> mJointMotionArray;
         F32                     mDuration;
-        BOOL                    mLoop;
+        bool                    mLoop;
         F32                     mLoopInPoint;
         F32                     mLoopOutPoint;
         F32                     mEaseInDuration;
@@ -412,51 +403,55 @@ public:
         constraint_list_t       mConstraints;
         LLBBoxLocal             mPelvisBBox;
         // mEmoteName is a facial motion, but it's necessary to appear here so that it's cached.
-        // TODO: LLKeyframeDataCache::getKeyframeData should probably return a class containing
-        // JointMotionList and mEmoteName, see LLKeyframeMotion::onInitialize.
         std::string             mEmoteName;
+        LLUUID                  mEmoteID;
+
     public:
         JointMotionList();
         ~JointMotionList();
         U32 dumpDiagInfo();
-        JointMotion* getJointMotion(U32 index) const { llassert(index < mJointMotionArray.size()); return mJointMotionArray[index]; }
-        U32 getNumJointMotions() const { return mJointMotionArray.size(); }
+        JointMotion* getJointMotion(U32 index) { llassert(index < mJointMotionArray.size()); return &mJointMotionArray[index]; }
+        U32 getNumJointMotions() const { return static_cast<U32>(mJointMotionArray.size()); }
     };
 
 protected:
-    JointMotionList*                mJointMotionList;
+    LLPointer<JointMotionList>      mJointMotionList;
     std::vector<LLPointer<LLJointState> > mJointStates;
+    std::vector<KeyCursors>         mKeyCursors;
     LLJoint*                        mPelvisp;
     LLCharacter*                    mCharacter;
     typedef std::list<JointConstraint*> constraint_list_t;
     constraint_list_t               mConstraints;
     U32                             mLastSkeletonSerialNum;
-    F32                             mLastUpdateTime;
+    F64                             mLastUpdateTime;    // onUpdate()'s time, since activation
     F32                             mLastLoopedTime;
     AssetStatus                     mAssetStatus;
 
 public:
     void setCharacter(LLCharacter* character) { mCharacter = character; }
-
-    //BD - Poser
-    JointMotionList* getJointMotionList() const { return mJointMotionList; }
-    void setJointMotionList(JointMotionList* list) { mJointMotionList = list; }
 };
 
+// Every animation any character has played is kept here so that playing it
+// again costs nothing. Nothing is owned outright: an entry goes when the cache
+// and every motion holding it have all let go.
 class LLKeyframeDataCache
 {
 public:
-    // *FIX: implement this as an actual singleton member of LLKeyframeMotion
-    LLKeyframeDataCache() = default;
-    ~LLKeyframeDataCache();
+    LLKeyframeDataCache() = delete;
 
-    typedef boost::unordered_flat_map<LLUUID, class LLKeyframeMotion::JointMotionList*> keyframe_data_map_t;
+    typedef boost::unordered_flat_map<LLUUID, LLPointer<LLKeyframeMotion::JointMotionList>> keyframe_data_map_t;
     static keyframe_data_map_t sKeyframeDataMap;
 
     static void addKeyframeData(const LLUUID& id, LLKeyframeMotion::JointMotionList*);
     static LLKeyframeMotion::JointMotionList* getKeyframeData(const LLUUID& id);
 
     static void removeKeyframeData(const LLUUID& id);
+
+    // Drops every entry no motion is still holding. What is left is what some
+    // character can still play without fetching it again.
+    static void purge();
+
+    static size_t size() { return sKeyframeDataMap.size(); }
 
     //print out diagnostic info
     static void dumpDiagInfo();

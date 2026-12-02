@@ -40,11 +40,12 @@ typedef boost::signals2::signal<
 class LLFloaterRegionDebugConsole final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterRegionDebugConsole, LLFloater);
+
     LLFloaterRegionDebugConsole(LLSD const & key);
     virtual ~LLFloaterRegionDebugConsole();
 
-    // virtual
-    BOOL postBuild();
+    bool postBuild() override;
 
     void onInput(LLUICtrl* ctrl, const LLSD& param);
 

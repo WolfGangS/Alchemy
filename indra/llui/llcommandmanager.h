@@ -30,7 +30,6 @@
 #include "llinitparam.h"
 #include "llsingleton.h"
 
-#include <boost/unordered/unordered_flat_map.hpp>
 
 class LLCommand;
 class LLCommandManager;
@@ -171,10 +170,10 @@ private:
 };
 
 
-class LLCommandManager final
+class LLCommandManager
 :   public LLSingleton<LLCommandManager>
 {
-    LLSINGLETON_EMPTY_CTOR(LLCommandManager);
+    LLSINGLETON(LLCommandManager);
     ~LLCommandManager();
 
 public:
@@ -199,7 +198,7 @@ protected:
     void addCommand(LLCommand * command);
 
 private:
-    typedef boost::unordered_flat_map<LLUUID, U32>      CommandIndexMap;
+    typedef std::map<LLUUID, size_t>    CommandIndexMap;
     typedef std::vector<LLCommand *>    CommandVector;
 
     CommandVector   mCommands;

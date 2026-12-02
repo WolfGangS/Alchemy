@@ -28,12 +28,8 @@
 
 #include "lltrans.h"
 
-#include "llfasttimer.h"    // for call count statistics
 #include "llxuiparser.h"
 #include "llsd.h"
-#include "llxmlnode.h"
-
-#include <map>
 
 LLTrans::template_map_t LLTrans::sStringTemplates;
 LLTrans::template_map_t LLTrans::sDefaultStringTemplates;
@@ -59,7 +55,7 @@ struct StringTable : public LLInitParam::Block<StringTable>
 };
 
 //static
-bool LLTrans::parseStrings(LLXMLNodePtr &root, const std::set<std::string>& default_args)
+bool LLTrans::parseStrings(LLXMLNodePtr& root, const std::set<std::string>& default_args)
 {
     std::string xml_filename = "(strings file)";
     if (!root->hasName("strings"))
@@ -107,7 +103,7 @@ bool LLTrans::parseStrings(LLXMLNodePtr &root, const std::set<std::string>& defa
 
 
 //static
-bool LLTrans::parseLanguageStrings(LLXMLNodePtr &root)
+bool LLTrans::parseLanguageStrings(LLXMLNodePtr& root)
 {
     std::string xml_filename = "(language strings file)";
     if (!root->hasName("strings"))
@@ -154,17 +150,40 @@ std::string LLTrans::getString(std::string_view xml_desc, const LLStringUtil::fo
     if (iter != sStringTemplates.end())
     {
         std::string text = iter->second.mText;
-        LLStringUtil::format_map_t args = sDefaultArgs;
-        args.insert(msg_args.begin(), msg_args.end());
-        LLStringUtil::format(text, args);
-
+        formatWithDefaults(text, msg_args);
         return text;
     }
     else
     {
         LL_WARNS_ONCE("configuration") << "Missing String in strings.xml: [" << xml_desc << "]" << LL_ENDL;
-        return fmt::format("MissingString({})", xml_desc);
+        return "MissingString(" + std::string(xml_desc) + ")";
     }
+}
+
+// Most of strings.xml has nothing bracketed in it at all, and most callers
+// add no arguments of their own, so neither case has to format twice --
+// and the test that decides is the same one format() would run anyway.
+// Where a caller does add arguments, the format reads the defaults and
+// the caller's side by side rather than from a merge of them, which was a
+// copy of the whole default map -- a node and two strings per entry -- for
+// every string formatted.
+//static
+void LLTrans::formatWithDefaults(std::string& text, const LLStringUtil::format_map_t& msg_args)
+{
+    if (text.find('[') == std::string::npos)
+    {
+        return;
+    }
+
+    if (msg_args.empty())
+    {
+        LLStringUtil::format(text, sDefaultArgs);
+        return;
+    }
+
+    // The defaults over the caller's, as the merge had it, with no map
+    // made: the format looks in both.
+    LLStringUtil::format(text, sDefaultArgs, msg_args);
 }
 
 //static
@@ -174,16 +193,13 @@ std::string LLTrans::getDefString(std::string_view xml_desc, const LLStringUtil:
     if (iter != sDefaultStringTemplates.end())
     {
         std::string text = iter->second.mText;
-        LLStringUtil::format_map_t args = sDefaultArgs;
-        args.insert(msg_args.begin(), msg_args.end());
-        LLStringUtil::format(text, args);
-
+        formatWithDefaults(text, msg_args);
         return text;
     }
     else
     {
         LL_WARNS_ONCE("configuration") << "Missing String in strings.xml: [" << xml_desc << "]" << LL_ENDL;
-        return fmt::format("MissingString({})", xml_desc);
+        return "MissingString(" + std::string(xml_desc) + ")";
     }
 }
 
@@ -209,7 +225,7 @@ std::string LLTrans::getString(std::string_view xml_desc, const LLSD& msg_args, 
     else
     {
         LL_WARNS_ONCE("configuration") << "Missing String in strings.xml: [" << xml_desc << "]" << LL_ENDL;
-        return fmt::format("MissingString({})", xml_desc);
+        return "MissingString(" + std::string(xml_desc) + ")";
     }
 }
 
@@ -226,12 +242,12 @@ std::string LLTrans::getDefString(std::string_view xml_desc, const LLSD& msg_arg
     else
     {
         LL_WARNS_ONCE("configuration") << "Missing String in strings.xml: [" << xml_desc << "]" << LL_ENDL;
-        return fmt::format("MissingString({})", xml_desc);
+        return "MissingString(" + std::string(xml_desc) + ")";
     }
 }
 
 //static
-bool LLTrans::findString(std::string &result, std::string_view xml_desc, const LLStringUtil::format_map_t& msg_args)
+bool LLTrans::findString(std::string& result, std::string_view xml_desc, const LLStringUtil::format_map_t& msg_args)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
@@ -239,9 +255,7 @@ bool LLTrans::findString(std::string &result, std::string_view xml_desc, const L
     if (iter != sStringTemplates.end())
     {
         std::string text = iter->second.mText;
-        LLStringUtil::format_map_t args = sDefaultArgs;
-        args.insert(msg_args.begin(), msg_args.end());
-        LLStringUtil::format(text, args);
+        formatWithDefaults(text, msg_args);
         result = text;
         return true;
     }
@@ -253,7 +267,7 @@ bool LLTrans::findString(std::string &result, std::string_view xml_desc, const L
 }
 
 //static
-bool LLTrans::findString(std::string &result, std::string_view xml_desc, const LLSD& msg_args)
+bool LLTrans::findString(std::string& result, std::string_view xml_desc, const LLSD& msg_args)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
@@ -273,7 +287,23 @@ bool LLTrans::findString(std::string &result, std::string_view xml_desc, const L
 }
 
 //static
-std::string LLTrans::getCountString(const std::string_view language, const std::string_view xml_desc, S32 count)
+std::string LLTrans::getCountString(std::string_view language, std::string_view xml_desc, S32 count)
+{
+    const char* form = countForm(language, count);
+
+    // Translate that string
+    LLStringUtil::format_map_t args;
+    args["[COUNT]"] = llformat("%d", count);
+
+    // Look up "AgeYearsB" or "AgeWeeksC" including the "form"; the
+    // description is a view, which is not a C string.
+    std::string key(xml_desc);
+    key += form;
+    return getString(key, args);
+}
+
+//static
+const char* LLTrans::countForm(std::string_view language, S32 count)
 {
     // Compute which string identifier to use
     const char* form = "";
@@ -327,17 +357,10 @@ std::string LLTrans::getCountString(const std::string_view language, const std::
             form = "B";
         }
     }
-
-    // Translate that string
-    LLStringUtil::format_map_t args;
-    args["[COUNT]"] = fmt::to_string(count);
-
-    // Look up "AgeYearsB" or "AgeWeeksC" including the "form"
-    std::string key = fmt::format("{}{}", xml_desc, form);
-    return getString(key, args);
+    return form;
 }
 
-void LLTrans::setDefaultArg(const std::string& name, std::string value)
+void LLTrans::setDefaultArg(const std::string& name, const std::string& value)
 {
-    sDefaultArgs[name] = std::move(value);
+    sDefaultArgs[name] = value;
 }

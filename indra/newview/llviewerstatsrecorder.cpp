@@ -27,16 +27,13 @@
 #include "llviewerprecompiledheaders.h"
 #include "llviewerstatsrecorder.h"
 
-
 #include "llcontrol.h"
 #include "llfile.h"
+#include "llviewercontrol.h"
 #include "llviewerregion.h"
 #include "llviewerobject.h"
 #include "llworld.h"
 
-extern LLControlGroup  gSavedSettings;
-
-LLViewerStatsRecorder* LLViewerStatsRecorder::sInstance = NULL;
 LLViewerStatsRecorder::LLViewerStatsRecorder() :
     mStatsFile(NULL),
     mTimer(),
@@ -48,11 +45,6 @@ LLViewerStatsRecorder::LLViewerStatsRecorder() :
     mMaxDuration(300.f),
     mSkipSaveIfZeros(false)
 {
-    if (NULL != sInstance)
-    {
-        LL_ERRS() << "Attempted to create multiple instances of LLViewerStatsRecorder!" << LL_ENDL;
-    }
-    sInstance = this;
     clearStats();
 }
 
@@ -161,9 +153,7 @@ void LLViewerStatsRecorder::writeToLog( F32 interval )
     size_t data_size = 0;
     F64 delta_time = LLFrameTimer::getTotalSeconds() - mLastSnapshotTime;
     if (delta_time < interval)
-    {
         return;
-    }
 
     if (mSkipSaveIfZeros)
     {
@@ -204,7 +194,7 @@ void LLViewerStatsRecorder::writeToLog( F32 interval )
 
         // Open the data file
         makeStatsFileName();
-        mStatsFile = LLFile::fopen(mStatsFileName, "wb");
+        mStatsFile = LLFile::fopen(mStatsFileName, LLFILE_MODE("wb"));
 
         if (mStatsFile)
         {
@@ -307,8 +297,7 @@ void LLViewerStatsRecorder::makeStatsFileName()
     std::string stats_file_name("slviewerstats-");
 #endif
 
-    F64         now      = LLFrameTimer::getTotalSeconds();
-    std::string date_str = LLDate(now).asString();
+    std::string date_str = LLDate::now().asString();
     std::replace(date_str.begin(), date_str.end(), ':', '-');  // Make it valid for a filename
     stats_file_name.append(date_str);
     stats_file_name.append(".csv");

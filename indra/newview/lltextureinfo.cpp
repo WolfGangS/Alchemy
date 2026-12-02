@@ -62,25 +62,16 @@ void LLTextureInfo::setLogging(bool log_info)
 
 LLTextureInfo::~LLTextureInfo()
 {
-    std::map<LLUUID, LLTextureInfoDetails *>::iterator iterator;
-    for (iterator = mTextures.begin(); iterator != mTextures.end(); iterator++)
-    {
-        LLTextureInfoDetails *info = (*iterator).second;
-        delete info;
-    }
-
-    mTextures.clear();
 }
 
 void LLTextureInfo::addRequest(const LLUUID& id)
 {
-    LLTextureInfoDetails *info = new LLTextureInfoDetails();
-    mTextures[id] = info;
+    mTextures[id] = std::make_unique<LLTextureInfoDetails>();
 }
 
 U32 LLTextureInfo::getTextureInfoMapSize()
 {
-    return mTextures.size();
+    return static_cast<U32>(mTextures.size());
 }
 
 bool LLTextureInfo::has(const LLUUID& id)
@@ -104,7 +95,7 @@ void LLTextureInfo::setRequestSize(const LLUUID& id, U32 size)
     {
         addRequest(id);
     }
-    mTextures[id]->mSize = U32Bytes(size);
+    mTextures[id]->mSize = (U32Bytes)size;
 }
 
 void LLTextureInfo::setRequestOffset(const LLUUID& id, U32 offset)
@@ -214,7 +205,7 @@ void LLTextureInfo::setRequestCompleteTimeAndLog(const LLUUID& id, U64Microsecon
                 F64 region_vocache_hit_rate = 0;
                 if (region_hit_count > 0 || region_miss_count > 0)
                 {
-                    region_vocache_hit_rate = region_hit_count / (region_hit_count + region_miss_count);
+                    region_vocache_hit_rate = (F64)region_hit_count / (region_hit_count + region_miss_count);
                 }
                 object_cache["vo_region_hitcount"] = ll_sd_from_U64(region_hit_count);
                 object_cache["vo_region_misscount"] = ll_sd_from_U64(region_miss_count);
@@ -277,7 +268,7 @@ U32Microseconds LLTextureInfo::getRequestStartTime(const LLUUID& id)
     }
     else
     {
-        std::map<LLUUID, LLTextureInfoDetails *>::iterator iterator = mTextures.find(id);
+        auto iterator = mTextures.find(id);
         return (*iterator).second->mStartTime;
     }
 }
@@ -290,7 +281,7 @@ U32Bytes LLTextureInfo::getRequestSize(const LLUUID& id)
     }
     else
     {
-        std::map<LLUUID, LLTextureInfoDetails *>::iterator iterator = mTextures.find(id);
+        auto iterator = mTextures.find(id);
         return (*iterator).second->mSize;
     }
 }
@@ -303,7 +294,7 @@ U32 LLTextureInfo::getRequestOffset(const LLUUID& id)
     }
     else
     {
-        std::map<LLUUID, LLTextureInfoDetails *>::iterator iterator = mTextures.find(id);
+        auto iterator = mTextures.find(id);
         return (*iterator).second->mOffset;
     }
 }
@@ -316,7 +307,7 @@ LLTextureInfoDetails::LLRequestType LLTextureInfo::getRequestType(const LLUUID& 
     }
     else
     {
-        std::map<LLUUID, LLTextureInfoDetails *>::iterator iterator = mTextures.find(id);
+        auto iterator = mTextures.find(id);
         return (*iterator).second->mType;
     }
 }
@@ -329,7 +320,7 @@ U32Microseconds LLTextureInfo::getRequestCompleteTime(const LLUUID& id)
     }
     else
     {
-        std::map<LLUUID, LLTextureInfoDetails *>::iterator iterator = mTextures.find(id);
+        auto iterator = mTextures.find(id);
         return (*iterator).second->mCompleteTime;
     }
 }

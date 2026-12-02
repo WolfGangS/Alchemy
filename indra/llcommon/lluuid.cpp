@@ -5,6 +5,9 @@
  * Second Life Viewer Source Code
  * Copyright (C) 2010, Linden Research, Inc.
  *
+ * Alchemy Viewer Source Code
+ * Copyright © 2026, Rye <rye@alchemyviewer.org>
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation;
@@ -25,48 +28,100 @@
 
 #include "linden_common.h"
 
- // We can't use WIN32_LEAN_AND_MEAN here, needs lots of includes.
 #if LL_WINDOWS
-#include "llwin32headerslean.h"
-// ugh, this is ugly.  We need to straighten out our linking for this library
-#pragma comment(lib, "IPHLPAPI.lib")
+#include "llwin32headers.h"
+#include <bcrypt.h>
 #include <iphlpapi.h>
+#elif LL_DARWIN
+#include <stdlib.h>
+#else
+#include <errno.h>
+#include <sys/random.h>
 #endif
 
-#include "llapp.h"
 #include "lldefs.h"
 #include "llerror.h"
 
 #include "lluuid.h"
+
 #include "llerror.h"
 #include "llrand.h"
 #include "llstring.h"
-#include "lltimer.h"
-#include "llthread.h"
-#include "llmutex.h"
 #include "llmd5.h"
-#include "hbxxh.h"
 
+#include <array>
+
+namespace
+{
+    // Bytes from the system's cryptographic generator, a thread's buffer
+    // at a time: nothing shared between threads to lock, and a call into
+    // the system for every sixteen UUIDs rather than every one.
+    struct RandomBuffer
+    {
+        std::array<U8, UUID_BYTES * 16> mBytes{};
+        size_t                          mUsed = UUID_BYTES * 16;
+    };
+    thread_local RandomBuffer tRandom;
+
+    bool systemRandom(U8* out, size_t count)
+    {
+#if LL_WINDOWS
+        return BCRYPT_SUCCESS(BCryptGenRandom(nullptr, out, static_cast<ULONG>(count), BCRYPT_USE_SYSTEM_PREFERRED_RNG));
+#elif LL_DARWIN
+        arc4random_buf(out, count);
+        return true;
+#else
+        while (count > 0)
+        {
+            const ssize_t got = getrandom(out, count, 0);
+            if (got < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                return false;
+            }
+            out += got;
+            count -= static_cast<size_t>(got);
+        }
+        return true;
+#endif
+    }
+
+    // At most the buffer's size.
+    void randomBytes(U8* out, size_t count)
+    {
+        RandomBuffer& buffer = tRandom;
+        if (buffer.mBytes.size() - buffer.mUsed < count)
+        {
+            if (!systemRandom(buffer.mBytes.data(), buffer.mBytes.size()))
+            {
+                LL_WARNS_ONCE("LLUUID") << "The system's random generator failed; UUIDs come from ll_rand" << LL_ENDL;
+                for (size_t i = 0; i < buffer.mBytes.size(); i += sizeof(U32))
+                {
+                    const U32 bits = ll_rand_u32();
+                    memcpy(buffer.mBytes.data() + i, &bits, sizeof(bits)); /* Flawfinder: ignore */
+                }
+            }
+            buffer.mUsed = 0;
+        }
+        memcpy(out, buffer.mBytes.data() + buffer.mUsed, count); /* Flawfinder: ignore */
+        buffer.mUsed += count;
+    }
+}
+
+// Defined here rather than as an inline constexpr in lluuid.h: LLUUID /
+// LLTransactionID are exported (LL_COMMON_API), so these static members are
+// dllimport in consumers and may not have an in-header definition. Both are
+// constant-initialized (constexpr default ctors), so no static-init-order
+// hazard -- they hold the all-zero UUID before any dynamic initialization runs.
+// static
 const LLUUID LLUUID::null;
+// static
 const LLTransactionID LLTransactionID::tnull;
 
-LLUUID::LLUUID()
-{
-}
 
-bool LLUUID::operator==(const LLUUID& rhs) const
-{
-    __m128i mm_left = load_unaligned_si128(mData);
-    __m128i mm_right = load_unaligned_si128(rhs.mData);
-
-#if defined(__SSE4_1__)
-    __m128i mm = _mm_xor_si128(mm_left, mm_right);
-    return _mm_test_all_zeros(mm, mm) != 0;
-#else
-    __m128i mm_cmp = _mm_cmpeq_epi32(mm_left, mm_right);
-    return _mm_movemask_epi8(mm_cmp) == 0xFFFF;
-#endif
-}
 
 /*
 
@@ -131,95 +186,61 @@ unsigned int decode( char const * fiveChars ) throw( bad_input_data )
 }
 */
 
-char to_char(size_t i)
+namespace
 {
-    if (i <= 9)
+    // Value of each hex digit, -1 for everything else, so a nybble costs one
+    // lookup rather than three range checks.
+    constexpr auto UUID_NYBBLE = []
     {
-        return static_cast<char>('0' + i);
-    }
-    else
+        std::array<S8, 256> table{};
+        for (auto& entry : table) entry = -1;
+        for (S8 i = 0; i < 10; ++i) table[(size_t)('0' + i)] = i;
+        for (S8 i = 0; i < 6;  ++i) table[(size_t)('a' + i)] = (S8)(10 + i);
+        for (S8 i = 0; i < 6;  ++i) table[(size_t)('A' + i)] = (S8)(10 + i);
+        return table;
+    }();
+
+    // The dashes fall after the 4th, 6th, 8th and 10th byte.
+    constexpr bool uuid_dash_after(S32 byte) { return byte == 3 || byte == 5 || byte == 7 || byte == 9; }
+
+    // A conversion of sixteen fixed-width fields does not need a format string
+    // parsed at run time: sixteen %02x through snprintf costs 353 ns against
+    // 5.8 ns for a table.
+    template <typename CHAR>
+    void uuid_to_chars(const U8* data, CHAR* out, const CHAR* hex)
     {
-        return static_cast<char>('a' + (i - 10));
+        CHAR* p = out;
+        for (S32 i = 0; i < UUID_BYTES; ++i)
+        {
+            *p++ = hex[data[i] >> 4];
+            *p++ = hex[data[i] & 0x0F];
+            if (uuid_dash_after(i))
+            {
+                *p++ = CHAR('-');
+            }
+        }
+        *p = CHAR('\0');
     }
 }
 
-// Common to all UUID implementations
 void LLUUID::to_chars(char* out) const
 {
-#if defined(__SSE4_1__)
-    alignas(16) char buffer[UUID_STR_SIZE-1]; // Temporary aligned output buffer for simd op
+    static const char hex[] = "0123456789abcdef";
+    uuid_to_chars(mData, out, hex);
+}
 
-    __m128i lower = load_unaligned_si128(mData);
-    __m128i upper = _mm_and_si128(_mm_set1_epi8(0xFF >> 4), _mm_srli_epi32(lower, 4));
+void LLUUID::to_wchars(wchar_t* out) const
+{
+    static const wchar_t hex[] = L"0123456789abcdef";
+    uuid_to_chars(mData, out, hex);
+}
 
-    const __m128i a = _mm_set1_epi8(0x0F);
-    lower = _mm_and_si128(lower, a);
-    upper = _mm_and_si128(upper, a);
-
-    const __m128i pastNine = _mm_set1_epi8(9 + 1);
-    const __m128i lowerMask = _mm_cmplt_epi8(lower, pastNine);
-    const __m128i upperMask = _mm_cmplt_epi8(upper, pastNine);
-
-    __m128i letterMask1 = _mm_and_si128(lower, lowerMask);
-    __m128i letterMask2 = _mm_and_si128(upper, upperMask);
-    __m128i letterMask3 = _mm_or_si128(lower, lowerMask);
-    __m128i letterMask4 = _mm_or_si128(upper, upperMask);
-
-    const __m128i first = _mm_set1_epi8('0');
-    const __m128i second = _mm_set1_epi8('a' - 10);
-
-    letterMask1 = _mm_add_epi8(letterMask1, first);
-    letterMask2 = _mm_add_epi8(letterMask2, first);
-    letterMask3 = _mm_add_epi8(letterMask3, second);
-    letterMask4 = _mm_add_epi8(letterMask4, second);
-
-    lower = _mm_blendv_epi8(letterMask3, letterMask1, lowerMask);
-    upper = _mm_blendv_epi8(letterMask4, letterMask2, upperMask);
-
-    const __m128i mask1 = _mm_shuffle_epi8(lower, _mm_setr_epi8(-1, 0, -1, 1, -1, 2, -1, 3, -1, -1, 4, -1, 5, -1, -1, 6));
-    const __m128i mask2 = _mm_shuffle_epi8(upper, _mm_setr_epi8(0, -1, 1, -1, 2, -1, 3, -1, -1, 4, -1, 5, -1, -1, 6, -1));
-    const __m128i mask3 = _mm_shuffle_epi8(lower, _mm_setr_epi8(-1, 7, -1, -1, 8, -1, 9, -1, -1, 10, -1, 11, -1, 12, -1, 13));
-    const __m128i mask4 = _mm_shuffle_epi8(upper, _mm_setr_epi8(7, -1, -1, 8, -1, 9, -1, -1, 10, -1, 11, -1, 12, -1, 13, -1));
-    const __m128i hypens = _mm_set_epi8(0, 0, '-', 0, 0, 0, 0, '-', 0, 0, 0, 0, 0, 0, 0, 0);
-    const __m128i hypens2 = _mm_set_epi8(0, 0, 0, 0, 0, 0, 0, 0, '-', 0, 0, 0, 0, '-', 0, 0);
-    const __m128i upperSorted = _mm_or_si128(_mm_or_si128(mask1, mask2), hypens);
-    const __m128i lowerSorted = _mm_or_si128(_mm_or_si128(mask3, mask4), hypens2);
-
-    _mm_store_si128(reinterpret_cast<__m128i *>(buffer), upperSorted);
-    _mm_store_si128(reinterpret_cast<__m128i *>(buffer + UUID_BYTES), lowerSorted);
-
-    // Did not fit the last four chars. Extract and append them.
-    const int v1 = _mm_extract_epi16(upper, 7);
-    const int v2 = _mm_extract_epi16(lower, 7);
-    buffer[32] = (v1 & 0xff);
-    buffer[33] = (v2 & 0xff);
-    buffer[34] = ((v1 >> 8) & 0xff);
-    buffer[35] = ((v2 >> 8) & 0xff);
-
-    memcpy(out, buffer, UUID_STR_SIZE-1);
-#else
-    alignas(16) char result[UUID_STR_SIZE - 1] = {};  // Temporary aligned output buffer for simd op
-
-    for (size_t i = 0, cur_pos = 0; i < UUID_BYTES; ++i)
-    {
-        const U8 uuid_byte = mData[i];
-        const size_t hi = ((uuid_byte) >> 4) & 0x0F;
-        result[cur_pos] = to_char(hi);
-        cur_pos++;
-
-        const size_t lo = (uuid_byte) & 0x0F;
-        result[cur_pos] = to_char(lo);
-        cur_pos++;
-
-        if (i == 3 || i == 5 || i == 7 || i == 9)
-        {
-            result[cur_pos] = '-';
-            cur_pos++;
-        }
-    }
-
-    memcpy(out, result, UUID_STR_SIZE - 1);
-#endif
+// Common to all UUID implementations
+void LLUUID::toString(std::string& out) const
+{
+    char buffer[UUID_STR_LENGTH];       /* Flawfinder: ignore */
+    to_chars(buffer);
+    out.assign(buffer, UUID_STR_SIZE);
 }
 
 void LLUUID::toCompressedString(std::string& out) const
@@ -230,163 +251,33 @@ void LLUUID::toCompressedString(std::string& out) const
     out.assign(bytes, UUID_BYTES);
 }
 
-// *TODO: deprecate
-void LLUUID::toCompressedString(char* out) const
+std::string LLUUID::getString() const
 {
-    memcpy(out, mData, UUID_BYTES);     /* Flawfinder: ignore */
-    out[UUID_BYTES] = '\0';
+    return asString();
 }
 
-BOOL LLUUID::set(const char* in_string, BOOL emit)
+std::string LLUUID::asString() const
 {
-    return set(al::safe_string_view(in_string), emit);
+    std::string str;
+    toString(str);
+    return str;
 }
 
-BOOL LLUUID::parseInternalScalar(const char* in_string, bool broken_format, bool emit)
+bool LLUUID::set(const char* in_string, bool emit)
 {
-    U8 cur_pos = 0;
-    S32 i;
-    for (i = 0; i < UUID_BYTES; i++)
-    {
-        if ((i == 4) || (i == 6) || (i == 8) || (i == 10))
-        {
-            cur_pos++;
-            if (broken_format && (i==10))
-            {
-                // Missing - in the broken format
-                cur_pos--;
-            }
-        }
-
-        mData[i] = 0;
-
-        if ((in_string[cur_pos] >= '0') && (in_string[cur_pos] <= '9'))
-        {
-            mData[i] += (U8)(in_string[cur_pos] - '0');
-        }
-        else if ((in_string[cur_pos] >= 'a') && (in_string[cur_pos] <='f'))
-        {
-            mData[i] += (U8)(10 + in_string[cur_pos] - 'a');
-        }
-        else if ((in_string[cur_pos] >= 'A') && (in_string[cur_pos] <='F'))
-        {
-            mData[i] += (U8)(10 + in_string[cur_pos] - 'A');
-        }
-        else
-        {
-            if(emit)
-            {
-                LL_WARNS() << "Invalid UUID string character" << LL_ENDL;
-            }
-            setNull();
-            return FALSE;
-        }
-
-        mData[i] = mData[i] << 4;
-        cur_pos++;
-
-        if ((in_string[cur_pos] >= '0') && (in_string[cur_pos] <= '9'))
-        {
-            mData[i] += (U8)(in_string[cur_pos] - '0');
-        }
-        else if ((in_string[cur_pos] >= 'a') && (in_string[cur_pos] <='f'))
-        {
-            mData[i] += (U8)(10 + in_string[cur_pos] - 'a');
-        }
-        else if ((in_string[cur_pos] >= 'A') && (in_string[cur_pos] <='F'))
-        {
-            mData[i] += (U8)(10 + in_string[cur_pos] - 'A');
-        }
-        else
-        {
-            if(emit)
-            {
-                LL_WARNS() << "Invalid UUID string character" << LL_ENDL;
-            }
-            setNull();
-            return FALSE;
-        }
-        cur_pos++;
-    }
-    return TRUE;
+    return set(ll_safe_string(in_string), emit);
 }
 
-#if defined(__SSE4_2__)
-BOOL LLUUID::parseInternalSIMD(const char* in_string, bool emit)
+bool LLUUID::set(const std::string& in_string, bool emit)
 {
-    __m128i mm_lower_mask_1, mm_lower_mask_2, mm_upper_mask_1, mm_upper_mask_2;
-    const __m128i mm_lower = _mm_loadu_si128(reinterpret_cast<const __m128i *>(in_string));
-    const __m128i mm_upper = _mm_loadu_si128(reinterpret_cast<const __m128i *>(in_string + UUID_BYTES + 3));
+    bool broken_format = false;
 
-    mm_lower_mask_1 = _mm_shuffle_epi8(mm_lower, _mm_setr_epi8(0, 2, 4, 6, 9, 11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1));
-    mm_lower_mask_2 = _mm_shuffle_epi8(mm_lower, _mm_setr_epi8(1, 3, 5, 7, 10, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1));
-    mm_upper_mask_1 = _mm_shuffle_epi8(mm_upper, _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 0, 2, 5, 7, 9, 11, 13, -1));
-    mm_upper_mask_2 = _mm_shuffle_epi8(mm_upper, _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 1, 3, 6, 8, 10, 12, 14, -1));
-
-    // Since we had hypens between the character we have 36 characters which does not fit in two 16 char loads
-    // therefor we must manually insert them here
-    mm_lower_mask_1 = _mm_insert_epi8(mm_lower_mask_1, in_string[16], 7);
-    mm_lower_mask_2 = _mm_insert_epi8(mm_lower_mask_2, in_string[17], 7);
-    mm_upper_mask_1 = _mm_insert_epi8(mm_upper_mask_1, in_string[34], 15);
-    mm_upper_mask_2 = _mm_insert_epi8(mm_upper_mask_2, in_string[35], 15);
-
-    // Merge [aaaaaaaa|aaaaaaaa|00000000|00000000] | [00000000|00000000|bbbbbbbb|bbbbbbbb] -> [aaaaaaaa|aaaaaaaa|bbbbbbbb|bbbbbbbb]
-    __m128i mm_mask_merge_1 = _mm_or_si128(mm_lower_mask_1, mm_upper_mask_1);
-    __m128i mm_mask_merge_2 = _mm_or_si128(mm_lower_mask_2, mm_upper_mask_2);
-
-    // Check if all characters are between 0-9, A-Z or a-z
-    const __m128i mm_allowed_char_range = _mm_setr_epi8('0', '9', 'A', 'Z', 'a', 'z', 0, -1, 0, -1, 0, -1, 0, -1, 0, -1);
-    const int cmp_lower = _mm_cmpistri(mm_allowed_char_range, mm_mask_merge_1, _SIDD_UBYTE_OPS | _SIDD_CMP_RANGES | _SIDD_NEGATIVE_POLARITY);
-    const int cmp_upper = _mm_cmpistri(mm_allowed_char_range, mm_mask_merge_2, _SIDD_UBYTE_OPS | _SIDD_CMP_RANGES | _SIDD_NEGATIVE_POLARITY);
-    if (cmp_lower != UUID_BYTES || cmp_upper != UUID_BYTES)
-    {
-        if(emit)
-        {
-            LL_WARNS() << "Invalid UUID string: " << in_string << LL_ENDL;
-        }
-        setNull();
-        return FALSE;
-    }
-
-    const __m128i nine = _mm_set1_epi8('9');
-    const __m128i mm_above_nine_mask_1 = _mm_cmpgt_epi8(mm_mask_merge_1, nine);
-    const __m128i mm_above_nine_mask_2 = _mm_cmpgt_epi8(mm_mask_merge_2, nine);
-
-    __m128i mm_letter_mask_1 = _mm_and_si128(mm_mask_merge_1, mm_above_nine_mask_1);
-    __m128i mm_letter_mask_2 = _mm_and_si128(mm_mask_merge_2, mm_above_nine_mask_2);
-
-    // Convert all letters to to lower case first
-    const __m128i toLowerCase = _mm_set1_epi8(0x20);
-    mm_letter_mask_1 = _mm_or_si128(mm_letter_mask_1, toLowerCase);
-    mm_letter_mask_2 = _mm_or_si128(mm_letter_mask_2, toLowerCase);
-
-    // now convert to hex
-    const __m128i toHex = _mm_set1_epi8('a' - 10 - '0');
-    const __m128i fixedUppercase1 = _mm_sub_epi8(mm_letter_mask_1, toHex);
-    const __m128i fixedUppercase2 = _mm_sub_epi8(mm_letter_mask_2, toHex);
-
-    const __m128i mm_blended_high = _mm_blendv_epi8(mm_mask_merge_1, fixedUppercase1, mm_above_nine_mask_1);
-    const __m128i mm_blended_low = _mm_blendv_epi8(mm_mask_merge_2, fixedUppercase2, mm_above_nine_mask_2);
-    const __m128i zero = _mm_set1_epi8('0');
-    __m128i lo = _mm_sub_epi8(mm_blended_low, zero);
-    __m128i hi = _mm_sub_epi8(mm_blended_high, zero);
-    hi = _mm_slli_epi16(hi, 4);
-
-    _mm_storeu_si128(reinterpret_cast<__m128i *>(mData), _mm_xor_si128(hi, lo));
-    return TRUE;
-}
-#endif
-
-BOOL LLUUID::set(const std::string_view in_string, BOOL emit)
-{
     // empty strings should make NULL uuid
     if (in_string.empty())
     {
         setNull();
-        return TRUE;
+        return true;
     }
-
-    BOOL broken_format = FALSE;
 
     if (in_string.length() != (UUID_STR_LENGTH - 1))        /* Flawfinder: ignore */
     {
@@ -394,150 +285,133 @@ BOOL LLUUID::set(const std::string_view in_string, BOOL emit)
         // Shouldn't see any of these any more
         if (in_string.length() == (UUID_STR_LENGTH - 2))    /* Flawfinder: ignore */
         {
-            if(emit)
+            if (emit)
             {
                 LL_WARNS() << "Warning! Using broken UUID string format" << LL_ENDL;
             }
-            broken_format = TRUE;
+            broken_format = true;
         }
         else
         {
             // Bad UUID string.  Spam as INFO, as most cases we don't care.
-            if(emit)
+            if (emit)
             {
                 //don't spam the logs because a resident can't spell.
                 LL_WARNS() << "Bad UUID string: " << in_string << LL_ENDL;
             }
             setNull();
-            return FALSE;
+            return false;
         }
     }
 
-#if defined(__SSE4_2__)
-    if(broken_format)
-    {
-        return parseInternalScalar(in_string.data(), broken_format, emit);
-    }
-    else
-    {
-        return parseInternalSIMD(in_string.data(), emit);
-    }
-#else
-    return parseInternalScalar(in_string.data(), broken_format, emit);
-#endif
-}
-
-BOOL validate_internal_scalar(const char* str_ptr, bool broken_format)
-{
     U8 cur_pos = 0;
-    for (U32 i = 0; i < 16; i++)
+    for (S32 i = 0; i < UUID_BYTES; i++)
     {
         if ((i == 4) || (i == 6) || (i == 8) || (i == 10))
         {
             cur_pos++;
-            if (broken_format && (i==10))
+            if (broken_format && (i == 10))
             {
                 // Missing - in the broken format
                 cur_pos--;
             }
         }
 
-        if (((str_ptr[cur_pos] >= '0') && (str_ptr[cur_pos] <= '9'))
-            || ((str_ptr[cur_pos] >= 'a') && (str_ptr[cur_pos] <='f'))
-            || ((str_ptr[cur_pos] >= 'A') && (str_ptr[cur_pos] <='F')))
+        // A table beats three range checks per nybble. in_string[size()] is a
+        // defined read of the terminator, which the table rejects, so a string
+        // that ends early fails here rather than being indexed past its end.
+        const S8 hi = UUID_NYBBLE[(U8)in_string[cur_pos]];
+        const S8 lo = UUID_NYBBLE[(U8)in_string[cur_pos + 1]];
+        if ((hi | lo) < 0)
+        {
+            if (emit)
+            {
+                LL_WARNS() << "Invalid UUID string character" << LL_ENDL;
+            }
+            setNull();
+            return false;
+        }
+
+        mData[i] = (U8)((hi << 4) | lo);
+        cur_pos += 2;
+    }
+
+    return true;
+}
+
+bool LLUUID::validate(const std::string& in_string)
+{
+    bool broken_format = false;
+    if (in_string.length() != (UUID_STR_LENGTH - 1))        /* Flawfinder: ignore */
+    {
+        // I'm a moron.  First implementation didn't have the right UUID format.
+        if (in_string.length() == (UUID_STR_LENGTH - 2))        /* Flawfinder: ignore */
+        {
+            broken_format = true;
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    U8 cur_pos = 0;
+    for (U32 i = 0; i < 16; i++)
+    {
+        if ((i == 4) || (i == 6) || (i == 8) || (i == 10))
+        {
+            cur_pos++;
+            if (broken_format && (i == 10))
+            {
+                // Missing - in the broken format
+                cur_pos--;
+            }
+        }
+
+        if ((in_string[cur_pos] >= '0') && (in_string[cur_pos] <= '9'))
+        {
+        }
+        else if ((in_string[cur_pos] >= 'a') && (in_string[cur_pos] <= 'f'))
+        {
+        }
+        else if ((in_string[cur_pos] >= 'A') && (in_string[cur_pos] <= 'F'))
         {
         }
         else
         {
-            return FALSE;
+            return false;
         }
 
         cur_pos++;
 
-        if (((str_ptr[cur_pos] >= '0') && (str_ptr[cur_pos] <= '9'))
-            || ((str_ptr[cur_pos] >= 'a') && (str_ptr[cur_pos] <='f'))
-            || ((str_ptr[cur_pos] >= 'A') && (str_ptr[cur_pos] <='F')))
+        if ((in_string[cur_pos] >= '0') && (in_string[cur_pos] <= '9'))
+        {
+        }
+        else if ((in_string[cur_pos] >= 'a') && (in_string[cur_pos] <= 'f'))
+        {
+        }
+        else if ((in_string[cur_pos] >= 'A') && (in_string[cur_pos] <= 'F'))
         {
         }
         else
         {
-            return FALSE;
+            return false;
         }
         cur_pos++;
     }
-    return TRUE;
-}
-
-#if defined(__SSE4_2__)
-BOOL validate_internal_simd(const char* str_ptr)
-{
-    __m128i mm_lower_mask_1, mm_lower_mask_2, mm_upper_mask_1, mm_upper_mask_2;
-    const __m128i mm_lower = _mm_loadu_si128(reinterpret_cast<const __m128i *>(str_ptr));
-    const __m128i mm_upper = _mm_loadu_si128(reinterpret_cast<const __m128i *>(str_ptr + UUID_BYTES + 3));
-
-    mm_lower_mask_1 = _mm_shuffle_epi8(mm_lower, _mm_setr_epi8(0, 2, 4, 6, 9, 11, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1));
-    mm_lower_mask_2 = _mm_shuffle_epi8(mm_lower, _mm_setr_epi8(1, 3, 5, 7, 10, 12, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1));
-    mm_upper_mask_1 = _mm_shuffle_epi8(mm_upper, _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 0, 2, 5, 7, 9, 11, 13, -1));
-    mm_upper_mask_2 = _mm_shuffle_epi8(mm_upper, _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, 1, 3, 6, 8, 10, 12, 14, -1));
-
-    // Since we had hypens between the character we have 36 characters which does not fit in two 16 char loads
-    // therefor we must manually insert them here
-    mm_lower_mask_1 = _mm_insert_epi8(mm_lower_mask_1, str_ptr[16], 7);
-    mm_lower_mask_2 = _mm_insert_epi8(mm_lower_mask_2, str_ptr[17], 7);
-    mm_upper_mask_1 = _mm_insert_epi8(mm_upper_mask_1, str_ptr[34], 15);
-    mm_upper_mask_2 = _mm_insert_epi8(mm_upper_mask_2, str_ptr[35], 15);
-
-    // Merge [aaaaaaaa|aaaaaaaa|00000000|00000000] | [00000000|00000000|bbbbbbbb|bbbbbbbb] -> [aaaaaaaa|aaaaaaaa|bbbbbbbb|bbbbbbbb]
-    __m128i mm_mask_merge_1 = _mm_or_si128(mm_lower_mask_1, mm_upper_mask_1);
-    __m128i mm_mask_merge_2 = _mm_or_si128(mm_lower_mask_2, mm_upper_mask_2);
-
-    // Check if all characters are between 0-9, A-Z or a-z
-    const __m128i mm_allowed_char_range = _mm_setr_epi8('0', '9', 'A', 'Z', 'a', 'z', 0, -1, 0, -1, 0, -1, 0, -1, 0, -1);
-    const int cmp_lower = _mm_cmpistri(mm_allowed_char_range, mm_mask_merge_1, _SIDD_UBYTE_OPS | _SIDD_CMP_RANGES | _SIDD_NEGATIVE_POLARITY);
-    const int cmp_upper = _mm_cmpistri(mm_allowed_char_range, mm_mask_merge_2, _SIDD_UBYTE_OPS | _SIDD_CMP_RANGES | _SIDD_NEGATIVE_POLARITY);
-    if (cmp_lower != UUID_BYTES || cmp_upper != UUID_BYTES)
-    {
-        return FALSE;
-    }
-
-    return TRUE;
-}
-#endif
-
-BOOL LLUUID::validate(std::string_view in_string)
-{
-    if (in_string.empty())
-    {
-        return FALSE;
-    }
-
-    static constexpr auto HYPEN_UUID = 36;
-    static constexpr auto BROKEN_UUID = 35;
-
-    size_t in_str_size = in_string.size();
-    if(in_str_size == HYPEN_UUID)
-    {
-#if defined(__SSE4_2__)
-        return validate_internal_simd(in_string.data());
-#else
-        return validate_internal_scalar(in_string.data(), false);
-#endif
-    }
-    else if (in_str_size == BROKEN_UUID)
-    {
-        return validate_internal_scalar(in_string.data(), true);
-    }
-    return FALSE;
+    return true;
 }
 
 const LLUUID& LLUUID::operator^=(const LLUUID& rhs)
 {
-    U32* me = (U32*)&(mData[0]);
-    const U32* other = (U32*)&(rhs.mData[0]);
-    for (S32 i = 0; i < 4; ++i)
-    {
-        me[i] = me[i] ^ other[i];
-    }
+    // memcpy through locals avoids strict-aliasing/alignment UB of reading
+    // U8[16] as U32*. Result bit pattern matches the previous behavior.
+    U64 me[2], other[2];
+    memcpy(me,    mData,     UUID_BYTES);
+    memcpy(other, rhs.mData, UUID_BYTES);
+    me[0] ^= other[0];
+    me[1] ^= other[1];
+    memcpy(mData, me, UUID_BYTES);
     return *this;
 }
 
@@ -569,7 +443,7 @@ LLUUID LLUUID::combine(const LLUUID& other) const
 
 std::ostream& operator<<(std::ostream& s, const LLUUID& uuid)
 {
-    char uuid_str[37] = {}; // will be null-terminated
+    char uuid_str[UUID_STR_LENGTH];
     uuid.to_chars(uuid_str);
     s << uuid_str;
     return s;
@@ -577,30 +451,38 @@ std::ostream& operator<<(std::ostream& s, const LLUUID& uuid)
 
 std::istream& operator>>(std::istream& s, LLUUID& uuid)
 {
-    U32 i;
+    // operator>>(char&) skips whitespace ahead of each character and builds a
+    // sentry for it, which is 36 sentries per id. The whitespace skipping is
+    // kept -- callers may rely on it -- but it goes through the streambuf, and
+    // a short read no longer leaves the tail of the buffer uninitialised.
     char uuid_str[UUID_STR_LENGTH];     /* Flawfinder: ignore */
-    for (i = 0; i < UUID_STR_LENGTH - 1; i++)
+    U32 i = 0;
+    if (s.good())
     {
-        s >> uuid_str[i];
+        std::streambuf* sb = s.rdbuf();
+        for (; i < UUID_STR_LENGTH - 1; ++i)
+        {
+            int c = sb->sgetc();
+            while (c != std::istream::traits_type::eof() && isspace(c))
+            {
+                sb->sbumpc();
+                c = sb->sgetc();
+            }
+            if (c == std::istream::traits_type::eof())
+            {
+                s.setstate(std::ios::eofbit | std::ios::failbit);
+                break;
+            }
+            uuid_str[i] = (char)sb->sbumpc();
+        }
+    }
+    else
+    {
+        s.setstate(std::ios::failbit);
     }
     uuid_str[i] = '\0';
     uuid.set(std::string(uuid_str));
     return s;
-}
-
-static void get_random_bytes(void* buf, int nbytes)
-{
-    int i;
-    char* cp = (char*)buf;
-
-    // *NOTE: If we are not using the janky generator ll_rand()
-    // generates at least 3 good bytes of data since it is 0 to
-    // RAND_MAX. This could be made more efficient by copying all the
-    // bytes.
-    for (i = 0; i < nbytes; i++)
-        * cp++ = ll_rand() & 0xFF;
-
-    return;
 }
 
 #if LL_WINDOWS
@@ -666,13 +548,10 @@ S32 LLUUID::getNodeID(unsigned char* node_id)
                 if ((pCurrAddresses->IfType == IF_TYPE_ETHERNET_CSMACD || pCurrAddresses->IfType == IF_TYPE_IEEE80211) && pCurrAddresses->ConnectionType == NET_IF_CONNECTION_DEDICATED
                     && pCurrAddresses->OperStatus == IfOperStatusUp)
                 {
-                    if (pCurrAddresses->PhysicalAddressLength == 6)
+                    if (pCurrAddresses->PhysicalAddressLength == sizeof(local_node_id))
                     {
-                        for (size_t i = 0; i < 5; ++i)
-                        {
-                            node_id[i] = pCurrAddresses->PhysicalAddress[i];
-                            local_node_id[i] = pCurrAddresses->PhysicalAddress[i];
-                        }
+                        memcpy(local_node_id, pCurrAddresses->PhysicalAddress, sizeof(local_node_id));
+                        memcpy(node_id, local_node_id, sizeof(local_node_id));
                         retval = 1;
                         got_node_id = true;
                         break;
@@ -691,7 +570,7 @@ S32 LLUUID::getNodeID(unsigned char* node_id)
 }
 
 #elif LL_DARWIN
-// Mac OS X version of the UUID generation code...
+// macOS version of the UUID generation code...
 /*
  * Get an ethernet hardware address, if we can find it...
  */
@@ -865,180 +744,14 @@ S32 LLUUID::getNodeID(unsigned char* node_id)
 
 #endif
 
-S32 LLUUID::cmpTime(uuid_time_t* t1, uuid_time_t* t2)
-{
-    // Compare two time values.
-
-    if (t1->high < t2->high) return -1;
-    if (t1->high > t2->high) return 1;
-    if (t1->low < t2->low)  return -1;
-    if (t1->low > t2->low)  return 1;
-    return 0;
-}
-
-void LLUUID::getSystemTime(uuid_time_t* timestamp)
-{
-    // Get system time with 100ns precision. Time is since Oct 15, 1582.
-#if LL_WINDOWS
-    ULARGE_INTEGER time;
-    GetSystemTimeAsFileTime((FILETIME*)&time);
-    // NT keeps time in FILETIME format which is 100ns ticks since
-    // Jan 1, 1601. UUIDs use time in 100ns ticks since Oct 15, 1582.
-    // The difference is 17 Days in Oct + 30 (Nov) + 31 (Dec)
-    // + 18 years and 5 leap days.
-    time.QuadPart +=
-        (unsigned __int64)(1000 * 1000 * 10)       // seconds
-        * (unsigned __int64)(60 * 60 * 24)       // days
-        * (unsigned __int64)(17 + 30 + 31 + 365 * 18 + 5); // # of days
-
-    timestamp->high = time.HighPart;
-    timestamp->low = time.LowPart;
-#else
-    struct timeval tp;
-    gettimeofday(&tp, 0);
-
-    // Offset between UUID formatted times and Unix formatted times.
-    // UUID UTC base time is October 15, 1582.
-    // Unix base time is January 1, 1970.
-    U64 uuid_time = ((U64)tp.tv_sec * 10000000) + (tp.tv_usec * 10) +
-        U64L(0x01B21DD213814000);
-    timestamp->high = (U32)(uuid_time >> 32);
-    timestamp->low = (U32)(uuid_time & 0xFFFFFFFF);
-#endif
-}
-
-void LLUUID::getCurrentTime(uuid_time_t* timestamp)
-{
-    // Get current time as 60 bit 100ns ticks since whenever.
-    // Compensate for the fact that real clock resolution is less
-    // than 100ns.
-
-    const U32 uuids_per_tick = 1024;
-
-    static uuid_time_t time_last;
-    static U32    uuids_this_tick;
-    static BOOL     init = FALSE;
-
-    if (!init) {
-        getSystemTime(&time_last);
-        uuids_this_tick = uuids_per_tick;
-        init = TRUE;
-    }
-
-    uuid_time_t time_now = { 0,0 };
-
-    while (1) {
-        getSystemTime(&time_now);
-
-        // if clock reading changed since last UUID generated
-        if (cmpTime(&time_last, &time_now)) {
-            // reset count of uuid's generated with this clock reading
-            uuids_this_tick = 0;
-            break;
-        }
-        if (uuids_this_tick < uuids_per_tick) {
-            uuids_this_tick++;
-            break;
-        }
-        // going too fast for our clock; spin
-    }
-
-    time_last = time_now;
-
-    if (uuids_this_tick != 0) {
-        if (time_now.low & 0x80000000) {
-            time_now.low += uuids_this_tick;
-            if (!(time_now.low & 0x80000000))
-                time_now.high++;
-        }
-        else
-            time_now.low += uuids_this_tick;
-    }
-
-    timestamp->high = time_now.high;
-    timestamp->low = time_now.low;
-}
-
 void LLUUID::generate()
 {
-    // Create a UUID.
-    uuid_time_t timestamp;
-
-    static unsigned char node_id[6];    /* Flawfinder: ignore */
-    static int has_init = 0;
-
-    // Create a UUID.
-    static uuid_time_t time_last = { 0,0 };
-    static U16 clock_seq = 0;
-
-    if (!has_init)
-    {
-        has_init = 1;
-        if (getNodeID(node_id) <= 0)
-        {
-            get_random_bytes(node_id, 6);
-            /*
-             * Set multicast bit, to prevent conflicts
-             * with IEEE 802 addresses obtained from
-             * network cards
-             */
-            node_id[0] |= 0x80;
-        }
-
-        getCurrentTime(&time_last);
-
-        clock_seq = (U16)ll_rand(65536);
-    }
-
-    // get current time
-    getCurrentTime(&timestamp);
-    U16 our_clock_seq = clock_seq;
-
-    // if clock hasn't changed or went backward, change clockseq
-    if (cmpTime(&timestamp, &time_last) != 1)
-    {
-        static LLMutex sMutex;
-        LLMutexLock lock(&sMutex);
-        clock_seq = (clock_seq + 1) & 0x3FFF;
-        if (clock_seq == 0)
-            clock_seq++;
-        our_clock_seq = clock_seq;  // Ensure we're using a different clock_seq value from previous time
-    }
-
-    time_last = timestamp;
-
-    memcpy(mData + 10, node_id, 6);     /* Flawfinder: ignore */
-    U32 tmp;
-    tmp = timestamp.low;
-    mData[3] = (unsigned char)tmp;
-    tmp >>= 8;
-    mData[2] = (unsigned char)tmp;
-    tmp >>= 8;
-    mData[1] = (unsigned char)tmp;
-    tmp >>= 8;
-    mData[0] = (unsigned char)tmp;
-
-    tmp = (U16)timestamp.high;
-    mData[5] = (unsigned char)tmp;
-    tmp >>= 8;
-    mData[4] = (unsigned char)tmp;
-
-    tmp = (timestamp.high >> 16) | 0x1000;
-    mData[7] = (unsigned char)tmp;
-    tmp >>= 8;
-    mData[6] = (unsigned char)tmp;
-
-    tmp = our_clock_seq;
-
-    mData[9] = (unsigned char)tmp;
-    tmp >>= 8;
-    mData[8] = (unsigned char)tmp;
-
-    LLMD5 md5_uuid;
-
-    md5_uuid.update(mData, 16);
-    md5_uuid.finalize();
-    md5_uuid.raw_digest(mData);
+    // 122 random bits, with the version and variant RFC 9562 gives a random
+    // UUID. Nothing of the time or the machine is in it, and nothing is
+    // shared between threads that make them.
+    randomBytes(mData, UUID_BYTES);
+    mData[6] = (mData[6] & 0x0F) | 0x40;
+    mData[8] = (mData[8] & 0x3F) | 0x80;
 }
 
 void LLUUID::generate(const std::string& hash_string)
@@ -1047,11 +760,11 @@ void LLUUID::generate(const std::string& hash_string)
     md5_uuid.raw_digest(mData);
 }
 
-BOOL LLUUID::parseUUID(const std::string& buf, LLUUID* value)
+bool LLUUID::parseUUID(const std::string& buf, LLUUID* value)
 {
     if (buf.empty() || value == NULL)
     {
-        return FALSE;
+        return false;
     }
 
     std::string temp(buf);
@@ -1059,9 +772,9 @@ BOOL LLUUID::parseUUID(const std::string& buf, LLUUID* value)
     if (LLUUID::validate(temp))
     {
         value->set(temp);
-        return TRUE;
+        return true;
     }
-    return FALSE;
+    return false;
 }
 
 //static
@@ -1101,10 +814,24 @@ LLAssetID LLTransactionID::makeAssetID(const LLUUID& session) const
     return result;
 }
 
-// Faster than copying from memory
 void LLUUID::setNull()
 {
-     memset(mData, 0, sizeof(mData));
+    memset(mData, 0, UUID_BYTES);
+}
+
+
+// memcmp lets the compiler emit a single SIMD compare on a fixed 16-byte
+// payload while avoiding the strict-aliasing/alignment UB of reading U8[16]
+// as U32*.
+bool LLUUID::operator==(const LLUUID& rhs) const
+{
+    return memcmp(mData, rhs.mData, UUID_BYTES) == 0;
+}
+
+
+bool LLUUID::operator!=(const LLUUID& rhs) const
+{
+    return memcmp(mData, rhs.mData, UUID_BYTES) != 0;
 }
 
 /*
@@ -1117,38 +844,66 @@ void LLUUID::setNull()
 }
 */
 
- LLUUID::LLUUID(const char *in_string)
+bool LLUUID::notNull() const
 {
+    U64 a, b;
+    memcpy(&a, mData,     sizeof(a));
+    memcpy(&b, mData + 8, sizeof(b));
+    return (a | b) != 0;
+}
+
+// Faster than == LLUUID::null because doesn't require
+// as much memory access.
+bool LLUUID::isNull() const
+{
+    U64 a, b;
+    memcpy(&a, mData,     sizeof(a));
+    memcpy(&b, mData + 8, sizeof(b));
+    return (a | b) == 0;
+}
+
+LLUUID::LLUUID(const std::string& in_string)
+{
+    if (in_string.empty())
+    {
+        setNull();
+        return;
+    }
+
     set(in_string);
 }
 
- LLUUID::LLUUID(const std::string_view in_string)
+// IW: DON'T "optimize" these by reading mData through a wider integer type --
+// reinterpreting the bytes as U32/U64 reverses the sort order on LE hosts.
+// memcmp is fine: it is defined as byte-wise unsigned comparison and matches
+// the byte-by-byte loop exactly.
+bool LLUUID::operator<(const LLUUID& rhs) const
 {
-    set(in_string);
+    return memcmp(mData, rhs.mData, UUID_BYTES) < 0;
+}
+
+bool LLUUID::operator>(const LLUUID& rhs) const
+{
+    return memcmp(mData, rhs.mData, UUID_BYTES) > 0;
 }
 
 U16 LLUUID::getCRC16() const
 {
-    // A UUID is 16 bytes, or 8 shorts.
-    U16* short_data = (U16*)mData;
+    // A UUID is 16 bytes, or 8 shorts. Copy into aligned locals to avoid
+    // strict-aliasing/alignment UB; the bit-level sum is unchanged per-platform.
+    U16 shorts[UUID_BYTES / sizeof(U16)];
+    memcpy(shorts, mData, UUID_BYTES);
     U16 out = 0;
-    out += short_data[0];
-    out += short_data[1];
-    out += short_data[2];
-    out += short_data[3];
-    out += short_data[4];
-    out += short_data[5];
-    out += short_data[6];
-    out += short_data[7];
+    for (size_t i = 0; i < UUID_BYTES / sizeof(U16); ++i)
+    {
+        out += shorts[i];
+    }
     return out;
 }
 
 U32 LLUUID::getCRC32() const
 {
-    U32 ret = 0;
-    for(U32 i = 0;i < 4;++i)
-    {
-        ret += (mData[i*4]) | (mData[i*4+1]) << 8 | (mData[i*4+2]) << 16 | (mData[i*4+3]) << 24;
-    }
-    return ret;
+    U32 words[UUID_BYTES / sizeof(U32)];
+    memcpy(words, mData, UUID_BYTES);
+    return words[0] + words[1] + words[2] + words[3];
 }

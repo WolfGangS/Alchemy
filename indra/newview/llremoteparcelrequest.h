@@ -36,6 +36,8 @@
 
 class LLMessageSystem;
 class LLRemoteParcelInfoObserver;
+class LLVector3;
+class LLVector3d;
 
 struct LLParcelData
 {
@@ -72,7 +74,7 @@ protected:
     LLRootHandle<LLRemoteParcelInfoObserver> mObserverHandle;
 };
 
-class LLRemoteParcelInfoProcessor final : public LLSingleton<LLRemoteParcelInfoProcessor>
+class LLRemoteParcelInfoProcessor : public LLSingleton<LLRemoteParcelInfoProcessor>
 {
     LLSINGLETON_EMPTY_CTOR(LLRemoteParcelInfoProcessor);
     virtual ~LLRemoteParcelInfoProcessor() {}
@@ -84,6 +86,9 @@ public:
     void sendParcelInfoRequest(const LLUUID& parcel_id);
 
     static void processParcelInfoReply(LLMessageSystem* msg, void**);
+    // Hands a parcel's information, however it arrived, to the observers
+    // waiting on that parcel and to the URL entries that name it.
+    void processParcelData(const LLParcelData& parcel_data);
 
     bool requestRegionParcelInfo(const std::string &url, const LLUUID &regionId,
         const LLVector3 &regionPos, const LLVector3d& globalPos, LLHandle<LLRemoteParcelInfoObserver> observerHandle);
@@ -91,6 +96,8 @@ public:
 private:
     typedef std::multimap<LLUUID, LLHandle<LLRemoteParcelInfoObserver> > observer_multimap_t;
     observer_multimap_t mObservers;
+    typedef std::map<LLUUID, LLTimer> requests_map_t;
+    requests_map_t mPendingParcelRequests; // Dupplicate request avoidance
 
     void regionParcelInfoCoro(std::string url, LLUUID regionId, LLVector3 posRegion, LLVector3d posGlobal, LLHandle<LLRemoteParcelInfoObserver> observerHandle);
 };

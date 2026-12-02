@@ -41,6 +41,8 @@
 #include "llviewercontrol.h"
 #include "llviewerregion.h"
 
+#include <fmt/format.h>
+
 using namespace LLAvatarAppearanceDefines;
 
 // support class - remove for 2.1 (hackity hack hack)
@@ -74,7 +76,7 @@ static std::string asset_id_to_filename(const LLUUID &asset_id, const ELLPath di
 
 LLViewerWearable::LLViewerWearable(const LLTransactionID& transaction_id) :
     LLWearable(),
-    mVolatile(FALSE)
+    mVolatile(false)
 {
     mTransactionID = transaction_id;
     mAssetID = mTransactionID.makeAssetID(gAgent.getSecureSessionID());
@@ -82,7 +84,7 @@ LLViewerWearable::LLViewerWearable(const LLTransactionID& transaction_id) :
 
 LLViewerWearable::LLViewerWearable(const LLAssetID& asset_id) :
     LLWearable(),
-    mVolatile(FALSE)
+    mVolatile(false)
 {
     mAssetID = asset_id;
     mTransactionID.setNull();
@@ -96,6 +98,7 @@ LLViewerWearable::~LLViewerWearable()
 // virtual
 LLWearable::EImportResult LLViewerWearable::importStream( std::istream& input_stream, LLAvatarAppearance* avatarp )
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
     // suppress texlayerset updates while wearables are being imported. Layersets will be updated
     // when the wearables are "worn", not loaded. Note state will be restored when this object is destroyed.
     LLOverrideBakedTextureUpdate stop_bakes(false);
@@ -110,8 +113,8 @@ LLWearable::EImportResult LLViewerWearable::importStream( std::istream& input_st
         return result;
     }
 
-    LLStringUtil::truncate(mName, DB_INV_ITEM_NAME_STR_LEN );
-    LLStringUtil::truncate(mDescription, DB_INV_ITEM_DESC_STR_LEN );
+    mName = utf8str_truncate(mName, DB_INV_ITEM_NAME_STR_LEN);
+    mDescription = utf8str_truncate(mDescription, DB_INV_ITEM_DESC_STR_LEN);
 
     te_map_t::const_iterator iter = mTEMap.begin();
     te_map_t::const_iterator end = mTEMap.end();
@@ -128,7 +131,7 @@ LLWearable::EImportResult LLViewerWearable::importStream( std::istream& input_st
         LLViewerFetchedTexture* image = LLViewerTextureManager::getFetchedTexture( textureid );
         if(gSavedSettings.getBOOL("DebugAvatarLocalTexLoadedTime"))
         {
-            image->setLoadedCallback(LLVOAvatarSelf::debugOnTimingLocalTexLoaded,0,TRUE,FALSE, new LLVOAvatarSelf::LLAvatarTexData(textureid, (LLAvatarAppearanceDefines::ETextureIndex)te), NULL);
+            image->setLoadedCallback(LLVOAvatarSelf::debugOnTimingLocalTexLoaded,0,true,false, new LLVOAvatarSelf::LLAvatarTexData(textureid, (LLAvatarAppearanceDefines::ETextureIndex)te), NULL);
         }
     }
 
@@ -139,9 +142,9 @@ LLWearable::EImportResult LLViewerWearable::importStream( std::istream& input_st
 // Avatar parameter and texture definitions can change over time.
 // This function returns true if parameters or textures have been added or removed
 // since this wearable was created.
-BOOL LLViewerWearable::isOldVersion() const
+bool LLViewerWearable::isOldVersion() const
 {
-    if (!isAgentAvatarValid()) return FALSE;
+    if (!isAgentAvatarValid()) return false;
 
     if( LLWearable::sCurrentDefinitionVersion < mDefinitionVersion )
     {
@@ -151,7 +154,7 @@ BOOL LLViewerWearable::isOldVersion() const
 
     if( LLWearable::sCurrentDefinitionVersion != mDefinitionVersion )
     {
-        return TRUE;
+        return true;
     }
 
     S32 param_count = 0;
@@ -164,13 +167,13 @@ BOOL LLViewerWearable::isOldVersion() const
             param_count++;
             if( !is_in_map(mVisualParamIndexMap, param->getID() ) )
             {
-                return TRUE;
+                return true;
             }
         }
     }
     if( param_count != mVisualParamIndexMap.size() )
     {
-        return TRUE;
+        return true;
     }
 
 
@@ -182,16 +185,16 @@ BOOL LLViewerWearable::isOldVersion() const
             te_count++;
             if( !is_in_map(mTEMap, te ) )
             {
-                return TRUE;
+                return true;
             }
         }
     }
     if( te_count != mTEMap.size() )
     {
-        return TRUE;
+        return true;
     }
 
-    return FALSE;
+    return false;
 }
 
 // Avatar parameter and texture definitions can change over time.
@@ -201,9 +204,9 @@ BOOL LLViewerWearable::isOldVersion() const
 // * If parameters or textures have been ADDED since the wearable was created,
 // they are taken to have default values, so we consider the wearable clean
 // only if those values are the same as the defaults.
-BOOL LLViewerWearable::isDirty() const
+bool LLViewerWearable::isDirty() const
 {
-    if (!isAgentAvatarValid()) return FALSE;
+    if (!isAgentAvatarValid()) return false;
 
     for( LLViewerVisualParam* param = (LLViewerVisualParam*) gAgentAvatarp->getFirstVisualParam();
         param;
@@ -222,7 +225,7 @@ BOOL LLViewerWearable::isDirty() const
             U8 b = F32_to_U8( current_weight, param->getMinWeight(), param->getMaxWeight() );
             if( a != b  )
             {
-                return TRUE;
+                return true;
             }
         }
     }
@@ -242,19 +245,19 @@ BOOL LLViewerWearable::isDirty() const
                     if (saved_image_id != current_image_id)
                     {
                         // saved vs current images are different, wearable is dirty
-                        return TRUE;
+                        return true;
                     }
                 }
                 else
                 {
                     // image found in current image list but not saved image list
-                    return TRUE;
+                    return true;
                 }
             }
         }
     }
 
-    return FALSE;
+    return false;
 }
 
 
@@ -300,7 +303,7 @@ void LLViewerWearable::setTexturesToDefaults()
 LLUUID LLViewerWearable::getDefaultTextureImageID(ETextureIndex index) const
 {
     const LLAvatarAppearanceDictionary::TextureEntry *texture_dict = LLAvatarAppearance::getDictionary()->getTexture(index);
-    const std::string &default_image_name = texture_dict ? texture_dict->mDefaultImageName : "";
+    const std::string_view default_image_name = texture_dict ? texture_dict->mDefaultImageName : std::string_view();
     if (default_image_name == "")
     {
         return IMG_DEFAULT_AVATAR;
@@ -316,9 +319,9 @@ LLUUID LLViewerWearable::getDefaultTextureImageID(ETextureIndex index) const
 //virtual
 void LLViewerWearable::writeToAvatar(LLAvatarAppearance *avatarp)
 {
-    if (!avatarp || !avatarp->isSelf()) return;
+    LLVOAvatarSelf* viewer_avatar = dynamic_cast<LLVOAvatarSelf*>(avatarp);
 
-    LLVOAvatarSelf* viewer_avatar = static_cast<LLVOAvatarSelf*>(avatarp);
+    if (!avatarp || !viewer_avatar) return;
 
     if (!viewer_avatar->isValid()) return;
 
@@ -342,7 +345,18 @@ void LLViewerWearable::writeToAvatar(LLAvatarAppearance *avatarp)
             {
                 image_id = getDefaultTextureImageID((ETextureIndex) te);
             }
-            LLViewerTexture* image = LLViewerTextureManager::getFetchedTexture( image_id, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE );
+
+            // The entry is written every frame and takes the same image every
+            // frame, and setLocalTextureTE drops an image the entry already
+            // holds. So the only reason to go and find the image is that it
+            // does not hold it.
+            const LLViewerTexture* current = viewer_avatar->getTEImage(te);
+            if (current && current->getID() == image_id)
+            {
+                continue;
+            }
+
+            LLViewerTexture* image = LLViewerTextureManager::getFetchedTexture( image_id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE );
             // MULTI-WEARABLE: assume index 0 will be used when writing to avatar. TODO: eliminate the need for this.
             viewer_avatar->setLocalTextureTE(te, image, 0);
         }
@@ -561,7 +575,7 @@ void LLViewerWearable::saveNewAsset() const
 void LLViewerWearable::onSaveNewAssetComplete(const LLUUID& new_asset_id, void* userdata, S32 status, LLExtStat ext_status) // StoreAssetData callback (fixed)
 {
     LLWearableSaveData* data = (LLWearableSaveData*)userdata;
-    const std::string& type_name = LLWearableType::getInstance()->getTypeName(data->mType);
+    const std::string_view type_name = LLWearableType::getTypeName(data->mType);
     if(0 == status)
     {
         // Success
@@ -569,7 +583,7 @@ void LLViewerWearable::onSaveNewAssetComplete(const LLUUID& new_asset_id, void* 
     }
     else
     {
-        std::string buffer = llformat("Unable to save %s to central asset store.", type_name.c_str());
+        std::string buffer = fmt::format("Unable to save {} to central asset store.", type_name);
         LL_WARNS() << buffer << " Status: " << status << LL_ENDL;
         LLSD args;
         args["NAME"] = type_name;
@@ -587,7 +601,7 @@ void LLViewerWearable::onSaveNewAssetComplete(const LLUUID& new_asset_id, void* 
 
 std::ostream& operator<<(std::ostream &s, const LLViewerWearable &w)
 {
-    s << "wearable " << LLWearableType::getInstance()->getTypeName(w.mType) << "\n";
+    s << "wearable " << LLWearableType::getTypeName(w.mType) << "\n";
     s << "    Name: " << w.mName << "\n";
     s << "    Desc: " << w.mDescription << "\n";
     //w.mPermissions

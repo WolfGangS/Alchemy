@@ -32,6 +32,8 @@
 #include "llnotificationsutil.h"
 #include "lltrans.h"
 
+#include "boost/lexical_cast.hpp"
+
 const S32Days CONVERSATION_LIFETIME = (S32Days)30; // lifetime of LLConversation is 30 days by spec
 
 struct ConversationParams : public LLInitParam::Block<ConversationParams>
@@ -97,7 +99,12 @@ LLConversation::~LLConversation()
 
 void LLConversation::updateTimestamp()
 {
-    mTime = (U64Seconds)time_corrected();
+    updateTimestamp((U64Seconds)time_corrected());
+}
+
+void LLConversation::updateTimestamp(const U64Seconds& utc_time)
+{
+    mTime = utc_time;
     mTimestamp = createTimestamp(mTime);
 }
 
@@ -116,11 +123,21 @@ const std::string LLConversation::createTimestamp(const U64Seconds& utc_time)
     LLSD substitution;
     substitution["datetime"] = (S32)utc_time.value();
 
-    timeStr = "["+LLTrans::getString ("TimeMonth")+"]/["
-                 +LLTrans::getString ("TimeDay")+"]/["
-                 +LLTrans::getString ("TimeYear")+"] ["
-                 +LLTrans::getString ("TimeHour")+"]:["
-                 +LLTrans::getString ("TimeMin")+"]";
+    static bool use_24h = gSavedSettings.getBOOL("Use24HourClock");
+    timeStr = "[" + LLTrans::getString("TimeMonth") + "]/["
+        + LLTrans::getString("TimeDay") + "]/["
+        + LLTrans::getString("TimeYear") + "] [";
+    if (use_24h)
+    {
+        timeStr += LLTrans::getString("TimeHour") + "]:["
+            + LLTrans::getString("TimeMin") + "]";
+    }
+    else
+    {
+        timeStr += LLTrans::getString("TimeHour12") + "]:["
+            + LLTrans::getString("TimeMin") + "] ["
+            + LLTrans::getString("TimeAMPM") + "]";
+    }
 
 
     LLStringUtil::format (timeStr, substitution);
@@ -130,6 +147,12 @@ const std::string LLConversation::createTimestamp(const U64Seconds& utc_time)
 bool LLConversation::isOlderThan(U32Days days) const
 {
     U64Seconds now(time_corrected());
+    if (mTime >= now)
+    {
+        // Stamped ahead of this clock, so no age at all; the unsigned
+        // difference would make it the oldest there is.
+        return false;
+    }
     U32Days age = now - mTime;
 
     return age > days;
@@ -145,7 +168,10 @@ void LLConversation::setListenIMFloaterOpened()
     // if floater is already opened or this conversation doesn't have unread offline messages
     if (mHasOfflineIMs && !offline_ims_visible)
     {
-        mIMFloaterShowedConnection = LLFloaterIMSession::setIMFloaterShowedCallback(boost::bind(&LLConversation::onIMFloaterShown, this, _1));
+        mIMFloaterShowedConnection = LLFloaterIMSession::setIMFloaterShowedCallback([this](const LLUUID& session_id)
+        {
+            onIMFloaterShown(session_id);
+        });
     }
     else
     {
@@ -183,6 +209,7 @@ void LLConversationLogFriendObserver::changed(U32 mask)
 /************************************************************************/
 
 LLConversationLog::LLConversationLog() :
+    mFriendObserver(nullptr),
     mAvatarNameCacheConnection(),
     mLoggingEnabled(false)
 {
@@ -196,7 +223,14 @@ LLConversationLog::~LLConversationLog()
         {
             LLIMMgr::instance().removeSessionObserver(this);
         }
+    }
+    // The tracker deletes the observers it still has when it goes, at exit; one taken
+    // back from it is its owner's to delete.
+    if (mFriendObserver)
+    {
         LLAvatarTracker::instance().removeObserver(mFriendObserver);
+        delete mFriendObserver;
+        mFriendObserver = nullptr;
     }
     if (mAvatarNameCacheConnection.connected())
     {
@@ -214,8 +248,11 @@ void LLConversationLog::enableLogging(S32 log_mode)
         LLIMMgr::instance().addSessionObserver(this);
         mNewMessageSignalConnection = LLIMModel::instance().addNewMsgCallback(boost::bind(&LLConversationLog::onNewMessageReceived, this, _1));
 
-        mFriendObserver = new LLConversationLogFriendObserver;
-        LLAvatarTracker::instance().addObserver(mFriendObserver);
+        if (!mFriendObserver)
+        {
+            mFriendObserver = new LLConversationLogFriendObserver;
+            LLAvatarTracker::instance().addObserver(mFriendObserver);
+        }
     }
     else
     {
@@ -223,13 +260,18 @@ void LLConversationLog::enableLogging(S32 log_mode)
 
         LLIMMgr::instance().removeSessionObserver(this);
         mNewMessageSignalConnection.disconnect();
-        LLAvatarTracker::instance().removeObserver(mFriendObserver);
+        if (mFriendObserver)
+        {
+            LLAvatarTracker::instance().removeObserver(mFriendObserver);
+            delete mFriendObserver;
+            mFriendObserver = nullptr;
+        }
     }
 
     notifyObservers();
 }
 
-void LLConversationLog::logConversation(const LLUUID& session_id, BOOL has_offline_msg)
+void LLConversationLog::logConversation(const LLUUID& session_id, bool has_offline_msg)
 {
     const LLIMModel::LLIMSession* session = LLIMModel::instance().findIMSession(session_id);
     LLConversation* conversation = findConversation(session);
@@ -286,7 +328,7 @@ void LLConversationLog::updateConversationName(const LLIMModel::LLIMSession* ses
     }
 }
 
-void LLConversationLog::updateOfflineIMs(const LLIMModel::LLIMSession* session, BOOL new_messages)
+void LLConversationLog::updateOfflineIMs(const LLIMModel::LLIMSession* session, bool new_messages)
 {
     if (!session)
     {
@@ -368,9 +410,56 @@ void LLConversationLog::removeObserver(LLConversationLogObserver* observer)
     mObservers.erase(observer);
 }
 
-void LLConversationLog::sessionAdded(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id, BOOL has_offline_msg)
+void LLConversationLog::sessionAdded(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id, bool has_offline_msg)
 {
     logConversation(session_id, has_offline_msg);
+}
+
+void LLConversationLog::addServiceConversation(const LLUUID& session_id,
+                                               const std::string& conversation_name,
+                                               const std::string& history_filename,
+                                               const LLUUID& participant_id,
+                                               const U64Seconds& archived_time)
+{
+    // Service publication follows the Conversation Log privacy setting.
+    if (!mLoggingEnabled)
+    {
+        return;
+    }
+
+    // Durable service activity advances one matching row but never regresses its
+    // timestamp or replaces retained metadata. Notify and cache only when its
+    // visible timestamp changes.
+    for (LLConversation& conversation : mConversations)
+    {
+        if (conversation.getSessionID() != session_id)
+        {
+            continue;
+        }
+
+        if (archived_time > conversation.getTime())
+        {
+            conversation.updateTimestamp(archived_time);
+            notifyParticularConversationObservers(
+                session_id, LLConversationLogObserver::CHANGED_TIME);
+            cache();
+        }
+        return;
+    }
+
+    // A durable archive supplies the P2P metadata normally obtained from a live session.
+    ConversationParams params;
+    params.time(archived_time)
+        .conversation_type(LLIMModel::LLIMSession::P2P_SESSION)
+        .has_offline_ims(false)
+        .conversation_name(conversation_name)
+        .participant_id(participant_id)
+        .session_id(session_id)
+        .history_filename(history_filename);
+
+    mConversations.emplace_back(params);
+    notifyObservers();
+    cache();
 }
 
 void LLConversationLog::cache()
@@ -497,7 +586,7 @@ bool LLConversationLog::saveToFile(const std::string& filename)
         return false;
     }
 
-    LLFILE* fp = LLFile::fopen(filename, "wb");
+    LLFILE* fp = LLFile::fopen(filename, LLFILE_MODE("wb"));
     if (!fp)
     {
         LL_WARNS() << "Couldn't open call log list" << filename << LL_ENDL;
@@ -541,7 +630,7 @@ bool LLConversationLog::loadFromFile(const std::string& filename)
         return false;
     }
 
-    LLFILE* fp = LLFile::fopen(filename, "rb");
+    LLFILE* fp = LLFile::fopen(filename, LLFILE_MODE("rb"));
     if (!fp)
     {
         LL_WARNS() << "Couldn't open call log list" << filename << LL_ENDL;
@@ -599,7 +688,9 @@ bool LLConversationLog::loadFromFile(const std::string& filename)
         // CHUI-325
         // The conversation log should be capped to the last 30 days. Conversations with the last utterance
         // being over 30 days old should be purged from the conversation log text file on login.
-        if (conversation.isOlderThan(CONVERSATION_LIFETIME))
+        // P2P conversations are retained so accumulated local/service history remains discoverable.
+        if (conversation.getConversationType() != LLIMModel::LLIMSession::P2P_SESSION &&
+            conversation.isOlderThan(CONVERSATION_LIFETIME))
         {
             purge_required = true;
             continue;
@@ -661,7 +752,7 @@ void LLConversationLog::onClearLogResponse(const LLSD& notification, const LLSD&
     {
         mConversations.clear();
         notifyObservers();
-        cache();
+        saveToFile(getFileName());
         deleteBackupLogs();
     }
 }

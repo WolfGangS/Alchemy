@@ -31,7 +31,6 @@
 
 #include "llhudtext.h"
 #include "llhudicon.h"
-#include "llhudeffectbeam.h"
 #include "llhudeffectblob.h"
 #include "llhudeffecttrail.h"
 #include "llhudeffectlookat.h"
@@ -53,7 +52,7 @@ struct hud_object_further_away
 
 bool hud_object_further_away::operator()(const LLPointer<LLHUDObject>& lhs, const LLPointer<LLHUDObject>& rhs) const
 {
-    return (lhs->getDistance() > rhs->getDistance()) ? true : false;
+    return lhs->getDistance() > rhs->getDistance();
 }
 
 
@@ -62,9 +61,9 @@ LLHUDObject::LLHUDObject(const U8 type) :
     mSourceObject(NULL),
     mTargetObject(NULL)
 {
-    mVisible = TRUE;
+    mVisible = true;
     mType = type;
-    mDead = FALSE;
+    mDead = false;
 }
 
 LLHUDObject::~LLHUDObject()
@@ -73,8 +72,8 @@ LLHUDObject::~LLHUDObject()
 
 void LLHUDObject::markDead()
 {
-    mVisible = FALSE;
-    mDead = TRUE;
+    mVisible = false;
+    mDead = true;
     mSourceObject = NULL;
     mTargetObject = NULL;
 }
@@ -86,7 +85,7 @@ F32 LLHUDObject::getDistance() const
 
 void LLHUDObject::setSourceObject(LLViewerObject* objectp)
 {
-    if (objectp == mSourceObject.get())
+    if (objectp == mSourceObject)
     {
         return;
     }
@@ -96,7 +95,7 @@ void LLHUDObject::setSourceObject(LLViewerObject* objectp)
 
 void LLHUDObject::setTargetObject(LLViewerObject* objectp)
 {
-    if (objectp == mTargetObject.get())
+    if (objectp == mTargetObject)
     {
         return;
     }
@@ -118,6 +117,14 @@ void LLHUDObject::setPositionAgent(const LLVector3 &position_agent)
 void LLHUDObject::cleanupHUDObjects()
 {
     LLHUDIcon::cleanupDeadIcons();
+
+    // Before anything is marked dead, so that marking it dead is what drops
+    // the last reference to it and the list below is where it is destroyed --
+    // with a GL context still under it, which the captured glyphs its lines
+    // hold need in order to give their vertex buffers back.
+    LLHUDText::releaseTextObjects();
+    LLHUDNameTag::releaseTextObjects();
+
     hud_object_list_t::iterator object_it;
     for (object_it = sHUDObjects.begin(); object_it != sHUDObjects.end(); ++object_it)
     {
@@ -256,12 +263,10 @@ LLHUDEffect *LLHUDObject::addHUDEffect(const U8 type)
     return hud_objectp;
 }
 
-static LLTrace::BlockTimerStatHandle FTM_HUD_UPDATE("Update Hud");
-
 // static
 void LLHUDObject::updateAll()
 {
-    LL_RECORD_BLOCK_TIME(FTM_HUD_UPDATE);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWABLE;
     LLHUDText::updateAll();
     LLHUDIcon::updateAll();
     LLHUDNameTag::updateAll();

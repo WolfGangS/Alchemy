@@ -72,7 +72,7 @@ const S32 POINTAT_PRIORITIES[POINTAT_NUM_TARGETS] =
 
 // statics
 
-BOOL LLHUDEffectPointAt::sDebugPointAt;
+bool LLHUDEffectPointAt::sDebugPointAt;
 
 
 //-----------------------------------------------------------------------------
@@ -132,7 +132,7 @@ void LLHUDEffectPointAt::packData(LLMessageSystem *mesgsys)
 
     mesgsys->addBinaryDataFast(_PREHASH_TypeData, packed_data, PKT_SIZE);
 
-    mLastSendTime = mTimer.getElapsedTimeF32();
+    mLastSendTime = mTimer.getElapsedTimeF64();
 }
 
 //-----------------------------------------------------------------------------
@@ -219,39 +219,39 @@ void LLHUDEffectPointAt::setTargetPosGlobal(const LLVector3d &target_pos_global)
 // setPointAt()
 // called by agent logic to set look at behavior locally, and propagate to sim
 //-----------------------------------------------------------------------------
-BOOL LLHUDEffectPointAt::setPointAt(EPointAtType target_type, LLViewerObject *object, LLVector3 position)
+bool LLHUDEffectPointAt::setPointAt(EPointAtType target_type, LLViewerObject *object, LLVector3 position)
 {
     if (!mSourceObject)
     {
-        return FALSE;
+        return false;
     }
 
     if (target_type >= POINTAT_NUM_TARGETS)
     {
         LL_WARNS() << "Bad target_type " << (int)target_type << " - ignoring." << LL_ENDL;
-        return FALSE;
+        return false;
     }
 
     // must be same or higher priority than existing effect
     if (POINTAT_PRIORITIES[target_type] < POINTAT_PRIORITIES[mTargetType])
     {
-        return FALSE;
+        return false;
     }
 
-    F32 current_time  = mTimer.getElapsedTimeF32();
+    const F64 current_time  = mTimer.getElapsedTimeF64();
 
     // type of pointat behavior or target object has changed
-    BOOL targetTypeChanged = (target_type != mTargetType) ||
-        (object != mTargetObject.get());
+    bool targetTypeChanged = (target_type != mTargetType) ||
+        (object != mTargetObject);
 
-    BOOL targetPosChanged = (dist_vec_squared(position, mLastSentOffsetGlobal) > MIN_DELTAPOS_FOR_UPDATE_SQUARED) &&
+    bool targetPosChanged = (dist_vec_squared(position, mLastSentOffsetGlobal) > MIN_DELTAPOS_FOR_UPDATE_SQUARED) &&
         ((current_time - mLastSendTime) > (1.f / MAX_SENDS_PER_SEC));
 
     if (targetTypeChanged || targetPosChanged)
     {
         mLastSentOffsetGlobal = position;
         setDuration(POINTAT_TIMEOUTS[target_type]);
-        setNeedsSendToSim(TRUE);
+        setNeedsSendToSim(true);
 //      LL_INFOS() << "Sending pointat data" << LL_ENDL;
     }
 
@@ -272,13 +272,13 @@ BOOL LLHUDEffectPointAt::setPointAt(EPointAtType target_type, LLViewerObject *ob
             mTargetOffsetGlobal = gAgent.getPosGlobalFromAgent(position);
         }
 
-        mKillTime = mTimer.getElapsedTimeF32() + mDuration;
+        mKillTime = mTimer.getElapsedTimeF64() + mDuration;
 
         //set up requisite animation data
         update();
     }
 
-    return TRUE;
+    return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -298,7 +298,7 @@ void LLHUDEffectPointAt::markDead()
 {
     if (!mSourceObject.isNull() && mSourceObject->isAvatar())
     {
-        ((LLVOAvatar*)(LLViewerObject*)mSourceObject)->removeAnimationData("PointAtPoint");
+        ((LLVOAvatar*)(LLViewerObject*)mSourceObject)->removeAnimationData(LLCharacter::ANIM_CHANNEL_POINT_AT_POINT);
     }
 
     clearPointAtTarget();
@@ -323,7 +323,7 @@ void LLHUDEffectPointAt::render()
     if (sDebugPointAt && mTargetType != POINTAT_TARGET_NONE)
     {
         //LLGLDisable gls_stencil(GL_STENCIL_TEST);
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+        gGL.getTextureSlot(0)->unbind();
 
         LLVector3 target = mTargetPos + mSourceObject->getRenderPosition();
         gGL.pushMatrix();
@@ -362,7 +362,7 @@ void LLHUDEffectPointAt::update()
         return;
     }
 
-    F32 time = mTimer.getElapsedTimeF32();
+    const F64 time = mTimer.getElapsedTimeF64();
 
     // clear out the effect if time is up
     if (mKillTime != 0.f && time > mKillTime)
@@ -374,7 +374,7 @@ void LLHUDEffectPointAt::update()
     {
         if (mTargetType == POINTAT_TARGET_NONE)
         {
-            ((LLVOAvatar*)(LLViewerObject*)mSourceObject)->removeAnimationData("PointAtPoint");
+            ((LLVOAvatar*)(LLViewerObject*)mSourceObject)->removeAnimationData(LLCharacter::ANIM_CHANNEL_POINT_AT_POINT);
         }
         else
         {
@@ -443,7 +443,7 @@ bool LLHUDEffectPointAt::calcTargetPosition()
 
     if (mSourceObject->isAvatar())
     {
-        ((LLVOAvatar*)(LLViewerObject*)mSourceObject)->setAnimationData("PointAtPoint", (void *)&mTargetPos);
+        ((LLVOAvatar*)(LLViewerObject*)mSourceObject)->setAnimationData(LLCharacter::ANIM_CHANNEL_POINT_AT_POINT, (void *)&mTargetPos);
     }
 
     return true;

@@ -27,35 +27,43 @@
 #define LLFLOATERCONVERSATIONPREVIEW_H_
 
 #include "llchathistory.h"
+#include "llchatservicehistory.h"
 #include "llfloater.h"
 
 extern const std::string LL_FCP_COMPLETE_NAME;  //"complete_name"
 extern const std::string LL_FCP_ACCOUNT_NAME;       //"user_name"
+extern const std::string LL_FCP_PARTICIPANT_ID;     //"participant_id"
 
 class LLSpinCtrl;
 
 class LLFloaterConversationPreview final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterConversationPreview, LLFloater);
 
     LLFloaterConversationPreview(const LLSD& session_id);
     virtual ~LLFloaterConversationPreview();
 
-    virtual BOOL postBuild();
+    bool postBuild() override;
     void setPages(std::list<LLSD>* messages,const std::string& file_name);
 
-    virtual void draw();
-    virtual void onOpen(const LLSD& key);
-    virtual void onClose(bool app_quitting);
+    void draw() override;
+    void onOpen(const LLSD& key) override;
+    void onClose(bool app_quitting) override;
+
+    // Fence outstanding loads and clear the visible history after account deletion.
+    void invalidateHistory();
 
 private:
+    // Non-P2P previews retain the legacy loader, while P2P previews use the shared
+    // stitched loader and resident snapshot stream.
     void onMoreHistoryBtnClick();
     void showHistory();
 
-    LLMutex         mMutex;
     LLSpinCtrl*     mPageSpinner;
     LLChatHistory*  mChatHistory;
     LLUUID          mSessionID;
+    LLUUID          mParticipantID;
     int             mCurrentPage;
     int             mPageSize;
 
@@ -67,6 +75,11 @@ private:
     bool            mHistoryThreadsBusy;
     bool            mOpened;
     bool            mIsGroup;
+    bool            mIsP2P;
+
+    // Fence legacy completions across close, reopen, and deletion.
+    U64             mServiceToken;
+    LLChatServiceHistory::History mServiceHistory;
 };
 
 #endif /* LLFLOATERCONVERSATIONPREVIEW_H_ */

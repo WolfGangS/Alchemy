@@ -32,151 +32,144 @@
 
 class LLVector3d
 {
-    public:
-        F64 mdV[3];
+public:
+    F64 mdV[3] {};
 
-        const static LLVector3d zero;
-        const static LLVector3d x_axis;
-        const static LLVector3d y_axis;
-        const static LLVector3d z_axis;
-        const static LLVector3d x_axis_neg;
-        const static LLVector3d y_axis_neg;
-        const static LLVector3d z_axis_neg;
+    const static LLVector3d zero;
+    const static LLVector3d x_axis;
+    const static LLVector3d y_axis;
+    const static LLVector3d z_axis;
+    const static LLVector3d x_axis_neg;
+    const static LLVector3d y_axis_neg;
+    const static LLVector3d z_axis_neg;
 
-        inline LLVector3d();                            // Initializes LLVector3d to (0, 0, 0)
-        inline LLVector3d(const F64 x, const F64 y, const F64 z);           // Initializes LLVector3d to (x. y, z)
-        inline explicit LLVector3d(const F64 *vec);             // Initializes LLVector3d to (vec[0]. vec[1], vec[2])
-        inline explicit LLVector3d(const LLVector3 &vec);
-        explicit LLVector3d(const LLSD& sd)
-        {
-            setValue(sd);
-        }
+    constexpr LLVector3d() noexcept = default;                                          // Initializes LLVector3d to (0, 0, 0)
+    constexpr LLVector3d(const F64 x, const F64 y, const F64 z) noexcept;               // Initializes LLVector3d to (x. y, z)
+    constexpr explicit LLVector3d(const F64 *vec) noexcept;                             // Initializes LLVector3d to (vec[0]. vec[1], vec[2])
+    constexpr explicit LLVector3d(const LLVector3 &vec) noexcept;
+    explicit LLVector3d(const LLSD& sd)
+    {
+        setValue(sd);
+    }
 
-        void setValue(const LLSD& sd)
-        {
-            mdV[0] = sd[0].asReal();
-            mdV[1] = sd[1].asReal();
-            mdV[2] = sd[2].asReal();
-        }
+    void setValue(const LLSD& sd)
+    {
+        mdV[VX] = sd[0].asReal();
+        mdV[VY] = sd[1].asReal();
+        mdV[VZ] = sd[2].asReal();
+    }
 
-        LLSD getValue() const
-        {
-            LLSD ret;
-            ret[0] = mdV[0];
-            ret[1] = mdV[1];
-            ret[2] = mdV[2];
-            return ret;
-        }
+    LLSD getValue() const
+    {
+        LLSD ret;
+        ret[0] = mdV[VX];
+        ret[1] = mdV[VY];
+        ret[2] = mdV[VZ];
+        return ret;
+    }
 
-        inline BOOL isFinite() const;                                   // checks to see if all values of LLVector3d are finite
-        BOOL        clamp(const F64 min, const F64 max);        // Clamps all values to (min,max), returns TRUE if data changed
-        BOOL        abs();                      // sets all values to absolute value of original value (first octant), returns TRUE if changed
+    inline bool isFinite() const;                                   // checks to see if all values of LLVector3d are finite
+    bool        clamp(const F64 min, const F64 max);        // Clamps all values to (min,max), returns true if data changed
+    bool        abs();                      // sets all values to absolute value of original value (first octant), returns true if changed
 
-        inline const LLVector3d&    clear();        // Clears LLVector3d to (0, 0, 0, 1)
-        inline const LLVector3d&    clearVec();     // deprecated
-        inline const LLVector3d&    setZero();      // Zero LLVector3d to (0, 0, 0, 0)
-        inline const LLVector3d&    zeroVec();      // deprecated
-        inline const LLVector3d&    set(const F64 x, const F64 y, const F64 z); // Sets LLVector3d to (x, y, z, 1)
-        inline const LLVector3d&    set(const LLVector3d &vec); // Sets LLVector3d to vec
-        inline const LLVector3d&    set(const F64 *vec);        // Sets LLVector3d to vec
-        inline const LLVector3d&    set(const LLVector3 &vec);
-        inline const LLVector3d&    setVec(const F64 x, const F64 y, const F64 z);  // deprecated
-        inline const LLVector3d&    setVec(const LLVector3d &vec);  // deprecated
-        inline const LLVector3d&    setVec(const F64 *vec);         // deprecated
-        inline const LLVector3d&    setVec(const LLVector3 &vec);   // deprecated
+    constexpr const LLVector3d& clear() noexcept;    // Clears LLVector3d to (0, 0, 0, 1)
+    constexpr const LLVector3d& clearVec() noexcept; // deprecated
+    constexpr const LLVector3d& setZero() noexcept;  // Zero LLVector3d to (0, 0, 0, 0)
+    constexpr const LLVector3d& zeroVec() noexcept;  // deprecated
+    constexpr const LLVector3d& set(const F64 x, const F64 y, const F64 z) noexcept; // Sets LLVector3d to (x, y, z, 1)
+    constexpr const LLVector3d& set(const LLVector3d &vec) noexcept; // Sets LLVector3d to vec
+    constexpr const LLVector3d& set(const F64 *vec) noexcept;        // Sets LLVector3d to vec
+    constexpr const LLVector3d& set(const LLVector3 &vec) noexcept;
+    constexpr const LLVector3d& setVec(const F64 x, const F64 y, const F64 z) noexcept; // deprecated
+    constexpr const LLVector3d& setVec(const LLVector3d &vec) noexcept; // deprecated
+    constexpr const LLVector3d& setVec(const F64 *vec) noexcept;        // deprecated
+    constexpr const LLVector3d& setVec(const LLVector3 &vec) noexcept;  // deprecated
 
-        F64     magVec() const;             // deprecated
-        F64     magVecSquared() const;      // deprecated
-        inline F64      normVec();                  // deprecated
+    F64     magVec() const;             // deprecated
+    constexpr F64 magVecSquared() const noexcept; // deprecated
+    inline F64      normVec();                  // deprecated
 
-        F64 length() const;         // Returns magnitude of LLVector3d
-        F64 lengthSquared() const;  // Returns magnitude squared of LLVector3d
-        inline F64 normalize();     // Normalizes and returns the magnitude of LLVector3d
+    F64 length() const;         // Returns magnitude of LLVector3d
+    constexpr F64 lengthSquared() const noexcept;  // Returns magnitude squared of LLVector3d
+    inline F64 normalize();     // Normalizes and returns the magnitude of LLVector3d
 
-        const LLVector3d&   rotVec(const F64 angle, const LLVector3d &vec); // Rotates about vec by angle radians
-        const LLVector3d&   rotVec(const F64 angle, const F64 x, const F64 y, const F64 z);     // Rotates about x,y,z by angle radians
-        const LLVector3d&   rotVec(const LLMatrix3 &mat);               // Rotates by LLMatrix4 mat
-        const LLVector3d&   rotVec(const LLQuaternion &q);              // Rotates by LLQuaternion q
+    const LLVector3d&   rotVec(const F64 angle, const LLVector3d &vec); // Rotates about vec by angle radians
+    const LLVector3d&   rotVec(const F64 angle, const F64 x, const F64 y, const F64 z);     // Rotates about x,y,z by angle radians
+    const LLVector3d&   rotVec(const LLMatrix3 &mat);               // Rotates by LLMatrix4 mat
+    const LLVector3d&   rotVec(const LLQuaternion &q);              // Rotates by LLQuaternion q
 
-        BOOL isNull() const;            // Returns TRUE if vector has a _very_small_ length
-        BOOL isExactlyZero() const      { return !mdV[VX] && !mdV[VY] && !mdV[VZ]; }
+    constexpr bool isNull() const noexcept;        // Returns true if vector has a _very_small_ length
+    constexpr bool isExactlyZero() const noexcept { return !mdV[VX] && !mdV[VY] && !mdV[VZ]; }
 
-        const LLVector3d&   operator=(const LLVector4 &a);
+    const LLVector3d&   operator=(const LLVector4 &a);
 
-        F64 operator[](int idx) const { return mdV[idx]; }
-        F64 &operator[](int idx) { return mdV[idx]; }
+    constexpr F64 operator[](int idx) const noexcept { return mdV[idx]; }
+    constexpr F64 &operator[](int idx) noexcept { return mdV[idx]; }
 
-        friend LLVector3d operator+(const LLVector3d& a, const LLVector3d& b);  // Return vector a + b
-        friend LLVector3d operator-(const LLVector3d& a, const LLVector3d& b);  // Return vector a minus b
-        friend F64 operator*(const LLVector3d& a, const LLVector3d& b);     // Return a dot b
-        friend LLVector3d operator%(const LLVector3d& a, const LLVector3d& b);  // Return a cross b
-        friend LLVector3d operator*(const LLVector3d& a, const F64 k);              // Return a times scaler k
-        friend LLVector3d operator/(const LLVector3d& a, const F64 k);              // Return a divided by scaler k
-        friend LLVector3d operator*(const F64 k, const LLVector3d& a);              // Return a times scaler k
-        friend bool operator==(const LLVector3d& a, const LLVector3d& b);       // Return a == b
-        friend bool operator!=(const LLVector3d& a, const LLVector3d& b);       // Return a != b
+    friend constexpr LLVector3d operator+(const LLVector3d& a, const LLVector3d& b) noexcept;  // Return vector a + b
+    friend constexpr LLVector3d operator-(const LLVector3d& a, const LLVector3d& b) noexcept;  // Return vector a minus b
+    friend constexpr F64 operator*(const LLVector3d& a, const LLVector3d& b) noexcept;         // Return a dot b
+    friend constexpr LLVector3d operator%(const LLVector3d& a, const LLVector3d& b) noexcept;  // Return a cross b
+    friend constexpr LLVector3d operator*(const LLVector3d& a, const F64 k) noexcept;          // Return a times scaler k
+    friend constexpr LLVector3d operator/(const LLVector3d& a, const F64 k) noexcept;          // Return a divided by scaler k
+    friend constexpr LLVector3d operator*(const F64 k, const LLVector3d& a) noexcept;          // Return a times scaler k
+    friend constexpr bool operator==(const LLVector3d& a, const LLVector3d& b) noexcept;       // Return a == b
+    friend constexpr bool operator!=(const LLVector3d& a, const LLVector3d& b) noexcept;       // Return a != b
 // [RLVa:KB] - RlvBehaviourModifierCompMin/Max
-        friend bool operator<(const LLVector3 &a, const LLVector3 &b);      // Return a < b
+    friend constexpr bool operator<(const LLVector3d &a, const LLVector3d &b) noexcept;        // Return a < b
 // [/RLVa:KB]
 
-        friend const LLVector3d& operator+=(LLVector3d& a, const LLVector3d& b);    // Return vector a + b
-        friend const LLVector3d& operator-=(LLVector3d& a, const LLVector3d& b);    // Return vector a minus b
-        friend const LLVector3d& operator%=(LLVector3d& a, const LLVector3d& b);    // Return a cross b
-        friend const LLVector3d& operator*=(LLVector3d& a, const F64 k);                // Return a times scaler k
-        friend const LLVector3d& operator/=(LLVector3d& a, const F64 k);                // Return a divided by scaler k
+    friend constexpr const LLVector3d& operator+=(LLVector3d& a, const LLVector3d& b) noexcept;    // Return vector a + b
+    friend constexpr const LLVector3d& operator-=(LLVector3d& a, const LLVector3d& b) noexcept;    // Return vector a minus b
+    friend constexpr const LLVector3d& operator%=(LLVector3d& a, const LLVector3d& b) noexcept;    // Return a cross b
+    friend constexpr const LLVector3d& operator*=(LLVector3d& a, const F64 k) noexcept;            // Return a times scaler k
+    friend constexpr const LLVector3d& operator/=(LLVector3d& a, const F64 k) noexcept;            // Return a divided by scaler k
 
-        friend LLVector3d operator-(const LLVector3d& a);                   // Return vector -a
+    friend constexpr LLVector3d operator-(const LLVector3d& a) noexcept;                   // Return vector -a
 
-        friend std::ostream&     operator<<(std::ostream& s, const LLVector3d& a);      // Stream a
+    friend std::ostream&     operator<<(std::ostream& s, const LLVector3d& a);      // Stream a
 
-        static BOOL parseVector3d(const std::string& buf, LLVector3d* value);
-
+    static bool parseVector3d(const std::string& buf, LLVector3d* value);
 };
-static_assert(std::is_trivially_copyable<LLVector3d>::value, "LLVector3d must be trivially copyable");
-static_assert(std::is_trivially_destructible<LLVector3d>::value, "LLVector3d must be trivially destructible");
+
+static_assert(std::is_trivially_copyable<LLVector3d>::value, "LLVector3d must be trivial copy");
+static_assert(std::is_trivially_move_assignable<LLVector3d>::value, "LLVector3d must be trivial move");
 static_assert(std::is_standard_layout<LLVector3d>::value, "LLVector3d must be a standard layout type");
 
 typedef LLVector3d LLGlobalVec;
 
-inline const LLVector3d &LLVector3d::set(const LLVector3 &vec)
+constexpr const LLVector3d &LLVector3d::set(const LLVector3 &vec) noexcept
 {
-    mdV[0] = vec.mV[0];
-    mdV[1] = vec.mV[1];
-    mdV[2] = vec.mV[2];
+    mdV[VX] = vec.mV[VX];
+    mdV[VY] = vec.mV[VY];
+    mdV[VZ] = vec.mV[VZ];
     return *this;
 }
 
-inline const LLVector3d &LLVector3d::setVec(const LLVector3 &vec)
+constexpr const LLVector3d &LLVector3d::setVec(const LLVector3 &vec) noexcept
 {
-    mdV[0] = vec.mV[0];
-    mdV[1] = vec.mV[1];
-    mdV[2] = vec.mV[2];
+    mdV[VX] = vec.mV[VX];
+    mdV[VY] = vec.mV[VY];
+    mdV[VZ] = vec.mV[VZ];
     return *this;
 }
 
 
-inline LLVector3d::LLVector3d(void)
-{
-    mdV[0] = 0.f;
-    mdV[1] = 0.f;
-    mdV[2] = 0.f;
-}
-
-inline LLVector3d::LLVector3d(const F64 x, const F64 y, const F64 z)
+constexpr LLVector3d::LLVector3d(const F64 x, const F64 y, const F64 z) noexcept
 {
     mdV[VX] = x;
     mdV[VY] = y;
     mdV[VZ] = z;
 }
 
-inline LLVector3d::LLVector3d(const F64 *vec)
+constexpr LLVector3d::LLVector3d(const F64 *vec) noexcept
 {
     mdV[VX] = vec[VX];
     mdV[VY] = vec[VY];
     mdV[VZ] = vec[VZ];
 }
 
-inline LLVector3d::LLVector3d(const LLVector3 &vec)
+constexpr LLVector3d::LLVector3d(const LLVector3 &vec) noexcept
 {
     mdV[VX] = vec.mV[VX];
     mdV[VY] = vec.mV[VY];
@@ -195,7 +188,7 @@ inline LLVector3d::LLVector3d(const LLVector3d &copy)
 // Destructors
 
 // checker
-inline BOOL LLVector3d::isFinite() const
+inline bool LLVector3d::isFinite() const
 {
     return (llfinite(mdV[VX]) && llfinite(mdV[VY]) && llfinite(mdV[VZ]));
 }
@@ -203,39 +196,39 @@ inline BOOL LLVector3d::isFinite() const
 
 // Clear and Assignment Functions
 
-inline const LLVector3d&    LLVector3d::clear(void)
+constexpr const LLVector3d& LLVector3d::clear() noexcept
 {
-    mdV[0] = 0.f;
-    mdV[1] = 0.f;
-    mdV[2]= 0.f;
+    mdV[VX] = 0.f;
+    mdV[VY] = 0.f;
+    mdV[VZ] = 0.f;
     return (*this);
 }
 
-inline const LLVector3d&    LLVector3d::clearVec(void)
+constexpr const LLVector3d& LLVector3d::clearVec() noexcept
 {
-    mdV[0] = 0.f;
-    mdV[1] = 0.f;
-    mdV[2]= 0.f;
+    mdV[VX] = 0.f;
+    mdV[VY] = 0.f;
+    mdV[VZ] = 0.f;
     return (*this);
 }
 
-inline const LLVector3d&    LLVector3d::setZero(void)
+constexpr const LLVector3d& LLVector3d::setZero() noexcept
 {
-    mdV[0] = 0.f;
-    mdV[1] = 0.f;
-    mdV[2] = 0.f;
+    mdV[VX] = 0.f;
+    mdV[VY] = 0.f;
+    mdV[VZ] = 0.f;
     return (*this);
 }
 
-inline const LLVector3d&    LLVector3d::zeroVec(void)
+constexpr const LLVector3d& LLVector3d::zeroVec() noexcept
 {
-    mdV[0] = 0.f;
-    mdV[1] = 0.f;
-    mdV[2] = 0.f;
+    mdV[VX] = 0.f;
+    mdV[VY] = 0.f;
+    mdV[VZ] = 0.f;
     return (*this);
 }
 
-inline const LLVector3d&    LLVector3d::set(const F64 x, const F64 y, const F64 z)
+constexpr const LLVector3d& LLVector3d::set(const F64 x, const F64 y, const F64 z) noexcept
 {
     mdV[VX] = x;
     mdV[VY] = y;
@@ -243,23 +236,23 @@ inline const LLVector3d&    LLVector3d::set(const F64 x, const F64 y, const F64 
     return (*this);
 }
 
-inline const LLVector3d&    LLVector3d::set(const LLVector3d &vec)
+constexpr const LLVector3d& LLVector3d::set(const LLVector3d &vec) noexcept
 {
-    mdV[0] = vec.mdV[0];
-    mdV[1] = vec.mdV[1];
-    mdV[2] = vec.mdV[2];
+    mdV[VX] = vec.mdV[VX];
+    mdV[VY] = vec.mdV[VY];
+    mdV[VZ] = vec.mdV[VZ];
     return (*this);
 }
 
-inline const LLVector3d&    LLVector3d::set(const F64 *vec)
+constexpr const LLVector3d& LLVector3d::set(const F64 *vec) noexcept
 {
-    mdV[0] = vec[0];
-    mdV[1] = vec[1];
-    mdV[2] = vec[2];
+    mdV[VX] = vec[0];
+    mdV[VY] = vec[1];
+    mdV[VZ] = vec[2];
     return (*this);
 }
 
-inline const LLVector3d&    LLVector3d::setVec(const F64 x, const F64 y, const F64 z)
+constexpr const LLVector3d& LLVector3d::setVec(const F64 x, const F64 y, const F64 z) noexcept
 {
     mdV[VX] = x;
     mdV[VY] = y;
@@ -267,61 +260,62 @@ inline const LLVector3d&    LLVector3d::setVec(const F64 x, const F64 y, const F
     return (*this);
 }
 
-inline const LLVector3d&    LLVector3d::setVec(const LLVector3d &vec)
+constexpr const LLVector3d& LLVector3d::setVec(const LLVector3d& vec) noexcept
 {
-    mdV[0] = vec.mdV[0];
-    mdV[1] = vec.mdV[1];
-    mdV[2] = vec.mdV[2];
+    mdV[VX] = vec.mdV[VX];
+    mdV[VY] = vec.mdV[VY];
+    mdV[VZ] = vec.mdV[VZ];
     return (*this);
 }
 
-inline const LLVector3d&    LLVector3d::setVec(const F64 *vec)
+constexpr const LLVector3d& LLVector3d::setVec(const F64* vec) noexcept
 {
-    mdV[0] = vec[0];
-    mdV[1] = vec[1];
-    mdV[2] = vec[2];
+    mdV[VX] = vec[VX];
+    mdV[VY] = vec[VY];
+    mdV[VZ] = vec[VZ];
     return (*this);
 }
 
-inline F64 LLVector3d::normVec(void)
+inline F64 LLVector3d::normVec()
 {
-    F64 mag = (F32) sqrt(mdV[0]*mdV[0] + mdV[1]*mdV[1] + mdV[2]*mdV[2]);
+    F64 mag = (F32)sqrt(mdV[VX]*mdV[VX] + mdV[VY]*mdV[VY] + mdV[VZ]*mdV[VZ]); // This explicit cast to F32 limits the precision for numerical stability.
+                                                                              // Without it, Unit test "v3dmath_h" fails at "1:angle_between" on macos.
     F64 oomag;
 
     if (mag > FP_MAG_THRESHOLD)
     {
-        oomag = 1.f/mag;
-        mdV[0] *= oomag;
-        mdV[1] *= oomag;
-        mdV[2] *= oomag;
+        oomag = 1.0/mag;
+        mdV[VX] *= oomag;
+        mdV[VY] *= oomag;
+        mdV[VZ] *= oomag;
     }
     else
     {
-        mdV[0] = 0.f;
-        mdV[1] = 0.f;
-        mdV[2] = 0.f;
+        mdV[VX] = 0.0;
+        mdV[VY] = 0.0;
+        mdV[VZ] = 0.0;
         mag = 0;
     }
     return (mag);
 }
 
-inline F64 LLVector3d::normalize(void)
+inline F64 LLVector3d::normalize()
 {
-    F64 mag = (F32) sqrt(mdV[0]*mdV[0] + mdV[1]*mdV[1] + mdV[2]*mdV[2]);
+    F64 mag = (F32)sqrt(mdV[VX]*mdV[VX] + mdV[VY]*mdV[VY] + mdV[VZ]*mdV[VZ]); // Same as in normVec() above.
     F64 oomag;
 
     if (mag > FP_MAG_THRESHOLD)
     {
-        oomag = 1.f/mag;
-        mdV[0] *= oomag;
-        mdV[1] *= oomag;
-        mdV[2] *= oomag;
+        oomag = 1.0/mag;
+        mdV[VX] *= oomag;
+        mdV[VY] *= oomag;
+        mdV[VZ] *= oomag;
     }
     else
     {
-        mdV[0] = 0.f;
-        mdV[1] = 0.f;
-        mdV[2] = 0.f;
+        mdV[VX] = 0.0;
+        mdV[VY] = 0.0;
+        mdV[VZ] = 0.0;
         mag = 0;
     }
     return (mag);
@@ -329,150 +323,150 @@ inline F64 LLVector3d::normalize(void)
 
 // LLVector3d Magnitude and Normalization Functions
 
-inline F64  LLVector3d::magVec(void) const
+inline F64 LLVector3d::magVec() const
 {
-    return (F32) sqrt(mdV[0]*mdV[0] + mdV[1]*mdV[1] + mdV[2]*mdV[2]);
+    return sqrt(mdV[VX]*mdV[VX] + mdV[VY]*mdV[VY] + mdV[VZ]*mdV[VZ]);
 }
 
-inline F64  LLVector3d::magVecSquared(void) const
+constexpr F64 LLVector3d::magVecSquared() const noexcept
 {
-    return mdV[0]*mdV[0] + mdV[1]*mdV[1] + mdV[2]*mdV[2];
+    return mdV[VX]*mdV[VX] + mdV[VY]*mdV[VY] + mdV[VZ]*mdV[VZ];
 }
 
-inline F64  LLVector3d::length(void) const
+inline F64 LLVector3d::length() const
 {
-    return (F32) sqrt(mdV[0]*mdV[0] + mdV[1]*mdV[1] + mdV[2]*mdV[2]);
+    return sqrt(mdV[VX]*mdV[VX] + mdV[VY]*mdV[VY] + mdV[VZ]*mdV[VZ]);
 }
 
-inline F64  LLVector3d::lengthSquared(void) const
+constexpr F64 LLVector3d::lengthSquared() const noexcept
 {
-    return mdV[0]*mdV[0] + mdV[1]*mdV[1] + mdV[2]*mdV[2];
+    return mdV[VX]*mdV[VX] + mdV[VY]*mdV[VY] + mdV[VZ]*mdV[VZ];
 }
 
-inline LLVector3d operator+(const LLVector3d& a, const LLVector3d& b)
+inline constexpr LLVector3d operator+(const LLVector3d& a, const LLVector3d& b) noexcept
 {
     LLVector3d c(a);
     return c += b;
 }
 
-inline LLVector3d operator-(const LLVector3d& a, const LLVector3d& b)
+inline constexpr LLVector3d operator-(const LLVector3d& a, const LLVector3d& b) noexcept
 {
     LLVector3d c(a);
     return c -= b;
 }
 
-inline F64  operator*(const LLVector3d& a, const LLVector3d& b)
+inline constexpr F64 operator*(const LLVector3d& a, const LLVector3d& b) noexcept
 {
-    return (a.mdV[0]*b.mdV[0] + a.mdV[1]*b.mdV[1] + a.mdV[2]*b.mdV[2]);
+    return (a.mdV[VX]*b.mdV[VX] + a.mdV[VY]*b.mdV[VY] + a.mdV[VZ]*b.mdV[VZ]);
 }
 
-inline LLVector3d operator%(const LLVector3d& a, const LLVector3d& b)
+inline constexpr LLVector3d operator%(const LLVector3d& a, const LLVector3d& b) noexcept
 {
-    return LLVector3d( a.mdV[1]*b.mdV[2] - b.mdV[1]*a.mdV[2], a.mdV[2]*b.mdV[0] - b.mdV[2]*a.mdV[0], a.mdV[0]*b.mdV[1] - b.mdV[0]*a.mdV[1] );
+    return LLVector3d( a.mdV[VY]*b.mdV[VZ] - b.mdV[VY]*a.mdV[VZ], a.mdV[VZ]*b.mdV[VX] - b.mdV[VZ]*a.mdV[VX], a.mdV[VX]*b.mdV[VY] - b.mdV[VX]*a.mdV[VY] );
 }
 
-inline LLVector3d operator/(const LLVector3d& a, const F64 k)
+inline constexpr LLVector3d operator/(const LLVector3d& a, const F64 k) noexcept
 {
     F64 t = 1.f / k;
-    return LLVector3d( a.mdV[0] * t, a.mdV[1] * t, a.mdV[2] * t );
+    return LLVector3d( a.mdV[VX] * t, a.mdV[VY] * t, a.mdV[VZ] * t );
 }
 
-inline LLVector3d operator*(const LLVector3d& a, const F64 k)
+inline constexpr LLVector3d operator*(const LLVector3d& a, const F64 k) noexcept
 {
-    return LLVector3d( a.mdV[0] * k, a.mdV[1] * k, a.mdV[2] * k );
+    return LLVector3d( a.mdV[VX] * k, a.mdV[VY] * k, a.mdV[VZ] * k );
 }
 
-inline LLVector3d operator*(F64 k, const LLVector3d& a)
+inline constexpr LLVector3d operator*(F64 k, const LLVector3d& a) noexcept
 {
-    return LLVector3d( a.mdV[0] * k, a.mdV[1] * k, a.mdV[2] * k );
+    return LLVector3d( a.mdV[VX] * k, a.mdV[VY] * k, a.mdV[VZ] * k );
 }
 
-inline bool operator==(const LLVector3d& a, const LLVector3d& b)
+inline constexpr bool operator==(const LLVector3d& a, const LLVector3d& b) noexcept
 {
-    return (  (a.mdV[0] == b.mdV[0])
-            &&(a.mdV[1] == b.mdV[1])
-            &&(a.mdV[2] == b.mdV[2]));
+    return (  (a.mdV[VX] == b.mdV[VX])
+            &&(a.mdV[VY] == b.mdV[VY])
+            &&(a.mdV[VZ] == b.mdV[VZ]));
 }
 
-inline bool operator!=(const LLVector3d& a, const LLVector3d& b)
+inline constexpr bool operator!=(const LLVector3d& a, const LLVector3d& b) noexcept
 {
-    return (  (a.mdV[0] != b.mdV[0])
-            ||(a.mdV[1] != b.mdV[1])
-            ||(a.mdV[2] != b.mdV[2]));
+    return (  (a.mdV[VX] != b.mdV[VX])
+            ||(a.mdV[VY] != b.mdV[VY])
+            ||(a.mdV[VZ] != b.mdV[VZ]));
 }
 
 // [RLVa:KB] - RlvBehaviourModifierCompMin/Max
-inline bool operator<(const LLVector3d& lhs, const LLVector3d& rhs)
+inline constexpr bool operator<(const LLVector3d& lhs, const LLVector3d& rhs) noexcept
 {
     return std::tie(lhs.mdV[0], lhs.mdV[1], lhs.mdV[2]) < std::tie(rhs.mdV[0], rhs.mdV[1], rhs.mdV[2]);
 }
 // [/RLVa:KB]
 
-inline const LLVector3d& operator+=(LLVector3d& a, const LLVector3d& b)
+inline constexpr const LLVector3d& operator+=(LLVector3d& a, const LLVector3d& b) noexcept
 {
-    a.mdV[0] += b.mdV[0];
-    a.mdV[1] += b.mdV[1];
-    a.mdV[2] += b.mdV[2];
+    a.mdV[VX] += b.mdV[VX];
+    a.mdV[VY] += b.mdV[VY];
+    a.mdV[VZ] += b.mdV[VZ];
     return a;
 }
 
-inline const LLVector3d& operator-=(LLVector3d& a, const LLVector3d& b)
+inline constexpr const LLVector3d& operator-=(LLVector3d& a, const LLVector3d& b) noexcept
 {
-    a.mdV[0] -= b.mdV[0];
-    a.mdV[1] -= b.mdV[1];
-    a.mdV[2] -= b.mdV[2];
+    a.mdV[VX] -= b.mdV[VX];
+    a.mdV[VY] -= b.mdV[VY];
+    a.mdV[VZ] -= b.mdV[VZ];
     return a;
 }
 
-inline const LLVector3d& operator%=(LLVector3d& a, const LLVector3d& b)
+inline constexpr const LLVector3d& operator%=(LLVector3d& a, const LLVector3d& b) noexcept
 {
-    LLVector3d ret( a.mdV[1]*b.mdV[2] - b.mdV[1]*a.mdV[2], a.mdV[2]*b.mdV[0] - b.mdV[2]*a.mdV[0], a.mdV[0]*b.mdV[1] - b.mdV[0]*a.mdV[1]);
+    LLVector3d ret( a.mdV[VY]*b.mdV[VZ] - b.mdV[VY]*a.mdV[VZ], a.mdV[VZ]*b.mdV[VX] - b.mdV[VZ]*a.mdV[VX], a.mdV[VX]*b.mdV[VY] - b.mdV[VX]*a.mdV[VY]);
     a = ret;
     return a;
 }
 
-inline const LLVector3d& operator*=(LLVector3d& a, const F64 k)
+inline constexpr const LLVector3d& operator*=(LLVector3d& a, const F64 k) noexcept
 {
-    a.mdV[0] *= k;
-    a.mdV[1] *= k;
-    a.mdV[2] *= k;
+    a.mdV[VX] *= k;
+    a.mdV[VY] *= k;
+    a.mdV[VZ] *= k;
     return a;
 }
 
-inline const LLVector3d& operator/=(LLVector3d& a, const F64 k)
+inline constexpr const LLVector3d& operator/=(LLVector3d& a, const F64 k) noexcept
 {
     F64 t = 1.f / k;
-    a.mdV[0] *= t;
-    a.mdV[1] *= t;
-    a.mdV[2] *= t;
+    a.mdV[VX] *= t;
+    a.mdV[VY] *= t;
+    a.mdV[VZ] *= t;
     return a;
 }
 
-inline LLVector3d operator-(const LLVector3d& a)
+inline constexpr LLVector3d operator-(const LLVector3d& a) noexcept
 {
-    return LLVector3d( -a.mdV[0], -a.mdV[1], -a.mdV[2] );
+    return LLVector3d( -a.mdV[VX], -a.mdV[VY], -a.mdV[VZ] );
 }
 
 inline F64  dist_vec(const LLVector3d& a, const LLVector3d& b)
 {
-    F64 x = a.mdV[0] - b.mdV[0];
-    F64 y = a.mdV[1] - b.mdV[1];
-    F64 z = a.mdV[2] - b.mdV[2];
+    F64 x = a.mdV[VX] - b.mdV[VX];
+    F64 y = a.mdV[VY] - b.mdV[VY];
+    F64 z = a.mdV[VZ] - b.mdV[VZ];
     return (F32) sqrt( x*x + y*y + z*z );
 }
 
 inline F64  dist_vec_squared(const LLVector3d& a, const LLVector3d& b)
 {
-    F64 x = a.mdV[0] - b.mdV[0];
-    F64 y = a.mdV[1] - b.mdV[1];
-    F64 z = a.mdV[2] - b.mdV[2];
+    F64 x = a.mdV[VX] - b.mdV[VX];
+    F64 y = a.mdV[VY] - b.mdV[VY];
+    F64 z = a.mdV[VZ] - b.mdV[VZ];
     return x*x + y*y + z*z;
 }
 
 inline F64  dist_vec_squared2D(const LLVector3d& a, const LLVector3d& b)
 {
-    F64 x = a.mdV[0] - b.mdV[0];
-    F64 y = a.mdV[1] - b.mdV[1];
+    F64 x = a.mdV[VX] - b.mdV[VX];
+    F64 y = a.mdV[VY] - b.mdV[VY];
     return x*x + y*y;
 }
 
@@ -485,13 +479,13 @@ inline LLVector3d lerp(const LLVector3d& a, const LLVector3d& b, const F64 u)
 }
 
 
-inline BOOL LLVector3d::isNull() const
+constexpr bool LLVector3d::isNull() const noexcept
 {
     if ( F_APPROXIMATELY_ZERO > mdV[VX]*mdV[VX] + mdV[VY]*mdV[VY] + mdV[VZ]*mdV[VZ] )
     {
-        return TRUE;
+        return true;
     }
-    return FALSE;
+    return false;
 }
 
 
@@ -508,7 +502,7 @@ inline F64 angle_between(const LLVector3d& a, const LLVector3d& b)
     return angle;
 }
 
-inline BOOL are_parallel(const LLVector3d& a, const LLVector3d& b, const F64 epsilon)
+inline bool are_parallel(const LLVector3d& a, const LLVector3d& b, const F64 epsilon)
 {
     LLVector3d an = a;
     LLVector3d bn = b;
@@ -517,10 +511,9 @@ inline BOOL are_parallel(const LLVector3d& a, const LLVector3d& b, const F64 eps
     F64 dot = an * bn;
     if ( (1.0f - fabs(dot)) < epsilon)
     {
-        return TRUE;
+        return true;
     }
-    return FALSE;
-
+    return false;
 }
 
 inline LLVector3d projected_vec(const LLVector3d& a, const LLVector3d& b)
@@ -540,5 +533,15 @@ inline LLVector3d inverse_projected_vec(const LLVector3d& a, const LLVector3d& b
     F64 dot_product = normalized_a * normalized_b;
     return normalized_a * (b_length / dot_product);
 }
+
+// Defined out-of-line after the inline constexpr ctor bodies are visible so
+// the constant initialisation can call those constructors at compile time.
+inline constexpr LLVector3d LLVector3d::zero       {};
+inline constexpr LLVector3d LLVector3d::x_axis     { 1.0, 0.0, 0.0};
+inline constexpr LLVector3d LLVector3d::y_axis     { 0.0, 1.0, 0.0};
+inline constexpr LLVector3d LLVector3d::z_axis     { 0.0, 0.0, 1.0};
+inline constexpr LLVector3d LLVector3d::x_axis_neg {-1.0, 0.0, 0.0};
+inline constexpr LLVector3d LLVector3d::y_axis_neg { 0.0,-1.0, 0.0};
+inline constexpr LLVector3d LLVector3d::z_axis_neg { 0.0, 0.0,-1.0};
 
 #endif // LL_V3DMATH_H

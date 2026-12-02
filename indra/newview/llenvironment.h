@@ -27,8 +27,6 @@
 #ifndef LL_ENVIRONMENT_H
 #define LL_ENVIRONMENT_H
 
-#include <array>
-
 #include "llsingleton.h"
 #include "llmemory.h"
 #include "llsd.h"
@@ -39,6 +37,7 @@
 #include "llsettingsdaycycle.h"
 
 #include "llglslshader.h"
+#include "aluniformbuffer.h"
 
 #include <boost/signals2.hpp>
 
@@ -49,7 +48,7 @@ class LLViewerCamera;
 class LLParcel;
 
 //-------------------------------------------------------------------------
-class LLEnvironment final : public LLSimpleton<LLEnvironment>
+class LLEnvironment : public LLSimpleton<LLEnvironment>
 {
     LOG_CLASS(LLEnvironment);
 public:
@@ -128,8 +127,8 @@ public:
     bool                        canAgentUpdateRegionEnvironment() const;
 
     LLSettingsDay::ptr_t        getCurrentDay() const { return mCurrentEnvironment->getDayCycle(); }
-    const LLSettingsSky::ptr_t&     getCurrentSky() const;
-    const LLSettingsWater::ptr_t&   getCurrentWater() const;
+    LLSettingsSky::ptr_t        getCurrentSky() const;
+    LLSettingsWater::ptr_t      getCurrentWater() const;
 
     void                        update(const LLViewerCamera * cam);
 
@@ -140,6 +139,21 @@ public:
 
     // prepare settings to be applied to shaders (call whenever settings are updated)
     void                        updateSettingsUniforms();
+
+    // Upload (if dirty) and bind the shared Environment UBO at UB_ENVIRONMENT. Needs a GL
+    // context -- call from the render loop, alongside the reflection-probe UBO bind.
+    void                        bindEnvironmentUBO();
+
+    // Bind a copy of the Environment block whose lit terms take `sunlit` in place of the sky's
+    // sun or moon on its way down, for a pass that lights an object under a light of its own
+    // (the GLTF material preview). The next bindEnvironmentUBO() binds the shared block again.
+    void                        bindEnvironmentUBOLitBy(const LLColor3& sunlit);
+
+    // Release the Environment UBO's GL object on a context teardown (re-created lazily on the
+    // next bindEnvironmentUBO). Must be paired with the pipeline's GL-buffer teardown, mirroring
+    // the reflection-probe UBO: without it a GL destroy/restore cycle leaves a stale (or
+    // driver-recycled) buffer name bound at UB_ENVIRONMENT.
+    void                        releaseGLBuffers();
 
     void                        setSelectedEnvironment(EnvSelection_t env, LLSettingsBase::Seconds transition = TRANSITION_DEFAULT, bool forced = false);
     EnvSelection_t              getSelectedEnvironment() const                  { return mSelectedEnvironment; }
@@ -192,6 +206,9 @@ public:
     LLVector3                   getSunDirection() const;
     LLVector3                   getMoonDirection() const;
 
+    // getLightDirection() with z clamped above -0.1f; getClampedLightNorm() is this in OGL order
+    LLVector3                   getClampedLightDirection() const;
+
     // Returns light direction converted to CFR coord system
     LLVector4                   getLightDirectionCFR() const; // returns sun or moon depending on which is up
     LLVector4                   getSunDirectionCFR() const;
@@ -235,6 +252,8 @@ public:
     void                        updateParcel(S32 parcel_id, const LLSettingsWater::ptr_t &pwater, S32 day_length, S32 day_offset, altitudes_vect_t altitudes = altitudes_vect_t(), environment_apply_fn cb = environment_apply_fn());
     void                        resetParcel(S32 parcel_id, environment_apply_fn cb = environment_apply_fn());
 
+    void                        selectAgentEnvironment();
+
     S32                         calculateSkyTrackForAltitude(F64 altitude);
 
     const altitude_list_t &     getRegionAltitudes() const { return mTrackAltitudes; }
@@ -246,6 +265,87 @@ public:
     LLShaderUniforms mSkyUniforms[LLGLSLShader::SG_COUNT];
     // =======================================================================================
 
+    // ---- Shared environment uniform block (UB_ENVIRONMENT) --------------------------------
+    // std140-packed sky/water constants uploaded ONCE per frame and bound at a fixed engine
+    // binding point, replacing the per-shader re-upload of these values on every bind. Holds
+    // ONLY the constants that are (a) written exclusively by the settings path and (b) uniform
+    // across every shader in a frame. Per-pass / light-state uniforms (lightnorm, camPosLocal,
+    // water/clip plane, mirror flag, sky_hdr_scale, sun_up_factor,
+    // moisture/droplet/ice/moon_brightness/cloud_variance/sun_moon_glow_factor,
+    // density_multiplier) are deliberately re-pushed per context and STAY on the loose apply()
+    // path. (classic_mode is a compile-time program variant -- see CLASSIC_MODE.) One member
+    // is the camera's rather than the settings': eyeToSky, the rotation from the view's eye
+    // space to the sky dome's frame, taken from the camera update() is given -- the main view,
+    // or each probe face -- so every shader that hazes geometry works in the sky's frame.
+    //
+    // The sun's, moon's and ambient light the atmospherics read are here and nowhere else, as
+    // the terms worked from them: the light lit geometry takes (LLSettingsSky::getLitLightColors,
+    // the same LLPipeline's light 0 is), the sky dome's, and the ambient applySpecial decides,
+    // worked into calcAtmosphericVars' per-sky terms by packAtmosphericTerms. A pass that lights
+    // an object under a light of its own binds a copy (bindEnvironmentUBOLitBy).
+    //
+    // Field order/types/padding MUST byte-match the GLSL block. Each vec3 is paired with a
+    // trailing scalar so that scalar fills the vec3's std140 tail (the next member lands at
+    // offset+12) -- which is exactly how float[3]+float pack in C++, so this struct mirrors
+    // std140 with no manual inter-member padding among them. Only the round to a 16-byte
+    // multiple before eyeToSky needs explicit padding: a mat3 is three vec4-aligned columns.
+    // The atmospheric terms after it are vec3s with no scalar to pair, so each carries a pad.
+    // See packEnvironmentUBO() and the sEnvBlockFields table in llenvironment.cpp.
+    struct alignas(16) EnvironmentUBOData
+    {
+        F32 waterFogColor[4];
+        F32 blue_density[3];           F32 haze_density;
+        F32 blue_horizon[3];           F32 haze_horizon;
+        F32 cloud_pos_density1[3];     F32 distance_multiplier;
+        F32 cloud_pos_density2[3];     F32 cloud_scale;
+        F32 cloud_color[3];            F32 cloud_shadow;
+        F32 glow[3];                   F32 max_y;
+        F32 waterFogColorLinear[3];    F32 reflection_probe_ambiance;
+        F32 scene_light_strength;
+        F32 sky_sunlight_scale;
+        F32 sky_ambient_scale;
+        F32 gamma;
+        F32 waterFogKS;
+        F32 waterFogDensity;
+        F32 _pad0[2];
+        F32 eyeToSky[12];              // mat3: three columns, each padded to a vec4
+        // calcAtmosphericVars' terms of blue_density and haze_density alone (applySpecial)
+        F32 haze_extinction[3];        F32 _pad1;
+        F32 blue_weight[3];            F32 _pad2;
+        F32 haze_weight[3];            F32 _pad3;
+        // The light lit geometry takes, and the sky dome's and the clouds' (applySpecial)
+        F32 atmos_sunlit[3];           F32 _pad4;
+        F32 atmos_ambient[3];          F32 _pad5;
+        F32 sky_sunlight[3];           F32 _pad6;
+        F32 sky_light[3];              F32 _pad7;
+        F32 sky_ambient[3];            F32 _pad8;
+        // calcAtmosphericVars' terms of atmos_sunlit and atmos_ambient (packAtmosphericTerms)
+        F32 atmos_sunlit_linear[3];    F32 _pad9;
+        F32 atmos_amblit[3];           F32 _pad10;
+        F32 haze_additive[3];          F32 _pad11;
+        F32 haze_additive_glow[3];     F32 _pad12;
+        // the dome's and the clouds' terms of the sky's light and densities (applySpecial)
+        F32 sky_light_atten[3];        F32 _pad13;
+        F32 cloud_sunlight[3];         F32 _pad14;
+        F32 sky_ambient_below[3];      F32 _pad15;
+    };
+
+    // Pack mSky/mWaterUniforms into the CPU-side block and mark it for upload (no GL calls).
+    void                        packEnvironmentUBO();
+
+    // calcAtmosphericVars' per-sky terms of atmos_sunlit and atmos_ambient, worked into d from
+    // them and from the block's haze members: atmos_sunlit_linear, atmos_amblit, haze_additive
+    // and haze_additive_glow. The one place these are worked, in the arithmetic the shader did
+    // them in.
+    static void                 packAtmosphericTerms(EnvironmentUBOData& d);
+
+    EnvironmentUBOData          mEnvUBOData{};
+    ALUniformBuffer             mEnvUBO;
+    ALUniformBuffer             mEnvLitByUBO;
+    bool                        mEnvUBODirty{ true };
+    // eyeToSky as ALFarPlane::eyeToSkyFrame gives it, for the camera of the last update()
+    std::array<F32, 9>          mEyeToSky{ 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f };
+
     class DayInstance: public std::enable_shared_from_this<DayInstance>
     {
     public:
@@ -255,7 +355,7 @@ public:
         static const U32                NO_ANIMATE_WATER;
 
                                         DayInstance(EnvSelection_t env);
-        virtual                         ~DayInstance() = default;
+        virtual                         ~DayInstance() { };
 
         virtual ptr_t                   clone() const;
 
@@ -275,9 +375,9 @@ public:
 
         void                            setSkyTrack(S32 trackno);
 
-        const LLSettingsDay::ptr_t&     getDayCycle() const     { return mDayCycle; }
-        const LLSettingsSky::ptr_t&     getSky() const          { return mSky; }
-        const LLSettingsWater::ptr_t&   getWater() const        { return mWater; }
+        LLSettingsDay::ptr_t            getDayCycle() const     { return mDayCycle; }
+        LLSettingsSky::ptr_t            getSky() const          { return mSky; }
+        LLSettingsWater::ptr_t          getWater() const        { return mWater; }
         LLSettingsDay::Seconds          getDayLength() const    { return mDayLength; }
         LLSettingsDay::Seconds          getDayOffset() const    { return mDayOffset; }
         S32                             getSkyTrack() const     { return mSkyTrack; }
@@ -326,7 +426,7 @@ public:
     {
     public:
                                     DayTransition(const LLSettingsSky::ptr_t &skystart, const LLSettingsWater::ptr_t &waterstart, DayInstance::ptr_t &end, LLSettingsDay::Seconds time);
-        virtual                     ~DayTransition() = default;
+        virtual                     ~DayTransition() { };
 
         virtual bool                applyTimeDelta(const LLSettingsBase::Seconds& delta) override;
         virtual void                animate() override;

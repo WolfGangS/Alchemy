@@ -41,7 +41,6 @@ class LLListContextMenu;
 class LLScrollListCtrl;
 class LLWearableItemsList;
 class LLWearingGearMenu;
-class LLTextBox;
 
 /**
  * @class LLPanelWearing
@@ -50,23 +49,25 @@ class LLTextBox;
  * a flat list view.
  * Starts fetching necessary inventory content on first opening.
  */
-class LLPanelWearing : public LLPanelAppearanceTab
+class LLPanelWearing final : public LLPanelAppearanceTab
 {
 public:
+    AL_VIEW_TYPE(LLPanelWearing, LLPanelAppearanceTab);
+
     LLPanelWearing();
     virtual ~LLPanelWearing();
 
-    /*virtual*/ BOOL postBuild();
+    /*virtual*/ bool postBuild() override;
 
-    /*virtual*/ void draw();
+    /*virtual*/ void draw() override;
 
-    /*virtual*/ void onOpen(const LLSD& info);
+    /*virtual*/ void onOpen(const LLSD& info) override;
 
-    /*virtual*/ void onFilterSubStringChanged(const std::string& new_string, const std::string& old_string);
+    /*virtual*/ void onFilterSubStringChanged(const std::string& new_string, const std::string& old_string) override;
 
-    /*virtual*/ bool isActionEnabled(const LLSD& userdata);
+    /*virtual*/ bool isActionEnabled(const LLSD& userdata) override;
 
-    /*virtual*/ void getSelectedItemsUUIDs(uuid_vec_t& selected_uuids) const;
+    /*virtual*/ void getSelectedItemsUUIDs(uuid_vec_t& selected_uuids) const override;
 
     /*virtual*/ void copyToClipboard();
 
@@ -85,7 +86,10 @@ public:
     void onEditAttachment();
     void onRemoveAttachment();
 
-    void updateAvatarComplexity(U32 complexity, const std::map<LLUUID, U32>& item_complexity, const std::map<LLUUID, U32>& temp_item_complexity, U32 body_parts_complexity);
+    void updateMenuItemsVisibility() override {};
+    LLToggleableMenu* getGearMenu() override;
+    LLToggleableMenu* getSortMenu() override;
+    bool getTrashMenuVisible() override { return false; }
 
 private:
     void onWearableItemsListRightClick(LLUICtrl* ctrl, S32 x, S32 y);
@@ -96,15 +100,13 @@ private:
     LLWearableItemsList*            mCOFItemsList;
     LLScrollListCtrl*               mTempItemsList;
     LLWearingGearMenu*              mGearMenu;
+    boost::signals2::connection     mGearMenuConnection;
     LLListContextMenu*              mContextMenu;
     LLListContextMenu*              mAttachmentsMenu;
 
     LLAccordionCtrlTab*             mWearablesTab;
     LLAccordionCtrlTab*             mAttachmentsTab;
     LLAccordionCtrl*                mAccordionCtrl;
-
-    LLTextBox*                      mAvatarComplexityLabel;
-    std::map<LLUUID, U32>           mTempItemComplexityMap;
 
     std::map<LLUUID, LLViewerObject*> mAttachmentsMap;
 

@@ -38,17 +38,18 @@ using namespace LLNotificationsUI;
 /**
  * Represents inspectable toast .
  */
-class LLInspectToast: public LLInspect
+class LLInspectToast final: public LLInspect
 {
 public:
+    AL_VIEW_TYPE(LLInspectToast, LLInspect);
 
     LLInspectToast(const LLSD& notification_idl);
     virtual ~LLInspectToast();
 
-    /*virtual*/ void onOpen(const LLSD& notification_id);
-    /*virtual*/ BOOL handleToolTip(S32 x, S32 y, MASK mask);
-    /*virtual*/ void deleteAllChildren();
-    /*virtual*/ void removeChild(LLView* child);
+    /*virtual*/ void onOpen(const LLSD& notification_id) override;
+    /*virtual*/ bool handleToolTip(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ void deleteAllChildren() override;
+    /*virtual*/ void removeChild(LLView* child) override;
 private:
     void onToastDestroy(LLToast * toast);
 
@@ -62,7 +63,7 @@ LLInspectToast::LLInspectToast(const LLSD& notification_id) :
 {
     LLScreenChannelBase* channel = LLChannelManager::getInstance()->findChannelByID(
         LLNotificationsUI::NOTIFICATION_CHANNEL_UUID);
-    mScreenChannel = dynamic_cast<LLScreenChannel*>(channel);
+    mScreenChannel = ALViewType::as<LLScreenChannel>(channel);
     if(NULL == mScreenChannel)
     {
         LL_WARNS() << "Could not get requested screen channel." << LL_ENDL;
@@ -96,14 +97,14 @@ void LLInspectToast::onOpen(const LLSD& notification_id)
         LL_WARNS() << "Could not get toast's panel." << LL_ENDL;
         return;
     }
-    panel->setVisible(TRUE);
-    panel->setMouseOpaque(FALSE);
+    panel->setVisible(true);
+    panel->setMouseOpaque(false);
     if(mPanel != NULL && mPanel->getParent() == this)
     {
         LLInspect::removeChild(mPanel);
     }
     addChild(panel);
-    panel->setFocus(TRUE);
+    panel->setFocus(true);
     mPanel = panel;
 
 
@@ -115,7 +116,7 @@ void LLInspectToast::onOpen(const LLSD& notification_id)
 }
 
 // virtual
-BOOL LLInspectToast::handleToolTip(S32 x, S32 y, MASK mask)
+bool LLInspectToast::handleToolTip(S32 x, S32 y, MASK mask)
 {
     // We don't like the way LLInspect handles tooltips
     // (black tooltips look weird),

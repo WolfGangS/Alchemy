@@ -32,6 +32,7 @@
 #include "llplugininstance.h"
 #include "llpluginmessagepipe.h"
 #include "llpluginmessageclasses.h"
+#include "llapr.h"
 
 static const F32 GOODBYE_SECONDS = 12.0f; // Do not set it to be bigger than mPluginLockupTimeout or parent will kill LLPluginProcessChild
 static const F32 HEARTBEAT_SECONDS = 1.0f;
@@ -54,13 +55,28 @@ LLPluginProcessChild::~LLPluginProcessChild()
     {
         sendMessageToPlugin(LLPluginMessage("base", "cleanup"));
 
-        // IMPORTANT: under some (unknown) circumstances the apr_dso_unload() triggered when mInstance is deleted
-        // appears to fail and lock up which means that a given instance of the slplugin process never exits.
-        // This is bad, especially when users try to update their version of SL - it fails because the slplugin
-        // process as well as a bunch of plugin specific files are locked and cannot be overwritten.
-        exit(0);
-        //delete mInstance;
-        //mInstance = NULL;
+        if (mDaemonMode)
+        {
+            // Daemon tab: this process hosts many tabs, so exit() here would kill
+            // every other tab (the "close one media, all of them die" crash). The
+            // library-unload lockup the exit(0) below guards against cannot happen
+            // in the daemon either - daemon plugins are statically linked, so
+            // there is no DSO to unload and ~LLPluginInstance is a no-op. Delete
+            // the instance directly. (Normally the graceful unload path has
+            // already nulled mInstance and we never get here.)
+            delete mInstance;
+            mInstance = NULL;
+        }
+        else
+        {
+            // IMPORTANT: under some (unknown) circumstances the library unload triggered when mInstance is deleted
+            // appears to fail and lock up which means that a given instance of the slplugin process never exits.
+            // This is bad, especially when users try to update their version of SL - it fails because the slplugin
+            // process as well as a bunch of plugin specific files are locked and cannot be overwritten.
+            exit(0);
+            //delete mInstance;
+            //mInstance = NULL;
+        }
     }
 }
 
@@ -85,23 +101,34 @@ void LLPluginProcessChild::idle(void)
         {   // Once we have hit the shutdown request state checking for errors might put us in a spurious
             // error state... don't do that.
 
+            // A lost parent socket means this tab is going away. In the daemon a
+            // hard STATE_ERROR would reap the tab with its browser still live in
+            // the shared CEF runtime (and, pre-unload, leave mInstance set), which
+            // crashes every tab. Instead run the same graceful unload as a normal
+            // shutdown so the browser closes cleanly first, then the daemon reaps
+            // us. The single-process host keeps the old hard-error behaviour.
+            const EState socket_dead_state =
+                (mDaemonMode && mInstance != NULL) ? STATE_SHUTDOWNREQ : STATE_ERROR;
+
             if (APR_STATUS_IS_EOF(mSocketError))
             {
                 // Plugin socket was closed.  This covers both normal plugin termination and host crashes.
-                setState(STATE_ERROR);
+                setState(socket_dead_state);
             }
             else if (mSocketError != APR_SUCCESS)
             {
-                LL_INFOS("Plugin") << "message pipe is in error state (" << mSocketError << "), moving to STATE_ERROR" << LL_ENDL;
-                setState(STATE_ERROR);
+                LL_INFOS("Plugin") << "message pipe is in error state (" << mSocketError << "), moving to "
+                                   << (socket_dead_state == STATE_SHUTDOWNREQ ? "STATE_SHUTDOWNREQ" : "STATE_ERROR") << LL_ENDL;
+                setState(socket_dead_state);
             }
 
-            if ((mState > STATE_INITIALIZED) && (mMessagePipe == NULL))
+            if ((mState > STATE_INITIALIZED) && (mState < STATE_SHUTDOWNREQ) && (mMessagePipe == NULL))
             {
                 // The pipe has been closed -- we're done.
                 // TODO: This could be slightly more subtle, but I'm not sure it needs to be.
-                LL_INFOS("Plugin") << "message pipe went away, moving to STATE_ERROR" << LL_ENDL;
-                setState(STATE_ERROR);
+                LL_INFOS("Plugin") << "message pipe went away, moving to "
+                                   << (socket_dead_state == STATE_SHUTDOWNREQ ? "STATE_SHUTDOWNREQ" : "STATE_ERROR") << LL_ENDL;
+                setState(socket_dead_state);
             }
         }
 
@@ -241,8 +268,10 @@ void LLPluginProcessChild::idle(void)
 
         case STATE_UNLOADED:
             killSockets();
-            delete mInstance;
-            mInstance = NULL;
+            // Deleting mInstance here causes apr_dso_unload() to trigger a fault on SLPlugin when it unloads libcef
+            // Instead, let the process exit on its own and allow the OS reclaim the memory to prevent the error
+            //delete mInstance;
+            //mInstance = NULL;
             setState(STATE_DONE);
             break;
 
@@ -320,9 +349,7 @@ void LLPluginProcessChild::sendMessageToPlugin(const LLPluginMessage &message)
     {
         std::string buffer = message.generate();
 
-#ifdef SHOW_DEBUG
         LL_DEBUGS("Plugin") << "Sending to plugin: " << buffer << LL_ENDL;
-#endif
         LLTimer elapsed;
 
         mInstance->sendMessage(buffer);
@@ -339,9 +366,7 @@ void LLPluginProcessChild::sendMessageToParent(const LLPluginMessage &message)
 {
     std::string buffer = message.generate();
 
-#ifdef SHOW_DEBUG
     LL_DEBUGS("Plugin") << "Sending to parent: " << buffer << LL_ENDL;
-#endif
 
     writeMessageRaw(buffer);
 }
@@ -349,9 +374,8 @@ void LLPluginProcessChild::sendMessageToParent(const LLPluginMessage &message)
 void LLPluginProcessChild::receiveMessageRaw(const std::string &message)
 {
     // Incoming message from the TCP Socket
-#ifdef SHOW_DEBUG
+
     LL_DEBUGS("Plugin") << "Received from parent: " << message << LL_ENDL;
-#endif
 
     // Decode this message
     LLPluginMessage parsed;
@@ -385,7 +409,7 @@ void LLPluginProcessChild::receiveMessageRaw(const std::string &message)
             passMessage = false;
 
             std::string message_name = parsed.getName();
-            if (message_name == "load_plugin_alchemy")
+            if (message_name == "load_plugin")
             {
                 mPluginFile = parsed.getValue("file");
                 mPluginDir = parsed.getValue("dir");
@@ -490,9 +514,7 @@ void LLPluginProcessChild::receiveMessageRaw(const std::string &message)
 /* virtual */
 void LLPluginProcessChild::receivePluginMessage(const std::string &message)
 {
-#ifdef SHOW_DEBUG
     LL_DEBUGS("Plugin") << "Received from plugin: " << message << LL_ENDL;
-#endif
 
     if (mBlockingRequest)
     {
@@ -575,9 +597,7 @@ void LLPluginProcessChild::receivePluginMessage(const std::string &message)
 
     if (passMessage)
     {
-#ifdef SHOW_DEBUG
         LL_DEBUGS("Plugin") << "Passing through to parent: " << message << LL_ENDL;
-#endif
         writeMessageRaw(message);
     }
 
@@ -598,9 +618,7 @@ void LLPluginProcessChild::receivePluginMessage(const std::string &message)
 
 void LLPluginProcessChild::setState(EState state)
 {
-#ifdef SHOW_DEBUG
     LL_DEBUGS("Plugin") << "setting state to " << state << LL_ENDL;
-#endif
     mState = state;
 };
 

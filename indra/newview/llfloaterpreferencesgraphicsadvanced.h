@@ -32,14 +32,16 @@
 class LLSliderCtrl;
 class LLTextBox;
 
-class LLFloaterPreferenceGraphicsAdvanced : public LLFloater
+class LLFloaterPreferenceGraphicsAdvanced final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterPreferenceGraphicsAdvanced, LLFloater);
+
     LLFloaterPreferenceGraphicsAdvanced(const LLSD& key);
     ~LLFloaterPreferenceGraphicsAdvanced();
-    /*virtual*/ BOOL postBuild();
-    void onOpen(const LLSD& key);
-    void onClickCloseBtn(bool app_quitting);
+    /*virtual*/ bool postBuild() override;
+    void onOpen(const LLSD& key) override;
+    void onClickCloseBtn(bool app_quitting) override;
     void disableUnavailableSettings();
     void refreshEnabledGraphics();
     void refreshEnabledState();
@@ -48,20 +50,23 @@ public:
     void updateIndirectMaxNonImpostors(const LLSD& newvalue);
     void setMaxNonImpostorsText(U32 value, LLTextBox* text_box);
     void updateMaxComplexity();
+    void updateComplexityMode(const LLSD& newvalue);
     void updateComplexityText();
     void updateObjectMeshDetailText();
-    void refresh();
+    void refresh() override;
     // callback for when client modifies a render option
     void onRenderOptionEnable();
-    void onAdvancedAtmosphericsEnable();
     LOG_CLASS(LLFloaterPreferenceGraphicsAdvanced);
 
 protected:
     void        onBtnOK(const LLSD& userdata);
     void        onBtnCancel(const LLSD& userdata);
 
+    boost::signals2::connection mImpostorsChangedSignal;
     boost::signals2::connection mComplexityChangedSignal;
+    boost::signals2::connection mComplexityModeChangedSignal;
     boost::signals2::connection mLODFactorChangedSignal;
+    boost::signals2::connection mNumImpostorsChangedSignal;
 };
 
 #endif //LLFLOATERPREFERENCEGRAPHICSADVANCED_H

@@ -84,25 +84,37 @@ void LLRemoteParcelInfoProcessor::removeObserver(const LLUUID& parcel_id, LLRemo
 //static
 void LLRemoteParcelInfoProcessor::processParcelInfoReply(LLMessageSystem* msg, void**)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK;
     LLParcelData parcel_data;
 
-    msg->getUUIDFast    (_PREHASH_Data, _PREHASH_ParcelID, parcel_data.parcel_id);
-    msg->getUUIDFast    (_PREHASH_Data, _PREHASH_OwnerID, parcel_data.owner_id);
-    msg->getStringFast  (_PREHASH_Data, _PREHASH_Name, parcel_data.name);
-    msg->getStringFast  (_PREHASH_Data, _PREHASH_Desc, parcel_data.desc);
-    msg->getS32Fast     (_PREHASH_Data, _PREHASH_ActualArea, parcel_data.actual_area);
-    msg->getS32Fast     (_PREHASH_Data, _PREHASH_BillableArea, parcel_data.billable_area);
-    msg->getU8Fast      (_PREHASH_Data, _PREHASH_Flags, parcel_data.flags);
-    msg->getF32Fast     (_PREHASH_Data, _PREHASH_GlobalX, parcel_data.global_x);
-    msg->getF32Fast     (_PREHASH_Data, _PREHASH_GlobalY, parcel_data.global_y);
-    msg->getF32Fast     (_PREHASH_Data, _PREHASH_GlobalZ, parcel_data.global_z);
-    msg->getStringFast  (_PREHASH_Data, _PREHASH_SimName, parcel_data.sim_name);
-    msg->getUUIDFast    (_PREHASH_Data, _PREHASH_SnapshotID, parcel_data.snapshot_id);
-    msg->getF32Fast     (_PREHASH_Data, _PREHASH_Dwell, parcel_data.dwell);
-    msg->getS32Fast     (_PREHASH_Data, _PREHASH_SalePrice, parcel_data.sale_price);
-    msg->getS32Fast     (_PREHASH_Data, _PREHASH_AuctionID, parcel_data.auction_id);
+    msg->getUUIDFast(_PREHASH_Data, _PREHASH_ParcelID, parcel_data.parcel_id);
+    msg->getUUIDFast(_PREHASH_Data, _PREHASH_OwnerID, parcel_data.owner_id);
+    msg->getStringFast(_PREHASH_Data, _PREHASH_Name, parcel_data.name);
+    msg->getStringFast(_PREHASH_Data, _PREHASH_Desc, parcel_data.desc);
+    msg->getS32Fast(_PREHASH_Data, _PREHASH_ActualArea, parcel_data.actual_area);
+    msg->getS32Fast(_PREHASH_Data, _PREHASH_BillableArea, parcel_data.billable_area);
+    msg->getU8Fast(_PREHASH_Data, _PREHASH_Flags, parcel_data.flags);
+    msg->getF32Fast(_PREHASH_Data, _PREHASH_GlobalX, parcel_data.global_x);
+    msg->getF32Fast(_PREHASH_Data, _PREHASH_GlobalY, parcel_data.global_y);
+    msg->getF32Fast(_PREHASH_Data, _PREHASH_GlobalZ, parcel_data.global_z);
+    msg->getStringFast(_PREHASH_Data, _PREHASH_SimName, parcel_data.sim_name);
+    msg->getUUIDFast(_PREHASH_Data, _PREHASH_SnapshotID, parcel_data.snapshot_id);
+    msg->getF32Fast(_PREHASH_Data, _PREHASH_Dwell, parcel_data.dwell);
+    msg->getS32Fast(_PREHASH_Data, _PREHASH_SalePrice, parcel_data.sale_price);
+    msg->getS32Fast(_PREHASH_Data, _PREHASH_AuctionID, parcel_data.auction_id);
 
-    LLRemoteParcelInfoProcessor::observer_multimap_t & observers = LLRemoteParcelInfoProcessor::getInstance()->mObservers;
+    LLRemoteParcelInfoProcessor::getInstance()->processParcelData(parcel_data);
+}
+
+void LLRemoteParcelInfoProcessor::processParcelData(const LLParcelData& parcel_data)
+{
+    requests_map_t::const_iterator found = mPendingParcelRequests.find(parcel_data.parcel_id);
+    if (found != mPendingParcelRequests.end())
+    {
+        mPendingParcelRequests.erase(found);
+    }
+
+    observer_multimap_t & observers = mObservers;
 
     typedef std::vector<observer_multimap_t::iterator> deadlist_t;
     deadlist_t dead_iters;
@@ -151,6 +163,15 @@ void LLRemoteParcelInfoProcessor::processParcelInfoReply(LLMessageSystem* msg, v
 
 void LLRemoteParcelInfoProcessor::sendParcelInfoRequest(const LLUUID& parcel_id)
 {
+    constexpr F32 DUPPLICATE_TIMEOUT = 0.5f;
+    requests_map_t::const_iterator found = mPendingParcelRequests.find(parcel_id);
+    if (found != mPendingParcelRequests.end() && found->second.getElapsedTimeF32() < DUPPLICATE_TIMEOUT)
+    {
+        // recently requested
+        return;
+    }
+    mPendingParcelRequests[parcel_id].reset();
+
     LLMessageSystem *msg = gMessageSystem;
 
     msg->newMessageFast(_PREHASH_ParcelInfoRequest);
@@ -184,8 +205,8 @@ void LLRemoteParcelInfoProcessor::regionParcelInfoCoro(std::string url,
 {
     LLCore::HttpRequest::policy_t httpPolicy(LLCore::HttpRequest::DEFAULT_POLICY_ID);
     LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t
-        httpAdapter(std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("RemoteParcelRequest", httpPolicy));
-    LLCore::HttpRequest::ptr_t httpRequest(std::make_shared<LLCore::HttpRequest>());
+        httpAdapter = std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("RemoteParcelRequest", httpPolicy);
+    LLCore::HttpRequest::ptr_t httpRequest = std::make_shared<LLCore::HttpRequest>();
 
     LLSD bodyData;
 

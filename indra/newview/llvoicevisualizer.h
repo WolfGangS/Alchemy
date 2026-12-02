@@ -60,12 +60,12 @@ enum VoiceGesticulationLevel
     NUM_VOICE_GESTICULATION_LEVELS
 };
 
-constexpr int NUM_VOICE_SYMBOL_WAVES = 7;
+const static int NUM_VOICE_SYMBOL_WAVES = 7;
 
 //----------------------------------------------------
 // LLVoiceVisualizer class
 //----------------------------------------------------
-class LLVoiceVisualizer final : public LLHUDEffect
+class LLVoiceVisualizer : public LLHUDEffect
 {
     //---------------------------------------------------
     // public methods
@@ -121,7 +121,6 @@ class LLVoiceVisualizer final : public LLHUDEffect
             LLVector3               mPosition;
         };
 
-        LLFrameTimer            mTimer;                         // so I can ask the current time in seconds
         F64                     mStartTime;                     // time in seconds when speaking started
         F64                     mCurrentTime;                   // current time in seconds, captured every step
         F64                     mPreviousTime;                  // copy of "current time" from last frame
@@ -137,7 +136,7 @@ class LLVoiceVisualizer final : public LLHUDEffect
     // private static members
     //---------------------------------------------------
 
-        static bool   sLipSyncEnabled;       // 0 disabled, 1 babble loop
+        static bool   sLipSyncEnabled;       // false: disabled, true: babble loop
         static bool   sPrefsInitialized;     // the first instance will initialize the static members
         static F32*   sOoh;                  // the babble loop of amplitudes for the ooh morph
         static F32*   sAah;                  // the babble loop of amplitudes for the ooh morph

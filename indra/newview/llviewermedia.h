@@ -50,6 +50,7 @@ class LLViewerMediaTexture;
 class LLMediaEntry;
 class LLVOVolume;
 class LLMimeDiscoveryResponder;
+class LLCEFAccelInterop;
 
 typedef LLPointer<LLViewerMediaImpl> viewer_media_t;
 ///////////////////////////////////////////////////////////////////////////////
@@ -69,8 +70,9 @@ private:
 };
 
 class LLViewerMediaImpl;
+class LLMediaCtrl;
 
-class LLViewerMedia final : public LLSingleton<LLViewerMedia>
+class LLViewerMedia: public LLSingleton<LLViewerMedia>
 {
     LLSINGLETON(LLViewerMedia);
     ~LLViewerMedia();
@@ -97,9 +99,9 @@ public:
                                        U8 media_auto_scale = false,
                                        U8 media_loop = false);
 
-    viewer_media_t updateMediaImpl(LLMediaEntry* media_entry, const std::string& previous_url, bool update_from_self, bool is_hud_attachment);
+    viewer_media_t updateMediaImpl(LLMediaEntry* media_entry, const std::string& previous_url, bool update_from_self);
     LLViewerMediaImpl* getMediaImplFromTextureID(const LLUUID& texture_id);
-    static std::string getCurrentUserAgent();
+    std::string getCurrentUserAgent();
     void updateBrowserUserAgent();
     bool handleSkinCurrentChanged(const LLSD& /*newvalue*/);
     bool textureHasMedia(const LLUUID& texture_id);
@@ -162,27 +164,31 @@ public:
 
     LLSD getHeaders();
     LLCore::HttpHeaders::ptr_t getHttpHeaders();
+    bool getOpenIDCookie(LLMediaCtrl* media_instance) const;
 
 private:
     void onAuthSubmit(const LLSD& notification, const LLSD& response);
-    bool parseRawCookie(const std::string raw_cookie, std::string& name, std::string& value, std::string& path, bool& httponly, bool& secure);
+    static bool parseRawCookie(const std::string raw_cookie, std::string& name, std::string& value, std::string& path, bool& httponly, bool& secure);
     void setOpenIDCookie(const std::string& url);
     void onTeleportFinished();
 
     static void openIDSetupCoro(std::string openidUrl, std::string openidToken);
     static void getOpenIDCookieCoro(std::string url);
+    void setMaxInstances(S32 max_instances);
 
     bool mAnyMediaShowing;
     bool mAnyMediaPlaying;
+    S32 mMaxIntances = 8;
     LLURL mOpenIDURL;
     std::string mOpenIDCookie;
     LLPluginClassMedia* mSpareBrowserMediaSource;
     boost::signals2::connection mTeleportFinishConnection;
+    boost::signals2::connection mMaxInstancesConnection;
 };
 
 // Implementation functions not exported into header file
 class LLViewerMediaImpl
-    :   public LLMouseHandler, public LLRefCount, public LLPluginClassMediaOwner, public LLViewerMediaEventEmitter, public LLEditMenuHandler
+    :   public LLMouseHandler, public LLThreadSafeRefCount, public LLPluginClassMediaOwner, public LLViewerMediaEventEmitter, public LLEditMenuHandler
 {
     LOG_CLASS(LLViewerMediaImpl);
 public:
@@ -203,6 +209,10 @@ public:
 
     void createMediaSource();
     void destroyMediaSource();
+    // Zero-copy paint: pull the plugin's GPU shared texture into the media
+    // texture (no CPU upload). Main thread only. No-op / returns false if the
+    // platform interop isn't available.
+    bool updateAcceleratedTexture();
     void setMediaType(const std::string& media_type);
     bool initializeMedia(const std::string& mime_type);
     bool initializePlugin(const std::string& media_type);
@@ -246,7 +256,7 @@ public:
     void navigateHome();
     void unload();
     void navigateTo(const std::string& url, const std::string& mime_type = "", bool rediscover_type = false, bool server_request = false, bool clean_browser = false);
-    void navigateInternal();
+    void navigateInternal(bool should_log = true);
     void navigateStop();
     bool handleKeyHere(KEY key, MASK mask);
     bool handleKeyUpHere(KEY key, MASK mask);
@@ -317,57 +327,58 @@ public:
 
     // need these to handle mouseup...
     /*virtual*/ void    onMouseCaptureLost() override;
-    /*virtual*/ BOOL    handleMouseUp(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ bool    handleMouseUp(S32 x, S32 y, MASK mask) override;
 
     // Grr... the only thing I want as an LLMouseHandler are the onMouseCaptureLost and handleMouseUp calls.
     // Sadly, these are all pure virtual, so I have to supply implementations here:
-    /*virtual*/ BOOL    handleMouseDown(S32 x, S32 y, MASK mask) override { return FALSE; };
-    /*virtual*/ BOOL    handleHover(S32 x, S32 y, MASK mask) override { return FALSE; };
-    /*virtual*/ BOOL    handleScrollWheel(S32 x, S32 y, S32 clicks) override { return FALSE; };
-    /*virtual*/ BOOL    handleScrollHWheel(S32 x, S32 y, S32 clicks) override { return FALSE; };
-    /*virtual*/ BOOL    handleDoubleClick(S32 x, S32 y, MASK mask) override { return FALSE; };
-    /*virtual*/ BOOL    handleRightMouseDown(S32 x, S32 y, MASK mask) override { return FALSE; };
-    /*virtual*/ BOOL    handleRightMouseUp(S32 x, S32 y, MASK mask) override { return FALSE; };
-    /*virtual*/ BOOL    handleToolTip(S32 x, S32 y, MASK mask) override { return FALSE; };
-    /*virtual*/ BOOL    handleMiddleMouseDown(S32 x, S32 y, MASK mask) override { return FALSE; };
-    /*virtual*/ BOOL    handleMiddleMouseUp(S32 x, S32 y, MASK mask) override {return FALSE; };
+    /*virtual*/ bool    handleMouseDown(S32 x, S32 y, MASK mask) override { return false; };
+    /*virtual*/ bool    handleHover(S32 x, S32 y, MASK mask) override { return false; };
+    /*virtual*/ bool    handleScrollWheel(S32 x, S32 y, LLScrollDelta delta) override { return false; };
+    /*virtual*/ bool    handleScrollHWheel(S32 x, S32 y, LLScrollDelta delta) override { return false; };
+    /*virtual*/ bool    handleDoubleClick(S32 x, S32 y, MASK mask) override { return false; };
+    /*virtual*/ bool    handleRightMouseDown(S32 x, S32 y, MASK mask) override { return false; };
+    /*virtual*/ bool    handleRightMouseUp(S32 x, S32 y, MASK mask) override { return false; };
+    /*virtual*/ bool    handleToolTip(S32 x, S32 y, MASK mask) override { return false; };
+    /*virtual*/ bool    handleMiddleMouseDown(S32 x, S32 y, MASK mask) override { return false; };
+    /*virtual*/ bool    handleMiddleMouseUp(S32 x, S32 y, MASK mask) override {return false; };
     /*virtual*/ const std::string& getName() const override;
 
     /*virtual*/ void    screenPointToLocal(S32 screen_x, S32 screen_y, S32* local_x, S32* local_y) const override {};
     /*virtual*/ void    localPointToScreen(S32 local_x, S32 local_y, S32* screen_x, S32* screen_y) const override {};
-    /*virtual*/ BOOL hasMouseCapture() override { return gFocusMgr.getMouseCapture() == this; };
+    /*virtual*/ bool hasMouseCapture() override { return gFocusMgr.getMouseCapture() == this; };
 
     // Inherited from LLPluginClassMediaOwner
     /*virtual*/ void handleMediaEvent(LLPluginClassMedia* plugin, LLPluginClassMediaOwner::EMediaEvent) override;
 
     // LLEditMenuHandler overrides
+    LLView* asView() override { return nullptr; }
     /*virtual*/ void    undo() override;
-    /*virtual*/ BOOL    canUndo() const override;
+    /*virtual*/ bool    canUndo() const override;
 
     /*virtual*/ void    redo() override;
-    /*virtual*/ BOOL    canRedo() const override;
+    /*virtual*/ bool    canRedo() const override;
 
     /*virtual*/ void    cut() override;
-    /*virtual*/ BOOL    canCut() const override;
+    /*virtual*/ bool    canCut() const override;
 
     /*virtual*/ void    copy() override;
-    /*virtual*/ BOOL    canCopy() const override;
+    /*virtual*/ bool    canCopy() const override;
 
     /*virtual*/ void    paste() override;
-    /*virtual*/ BOOL    canPaste() const override;
+    /*virtual*/ bool    canPaste() const override;
 
     /*virtual*/ void    doDelete() override;
-    /*virtual*/ BOOL    canDoDelete() const override;
+    /*virtual*/ bool    canDoDelete() const override;
 
     /*virtual*/ void    selectAll() override;
-    /*virtual*/ BOOL    canSelectAll() const override;
+    /*virtual*/ bool    canSelectAll() const override;
 
     void addObject(LLVOVolume* obj) ;
     void removeObject(LLVOVolume* obj) ;
     const std::list< LLVOVolume* >* getObjectList() const ;
     LLVOVolume *getSomeObject();
-    void setUpdated(BOOL updated) ;
-    BOOL isUpdated() ;
+    void setUpdated(bool updated) ;
+    bool isUpdated() ;
 
     // updates the javascript object in the embedded browser with viewer values
     void updateJavascriptObject();
@@ -435,7 +446,7 @@ public:
     LLNotificationPtr getCurrentNotification() const;
 
 private:
-    bool isAutoPlayable(bool is_hud_attachment = false) const;
+    bool isAutoPlayable() const;
     bool shouldShowBasedOnClass() const;
     bool isObscured() const;
     static bool isObjectAttachedToAnotherAvatar(LLVOVolume *obj);
@@ -444,7 +455,10 @@ private:
 private:
     // a single media url with some data and an impl.
     std::shared_ptr<LLPluginClassMedia> mMediaSource;
-    LLMutex mLock;
+    // The source whose shared memory a texture update on the LLImageGL thread reads, kept from the post to the
+    // publish, past a destroyMediaSource() between them, and let go on the main thread.
+    std::shared_ptr<LLPluginClassMedia> mUpdatingMediaSource;
+    LLCoros::Mutex mLock;
     F64     mZoomFactor;
     LLUUID mTextureId;
     bool  mMovieImageHasMips;
@@ -475,6 +489,19 @@ private:
     bool mNavigateRediscoverType;
     bool mNavigateServerRequest;
     bool mMediaSourceFailed;
+    // Shared-CEF-daemon crash recovery: a daemon crash drops every tab at once,
+    // so instead of leaving each media permanently failed we re-init on a backoff
+    // (which respawns the daemon and reconnects the tab). Bounded by a retry cap
+    // that resets on a clean load. Only used for daemon-mode CEF media.
+    S32 mDaemonRecoveryAttempts = 0;
+    bool mDaemonRecoveryPending = false;
+    LLTimer mDaemonRecoveryTimer;
+    // Zero-copy paint consumer (created lazily on the first accelerated frame);
+    // owns the D3D/GL interop that aliases the plugin's shared texture.
+    LLCEFAccelInterop* mAccelInterop = nullptr;
+    // The stable-texture handle currently bound into the interop; re-bind only
+    // when the plugin's persistent handle differs from this.
+    unsigned long long mAccelBoundHandle = 0;
     F32 mRequestedVolume;
     F32 mPreviousVolume;
     bool mIsMuted;
@@ -500,12 +527,13 @@ private:
     static std::vector<std::string> sMimeTypesFailed;
     LLPointer<LLImageRaw> mRawImage; //backing buffer for texture updates
 private:
-    BOOL mIsUpdated ;
+    bool mIsUpdated ;
     std::list< LLVOVolume* > mObjectList ;
 
     void mimeDiscoveryCoro(std::string url);
     LLCoreHttpUtil::HttpCoroutineAdapter::wptr_t mMimeProbe;
     bool mCanceling;
+    U32 mPluginInitGeneration = 0;
 
 private:
     LLViewerMediaTexture *updateMediaImage();

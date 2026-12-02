@@ -34,25 +34,36 @@
 #include "llpluginmessageclasses.h"
 #include "llsdserialize.h"
 #include "stringize.h"
-
 #include "threadpool.h"
 #include "workqueue.h"
 
 #include "llapr.h"
+#include "llfile.h"
+
+#include "apr_network_io.h"
+
+#include <ctime>
+#include <fstream>
+
+//virtual
+LLPluginProcessParentOwner::~LLPluginProcessParentOwner()
+{
+
+}
 
 bool LLPluginProcessParent::sUseReadThread = false;
 apr_pollset_t *LLPluginProcessParent::sPollSet = NULL;
 bool LLPluginProcessParent::sPollsetNeedsRebuild = false;
-LLMutex *LLPluginProcessParent::sInstancesMutex = nullptr;
+LLCoros::Mutex *LLPluginProcessParent::sInstancesMutex = nullptr;
 LLPluginProcessParent::mapInstances_t LLPluginProcessParent::sInstances;
 LLThread *LLPluginProcessParent::sReadThread = NULL;
 
 
-class LLPluginProcessParentPollThread final : public LLThread
+class LLPluginProcessParentPollThread: public LLThread
 {
 public:
     LLPluginProcessParentPollThread() :
-        LLThread("LLPluginProcessParentPollThread", gAPRPoolp)
+        LLThread("LLPluginProcessParentPollThread")
     {
     }
 protected:
@@ -61,9 +72,8 @@ protected:
     {
         while(!isQuitting() && LLPluginProcessParent::getUseReadThread())
         {
-            bool active = LLPluginProcessParent::poll(0.1f);
+            LLPluginProcessParent::poll(0.1f);
             checkPause();
-            ms_sleep(active ? 1 : 10); // Do not eat-up a full CPU core !!!
         }
 
         // Final poll to clean up the pollset, etc.
@@ -83,7 +93,7 @@ LLPluginProcessParent::LLPluginProcessParent(LLPluginProcessParentOwner *owner):
 {
     if(!sInstancesMutex)
     {
-        sInstancesMutex = new LLMutex();
+        sInstancesMutex = new LLCoros::Mutex();
     }
 
     mOwner = owner;
@@ -107,9 +117,7 @@ LLPluginProcessParent::LLPluginProcessParent(LLPluginProcessParentOwner *owner):
 
 LLPluginProcessParent::~LLPluginProcessParent()
 {
-#ifdef SHOW_DEBUG
     LL_DEBUGS("Plugin") << "destructor" << LL_ENDL;
-#endif
 
     // Destroy any remaining shared memory regions
     sharedMemoryRegionsType::iterator iter;
@@ -143,8 +151,8 @@ LLPluginProcessParent::ptr_t LLPluginProcessParent::create(LLPluginProcessParent
 
     // Don't add to the global list until fully constructed.
     {
-        LLMutexLock lock(sInstancesMutex);
-        sInstances.emplace(that.get(), that);
+        LLCoros::LockType lock(*sInstancesMutex);
+        sInstances.insert(mapInstances_t::value_type(that.get(), that));
     }
 
     return that;
@@ -153,7 +161,13 @@ LLPluginProcessParent::ptr_t LLPluginProcessParent::create(LLPluginProcessParent
 /*static*/
 void LLPluginProcessParent::shutdown()
 {
-    LLMutexLock lock(sInstancesMutex);
+    if (!sInstancesMutex)
+    {
+        // setup was not complete, skip shutdown
+        return;
+    }
+
+    LLCoros::LockType lock(*sInstancesMutex);
 
     mapInstances_t::iterator it;
     for (it = sInstances.begin(); it != sInstances.end(); ++it)
@@ -211,7 +225,7 @@ bool LLPluginProcessParent::pollTick()
         {
             // this grabs a copy of the smart pointer to ourselves to ensure that we do not
             // get destroyed until after this method returns.
-            LLMutexLock lock(sInstancesMutex);
+            LLCoros::LockType lock(*sInstancesMutex);
             mapInstances_t::iterator it = sInstances.find(this);
             if (it != sInstances.end())
                 that = (*it).second;
@@ -230,7 +244,7 @@ void LLPluginProcessParent::removeFromProcessing()
     // Remove from the global list before beginning destruction.
     {
         // Make sure to get the global mutex _first_ here, to avoid a possible deadlock against LLPluginProcessParent::poll()
-        LLMutexLock lock(sInstancesMutex);
+        LLCoros::LockType lock(*sInstancesMutex);
         {
             LLMutexLock lock2(&mIncomingQueueMutex);
             sInstances.erase(this);
@@ -327,24 +341,22 @@ void LLPluginProcessParent::idle(void)
     do
     {
         // process queued messages
-        if (!mIncomingQueue.empty())
+        // Inside main thread, it is preferable not to block it on mutex.
+        bool locked = mIncomingQueueMutex.trylock();
+        while(locked && !mIncomingQueue.empty())
         {
-            // Inside main thread, it is preferable not to block it on mutex.
-            LLMutexTrylock locked_mtx(&mIncomingQueueMutex);
-            if (locked_mtx.isLocked())
-            {
-                if (!mIncomingQueue.empty())
-                {
-                    std::deque<LLPluginMessage> local_queue;
-                    local_queue.swap(mIncomingQueue);
+            LLPluginMessage message = mIncomingQueue.front();
+            mIncomingQueue.pop();
+            mIncomingQueueMutex.unlock();
 
-                    for(const auto& message : local_queue)
-                    {
-                        receiveMessage(message);
-                    }
-                }
-            }
+            receiveMessage(message);
 
+            locked = mIncomingQueueMutex.trylock();
+        }
+
+        if (locked)
+        {
+            mIncomingQueueMutex.unlock();
         }
 
         // Give time to network processing
@@ -402,7 +414,6 @@ void LLPluginProcessParent::idle(void)
                 }
 
                 // This code is based on parts of LLSocket::create() in lliosocket.cpp.
-
                 status = apr_sockaddr_info_get(
                     &addr,
                     "127.0.0.1",
@@ -484,14 +495,77 @@ void LLPluginProcessParent::idle(void)
 
                 // If we got here, we're listening.
                 setState(STATE_LISTENING);
-                break;
             }
+            break;
 
             case STATE_LISTENING:
                 {
-                    // Launch the plugin process.
+                    // Shared CEF daemon: register a tab with (or decide to spawn)
+                    // the daemon instead of launching a private process. Runs
+                    // once, gated by the launch state below.
+                    if (mUseDaemon && !mDaemonRendezvous.empty() && !mProcess && !mProcessCreationRequested)
+                    {
+                        EDaemonDisp disp = daemonDiscoverOrRegister();
+                        if (disp == DAEMON_CONNECTED)
+                        {
+                            // Registered: the daemon connects back to our listen
+                            // port. We own no process (mProcess stays null);
+                            // liveness comes from the heartbeat.
+                            mProcessCreationRequested = true;
+                            mHeartbeat.start();
+                            mHeartbeat.setTimerExpirySec(mPluginLaunchTimeout);
+                            setState(STATE_LAUNCHED);
+                            break;
+                        }
+                        if (disp == DAEMON_WAIT)
+                        {
+                            // Another parent is launching the daemon; retry next idle.
+                            break;
+                        }
+
+                        // DAEMON_NEED_SPAWN: launch the daemon so it outlives this
+                        // parent and is shared by later tabs - no parent owns it
+                        // (otherwise closing this tab's media would kill the whole
+                        // daemon). It serves us as its first tab via our port, then
+                        // connects back like any registration.
+                        //
+                        // Keep autokill at its default (true) so the daemon joins
+                        // the viewer's job object: it dies with the viewer, and the
+                        // CEF sandbox broker requires it - the job object is the
+                        // only launch difference from the (working) per-process
+                        // host, and launching the daemon outside it breaks the
+                        // sandbox. attached=false so discarding this handle below
+                        // does NOT kill the daemon (it must outlive this tab).
+                        LLProcess::Params params = mProcessParams;
+                        params.args.add(stringize(mBoundPort));
+                        params.args.add("--daemon");
+                        params.args.add(daemonRendezvousPath());
+                        params.attached = false;
+                        // fire and forget; keep no mProcess (attached=false means
+                        // dropping this handle does not terminate the daemon).
+                        LLProcessPtr daemon_process = LLProcess::create(params);
+                        if (!daemon_process)
+                        {
+                            // Launch failed - release the spawn lock so another
+                            // parent can retry instead of waiting for a daemon
+                            // callback that will never arrive.
+                            LL_WARNS("Plugin") << "failed to launch CEF daemon" << LL_ENDL;
+                            LLFile::remove(daemonRendezvousPath() + ".lock");
+                            errorState();
+                            break;
+                        }
+                        mProcessCreationRequested = true;
+                        mHeartbeat.start();
+                        mHeartbeat.setTimerExpirySec(mPluginLaunchTimeout);
+                        setState(STATE_LAUNCHED);
+                        break;
+                    }
+
                     // Only argument to the launcher is the port number we're listening on
-                    mProcessParams.args.add(stringize(mBoundPort));
+                    if (!mProcess && !mProcessCreationRequested)
+                    {
+                        mProcessParams.args.add(stringize(mBoundPort));
+                    }
 
                     // Launch the plugin process.
                     if (mDebug && !mProcess)
@@ -504,14 +578,22 @@ void LLPluginProcessParent::idle(void)
                     else if (!mProcess && !mProcessCreationRequested)
                     {
                         mProcessCreationRequested = true;
+#if LL_DARWIN
+                        // On darwin process should be created from main thread, otherwise it can
+                        // cause a fork-lock deadlock. Relevant to both, boost and apr.
+                        // Alternatively can remake process creation to use posix_spawn
+                        if (!(mProcess = LLProcess::create(mProcessParams)))
+                        {
+                            mProcessCreationRequested = false;
+                            errorState();
+                        }
+#else
                         LL::WorkQueue::ptr_t main_queue = LL::WorkQueue::getInstance("mainloop");
                         // *NOTE: main_queue->postTo casts this refcounted smart pointer to a weak
                         // pointer
                         LL::WorkQueue::ptr_t general_queue = LL::WorkQueue::getInstance("General");
-                        const LL::ThreadPool::ptr_t general_thread_pool = LL::ThreadPool::getInstance("General");
                         llassert_always(main_queue);
                         llassert_always(general_queue);
-                        llassert_always(general_thread_pool);
 
                         auto process_params = mProcessParams;
 
@@ -527,7 +609,7 @@ void LLPluginProcessParent::idle(void)
                                 {
                                     // this grabs a copy of the smart pointer to ourselves to ensure that we do not
                                     // get destroyed until after this method returns.
-                                    LLMutexLock lock(sInstancesMutex);
+                                    LLCoros::LockType lock(*sInstancesMutex);
                                     mapInstances_t::iterator it = sInstances.find(this);
                                     if (it != sInstances.end())
                                         that = (*it).second;
@@ -541,6 +623,7 @@ void LLPluginProcessParent::idle(void)
                                     }
                                     else
                                     {
+                                        that->mProcessCreationRequested = false;
                                         that->errorState();
                                     }
                                 }
@@ -548,15 +631,14 @@ void LLPluginProcessParent::idle(void)
                             });
                         if (!posted)
                         {
-                            // Shutdown
-                            // Consider making processQueue() do a cleanup instead
-                            // of starting more decodes
                             LL_WARNS("Plugin") << "Failed to dispath process creation to threadpool" << LL_ENDL;
                             if (!(mProcess = LLProcess::create(mProcessParams)))
                             {
+                                mProcessCreationRequested = false;
                                 errorState();
                             }
                         }
+#endif
                     }
 
                     if (mProcess)
@@ -574,7 +656,7 @@ void LLPluginProcessParent::idle(void)
                             params.args.add("-e");
                             params.args.add("tell application \"Terminal\"");
                             params.args.add("-e");
-                            params.args.add(STRINGIZE("set win to do script \"lldb -pid "
+                            params.args.add(STRINGIZE("set win to do script \"lldb -p "
                                                       << mProcess->getProcessID() << "\""));
                             params.args.add("-e");
                             params.args.add("do script \"continue\" in win");
@@ -590,28 +672,28 @@ void LLPluginProcessParent::idle(void)
                         mHeartbeat.setTimerExpirySec(mPluginLaunchTimeout);
                         setState(STATE_LAUNCHED);
                     }
-                break;
                 }
+                break;
 
             case STATE_LAUNCHED:
-            {
                 // waiting for the plugin to connect
                 if(pluginLockedUpOrQuit())
                 {
                     errorState();
                 }
-                // Check for the incoming connection.
-                else if (accept())
+                else
                 {
-                    // Stop listening on the server port
-                    mListenSocket.reset();
-                    setState(STATE_CONNECTED);
+                    // Check for the incoming connection.
+                    if(accept())
+                    {
+                        // Stop listening on the server port
+                        mListenSocket.reset();
+                        setState(STATE_CONNECTED);
+                    }
                 }
                 break;
-            }
 
             case STATE_CONNECTED:
-            {
                 // waiting for hello message from the plugin
 
                 if(pluginLockedUpOrQuit())
@@ -619,15 +701,13 @@ void LLPluginProcessParent::idle(void)
                     errorState();
                 }
                 break;
-            }
 
             case STATE_HELLO:
-            {
                 LL_DEBUGS("Plugin") << "received hello message" << LL_ENDL;
 
                 // Send the message to load the plugin
                 {
-                    LLPluginMessage message(LLPLUGIN_MESSAGE_CLASS_INTERNAL, "load_plugin_alchemy");
+                    LLPluginMessage message(LLPLUGIN_MESSAGE_CLASS_INTERNAL, "load_plugin");
                     message.setValue("file", mPluginFile);
                     message.setValue("dir", mPluginDir);
                     sendMessage(message);
@@ -635,40 +715,51 @@ void LLPluginProcessParent::idle(void)
 
                 setState(STATE_LOADING);
                 break;
-            }
 
             case STATE_LOADING:
-            {
                 // The load_plugin_response message will kick us from here into STATE_RUNNING
                 if(pluginLockedUpOrQuit())
                 {
                     errorState();
                 }
                 break;
-            }
 
             case STATE_RUNNING:
-            {
                 if(pluginLockedUpOrQuit())
                 {
                     errorState();
                 }
                 break;
-            }
 
             case STATE_GOODBYE:
-            {
                 {
                     LLPluginMessage message(LLPLUGIN_MESSAGE_CLASS_INTERNAL, "shutdown_plugin");
                     sendMessage(message);
                 }
                 setState(STATE_EXITING);
                 break;
-            }
 
             case STATE_EXITING:
-            {
-                if (!LLProcess::isRunning(mProcess))
+                if (mUseDaemon && !mProcess)
+                {
+                    // Daemon mode: we do not own the host process, so there is no
+                    // LLProcess to wait on. Instead wait for the shared daemon's
+                    // tab to finish its graceful teardown and drop its end of the
+                    // socket (EOF / socket error), or for the lockup timeout.
+                    // Tearing our socket down before the tab has unloaded its
+                    // browser would abort the shared-runtime teardown and crash
+                    // every other tab in the daemon.
+                    if (mSocketError != APR_SUCCESS || !mMessagePipe)
+                    {
+                        setState(STATE_CLEANUP);
+                    }
+                    else if (pluginLockedUp())
+                    {
+                        LL_WARNS("Plugin") << "timeout waiting for daemon tab to exit, cleaning up" << LL_ENDL;
+                        setState(STATE_CLEANUP);
+                    }
+                }
+                else if (! LLProcess::isRunning(mProcess))
                 {
                     setState(STATE_CLEANUP);
                 }
@@ -678,44 +769,36 @@ void LLPluginProcessParent::idle(void)
                     errorState();
                 }
                 break;
-            }
 
             case STATE_LAUNCH_FAILURE:
-            {
                 if(mOwner != NULL)
                 {
                     mOwner->pluginLaunchFailed();
                 }
                 setState(STATE_CLEANUP);
                 break;
-            }
 
             case STATE_ERROR:
-            {
                 if(mOwner != NULL)
                 {
                     mOwner->pluginDied();
                 }
                 setState(STATE_CLEANUP);
                 break;
-            }
 
             case STATE_CLEANUP:
-            {
                 LLProcess::kill(mProcess);
                 killSockets();
                 setState(STATE_DONE);
                 dirtyPollSet();
                 break;
-            }
 
             case STATE_DONE:
                 // just sit here.
                 break;
         }
 
-    }
-    while (idle_again);
+    } while (idle_again);
 }
 
 bool LLPluginProcessParent::isLoading(void)
@@ -780,9 +863,7 @@ void LLPluginProcessParent::sendMessage(const LLPluginMessage &message)
     }
 
     std::string buffer = message.generate();
-#ifdef SHOW_DEBUG
     LL_DEBUGS("Plugin") << "Sending: " << buffer << LL_ENDL;
-#endif
     writeMessageRaw(buffer);
 
     // Try to send message immediately.
@@ -841,12 +922,13 @@ void LLPluginProcessParent::dirtyPollSet()
 
 void LLPluginProcessParent::updatePollset()
 {
-    LLMutexLock lock(sInstancesMutex);
-    if (sInstances.empty())
+    if(!sInstancesMutex)
     {
         // No instances have been created yet.  There's no work to do.
         return;
     }
+
+    LLCoros::LockType lock(*sInstancesMutex);
 
     if(sPollSet)
     {
@@ -856,9 +938,11 @@ void LLPluginProcessParent::updatePollset()
         sPollSet = NULL;
     }
 
+    mapInstances_t::iterator iter;
+    int count = 0;
+
     // Count the number of instances that want to be in the pollset
-    S32 count = 0;
-    for(auto iter = sInstances.begin(); iter != sInstances.end(); iter++)
+    for(iter = sInstances.begin(); iter != sInstances.end(); iter++)
     {
         (*iter).second->mPolledInput = false;
         if ((*iter).second->wantsPolling())
@@ -887,9 +971,9 @@ void LLPluginProcessParent::updatePollset()
                 LL_DEBUGS("PluginPoll") << "created pollset " << sPollSet << LL_ENDL;
 
                 // Pollset was created, add all instances to it.
-                for(auto iter = sInstances.begin(); iter != sInstances.end(); iter++)
+                for(iter = sInstances.begin(); iter != sInstances.end(); iter++)
                 {
-                    if (iter->second->wantsPolling())
+                    if ((*iter).second->wantsPolling())
                     {
                         status = apr_pollset_add(sPollSet, &((*iter).second->mPollFD));
                         if(status == APR_SUCCESS)
@@ -942,18 +1026,8 @@ void LLPluginProcessParent::setUseReadThread(bool use_read_thread)
     }
 }
 
-bool LLPluginProcessParent::poll(F64 timeout)
+void LLPluginProcessParent::poll(F64 timeout)
 {
-    {
-        LLMutexLock mtxLock(sInstancesMutex);
-        if (sInstances.empty())
-        {
-            return false;
-        }
-    }
-
-    bool active = false;
-
     if(sPollsetNeedsRebuild || !sUseReadThread)
     {
         sPollsetNeedsRebuild = false;
@@ -977,7 +1051,7 @@ bool LLPluginProcessParent::poll(F64 timeout)
                 mapInstances_t::iterator it;
 
                 {
-                    LLMutexLock lock(sInstancesMutex);
+                    LLCoros::LockType lock(*sInstancesMutex);
                     it = sInstances.find(thatId);
                     if (it != sInstances.end())
                         that = (*it).second;
@@ -985,12 +1059,12 @@ bool LLPluginProcessParent::poll(F64 timeout)
 
                 if (that)
                 {
-                    LLMutexLock incoming_lock(&that->mIncomingQueueMutex);
+                    that->mIncomingQueueMutex.lock();
                     that->servicePoll();
-                 }
+                    that->mIncomingQueueMutex.unlock();
+                }
 
             }
-            active = true;  // Plugin is active
         }
         else if(APR_STATUS_IS_TIMEUP(status))
         {
@@ -1008,19 +1082,19 @@ bool LLPluginProcessParent::poll(F64 timeout)
         }
     }
 
-    // Remove instances in the done state from the sInstances map.
+    if (sInstancesMutex)
     {
-        LLMutexLock inst_lock(sInstancesMutex);
+        // Remove instances in the done state from the sInstances map.
+        LLCoros::LockType lock(*sInstancesMutex);
         mapInstances_t::iterator itClean = sInstances.begin();
         while (itClean != sInstances.end())
         {
-            if (itClean->second->isDone())
+            if ((*itClean).second->isDone())
                 itClean = sInstances.erase(itClean);
             else
                 ++itClean;
         }
     }
-    return active;
 }
 
 void LLPluginProcessParent::servicePoll()
@@ -1045,9 +1119,7 @@ void LLPluginProcessParent::servicePoll()
 
 void LLPluginProcessParent::receiveMessageRaw(const std::string &message)
 {
-#ifdef SHOW_DEBUG
     LL_DEBUGS("Plugin") << "Received: " << message << LL_ENDL;
-#endif
 
     LLPluginMessage parsed;
     if(LLSDParser::PARSE_FAILURE != parsed.parse(message))
@@ -1094,7 +1166,7 @@ void LLPluginProcessParent::receiveMessageEarly(const LLPluginMessage &message)
     if(!handled)
     {
         // any message that wasn't handled early needs to be queued.
-        mIncomingQueue.push_back(message);
+        mIncomingQueue.push(message);
     }
 }
 
@@ -1156,9 +1228,8 @@ void LLPluginProcessParent::receiveMessage(const LLPluginMessage &message)
             mHeartbeat.setTimerExpirySec(mPluginLockupTimeout);
 
             mCPUUsage = message.getValueReal("cpu_usage");
-#ifdef SHOW_DEBUG
+
             LL_DEBUGS("Plugin") << "cpu usage reported as " << mCPUUsage << LL_ENDL;
-#endif
 
         }
         else if(message_name == "shm_add_response")
@@ -1284,9 +1355,7 @@ std::string LLPluginProcessParent::getPluginVersion(void)
 
 void LLPluginProcessParent::setState(EState state)
 {
-#ifdef SHOW_DEBUG
     LL_DEBUGS("Plugin") << "setting state to " << state << LL_ENDL;
-#endif
     mState = state;
 };
 
@@ -1294,7 +1363,12 @@ bool LLPluginProcessParent::pluginLockedUpOrQuit()
 {
     bool result = false;
 
-    if (! LLProcess::isRunning(mProcess))
+    // In daemon mode this parent does not own the host process (mProcess is
+    // null - the shared daemon owns it), so a missing process is NOT death;
+    // liveness comes from the socket/heartbeat (pluginLockedUp) instead. When a
+    // process is owned (the normal path, and daemon launch before connect) the
+    // isRunning check applies as usual.
+    if (!(mUseDaemon && !mProcess) && ! LLProcess::isRunning(mProcess))
     {
         LL_WARNS("Plugin") << "child exited" << LL_ENDL;
         result = true;
@@ -1318,5 +1392,118 @@ bool LLPluginProcessParent::pluginLockedUp()
 
     // If the timer is running and has expired, the plugin has locked up.
     return (mHeartbeat.getStarted() && mHeartbeat.hasExpired());
+}
+
+std::string LLPluginProcessParent::daemonRendezvousPath() const
+{
+    // Caller-supplied, user-writable path (see setUseDaemon). All CEF tabs in a
+    // viewer are given the same path so they agree on one daemon; it must not be
+    // the install/plugin dir, which may be read-only.
+    return mDaemonRendezvous;
+}
+
+// static
+U32 LLPluginProcessParent::readDaemonControlPort(const std::string& path)
+{
+    llifstream f(path);
+    if (!f.is_open())
+    {
+        return 0;
+    }
+    U32 port = 0;
+    // A corrupt/stale rendezvous file can hold a value above 65535; casting that to
+    // apr_port_t would wrap and register with the wrong localhost port. Reject it.
+    if (!(f >> port) || port > 65535)
+    {
+        return 0;
+    }
+    return port;
+}
+
+bool LLPluginProcessParent::registerWithDaemon(U32 control_port)
+{
+    if (!control_port)
+    {
+        return false;
+    }
+
+    apr_socket_t* sock = nullptr;
+    if (apr_socket_create(&sock, APR_INET, SOCK_STREAM, APR_PROTO_TCP, gAPRPoolp) != APR_SUCCESS)
+    {
+        return false;
+    }
+    apr_socket_timeout_set(sock, 2 * APR_USEC_PER_SEC);
+
+    bool ok = false;
+    apr_sockaddr_t* addr = nullptr;
+    if (apr_sockaddr_info_get(&addr, "127.0.0.1", APR_INET, (apr_port_t)control_port, 0, gAPRPoolp) == APR_SUCCESS &&
+        apr_socket_connect(sock, addr) == APR_SUCCESS)
+    {
+        // Tell the daemon which port to connect back to for this tab.
+        std::string msg = stringize(mBoundPort) + "\n";
+        apr_size_t len = msg.size();
+        ok = (apr_socket_send(sock, msg.data(), &len) == APR_SUCCESS) && (len == msg.size());
+    }
+    apr_socket_close(sock);
+    return ok;
+}
+
+// static
+bool LLPluginProcessParent::acquireSpawnLock(const std::string& lock_path)
+{
+    // A stale lock left by an aborted launch is stolen once it is older than this.
+    static const time_t LOCK_STALE_SECONDS = 15;
+
+    // Atomic create-exclusive: LLFile::noreplace maps to O_EXCL / CREATE_NEW, so
+    // exactly one parent wins the create even if several race here. The LLFile is
+    // closed when it leaves scope; the lock file itself persists until the daemon
+    // publishes the rendezvous (slplugin_daemon_run removes it) or it is stolen
+    // as stale below.
+    std::error_code ec;
+    {
+        LLFile lock(lock_path, LLFile::out | LLFile::noreplace, ec);
+        if (lock)
+        {
+            return true;
+        }
+    }
+
+    if (ec == std::errc::file_exists)
+    {
+        llstat st;
+        if (LLFile::stat(lock_path, &st) == 0 &&
+            (time(nullptr) - st.st_mtime) > LOCK_STALE_SECONDS)
+        {
+            LLFile::remove(lock_path);
+            LLFile lock(lock_path, LLFile::out | LLFile::noreplace, ec);
+            if (lock)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+LLPluginProcessParent::EDaemonDisp LLPluginProcessParent::daemonDiscoverOrRegister()
+{
+    const std::string rv = daemonRendezvousPath();
+
+    // 1. A daemon already running? Register our tab with it (it connects back).
+    U32 control_port = readDaemonControlPort(rv);
+    if (control_port && registerWithDaemon(control_port))
+    {
+        LL_INFOS("Plugin") << "registered CEF tab with daemon (control port " << control_port << ")" << LL_ENDL;
+        return DAEMON_CONNECTED;
+    }
+
+    // 2. No reachable daemon (missing or stale rendezvous). Serialize launching.
+    if (acquireSpawnLock(rv + ".lock"))
+    {
+        return DAEMON_NEED_SPAWN;
+    }
+
+    // 3. Another parent is launching the daemon; wait and retry next idle.
+    return DAEMON_WAIT;
 }
 

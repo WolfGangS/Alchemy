@@ -7,6 +7,9 @@
  * Second Life Viewer Source Code
  * Copyright (C) 2010, Linden Research, Inc.
  *
+ * Alchemy Viewer Source Code
+ * Copyright © 2026, Rye <rye@alchemyviewer.org>
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation;
@@ -30,21 +33,26 @@
 #include "llviewercontrol.h"
 
 // Library includes
+#include "alfarplane.h"
+#include "aluniformbuffer.h"
 #include "llwindow.h"   // getGamma()
 
 // For Listeners
 #include "llaudioengine.h"
+#ifdef LL_FAUDIO
+#include "llaudioengine_faudio.h"
+#endif
 #include "llagent.h"
 #include "llagentcamera.h"
 #include "llconsole.h"
-#include "lldrawpoolbump.h"
+#include "llf32uictrl.h"
+#include "llfontgl.h"
 #include "lldrawpoolterrain.h"
 #include "llflexibleobject.h"
 #include "llfeaturemanager.h"
 #include "llviewershadermgr.h"
 
 #include "llhudtext.h"
-#include "llsky.h"
 #include "llvieweraudio.h"
 #include "llviewermenu.h"
 #include "llviewertexturelist.h"
@@ -64,11 +72,13 @@
 #include "llkeyboard.h"
 #include "llerrorcontrol.h"
 #include "llappviewer.h"
-#include "llvosurfacepatch.h"
-#include "llvowlsky.h"
+#include "llmemory.h"
+#include "alsamplerstate.h"
 #include "llrender.h"
 #include "llnavigationbar.h"
 #include "llnotificationsutil.h"
+#include "llfloaterpreference.h"
+#include "llfloaterreg.h"
 #include "llfloatertools.h"
 #include "llpaneloutfitsinventory.h"
 #include "llpanellogin.h"
@@ -82,14 +92,16 @@
 #include "rlvactions.h"
 #include "rlvcommon.h"
 // [/RLVa:KB]
-#include "llfloaterimsessiontab.h"
-#include "llviewerchat.h"
+
+#if LL_DARWIN && LL_SDL_WINDOW
+#include "llwindowsdl.h"
+#endif
 
 // Third party library includes
 #include <boost/algorithm/string.hpp>
 
 #ifdef TOGGLE_HACKED_GODLIKE_VIEWER
-BOOL                gHackGodmode = FALSE;
+bool                gHackGodmode = false;
 #endif
 
 // Should you contemplate changing the name "Global", please first grep for
@@ -103,9 +115,7 @@ LLControlGroup gSkinSettings("SkinUI"); // [AL:CR] read only settings tied to sk
 
 std::string gLastRunVersion;
 
-extern BOOL gResizeScreenTexture;
-extern BOOL gResizeShadowTexture;
-extern BOOL gDebugGL;
+extern bool gDebugGL;
 ////////////////////////////////////////////////////////////////////////////
 // Listeners
 
@@ -115,16 +125,64 @@ static bool handleRenderAvatarMouselookChanged(const LLSD& newvalue)
     return true;
 }
 
+static bool handleMemoryDrawDistanceLimitChanged(const LLSD& newvalue)
+{
+    LLMemory::setSystemMemoryBudgetEnabled(newvalue.asBoolean());
+    return true;
+}
+
 static bool handleRenderFarClipChanged(const LLSD& newvalue)
 {
     if (LLStartUp::getStartupState() >= STATE_STARTED)
     {
-        F32 draw_distance = (F32)newvalue.asReal();
+        F32 draw_distance = ALFarPlane::clampDrawDistance((F32)newvalue.asReal(), LLRender::sReverseZ);
     gAgentCamera.mDrawDistance = draw_distance;
     LLWorld::getInstance()->setLandFarClip(draw_distance);
     return true;
     }
     return false;
+}
+
+namespace
+{
+    // Every draw distance control capped so far, so that a change of depth convention caps them again.
+    std::vector<std::pair<LLHandle<LLF32UICtrl>, LLHandle<LLUICtrl>>> sDrawDistanceControls;
+
+    void apply_draw_distance_cap(LLF32UICtrl* range, LLUICtrl* bound)
+    {
+        const F32 ceiling = ALFarPlane::drawDistanceCeiling(LLRender::sReverseZ);
+        range->setMaxValue(ceiling);
+        // A slider does not take a lower maximum back into the value it shows, and a spinner never
+        // clamps: given the setting held to the ceiling, both show what the draw distance is.
+        if (LLControlVariable* control = bound->getControlVariable())
+        {
+            bound->setValue(llmin((F32)control->getValue().asReal(), ceiling));
+        }
+    }
+}
+
+void recap_draw_distance_controls()
+{
+    std::erase_if(sDrawDistanceControls, [](const auto& c) { return c.first.isDead() || c.second.isDead(); });
+    for (const auto& [range, bound] : sDrawDistanceControls)
+    {
+        apply_draw_distance_cap(range.get(), bound.get());
+    }
+}
+
+void cap_draw_distance_control(LLF32UICtrl* range, LLUICtrl* bound)
+{
+    apply_draw_distance_cap(range, bound);
+
+    std::erase_if(sDrawDistanceControls, [](const auto& c) { return c.first.isDead() || c.second.isDead(); });
+    for (const auto& [known_range, known_bound] : sDrawDistanceControls)
+    {
+        if (known_range.get() == range)
+        {
+            return;
+        }
+    }
+    sDrawDistanceControls.emplace_back(range->getDerivedHandle<LLF32UICtrl>(), bound->getHandle());
 }
 
 static bool handleTerrainScaleChanged(const LLSD& newvalue)
@@ -154,6 +212,21 @@ static bool handleDebugAvatarJointsChanged(const LLSD& newvalue)
     return true;
 }
 
+static bool handleDebugQualityPerformanceChanged(const LLSD& newvalue)
+{
+    // control was set directly or after adjusting Preference setting, no need to update
+    if (gSavedSettings.getU32("RenderQualityPerformance") != gSavedSettings.getU32("DebugQualityPerformance"))
+    {
+        LLFloaterPreference* instance = LLFloaterReg::getTypedInstance<LLFloaterPreference>("preferences");
+        if (instance)
+        {
+            gSavedSettings.setU32("RenderQualityPerformance", newvalue.asInteger());
+            instance->onChangeQuality(newvalue);
+        }
+    }
+    return true;
+}
+
 static bool handleAvatarHoverOffsetChanged(const LLSD& newvalue)
 {
     if (isAgentAvatarValid())
@@ -163,22 +236,24 @@ static bool handleAvatarHoverOffsetChanged(const LLSD& newvalue)
     return true;
 }
 
-
-static bool handleSetShaderChanged(const LLSD& newvalue)
+static bool handleNumpadControlChanged(const LLSD& newvalue)
 {
-    // changing shader level may invalidate existing cached bump maps, as the shader type determines the format of the bump map it expects - clear and repopulate the bump cache
-    gBumpImageList.destroyGL();
-    gBumpImageList.restoreGL();
-
-    if (gPipeline.isInit())
+    if (gKeyboard)
     {
-        // ALM depends onto atmospheric shaders, state might have changed
-        LLPipeline::refreshCachedSettings();
-        gPipeline.releaseGLBuffers();
+        // Clamp persisted/out-of-range values to the valid enum range so an
+        // edited settings file can't push the keyboard into an undefined mode.
+        S32 mode = llclamp(newvalue.asInteger(), (S32)LLKeyboard::ND_NEVER, (S32)LLKeyboard::ND_NUMLOCK_ON);
+        gKeyboard->setNumpadDistinct(static_cast<LLKeyboard::e_numpad_distinct>(mode));
     }
+    return true;
+}
 
-    // else, leave terrain detail as is
-    LLViewerShaderMgr::instance()->setShaders();
+
+// An input of the programs or the render resources (ALShaderInputs, ALRenderResourceInputs), or the frames' pacing: the
+// frame's application latches the inputs again with its other changes, and reloads and reconciles only what they moved.
+static bool handleRenderInputChanged(const LLSD& newvalue)
+{
+    gPipeline.markRenderInputsDirty();
     return true;
 }
 
@@ -217,63 +292,51 @@ static bool handleRenderPerfTestChanged(const LLSD& newvalue)
        return true;
 }
 
-bool handleRenderTransparentWaterChanged(const LLSD& newvalue)
+
+static bool handleRenderGlowChanged(const LLSD& newvalue)
 {
-    if (gPipeline.isInit())
-    {
-        gPipeline.updateRenderTransparentWater();
-        gPipeline.releaseGLBuffers();
-        LLViewerShaderMgr::instance()->setShaders();
-    }
-    LLWorld::getInstance()->updateWaterObjects();
+    // The glow programs load whatever this says, and glowing faces register for the glow passes
+    // whatever it says, so a toggle reloads, allocates and rebuilds nothing. It is the latch the glow
+    // passes and generateGlow read, set as setShaders sets it.
+    LLPipeline::sRenderGlow = newvalue.asBoolean() && gGlowProgram.isComplete() && gGlowExtractProgram.isComplete();
     return true;
 }
 
-
-static bool handleShadowsResized(const LLSD& newvalue)
+static bool handleDisableVintageMode(const LLSD& newvalue)
 {
-    gPipeline.requestResizeShadowTexture();
+    gSavedSettings.setBOOL("RenderEnableEmissiveBuffer", newvalue.asBoolean());
+    gSavedSettings.setBOOL("RenderHDREnabled", newvalue.asBoolean());
     return true;
 }
 
-static bool handleWindowResized(const LLSD& newvalue)
+static bool handleEnableHDR(const LLSD& newvalue)
 {
-    gPipeline.requestResizeScreenTexture();
-    return true;
-}
-
-static bool handleReleaseGLBufferChanged(const LLSD& newvalue)
-{
-    if (gPipeline.isInit())
-    {
-        gPipeline.releaseGLBuffers();
-        gPipeline.createGLBuffers();
-    }
-    return true;
-}
-
-static bool handleLUTBufferChanged(const LLSD& newvalue)
-{
-    if (gPipeline.isInit())
-    {
-        gPipeline.releaseLUTBuffers();
-        gPipeline.createLUTBuffers();
-    }
-    return true;
+    // The application loads the programs for the G-buffer's normal layout first and reconciles the resources after, as
+    // it does for reverse-Z. The probes' cube arrays change format as well, which each manager rebuilds, its probes with
+    // them, on finding the plan's HDR is not the one it built for.
+    return handleRenderInputChanged(newvalue);
 }
 
 static bool handleAnisotropicFilteringChanged(const LLSD& newval)
 {
-    F32 val = newval.asReal();
+    F32 val = static_cast<F32>(newval.asReal());
+    if (val > gGLManager.mMaxAnisotropy)
+    {
+        val = llclamp(val, 0.f, gGLManager.mMaxAnisotropy);
+    }
     LLRender::sAnisotropicFilteringLevel = val;
-    LLImageGL::dirtyTexOptions();
+    // Sampler objects are immutable, so the anisotropy baked into existing ones can't be
+    // edited -- drop them and let the next bind rebuild at the new level. This is the whole
+    // update now: since LLImageGL sampling resolves through the cache, there is no
+    // per-texture state left to dirty.
+    //
+    // Clears the main thread's set only, since the cache is per-context. That is complete
+    // rather than lucky: the texture upload thread binds with sampler 0 throughout, so its
+    // set is never populated. Should an upload path ever select a real sampler, this would
+    // need to reach that context too.
+    gGL.clearSamplers();
+    gGL.warmupSamplers();
     return true;
-}
-
-static bool validateAnisotropicFiltering(const LLSD& val)
-{
-    F32 filter_level = val.asInteger();
-    return filter_level == 0 || filter_level == 2 || filter_level == 4 || filter_level == 8 || filter_level == 16;
 }
 
 static bool handleVSyncChanged(const LLSD& newvalue)
@@ -282,15 +345,21 @@ static bool handleVSyncChanged(const LLSD& newvalue)
     if (gViewerWindow && gViewerWindow->getWindow())
     {
         gViewerWindow->getWindow()->toggleVSync(newvalue.asBoolean());
-    }
 
-    if(newvalue.asBoolean() == true)
-    {
-        U32 current_target = gSavedSettings.getU32("TargetFPS");
-        gSavedSettings.setU32("TargetFPS", std::min((U32)gViewerWindow->getWindow()->getRefreshRate(), current_target));
+        if (newvalue.asBoolean())
+        {
+            U32 current_target = gSavedSettings.getU32("TargetFPS");
+            gSavedSettings.setU32("TargetFPS", std::min((U32)gViewerWindow->getWindow()->getRefreshRate(), current_target));
+        }
     }
 
     return true;
+}
+
+static bool validateAnisotropicFiltering(const LLSD& val)
+{
+    S32 filter_level = val.asInteger();
+    return filter_level == 0 || filter_level == 2 || filter_level == 4 || filter_level == 8 || filter_level == 16;
 }
 
 static bool handleVolumeLODChanged(const LLSD& newvalue)
@@ -314,12 +383,12 @@ static bool handleAvatarPhysicsLODChanged(const LLSD& newvalue)
 
 static bool handleTerrainLODChanged(const LLSD& newvalue)
 {
-        LLVOSurfacePatch::sLODFactor = (F32)newvalue.asReal();
-        //sqaure lod factor to get exponential range of [0,4] and keep
-        //a value of 1 in the middle of the detail slider for consistency
-        //with other detail sliders (see panel_preferences_graphics1.xml)
-        LLVOSurfacePatch::sLODFactor *= LLVOSurfacePatch::sLODFactor;
-        return true;
+    LLDrawPoolTerrain::sLODFactor = (F32)newvalue.asReal();
+    //sqaure lod factor to get exponential range of [0,4] and keep
+    //a value of 1 in the middle of the detail slider for consistency
+    //with other detail sliders (see panel_preferences_graphics1.xml)
+    LLDrawPoolTerrain::sLODFactor *= LLDrawPoolTerrain::sLODFactor;
+    return true;
 }
 
 static bool handleTreeLODChanged(const LLSD& newvalue)
@@ -353,16 +422,6 @@ static bool handleGammaChanged(const LLSD& newvalue)
     return true;
 }
 
-const F32 MAX_USER_FOG_RATIO = 10.f;
-const F32 MIN_USER_FOG_RATIO = 0.5f;
-
-static bool handleFogRatioChanged(const LLSD& newvalue)
-{
-    F32 fog_ratio = llmax(MIN_USER_FOG_RATIO, llmin((F32) newvalue.asReal(), MAX_USER_FOG_RATIO));
-    gSky.setFogRatio(fog_ratio);
-    return true;
-}
-
 static bool handleMaxPartCountChanged(const LLSD& newvalue)
 {
     LLViewerPartSim::setMaxPartCount(newvalue.asInteger());
@@ -375,10 +434,38 @@ static bool handleChatFontSizeChanged(const LLSD& newvalue)
     {
         gConsole->setFontSize(newvalue.asInteger());
     }
+    return true;
+}
 
-    LLViewerChat::signalChatFontChanged();
-    LLFloaterIMSessionTab::processChatHistoryStyleUpdate(false);
+static bool handleUIFontOverridesChanged(const LLSD& newvalue)
+{
+    // Defer the actual reload to the next idle tick — setValue() can fire
+    // mid-frame, and tearing down LLFontFreetype state during a render
+    // would dangle the cached glyph atlas pointers active draw calls hold.
+    LLFontGL::schedulePendingReload();
+    return true;
+}
 
+static bool handleEmojiUseDarkPaletteChanged(const LLSD& newvalue)
+{
+    // Push the new value into LLFontGL's static so ALFontFace::load picks
+    // it up during the upcoming reload. A bare schedulePendingReload would
+    // just re-init the font system with the same statics — without updating
+    // sUseDarkEmojiPalette here the reload would stay on palette 0.
+    LLFontGL::sUseDarkEmojiPalette = newvalue.asBoolean();
+    LLFontGL::schedulePendingReload();
+    return true;
+}
+
+static bool handleForceMonochromeEmojiChanged(const LLSD& newvalue)
+{
+    // Toggling force-mono changes the bitmap_type LLFontGL::render asks for
+    // (Grayscale instead of Color for COLRv1 faces), which means the atlas
+    // sheets it would re-use no longer match the requested format. The
+    // pending reload tears the cache down so the next render repopulates
+    // through the new path.
+    LLFontGL::sForceMonochromeEmoji = newvalue.asBoolean();
+    LLFontGL::schedulePendingReload();
     return true;
 }
 
@@ -396,9 +483,88 @@ static void handleAudioVolumeChanged(const LLSD& newvalue)
     audio_update_volume(true);
 }
 
+// Audio backend live-tuning. Each handler looks up gAudiop fresh on
+// every fire so a future backend swap doesn't leave us calling into
+// a stale engine pointer. All routes through the LLAudioEngine base
+// virtuals; backends that don't surface the relevant tunable inherit
+// the base no-op override.
+
+static void handleAudioReverbPresetChanged(const LLSD& newvalue)
+{
+    if (gAudiop)
+        gAudiop->setReverbPreset(newvalue.asString());
+}
+
+// Reverb send-scale is split into per-backend keys because the same
+// numeric value drives three different DSP scales (FAudio matrix
+// coefficient vs OpenAL EFX slot gain vs FMOD wet). Each handler
+// only dispatches when its key matches the active backend's reported
+// key, so a value edited in the "wrong" backend's key sits inert
+// until that engine becomes active — no re-wiring needed on swap.
+static void handleAudioFAudioReverbSendScaleChanged(const LLSD& newvalue)
+{
+    if (gAudiop && gAudiop->getReverbSendScaleSettingName() == "AudioFAudioReverbSendScale")
+        gAudiop->setReverbSendScale(static_cast<F32>(newvalue.asReal()));
+}
+
+static void handleAudioOpenALReverbSendScaleChanged(const LLSD& newvalue)
+{
+    if (gAudiop && gAudiop->getReverbSendScaleSettingName() == "AudioOpenALReverbSendScale")
+        gAudiop->setReverbSendScale(static_cast<F32>(newvalue.asReal()));
+}
+
+static void handleAudioFMODReverbSendScaleChanged(const LLSD& newvalue)
+{
+    if (gAudiop && gAudiop->getReverbSendScaleSettingName() == "AudioFMODReverbSendScale")
+        gAudiop->setReverbSendScale(static_cast<F32>(newvalue.asReal()));
+}
+
+static void handleAudioWindGustinessChanged(const LLSD& newvalue)
+{
+    if (gAudiop)
+        gAudiop->setWindGustiness(static_cast<F32>(newvalue.asReal()));
+}
+
+static void handleAudioWindAltitudeBoostChanged(const LLSD& newvalue)
+{
+    if (gAudiop)
+        gAudiop->setWindAltitudeBoost(static_cast<F32>(newvalue.asReal()));
+}
+
+#ifdef LL_FAUDIO
+// FAudio-specific tunables: InnerRadius controls the F3DAudio emitter's
+// near-field diffusion radius, MasterLimiter* drives the FAPOFX
+// FXMasteringLimiter on the mastering voice. dynamic_cast keeps each
+// dispatch safe when a non-FAudio engine is live (cast returns null,
+// no-op).
+static void handleAudioFAudioInnerRadiusChanged(const LLSD& newvalue)
+{
+    if (auto* fa = dynamic_cast<LLAudioEngine_FAudio*>(gAudiop))
+        fa->setInnerRadius(static_cast<F32>(newvalue.asReal()));
+}
+
+static void handleAudioFAudioMasterLimiterEnableChanged(const LLSD& newvalue)
+{
+    if (auto* fa = dynamic_cast<LLAudioEngine_FAudio*>(gAudiop))
+        fa->setMasterLimiterEnable(newvalue.asBoolean());
+}
+
+static void handleAudioFAudioMasterLimiterReleaseChanged(const LLSD& newvalue)
+{
+    if (auto* fa = dynamic_cast<LLAudioEngine_FAudio*>(gAudiop))
+        fa->setMasterLimiterRelease(static_cast<uint32_t>(newvalue.asInteger()));
+}
+
+static void handleAudioFAudioMasterLimiterLoudnessChanged(const LLSD& newvalue)
+{
+    if (auto* fa = dynamic_cast<LLAudioEngine_FAudio*>(gAudiop))
+        fa->setMasterLimiterLoudness(static_cast<uint32_t>(newvalue.asInteger()));
+}
+#endif
+
 static bool handleJoystickChanged(const LLSD& newvalue)
 {
-    LLViewerJoystick::getInstance()->setCameraNeedsUpdate(TRUE);
+    LLViewerJoystick::getInstance()->setCameraNeedsUpdate(true);
     return true;
 }
 
@@ -415,22 +581,13 @@ static bool handleUploadBakedTexOldChanged(const LLSD& newvalue)
     return true;
 }
 
-
-static bool handleWLSkyDetailChanged(const LLSD&)
-{
-    if (gSky.mVOWLSkyp.notNull())
-    {
-        gSky.mVOWLSkyp->updateGeometry(gSky.mVOWLSkyp->mDrawable);
-    }
-    return true;
-}
-
 static bool handleRepartition(const LLSD&)
 {
     if (gPipeline.isInit())
     {
-        gOctreeMaxCapacity = gSavedSettings.getU32("OctreeMaxNodeCapacity");
-        gOctreeMinSize = gSavedSettings.getF32("OctreeMinimumNodeSize");
+        // As LLPipeline::init reads them: a capacity of one at the least, and a size above none.
+        gOctreeMaxCapacity = llmax(gSavedSettings.getU32("OctreeMaxNodeCapacity"), 1u);
+        gOctreeMinSize = llmax(gSavedSettings.getF32("OctreeMinimumNodeSize"), 0.001f);
         gObjectList.repartitionObjects();
     }
     return true;
@@ -439,33 +596,52 @@ static bool handleRepartition(const LLSD&)
 static bool handleRenderDynamicLODChanged(const LLSD& newvalue)
 {
     LLPipeline::sDynamicLOD = newvalue.asBoolean();
+    // The terrain's tessellation spacing is compiled in by it (TERRAIN_TESS_PINNED).
+    gPipeline.markRenderInputsDirty();
     return true;
 }
 
-static bool handleReflectionProbeDetailChanged(const LLSD& newvalue)
+static bool handleReflectionProbesChanged(const LLSD& newvalue)
 {
+    gPipeline.mReflectionMapManager.refreshSettings();
     if (gPipeline.isInit())
     {
-        LLPipeline::refreshCachedSettings();
-        gPipeline.releaseGLBuffers();
-        LLViewerShaderMgr::instance()->setShaders();
         gPipeline.mReflectionMapManager.reset();
         gPipeline.mHeroProbeManager.reset();
     }
-    return true;
+    return handleRenderInputChanged(newvalue);
 }
 
-static bool handleHeroProbeResolutionChanged(const LLSD &newvalue)
+// The mirrors are the hero probes' alone: the reflection probes render the same with them or without.
+static bool handleMirrorsChanged(const LLSD& newvalue)
 {
     if (gPipeline.isInit())
     {
-        LLPipeline::refreshCachedSettings();
         gPipeline.mHeroProbeManager.reset();
-        gPipeline.releaseGLBuffers();
-        gPipeline.createGLBuffers();
+    }
+    return handleRenderInputChanged(newvalue);
+}
+
+// Read by the probe manager's update, which applies them from the next frame: which probes update
+// and how often (the detail), and how many cube slots there are (the count).
+static bool handleReflectionProbeSettingsChanged(const LLSD& newvalue)
+{
+    gPipeline.mReflectionMapManager.refreshSettings();
+    return true;
+}
+
+#if LL_DARWIN
+static bool handleAppleUseMultGLChanged(const LLSD& newvalue)
+{
+    if (gGLManager.mInited)
+    {
+#if LL_SDL_WINDOW
+        LLWindowSDL::setUseMultGL(newvalue.asBoolean());
+#endif
     }
     return true;
 }
+#endif
 
 static bool handleRenderDebugPipelineChanged(const LLSD& newvalue)
 {
@@ -473,9 +649,11 @@ static bool handleRenderDebugPipelineChanged(const LLSD& newvalue)
     return true;
 }
 
-static bool handleRenderResolutionDivisorChanged(const LLSD&)
+static bool handleRenderUBOUpdateModeChanged(const LLSD& newvalue)
 {
-    gResizeScreenTexture = TRUE;
+    // Applies live: the shadow always holds current contents, so the next
+    // flush/bind under the new mode uploads correctly in any direction.
+    ALUniformBuffer::sUpdateMode = ALUniformBuffer::clampUpdateMode(newvalue.asInteger());
     return true;
 }
 
@@ -490,6 +668,7 @@ static bool handleLogFileChanged(const LLSD& newvalue)
     std::string log_filename = newvalue.asString();
     LLFile::remove(log_filename);
     LLError::logToFile(log_filename);
+    LL_INFOS() << "Logging switched to " << log_filename << LL_ENDL;
     return true;
 }
 
@@ -510,7 +689,7 @@ bool handleHighResSnapshotChanged(const LLSD& newvalue)
     // High Res Snapshot active, must uncheck RenderUIInSnapshot
     if (newvalue.asBoolean())
     {
-        gSavedSettings.setBOOL( "RenderUIInSnapshot", FALSE );
+        gSavedSettings.setBOOL( "RenderUIInSnapshot", false);
     }
     return true;
 }
@@ -664,7 +843,7 @@ void handleAutoTuneFPSChanged(const LLSD& newValue)
     LLPerfStats::tunables.userAutoTuneEnabled = newval;
     if(newval && LLPerfStats::renderAvatarMaxART_ns == 0) // If we've enabled autotune we override "unlimited" to max
     {
-        gSavedSettings.setF32("RenderAvatarMaxART",log10(LLPerfStats::ART_UNLIMITED_NANOS-1000));//triggers callback to update static var
+        gSavedSettings.setF32("RenderAvatarMaxART", (F32)log10(LLPerfStats::ART_UNLIMITED_NANOS-1000));//triggers callback to update static var
     }
 }
 
@@ -698,8 +877,13 @@ void handlePerformanceStatsEnabledChanged(const LLSD& newValue)
 }
 void handleUserImpostorByDistEnabledChanged(const LLSD& newValue)
 {
-    const auto newval = gSavedSettings.getBOOL("AutoTuneImpostorByDistEnabled");
-    LLPerfStats::tunables.userImpostorDistanceTuningEnabled = newval;
+    bool auto_tune_newval = false;
+    S32 mode = gSavedSettings.getS32("RenderAvatarComplexityMode");
+    if (mode != LLVOAvatar::AV_RENDER_ONLY_SHOW_FRIENDS)
+    {
+        auto_tune_newval = gSavedSettings.getBOOL("AutoTuneImpostorByDistEnabled");
+    }
+    LLPerfStats::tunables.userImpostorDistanceTuningEnabled = auto_tune_newval;
 }
 void handleUserImpostorDistanceChanged(const LLSD& newValue)
 {
@@ -719,33 +903,31 @@ void handleLocalTerrainChanged(const LLSD& newValue)
         const auto setting = gSavedSettings.getString(std::string("LocalTerrainAsset") + std::to_string(i + 1));
         const LLUUID materialID(setting);
         gLocalTerrainMaterials.setDetailAssetID(i, materialID);
+
+        // *NOTE: The GLTF spec allows for different texture infos to have their texture transforms set independently, but as a simplification, this debug setting only updates all the transforms in-sync (i.e. only one texture transform per terrain material).
+        LLGLTFMaterial::TextureTransform transform;
+        const std::string prefix = std::string("LocalTerrainTransform") + std::to_string(i + 1);
+        transform.mScale.mV[VX] = gSavedSettings.getF32(prefix + "ScaleU");
+        transform.mScale.mV[VY] = gSavedSettings.getF32(prefix + "ScaleV");
+        transform.mRotation = gSavedSettings.getF32(prefix + "Rotation") * DEG_TO_RAD;
+        transform.mOffset.mV[VX] = gSavedSettings.getF32(prefix + "OffsetU");
+        transform.mOffset.mV[VY] = gSavedSettings.getF32(prefix + "OffsetV");
+        LLPointer<LLGLTFMaterial> mat_override = new LLGLTFMaterial();
+        for (U32 info = 0; info < LLGLTFMaterial::GLTF_TEXTURE_INFO_COUNT; ++info)
+        {
+            mat_override->mTextureTransform[info] = transform;
+        }
+        if (*mat_override == LLGLTFMaterial::sDefault)
+        {
+            gLocalTerrainMaterials.setMaterialOverride(i, nullptr);
+        }
+        else
+        {
+            gLocalTerrainMaterials.setMaterialOverride(i, mat_override);
+        }
+        const bool paint_enabled = gSavedSettings.getBOOL("LocalTerrainPaintEnabled");
+        gLocalTerrainMaterials.setPaintType(paint_enabled ? TERRAIN_PAINT_TYPE_PBR_PAINTMAP : TERRAIN_PAINT_TYPE_HEIGHTMAP_WITH_NOISE);
     }
-}
-
-void handleNameTagOptionChanged(const LLSD& newvalue)
-{
-    LLAvatarNameCache::getInstance()->setUseUsernames(gSavedSettings.getBOOL("NameTagShowUsernames"));
-    LLVOAvatar::invalidateNameTags();
-}
-
-void handleDisplayNamesOptionChanged(const LLSD& newvalue)
-{
-    LLAvatarNameCache::getInstance()->setUseDisplayNames(newvalue.asBoolean());
-    LLVOAvatar::invalidateNameTags();
-}
-
-void handleAppearanceCameraMovementChanged(const LLSD& newvalue)
-{
-    if (!newvalue.asBoolean() && gAgentCamera.getCameraMode() == CAMERA_MODE_CUSTOMIZE_AVATAR)
-    {
-        gAgentCamera.changeCameraToDefault();
-        gAgentCamera.resetView();
-    }
-}
-
-void handleRenderHiddenSelection(const LLSD& newvalue)
-{
-    LLSelectMgr::sRenderHiddenSelections = newvalue.asBoolean();
 }
 ////////////////////////////////////////////////////////////////////////////
 
@@ -754,9 +936,9 @@ LLPointer<LLControlVariable> setting_get_control(LLControlGroup& group, const st
     LLPointer<LLControlVariable> cntrl_ptr = group.getControl(setting);
     if (cntrl_ptr.isNull())
     {
+        LLError::LLUserWarningMsg::showMissingFiles();
         LL_ERRS() << "Unable to set up setting listener for " << setting
-            << ". Please reinstall viewer from  https ://secondlife.com/support/downloads/ and contact https://support.secondlife.com if issue persists after reinstall."
-            << LL_ENDL;
+            << "." << LL_ENDL;
     }
     return cntrl_ptr;
 }
@@ -779,65 +961,99 @@ void setting_setup_signal_listener(LLControlGroup& group, const std::string& set
 
 void settings_setup_listeners()
 {
+    LL_PROFILE_ZONE_SCOPED;
     setting_setup_signal_listener(gSavedSettings, "FirstPersonAvatarVisible", handleRenderAvatarMouselookChanged);
+    setting_setup_signal_listener(gSavedSettings, "NumpadControl", handleNumpadControlChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderFarClip", handleRenderFarClipChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderMemoryDrawDistanceLimit", handleMemoryDrawDistanceLimitChanged);
+    // Listeners only fire on change, so hand LLMemory the starting value.
+    LLMemory::setSystemMemoryBudgetEnabled(gSavedSettings.getBOOL("AlchemyRenderMemoryDrawDistanceLimit"));
     setting_setup_signal_listener(gSavedSettings, "RenderTerrainScale", handleTerrainScaleChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderTerrainPBRScale", handlePBRTerrainScaleChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderTerrainPBRDetail", handleSetShaderChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderTerrainPBRPlanarSampleCount", handleSetShaderChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderTerrainPBRTriplanarBlendFactor", handleSetShaderChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderTerrainPBRDetail", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderTerrainPBRPlanarSampleCount", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderTerrainPBRNormalsEnabled", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderTerrainHexTiling", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderWaterHextile", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderWaterWaves", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderDisableCompute", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderMaxFramesAhead", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderPacingSlackWork", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderFrameStamps", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderStagedUploads", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderQueryResultAge", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderShaderLightingMaxLevel", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderReservedTextureIndices", handleRenderInputChanged);
     setting_setup_signal_listener(gSavedSettings, "OctreeStaticObjectSizeFactor", handleRepartition);
     setting_setup_signal_listener(gSavedSettings, "OctreeDistanceFactor", handleRepartition);
     setting_setup_signal_listener(gSavedSettings, "OctreeMaxNodeCapacity", handleRepartition);
     setting_setup_signal_listener(gSavedSettings, "OctreeAlphaDistanceFactor", handleRepartition);
     setting_setup_signal_listener(gSavedSettings, "OctreeAttachmentSizeFactor", handleRepartition);
-    setting_setup_signal_listener(gSavedSettings, "RenderMaxTextureIndex", handleSetShaderChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderUIBuffer", handleWindowResized);
-    setting_setup_signal_listener(gSavedSettings, "RenderDepthOfField", handleReleaseGLBufferChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderFSAASamples", handleReleaseGLBufferChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderPostProcessingHDR", handleReleaseGLBufferChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderSpecularResX", handleLUTBufferChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderSpecularResY", handleLUTBufferChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderSpecularExponent", handleLUTBufferChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderShadowResolutionScale", handleShadowsResized);
-    setting_setup_signal_listener(gSavedSettings, "RenderGlow", handleReleaseGLBufferChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderGlow", handleSetShaderChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderGlowResolutionPow", handleReleaseGLBufferChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderGlowHDR", handleReleaseGLBufferChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderGlowNoise", handleSetShaderChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderGammaFull", handleSetShaderChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderFSAAType", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderSMAAUseStencil", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderSMAAPredication", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderSunBloom", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderAnisotropicLevel", handleAnisotropicFilteringChanged);
+    gSavedSettings.getControl("RenderAnisotropicLevel")->getValidateSignal()->connect(boost::bind(&validateAnisotropicFiltering, _2));
+    setting_setup_signal_listener(gSavedSettings, "RenderShadowResolutionScale", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderSpotShadowMaxResolution", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderGlow", handleRenderGlowChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderGlowResolutionPow", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderGlowHDR", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderBloomMipCount", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderBloomResolutionScale", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderBloomHalation", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderEnableEmissiveBuffer", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderReverseZ", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderDisableVintageMode", handleDisableVintageMode);
+    setting_setup_signal_listener(gSavedSettings, "RenderHDREnabled", handleEnableHDR);
+    setting_setup_signal_listener(gSavedSettings, "RenderGlowNoise", handleRenderInputChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderVolumeLODFactor", handleVolumeLODChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderAvatarComplexityMode", handleUserImpostorByDistEnabledChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderAvatarLODFactor", handleAvatarLODChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderAvatarPhysicsLODFactor", handleAvatarPhysicsLODChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderTerrainLODFactor", handleTerrainLODChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderTreeLODFactor", handleTreeLODChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderFlexTimeFactor", handleFlexLODChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderGamma", handleGammaChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderFogRatio", handleFogRatioChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderMaxPartCount", handleMaxPartCountChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderDynamicLOD", handleRenderDynamicLODChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderAutoMaskAlphaUseRMSE", handleSetShaderChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderAutoMaskAlphaMaxRMSE", handleSetShaderChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderAutoMaskAlphaMaxMid", handleSetShaderChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderVSyncEnable", handleVSyncChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderDeferredNoise", handleReleaseGLBufferChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderDeferredNoise", handleRenderInputChanged);
     setting_setup_signal_listener(gSavedSettings, "RenderDebugPipeline", handleRenderDebugPipelineChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderResolutionDivisor", handleRenderResolutionDivisorChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderReflectionProbeLevel", handleReflectionProbeDetailChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderReflectionProbeDetail", handleReflectionProbeDetailChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderReflectionsEnabled", handleReflectionProbeDetailChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderScreenSpaceReflections", handleReflectionProbeDetailChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderMirrors", handleReflectionProbeDetailChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderHeroProbeResolution", handleHeroProbeResolutionChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderShaderCacheEnabled", handleSetShaderChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderShadowDetail", handleSetShaderChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderDeferredSSAO", handleSetShaderChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderResolutionDivisor", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderUBOUpdateMode", handleRenderUBOUpdateModeChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderReflectionProbeLevel", handleReflectionProbesChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderReflectionProbeDetail", handleReflectionProbeSettingsChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderReflectionProbeCount", handleReflectionProbeSettingsChanged);
+    // Sizes the probe pack and the manager's scratch target, both planned from it; no program reads it.
+    setting_setup_signal_listener(gSavedSettings, "ALProbeSuperSample", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderReflectionsEnabled", handleReflectionProbesChanged);
+#if LL_DARWIN
+    setting_setup_signal_listener(gSavedSettings, "RenderAppleUseMultGL", handleAppleUseMultGLChanged);
+#endif
+    // The screen-space reflections' programs and the scene copy they march through; the probes are not theirs.
+    setting_setup_signal_listener(gSavedSettings, "RenderScreenSpaceReflections", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderMirrors", handleMirrorsChanged);
+    // Each sizes a capture pack and its probe manager's own resources, both planned from it.
+    setting_setup_signal_listener(gSavedSettings, "RenderReflectionProbeResolution", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderHeroProbeResolution", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderShadowDetail", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderShadowFilterQuality", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderShadowDepth32F", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyRenderProbeAllShadowCascades", handleRenderInputChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderDeferredSSAO", handleRenderInputChanged);
+    // How far SSAO's blur reaches, which decides whether a dispatch blurs it into a target of its own.
+    setting_setup_signal_listener(gSavedSettings, "RenderShadowBlurSize", handleRenderInputChanged);
 // [SL:KB] - Patch: Settings-RenderResolutionMultiplier | Checked: Catznip-5.4
-    setting_setup_signal_listener(gSavedSettings, "RenderResolutionMultiplier", handleRenderResolutionDivisorChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderResolutionMultiplier", handleRenderInputChanged);
 // [/SL:KB]
     setting_setup_signal_listener(gSavedSettings, "RenderPerformanceTest", handleRenderPerfTestChanged);
-    setting_setup_signal_listener(gSavedSettings, "ChatFontName", handleChatFontSizeChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderAvatarCloth", handleRenderInputChanged);
     setting_setup_signal_listener(gSavedSettings, "ChatFontSize", handleChatFontSizeChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyUIFontOverrides", handleUIFontOverridesChanged);
+    setting_setup_signal_listener(gSavedSettings, "EmojiUseDarkPalette", handleEmojiUseDarkPaletteChanged);
+    setting_setup_signal_listener(gSavedSettings, "AlchemyForceMonochromeEmoji", handleForceMonochromeEmojiChanged);
     setting_setup_signal_listener(gSavedSettings, "ConsoleMaxLines", handleConsoleMaxLinesChanged);
     setting_setup_signal_listener(gSavedSettings, "UploadBakedTexOld", handleUploadBakedTexOldChanged);
     setting_setup_signal_listener(gSavedSettings, "UseOcclusion", handleUseOcclusionChanged);
@@ -854,7 +1070,20 @@ void settings_setup_listeners()
     setting_setup_signal_listener(gSavedSettings, "MuteVoice", handleAudioVolumeChanged);
     setting_setup_signal_listener(gSavedSettings, "MuteAmbient", handleAudioVolumeChanged);
     setting_setup_signal_listener(gSavedSettings, "MuteUI", handleAudioVolumeChanged);
-    setting_setup_signal_listener(gSavedSettings, "WLSkyDetail", handleWLSkyDetailChanged);
+    // Audio backend live tunables — dispatch through the LLAudioEngine
+    // base virtuals so backend swaps don't require re-wiring.
+    setting_setup_signal_listener(gSavedSettings, "AudioReverbPreset", handleAudioReverbPresetChanged);
+    setting_setup_signal_listener(gSavedSettings, "AudioFAudioReverbSendScale", handleAudioFAudioReverbSendScaleChanged);
+    setting_setup_signal_listener(gSavedSettings, "AudioOpenALReverbSendScale", handleAudioOpenALReverbSendScaleChanged);
+    setting_setup_signal_listener(gSavedSettings, "AudioFMODReverbSendScale", handleAudioFMODReverbSendScaleChanged);
+    setting_setup_signal_listener(gSavedSettings, "AudioWindGustiness", handleAudioWindGustinessChanged);
+    setting_setup_signal_listener(gSavedSettings, "AudioWindAltitudeBoost", handleAudioWindAltitudeBoostChanged);
+#ifdef LL_FAUDIO
+    setting_setup_signal_listener(gSavedSettings, "AudioFAudioInnerRadius", handleAudioFAudioInnerRadiusChanged);
+    setting_setup_signal_listener(gSavedSettings, "AudioFAudioMasterLimiterEnable", handleAudioFAudioMasterLimiterEnableChanged);
+    setting_setup_signal_listener(gSavedSettings, "AudioFAudioMasterLimiterRelease", handleAudioFAudioMasterLimiterReleaseChanged);
+    setting_setup_signal_listener(gSavedSettings, "AudioFAudioMasterLimiterLoudness", handleAudioFAudioMasterLimiterLoudnessChanged);
+#endif
     setting_setup_signal_listener(gSavedSettings, "JoystickAxis0", handleJoystickChanged);
     setting_setup_signal_listener(gSavedSettings, "JoystickAxis1", handleJoystickChanged);
     setting_setup_signal_listener(gSavedSettings, "JoystickAxis2", handleJoystickChanged);
@@ -925,11 +1154,12 @@ void settings_setup_listeners()
     //setting_setup_signal_listener(gSavedSettings, "ShowMiniLocationPanel", toggle_show_mini_location_panel);
     setting_setup_signal_listener(gSavedSettings, "ShowObjectRenderingCost", toggle_show_object_render_cost);
     setting_setup_signal_listener(gSavedSettings, "ForceShowGrid", handleForceShowGrid);
-    setting_setup_signal_listener(gSavedSettings, "RenderTransparentWater", handleRenderTransparentWaterChanged);
+    setting_setup_signal_listener(gSavedSettings, "RenderTransparentWater", handleRenderInputChanged);
     setting_setup_signal_listener(gSavedSettings, "SpellCheck", handleSpellCheckChanged);
     setting_setup_signal_listener(gSavedSettings, "SpellCheckDictionary", handleSpellCheckChanged);
     setting_setup_signal_listener(gSavedSettings, "LoginLocation", handleLoginLocationChanged);
     setting_setup_signal_listener(gSavedSettings, "DebugAvatarJoints", handleDebugAvatarJointsChanged);
+    setting_setup_signal_listener(gSavedSettings, "DebugQualityPerformance", handleDebugQualityPerformanceChanged);
 
     setting_setup_signal_listener(gSavedSettings, "TargetFPS", handleTargetFPSChanged);
     setting_setup_signal_listener(gSavedSettings, "AutoTuneFPS", handleAutoTuneFPSChanged);
@@ -941,25 +1171,36 @@ void settings_setup_listeners()
     setting_setup_signal_listener(gSavedSettings, "AutoTuneImpostorFarAwayDistance", handleUserImpostorDistanceChanged);
     setting_setup_signal_listener(gSavedSettings, "AutoTuneImpostorByDistEnabled", handleUserImpostorByDistEnabledChanged);
     setting_setup_signal_listener(gSavedSettings, "TuningFPSStrategy", handleFPSTuningStrategyChanged);
-    setting_setup_signal_listener(gSavedSettings, "LocalTerrainAsset1", handleLocalTerrainChanged);
-    setting_setup_signal_listener(gSavedSettings, "LocalTerrainAsset2", handleLocalTerrainChanged);
-    setting_setup_signal_listener(gSavedSettings, "LocalTerrainAsset3", handleLocalTerrainChanged);
-    setting_setup_signal_listener(gSavedSettings, "LocalTerrainAsset4", handleLocalTerrainChanged);
+    {
+        setting_setup_signal_listener(gSavedSettings, "LocalTerrainPaintEnabled", handleLocalTerrainChanged);
+        // The paint's bake program is built only while it is on.
+        setting_setup_signal_listener(gSavedSettings, "LocalTerrainPaintEnabled", handleRenderInputChanged);
+        const char* transform_suffixes[] = {
+            "ScaleU",
+            "ScaleV",
+            "Rotation",
+            "OffsetU",
+            "OffsetV"
+        };
+        for (U32 i = 0; i < LLTerrainMaterials::ASSET_COUNT; ++i)
+        {
+            const auto asset_setting_name = std::string("LocalTerrainAsset") + std::to_string(i + 1);
+            setting_setup_signal_listener(gSavedSettings, asset_setting_name, handleLocalTerrainChanged);
+            for (const char* ts : transform_suffixes)
+            {
+                const auto transform_setting_name = std::string("LocalTerrainTransform") + std::to_string(i + 1) + ts;
+                setting_setup_signal_listener(gSavedSettings, transform_setting_name, handleLocalTerrainChanged);
+            }
+        }
+    }
+    setting_setup_signal_listener(gSavedSettings, "TerrainPaintBitDepth", handleRenderInputChanged);
 
     setting_setup_signal_listener(gSavedPerAccountSettings, "AvatarHoverOffsetZ", handleAvatarHoverOffsetChanged);
 // [RLVa:KB] - Checked: 2015-12-27 (RLVa-1.5.0)
-    setting_setup_signal_listener(gSavedSettings, std::string(RlvSettingNames::Main), RlvSettings::onChangedSettingMain);
+    gSavedSettings.getControl(RlvSettingNames::Main)->getSignal()->connect(boost::bind(&RlvSettings::onChangedSettingMain, _2));
 // [/RLVa:KB]
     setting_setup_signal_listener(gSavedSettings, "AlchemyHudTextFadeDistance", LLHUDText::onFadeSettingsChanged);
     setting_setup_signal_listener(gSavedSettings, "AlchemyHudTextFadeRange", LLHUDText::onFadeSettingsChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderAnisotropicLevel", handleAnisotropicFilteringChanged);
-    gSavedSettings.getControl("RenderAnisotropicLevel")->getValidateSignal()->connect(boost::bind(&validateAnisotropicFiltering, _2));
-
-    setting_setup_signal_listener(gSavedSettings, "NameTagShowUsernames", handleNameTagOptionChanged);
-    setting_setup_signal_listener(gSavedSettings, "NameTagShowFriends", handleNameTagOptionChanged);
-    setting_setup_signal_listener(gSavedSettings, "UseDisplayNames", handleDisplayNamesOptionChanged);
-    setting_setup_signal_listener(gSavedSettings, "AppearanceCameraMovement", handleAppearanceCameraMovementChanged);
-    setting_setup_signal_listener(gSavedSettings, "RenderHiddenSelections", handleRenderHiddenSelection);
 }
 
 #if TEST_CACHED_CONTROL
@@ -969,7 +1210,7 @@ DECL_LLCC(U32, (U32)666);
 DECL_LLCC(S32, (S32)-666);
 DECL_LLCC(F32, (F32)-666.666);
 DECL_LLCC(bool, true);
-DECL_LLCC(BOOL, FALSE);
+DECL_LLCC(bool, false);
 static LLCachedControl<std::string> mySetting_string("TestCachedControlstring", "Default String Value");
 DECL_LLCC(LLVector3, LLVector3(1.0f, 2.0f, 3.0f));
 DECL_LLCC(LLVector3d, LLVector3d(6.0f, 5.0f, 4.0f));
@@ -988,7 +1229,7 @@ void test_cached_control()
     TEST_LLCC(S32, (S32)-666);
     TEST_LLCC(F32, (F32)-666.666);
     TEST_LLCC(bool, true);
-    TEST_LLCC(BOOL, FALSE);
+    TEST_LLCC(bool, false);
     if((std::string)mySetting_string != "Default String Value") LL_ERRS() << "Fail string" << LL_ENDL;
     TEST_LLCC(LLVector3, LLVector3(1.0f, 2.0f, 3.0f));
     TEST_LLCC(LLVector3d, LLVector3d(6.0f, 5.0f, 4.0f));

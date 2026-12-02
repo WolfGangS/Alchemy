@@ -42,8 +42,11 @@ typedef enum e_show_item_header
     CHATITEMHEADER_SHOW_BOTH
 } EShowItemHeader;
 
-class LLFloaterIMNearbyChatToastPanel : public LLPanel
+class LLFloaterIMNearbyChatToastPanel final : public LLPanel
 {
+public:
+    AL_VIEW_TYPE(LLFloaterIMNearbyChatToastPanel, LLPanel);
+private:
 protected:
         LLFloaterIMNearbyChatToastPanel()
         :
@@ -67,25 +70,22 @@ public:
 
     bool    canAddText  ();
 
-    void    onMouseLeave    (S32 x, S32 y, MASK mask);
-    void    onMouseEnter    (S32 x, S32 y, MASK mask);
-    BOOL    handleMouseDown (S32 x, S32 y, MASK mask);
-    BOOL    handleMouseUp   (S32 x, S32 y, MASK mask);
+    void    onMouseLeave    (S32 x, S32 y, MASK mask) override;
+    void    onMouseEnter    (S32 x, S32 y, MASK mask) override;
+    bool    handleMouseDown (S32 x, S32 y, MASK mask) override;
+    bool    handleMouseUp   (S32 x, S32 y, MASK mask) override;
 
-    virtual BOOL postBuild();
+    virtual bool postBuild() override;
 
-    void    reshape     (S32 width, S32 height, BOOL called_from_parent = TRUE);
+    void    reshape     (S32 width, S32 height, bool called_from_parent = true) override;
 
     void    setHeaderVisibility(EShowItemHeader e);
-    BOOL    handleRightMouseDown(S32 x, S32 y, MASK mask);
+    bool    handleRightMouseDown(S32 x, S32 y, MASK mask) override;
 
     virtual void init(LLSD& data);
-// [SL:KB] - Patch: Chat-Alerts | Checked: 2012-08-29 (Catznip-3.3)
-    virtual void addMessage(const LLSD& notification, bool prepend_newline = true);
-// [/SL:KB]
-//  virtual void addMessage(LLSD& data);
+    virtual void addMessage(LLSD& data);
 
-    virtual void draw();
+    virtual void draw() override;
 
     //*TODO REMOVE, why a dup of getFromID?
     const LLUUID&   messageID() const { return mFromID;}

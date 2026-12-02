@@ -32,7 +32,7 @@
 #include "media_plugin_base.h"
 
 
-// TODO: Make sure that the only symbol exported from this library is ALPluginInitEntryPoint
+// TODO: Make sure that the only symbol exported from this library is LLPluginInitEntryPoint
 ////////////////////////////////////////////////////////////////////////////////
 /// Media plugin constructor.
 ///
@@ -104,13 +104,14 @@ void MediaPluginBase::setStatus(EStatus status)
  * @param[in] user_data Message data
  *
  */
-void MediaPluginBase::staticReceiveMessage(const char *message_string, void **user_data)
+void MediaPluginBase::staticReceiveMessage(const char *message_string, size_t message_size, void **user_data)
 {
     MediaPluginBase *self = (MediaPluginBase*)*user_data;
 
     if(self != NULL)
     {
-        self->receiveMessage(message_string);
+        // Reconstruct with the exact length: binary LLSD may contain NULs.
+        self->receiveMessage(std::string(message_string, message_size));
 
         // If the plugin has processed the delete message, delete it.
         if(self->mDeleteMe)
@@ -130,7 +131,7 @@ void MediaPluginBase::staticReceiveMessage(const char *message_string, void **us
 void MediaPluginBase::sendMessage(const LLPluginMessage &message)
 {
     std::string output = message.generate();
-    mHostSendFunction(output.c_str(), &mHostUserData);
+    mHostSendFunction(output.data(), output.size(), &mHostUserData);
 }
 
 /**
@@ -167,6 +168,55 @@ void MediaPluginBase::sendStatus()
     sendMessage(message);
 }
 
+#if LL_LINUX
+
+#include <dlfcn.h>
+
+size_t SymbolGrabber::registerSymbol( SymbolToGrab aSymbol )
+{
+    gSymbolsToGrab.emplace_back(aSymbol);
+    return gSymbolsToGrab.size();
+}
+
+bool SymbolGrabber::grabSymbols(std::vector< std::string > const &aDSONames)
+{
+    if (sSymsGrabbed)
+        return true;
+
+    for( std::vector< std::string >::const_iterator itr = aDSONames.begin(); itr != aDSONames.end(); ++itr )
+    {
+        auto pDSO = dlopen( itr->c_str(), RTLD_NOW );
+
+        if( pDSO )
+        {
+            sLoadedLibraries.push_back(pDSO);
+
+            for (auto i = 0; i < gSymbolsToGrab.size(); ++i)
+            {
+                if (!*gSymbolsToGrab[i].mPPFunc)
+                    *gSymbolsToGrab[i].mPPFunc = dlsym(pDSO, gSymbolsToGrab[i].mName);
+            }
+        }
+    }
+
+    bool sym_error = false;
+
+    for( auto i = 0; i < gSymbolsToGrab.size(); ++i )
+    {
+        if( gSymbolsToGrab[ i ].mRequired && ! *gSymbolsToGrab[ i ].mPPFunc )
+            sym_error = true;
+    }
+
+    sSymsGrabbed = !sym_error;
+    return sSymsGrabbed;
+}
+
+void SymbolGrabber::ungrabSymbols()
+{
+
+}
+#endif
+
 
 #if LL_WINDOWS
 # define LLSYMEXPORT __declspec(dllexport)
@@ -176,7 +226,7 @@ void MediaPluginBase::sendStatus()
 
 extern "C"
 {
-    LLSYMEXPORT int ALPluginInitEntryPoint(LLPluginInstance::sendMessageFunction host_send_func, void *host_user_data, LLPluginInstance::sendMessageFunction *plugin_send_func, void **plugin_user_data);
+    LLSYMEXPORT int LLPluginInitEntryPoint(LLPluginInstance::sendMessageFunction host_send_func, void *host_user_data, LLPluginInstance::sendMessageFunction *plugin_send_func, void **plugin_user_data);
 }
 
 /**
@@ -191,7 +241,7 @@ extern "C"
  *
  */
 LLSYMEXPORT int
-ALPluginInitEntryPoint(LLPluginInstance::sendMessageFunction host_send_func, void *host_user_data, LLPluginInstance::sendMessageFunction *plugin_send_func, void **plugin_user_data)
+LLPluginInitEntryPoint(LLPluginInstance::sendMessageFunction host_send_func, void *host_user_data, LLPluginInstance::sendMessageFunction *plugin_send_func, void **plugin_user_data)
 {
     return init_media_plugin(host_send_func, host_user_data, plugin_send_func, plugin_user_data);
 }
@@ -200,5 +250,52 @@ ALPluginInitEntryPoint(LLPluginInstance::sendMessageFunction host_send_func, voi
 int WINAPI DllEntryPoint( HINSTANCE hInstance, unsigned long reason, void* params )
 {
     return 1;
+}
+#endif
+
+#if LL_LINUX
+pid_t getParentPid( pid_t aPid )
+{
+    std::stringstream strm;
+    strm << "/proc/" << aPid << "/status";
+    std::ifstream in{ strm.str() };
+
+    if( !in.is_open() )
+        return 0;
+
+    pid_t res {0};
+    while( !in.eof() && res == 0 )
+    {
+        std::string line;
+        line.resize( 1024, 0 );
+        in.getline( &line[0], line.length() );
+
+        auto i = line.find( "PPid:"  );
+
+        if( i == std::string::npos )
+            continue;
+
+        char const *pIn = line.c_str() + 5; // Skip over pid;
+        while( *pIn != 0 && isspace( *pIn ) )
+               ++pIn;
+
+        if( *pIn )
+            res = atoll( pIn );
+    }
+     return res;
+}
+
+bool isPluginPid( pid_t aPid )
+{
+    auto myPid = getpid();
+
+    do
+    {
+        if( aPid == myPid )
+            return true;
+        aPid = getParentPid( aPid );
+    } while( aPid > 1 );
+
+    return false;
 }
 #endif

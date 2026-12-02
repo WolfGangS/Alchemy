@@ -27,34 +27,68 @@
 #ifndef AL_DISCORDMANAGER_H
 #define AL_DISCORDMANAGER_H
 
-#include "llsingleton.h"
+#include "llevents.h"
+#include "llframetimer.h"
 #include "llhost.h"
+#include "llsingleton.h"
 
-#include "discord.h"
+#include <boost/signals2/connection.hpp>
 
-class ALDiscordManager final
-:   public LLSingleton<ALDiscordManager>
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+
+// The SDK's header is half a megabyte of declarations; only this class's own
+// source needs it.
+namespace discordpp
+{
+    class Activity;
+    class Client;
+}
+
+// Rich presence through the Discord Social SDK: the grid, and the region and
+// avatar name the user chose to share, with the region's crowd as the party.
+// There is no Discord login; the SDK reaches the Discord client running on
+// this machine, and shows nothing when there is none.
+//
+// Every setting is the account's, so the client starts at login and stops
+// when the account turns it off. LLAppViewer makes the instance at init and
+// deletes it at cleanup.
+class ALDiscordManager final : public LLSingleton<ALDiscordManager>
 {
     LLSINGLETON(ALDiscordManager);
-    ~ALDiscordManager();
-
-public:
-    bool initialized() { return mDiscord != nullptr; }
-    void init();
-    void shutdown();
-    bool update(const LLSD&);
+    ~ALDiscordManager() override;
 
 private:
+    void start();
+    void stop();
+    [[nodiscard]] bool started() const noexcept { return mClient != nullptr; }
+
+    void onFrame();
     void onLoginCompleted();
-    void onRegionChange();
+    void onRegionChanged();
+
+    // Sends the activity when it differs from what Discord last accepted.
     void updateActivity();
+    [[nodiscard]] discordpp::Activity buildActivity() const;
 
-    boost::signals2::connection mIntegrationSettingConnection;
-    boost::signals2::connection mRegionChangeConnection;
-    std::unique_ptr<discord::Core> mDiscord;
-    LLHost mCurrentHost;
-    F64 mLoggedInTime = 0.0;
+    std::shared_ptr<discordpp::Client> mClient;
+    // What Discord was last sent, so an unchanged activity is not sent
+    // again: Discord rate-limits presence updates.
+    std::unique_ptr<discordpp::Activity> mLastActivity;
+
+    LLTempBoundListener mFrameListener;
+    boost::signals2::scoped_connection mLoginConnection;
+    boost::signals2::scoped_connection mRegionConnection;
+    boost::signals2::scoped_connection mIntegrationConnection;
+    std::array<boost::signals2::scoped_connection, 3> mShareConnections;
+
+    LLFrameTimer mRefreshTimer;
+    // The region whose info was asked for, so a crossing asks once.
+    LLHost mRegionHost;
+    // Milliseconds since the epoch; empty before login.
+    std::optional<std::uint64_t> mLoginTime;
 };
-
 
 #endif // AL_DISCORDMANAGER_H

@@ -46,24 +46,24 @@ class LLMultiFloater;
 class LLFloater;
 
 
-const BOOL RESIZE_YES = TRUE;
-const BOOL RESIZE_NO = FALSE;
+constexpr bool RESIZE_YES = true;
+constexpr bool RESIZE_NO = false;
 
-const BOOL DRAG_ON_TOP = FALSE;
-const BOOL DRAG_ON_LEFT = TRUE;
+constexpr bool DRAG_ON_TOP = false;
+constexpr bool DRAG_ON_LEFT = true;
 
-const BOOL MINIMIZE_YES = TRUE;
-const BOOL MINIMIZE_NO = FALSE;
+constexpr bool MINIMIZE_YES = true;
+constexpr bool MINIMIZE_NO = false;
 
-const BOOL CLOSE_YES = TRUE;
-const BOOL CLOSE_NO = FALSE;
+constexpr bool CLOSE_YES = true;
+constexpr bool CLOSE_NO = false;
 
-const BOOL ADJUST_VERTICAL_YES = TRUE;
-const BOOL ADJUST_VERTICAL_NO = FALSE;
+constexpr bool ADJUST_VERTICAL_YES = true;
+constexpr bool ADJUST_VERTICAL_NO = false;
 
-const F32 CONTEXT_CONE_IN_ALPHA = 0.f;
-const F32 CONTEXT_CONE_OUT_ALPHA = 1.f;
-const F32 CONTEXT_CONE_FADE_TIME = .08f;
+constexpr F32 CONTEXT_CONE_IN_ALPHA = 0.f;
+constexpr F32 CONTEXT_CONE_OUT_ALPHA = 1.f;
+constexpr F32 CONTEXT_CONE_FADE_TIME = .08f;
 
 namespace LLFloaterEnums
 {
@@ -101,7 +101,7 @@ struct LLCoordFloater : LLCoord<LL_COORD_FLOATER>
 {
     typedef LLCoord<LL_COORD_FLOATER> coord_t;
 
-    LLCoordFloater() = default;
+    LLCoordFloater() {}
     LLCoordFloater(F32 x, F32 y, LLFloater& floater);
     LLCoordFloater(const LLCoordCommon& other, LLFloater& floater);
 
@@ -126,6 +126,7 @@ class LLFloater : public LLPanel, public LLInstanceTracker<LLFloater>
     friend class LLMultiFloater;
 
 public:
+    AL_VIEW_TYPE(LLFloater, LLPanel);
 
     struct KeyCompare
     {
@@ -176,13 +177,14 @@ public:
                                 save_dock_state,
                                 can_dock,
                                 show_title,
-                                show_help,
                                 auto_close;
 
         Optional<LLFloaterEnums::EOpenPositioning>  positioning;
 
+        Optional<const LLFontGL*> header_font;
         Optional<S32>           header_height,
-                                legacy_header_height; // HACK see initFromXML()
+                                legacy_header_height, // HACK see initFromXML()
+                                header_vpad;
 
         Optional<F32>           rel_x,
                                 rel_y;
@@ -225,27 +227,28 @@ public:
 
     virtual ~LLFloater();
 
-    bool isFloater() const override { return true; }
-
     // Don't export top/left for rect, only height/width
-    static void setupParamsForExport(Params& p, LLView* parent);
     bool buildFromFile(const std::string &filename);
+
+    // The same, against a tree the caller already has rather than the file
+    // it would have been read from.
+    bool buildFromXML(LLXMLNodePtr root, const std::string& filename);
 
     boost::signals2::connection setMinimizeCallback( const commit_signal_t::slot_type& cb );
     boost::signals2::connection setOpenCallback( const commit_signal_t::slot_type& cb );
     boost::signals2::connection setCloseCallback( const commit_signal_t::slot_type& cb );
 
     void initFromParams(const LLFloater::Params& p);
-    bool initFloaterXML(LLXMLNodePtr node, LLView *parent, const std::string& filename, LLXMLNodePtr output_node = NULL);
+    bool initFloaterXML(LLXMLNodePtr node, LLView *parent, const std::string& filename);
 
     /*virtual*/ void handleReshape(const LLRect& new_rect, bool by_user = false) override;
-    /*virtual*/ BOOL canSnapTo(const LLView* other_view) override;
+    /*virtual*/ bool canSnapTo(const LLView* other_view) override;
     /*virtual*/ void setSnappedTo(const LLView* snap_view) override;
-    /*virtual*/ void setFocus( BOOL b ) override;
-    /*virtual*/ void setIsChrome(BOOL is_chrome) override;
+    /*virtual*/ void setFocus( bool b ) override;
+    /*virtual*/ void setIsChrome(bool is_chrome) override;
     /*virtual*/ void setRect(const LLRect &rect) override;
-                void setIsSingleInstance(BOOL is_single_instance);
-                BOOL getIsSingleInstance() { return mSingleInstance; }
+                void setIsSingleInstance(bool is_single_instance);
+                bool getIsSingleInstance() const { return mSingleInstance; }
 
     void            initFloater(const Params& p);
 
@@ -257,7 +260,6 @@ public:
     // Close the floater or its host. Use when hidding or toggling a floater instance.
     virtual void    closeHostedFloater();
 
-    /*virtual*/ void reshape(S32 width, S32 height, BOOL called_from_parent = TRUE) override;
     /*virtual*/ void translate(S32 x, S32 y) override;
 
     // Release keyboard and mouse focus
@@ -278,16 +280,14 @@ public:
 // [SL:KB] - Patch: UI-FloaterCollapse | Checked: Catznip-3.4
     void            setCollapsed(bool collapsed);
 // [/SL:KB]
-    virtual void    setMinimized(BOOL b);
+    virtual void    setMinimized(bool b);
     void            moveResizeHandlesToFront();
-    void            addDependentFloater(LLFloater* dependent, BOOL reposition = TRUE, BOOL resize = FALSE);
-    void            addDependentFloater(LLHandle<LLFloater> dependent_handle, BOOL reposition = TRUE, BOOL resize = FALSE);
+    void            addDependentFloater(LLFloater* dependent, bool reposition = true, bool resize = false);
+    void            addDependentFloater(LLHandle<LLFloater> dependent_handle, bool reposition = true, bool resize = false);
     LLFloater*      getDependee() { return (LLFloater*)mDependeeHandle.get(); }
     void            removeDependentFloater(LLFloater* dependent);
     void            fitWithDependentsOnScreen(const LLRect& left, const LLRect& bottom, const LLRect& right, const LLRect& constraint, S32 min_overlap_pixels);
     bool            isMinimized() const             { return mMinimized; }
-// [/SL:KB]
-//  BOOL            isMinimized() const             { return mMinimized; }
     /// isShown() differs from getVisible() in that isShown() also considers
     /// isMinimized(). isShown() is true only if visible and not minimized.
     bool            isShown() const;
@@ -296,20 +296,20 @@ public:
     static bool     isShown(const LLFloater* floater);
     static bool     isVisible(const LLFloater* floater);
     static bool     isMinimized(const LLFloater* floater);
-    BOOL            isFirstLook() { return mFirstLook; } // EXT-2653: This function is necessary to prevent overlapping for secondary showed toasts
-    virtual BOOL    isFrontmost();
-    BOOL            isDependent()                   { return !mDependeeHandle.isDead(); }
-    void            setCanMinimize(BOOL can_minimize);
+    bool            isFirstLook() const { return mFirstLook; } // EXT-2653: This function is necessary to prevent overlapping for secondary showed toasts
+    virtual bool    isFrontmost();
+    bool            isDependent() const { return !mDependeeHandle.isDead(); }
+    void            setCanMinimize(bool can_minimize);
 // [SL:KB] - Patch: UI-FloaterCollapse | Checked: Catznip-5.2
     void            setCanCollapse(bool can_collapse);
 // [/SL:KB]
-    void            setCanClose(BOOL can_close);
-    void            setCanTearOff(BOOL can_tear_off);
-    virtual void    setCanResize(BOOL can_resize);
-    void            setCanDrag(BOOL can_drag);
-    bool            getCanDrag();
+    void            setCanClose(bool can_close);
+    void            setCanTearOff(bool can_tear_off);
+    virtual void    setCanResize(bool can_resize);
+    void            setCanDrag(bool can_drag);
+    bool            getCanDrag() const;
     void            setHost(LLMultiFloater* host);
-    BOOL            isResizable() const             { return mResizable; }
+    bool            isResizable() const { return mResizable; }
     void            setResizeLimits( S32 min_width, S32 min_height );
     void            getResizeLimits( S32* min_width, S32* min_height ) { *min_width = mMinWidth; *min_height = mMinHeight; }
 
@@ -326,13 +326,14 @@ public:
     S32             getMinHeight() const{ return mMinHeight; }
     S32             getHeaderHeight() const { return mHeaderHeight; }
 
-    BOOL    handleMouseDown(S32 x, S32 y, MASK mask) override;
-    BOOL    handleMouseUp(S32 x, S32 y, MASK mask) override;
-    BOOL    handleRightMouseDown(S32 x, S32 y, MASK mask) override;
-    BOOL    handleDoubleClick(S32 x, S32 y, MASK mask) override;
-    BOOL    handleMiddleMouseDown(S32 x, S32 y, MASK mask) override;
+    virtual bool    handleMouseDown(S32 x, S32 y, MASK mask) override;
+    virtual bool    handleMouseUp(S32 x, S32 y, MASK mask) override;
+    virtual bool    handleRightMouseDown(S32 x, S32 y, MASK mask) override;
+    virtual bool    handleDoubleClick(S32 x, S32 y, MASK mask) override;
+    virtual bool    handleMiddleMouseDown(S32 x, S32 y, MASK mask) override;
 
-    BOOL    handleScrollWheel(S32 x, S32 y, S32 mask) override;
+    virtual bool    handleScrollWheel(S32 x, S32 y, LLScrollDelta delta) override;
+    virtual bool    handleScrollHWheel(S32 x, S32 y, LLScrollDelta delta) override;
 
     virtual void    draw() override;
     virtual void    drawShadow(LLPanel* panel);
@@ -342,19 +343,19 @@ public:
 
     // This cannot be "const" until all derived floater canClose()
     // methods are const as well.  JC
-    virtual BOOL    canClose() { return TRUE; }
+    virtual bool    canClose() { return true; }
 
-    void setVisible(BOOL visible) override; // do not override
-    void onVisibilityChange ( BOOL new_visibility ) override; // do not override
+    /*virtual*/ void setVisible(bool visible) override; // do not override
+    /*virtual*/ void onVisibilityChange ( bool new_visibility ) override; // do not override
 
     bool            canFocusStealFrontmost() const { return mFocusStealsFrontmost; }
     void            setFocusStealsFrontmost(bool wants_frontmost) { mFocusStealsFrontmost = wants_frontmost; }
 
-    void            setFrontmost(BOOL take_focus = TRUE, BOOL restore = TRUE);
-     virtual void   setVisibleAndFrontmost(BOOL take_focus=TRUE, const LLSD& key = LLSD());
+    void            setFrontmost(bool take_focus = true, bool restore = true);
+     virtual void   setVisibleAndFrontmost(bool take_focus = true, const LLSD& key = LLSD());
 
     // Defaults to false.
-    virtual BOOL    canSaveAs() const { return FALSE; }
+    virtual bool    canSaveAs() const { return false; }
 
     virtual void    saveAs() {}
 
@@ -375,7 +376,7 @@ public:
     virtual void    setDocked(bool docked, bool pop_on_undock = true);
 
     virtual void    setTornOff(bool torn_off) { mTornOff = torn_off; }
-    bool isTornOff() const {return mTornOff;}
+    bool isTornOff() const { return mTornOff; }
     void setOpenPositioning(LLFloaterEnums::EOpenPositioning pos) {mPositioning = pos;}
 
 
@@ -391,6 +392,7 @@ public:
 //  }
 
     static void     onClickClose(LLFloater* floater);
+    static void     onClickClose(LLFloater* floater, bool app_quitting);
     static void     onClickMinimize(LLFloater* floater);
 // [SL:KB] - Patch: UI-FloaterCollapse | Checked: Catznip-3.2
     static void     onClickCollapse(LLFloater* floater);
@@ -410,6 +412,10 @@ public:
     void            enableResizeCtrls(bool enable, bool width = true, bool height = true);
 
     bool            isPositioning(LLFloaterEnums::EOpenPositioning p) const { return (p == mPositioning); }
+
+    void            setAutoFocus(bool focus) { mAutoFocus = focus; } // whether to automatically take focus when opened
+    bool            getAutoFocus() const { return mAutoFocus; }
+
 protected:
     void            applyControlsAndPosition(LLFloater* other);
 
@@ -434,8 +440,6 @@ protected:
     void            setExpandedRect(const LLRect& rect) { mExpandedRect = rect; } // size when not minimized
     const LLRect&   getExpandedRect() const { return mExpandedRect; }
 
-    void            setAutoFocus(BOOL focus) { mAutoFocus = focus; } // whether to automatically take focus when opened
-    BOOL            getAutoFocus() const { return mAutoFocus; }
     LLDragHandle*   getDragHandle() const { return mDragHandle; }
 
     void            destroy(); // Don't call this directly.  You probably want to call closeFloater()
@@ -454,9 +458,8 @@ protected:
                                     F32 contex_cone_out_alpha = CONTEXT_CONE_OUT_ALPHA);
 
 private:
-    void            setForeground(BOOL b);  // called only by floaterview
+    void            setForeground(bool b);  // called only by floaterview
     void            cleanupHandles(); // remove handles to dead floaters
-    void            createMinimizeButton();
     void            buildButtons(const Params& p);
 
     // Images and tooltips are named in the XML, but we want to look them
@@ -471,10 +474,10 @@ private:
      */
     static std::string  getButtonTooltip(const Params& p, EFloaterButton e, bool is_chrome);
 
-    BOOL            offerClickToButton(S32 x, S32 y, MASK mask, EFloaterButton index);
+    bool            offerClickToButton(S32 x, S32 y, MASK mask, EFloaterButton index);
     void            addResizeCtrls();
     void            layoutResizeCtrls();
-    void            addDragHandle();
+    void            addDragHandle(const LLFloater::Params& p);
     void            layoutDragHandle();     // repair layout
 
     static void     updateActiveFloaterTransparency();
@@ -517,24 +520,23 @@ private:
     LLUIString      mTitle;
     LLUIString      mShortTitle;
 
-    BOOL            mSingleInstance;      // TRUE if there is only ever one instance of the floater
+    bool            mSingleInstance;      // true if there is only ever one instance of the floater
     bool            mReuseInstance;       // true if we want to hide the floater when we close it instead of destroying it
     bool            mIsReuseInitialized;  // true if mReuseInstance already set from parameters
     std::string     mInstanceName;        // Store the instance name so we can remove ourselves from the list
 
-    BOOL            mCanTearOff;
-    BOOL            mCanMinimize;
+    bool            mCanTearOff;
+    bool            mCanMinimize;
 // [SL:KB] - Patch: UI-FloaterCollapse | Checked: Catznip-5.2
     bool            mCanCollapse;
 // [/SL:KB]
-    BOOL            mCanClose;
-    bool            mFocusStealsFrontmost = true;   // FALSE if we don't want the currently focused floater to cover this floater without user interaction
-    BOOL            mDragOnLeft;
-    BOOL            mResizable;
-    BOOL            mResizableHeight;
-    BOOL            mResizableWidth;
-    BOOL            mShowHelp;
-    BOOL            mAutoClose;
+    bool            mCanClose;
+    bool            mFocusStealsFrontmost = true;   // false if we don't want the currently focused floater to cover this floater without user interaction
+    bool            mDragOnLeft;
+    bool            mResizable;
+    bool            mResizableHeight;
+    bool            mResizableWidth;
+    bool            mAutoClose;
 
     LLFloaterEnums::EOpenPositioning    mPositioning;
     LLCoordFloater  mPosition;
@@ -544,24 +546,35 @@ private:
     S32             mHeaderHeight;      // height in pixels of header for title, drag bar
     S32             mLegacyHeaderHeight;// HACK see initFloaterXML()
 
-    BOOL            mMinimized;
+    bool            mMinimized;
 // [SL:KB] - Patch: UI-FloaterCollapse | Checked: Catznip-3.2
     bool            mCollapseOnMinimize;
 // [/SL:KB]
-    BOOL            mForeground;
+    bool            mForeground;
     LLHandle<LLFloater> mDependeeHandle;
 
 
-    BOOL            mFirstLook;         // TRUE if the _next_ time this floater is visible will be the first time in the session that it is visible.
+    bool            mFirstLook;         // true if the _next_ time this floater is visible will be the first time in the session that it is visible.
 
     typedef std::set<LLHandle<LLFloater> > handle_set_t;
     typedef std::set<LLHandle<LLFloater> >::iterator handle_set_iter_t;
     handle_set_t    mDependents;
+    // The dependents this floater hid when it was minimized, so that restoring
+    // shows back what it put away and not what the user had.
+    handle_set_t    mDependentsHiddenOnMinimize;
     bool            mTranslateWithDependents { false };
 
     bool            mButtonsEnabled[BUTTON_COUNT];
     F32             mButtonScale;
-    BOOL            mAutoFocus;
+    bool            mAutoFocus;
+
+    // What was last pushed onto every control under this floater, and the
+    // shape the view tree was in when it was pushed. Starts as TT_DEFAULT
+    // because that is what a control is constructed holding, and building the
+    // floater moves the tree count, so the first push is never the one
+    // skipped.
+    ETypeTransparency mAppliedTransparency { TT_DEFAULT };
+    U32               mAppliedTreeGeneration { 0 };
     LLHandle<LLFloater> mSnappedTo;
 
     LLHandle<LLFloater> mHostHandle;
@@ -572,7 +585,7 @@ private:
     bool            mTornOff;
 
     static LLMultiFloater* sHostp;
-    static BOOL     sQuitting;
+    static bool     sQuitting;
     static std::string  sButtonNames[BUTTON_COUNT];
     static std::string  sButtonToolTips[BUTTON_COUNT];
     static std::string  sButtonToolTipsIndex[BUTTON_COUNT];
@@ -583,7 +596,7 @@ private:
     typedef void(*click_callback)(LLFloater*);
     static click_callback sButtonCallbacks[BUTTON_COUNT];
 
-    BOOL            mHasBeenDraggedWhileMinimized;
+    bool            mHasBeenDraggedWhileMinimized;
     S32             mPreviousMinimizedBottom;
     S32             mPreviousMinimizedLeft;
 
@@ -601,6 +614,8 @@ const S32 FLOATER_MIN_VISIBLE_PIXELS = 16;
 class LLFloaterView : public LLUICtrl
 {
 public:
+    AL_VIEW_TYPE(LLFloaterView, LLUICtrl);
+
     struct Params : public LLInitParam::Block<Params, LLUICtrl::Params>{};
 
 protected:
@@ -609,37 +624,44 @@ protected:
 
 public:
 
-    /*virtual*/ void reshape(S32 width, S32 height, BOOL called_from_parent = TRUE);
-    /*virtual*/ void draw();
-    /*virtual*/ LLRect getSnapRect() const;
+    // Every child is a floater; anything else is refused.
+    bool addChild(LLView* child, S32 tab_group = 0) override;
+
+    /*virtual*/ void reshape(S32 width, S32 height, bool called_from_parent = true) override;
+    /*virtual*/ void draw() override;
+    /*virtual*/ LLRect getSnapRect() const override;
     /*virtual*/ void refresh();
 
     LLRect          findNeighboringPosition( LLFloater* reference_floater, LLFloater* neighbor );
 
     // Given a child of gFloaterView, make sure this view can fit entirely onscreen.
-    void            adjustToFitScreen(LLFloater* floater, BOOL allow_partial_outside, BOOL snap_in_toolbars = false);
+    void            adjustToFitScreen(LLFloater* floater, bool allow_partial_outside, bool snap_in_toolbars = false);
 
     void            setMinimizePositionVerticalOffset(S32 offset) { mMinimizePositionVOffset = offset; }
     void            getMinimizePosition( S32 *left, S32 *bottom);
     void            restoreAll();       // un-minimize all floaters
     typedef std::set<LLView*> skip_list_t;
-    void pushVisibleAll(BOOL visible, const skip_list_t& skip_list = skip_list_t());
+    void pushVisibleAll(bool visible, const skip_list_t& skip_list = skip_list_t());
     void popVisibleAll(const skip_list_t& skip_list = skip_list_t());
 
-    void            setCycleMode(BOOL mode) { mFocusCycleMode = mode; }
-    BOOL            getCycleMode() const { return mFocusCycleMode; }
-    void            bringToFront( LLFloater* child, BOOL give_focus = TRUE, BOOL restore = TRUE );
+    void            setCycleMode(bool mode) { mFocusCycleMode = mode; }
+    bool            getCycleMode() const { return mFocusCycleMode; }
+    void            bringToFront( LLFloater* child, bool give_focus = true, bool restore = true );
     void            highlightFocusedFloater();
     void            unhighlightFocusedFloater();
     void            focusFrontFloater();
     void            destroyAllChildren();
     // attempt to close all floaters
     void            closeAllChildren(bool app_quitting);
-    BOOL            allChildrenClosed();
-    void            shiftFloaters(S32 x_offset, S32 y_offset);
+    bool            allChildrenClosed();
+    void            shiftMinimizedFloaters(S32 x_offset, S32 y_offset);
 
     void            hideAllFloaters();
     void            showHiddenFloaters();
+    // Leaves a floater hidden by hideAllFloaters() out of what
+    // showHiddenFloaters() shows again: called when it closes, and by an
+    // owner that has hidden it since
+    void            hiddenFloaterClosed(LLFloater* floater);
 
 
     LLFloater* getFrontmost() const;
@@ -659,21 +681,16 @@ public:
     void setToolbarRect(LLToolBarEnums::EToolBarLocation tb, const LLRect& toolbar_rect);
 
 private:
-    void hiddenFloaterClosed(LLFloater* floater);
-
     LLRect              mLastSnapRect;
     LLRect              mToolbarLeftRect;
     LLRect              mToolbarBottomRect;
     LLRect              mToolbarRightRect;
-    LLRect              mToolbarTopRect;
     LLHandle<LLView>    mSnapView;
-    BOOL            mFocusCycleMode;
-    S32             mSnapOffsetBottom;
-    S32             mSnapOffsetRight;
+    bool            mFocusCycleMode;
     S32             mMinimizePositionVOffset;
     typedef std::vector<std::pair<LLHandle<LLFloater>, boost::signals2::connection> > hidden_floaters_t;
     hidden_floaters_t mHiddenFloaters;
-    LLHandle<LLFloater>     mFrontChildHandle;
+    LLHandle<LLFloater> mFrontChildHandle;
 };
 
 //

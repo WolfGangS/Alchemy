@@ -36,13 +36,13 @@
 #include "lltoolmgr.h"
 #include "llselectmgr.h"
 #include "llviewermenu.h"
-#include "llviewerwindow.h"
 #include "llwindow.h"
 #include "llagent.h"
 #include "llagentcamera.h"
 #include "llfocusmgr.h"
+#include "llgamecontrol.h"
 
-#if LL_WINDOWS && !LL_MESA_HEADLESS
+#if LL_WINDOWS
 // Require DirectInput version 8
 #define DIRECTINPUT_VERSION 0x0800
 
@@ -60,8 +60,8 @@
 #define RY_I    5
 #define RZ_I    3
 
-std::array<F32, 7>  LLViewerJoystick::sLastDelta = {0,0,0,0,0,0,0};
-std::array<F32, 7>  LLViewerJoystick::sDelta = {0,0,0,0,0,0,0};
+F32  LLViewerJoystick::sLastDelta[] = {0,0,0,0,0,0,0};
+F32  LLViewerJoystick::sDelta[] = {0,0,0,0,0,0,0};
 
 // These constants specify the maximum absolute value coming in from the device.
 // HACK ALERT! the value of MAX_JOYSTICK_INPUT_VALUE is not arbitrary as it
@@ -73,6 +73,8 @@ std::array<F32, 7>  LLViewerJoystick::sDelta = {0,0,0,0,0,0,0};
 
 
 #if LIB_NDOF
+static bool sNdofLibInitialized = false;
+
 std::ostream& operator<<(std::ostream& out, NDOF_Device* ptr)
 {
     if (! ptr)
@@ -110,7 +112,7 @@ std::ostream& operator<<(std::ostream& out, NDOF_Device* ptr)
 #endif // LIB_NDOF
 
 
-#if LL_WINDOWS && !LL_MESA_HEADLESS
+#if LL_WINDOWS
 // this should reflect ndof and set axises, see ndofdev_win.cpp from ndof package
 BOOL CALLBACK EnumObjectsCallback(const DIDEVICEOBJECTINSTANCE* inst, VOID* user_data)
 {
@@ -144,7 +146,16 @@ BOOL CALLBACK di8_devices_callback(LPCDIDEVICEINSTANCE device_instance_ptr, LPVO
     // Capable of detecting devices like Oculus Rift
     if (device_instance_ptr)
     {
-        std::string product_name = ll_convert_wide_to_string(std::wstring(device_instance_ptr->tszProductName));
+        std::string product_name = ll_convert<std::string>(std::wstring(device_instance_ptr->tszProductName));
+
+        // Only 3Dconnexion devices are handled by ndof: generic game controllers
+        // belong to LLGameControl (SDL), and opening them here too would feed the
+        // same physical input into the flycam twice.
+        if (!LLViewerJoystick::is3DConnexionDevice(product_name))
+        {
+            LL_DEBUGS("Joystick") << "Skipping non-3Dconnexion device: " << product_name << LL_ENDL;
+            return DIENUM_CONTINUE;
+        }
 
         LLSD guid = LLViewerJoystick::getInstance()->getDeviceUUID();
 
@@ -192,11 +203,10 @@ BOOL CALLBACK di8_devices_callback(LPCDIDEVICEINSTANCE device_instance_ptr, LPVO
                 LL_DEBUGS("Joystick") << "Properties updated" << LL_ENDL;
 
                 S32 size = sizeof(GUID);
-                LLSD::Binary binary_data; //just an std::vector
-                binary_data.resize(size);
-                memcpy(&binary_data[0], &device_instance_ptr->guidInstance /*POD _GUID*/, size);
-                LLSD data(binary_data);
-                LLViewerJoystick::getInstance()->initDevice(&device, product_name, data);
+                LLSD::Binary data; //just an std::vector
+                data.resize(size);
+                memcpy(&data[0], &device_instance_ptr->guidInstance /*POD _GUID*/, size);
+                LLViewerJoystick::getInstance()->initDevice(&device, product_name, LLSD(data));
                 return DIENUM_STOP;
             }
         }
@@ -212,7 +222,7 @@ BOOL CALLBACK di8_devices_callback(LPCDIDEVICEINSTANCE device_instance_ptr, LPVO
 // This is GUID2 so teoretically it can be memcpy copied into LLUUID
 void guid_from_string(GUID &guid, const std::string &input)
 {
-    CLSIDFromString(ll_convert_string_to_wide(input).c_str(), &guid);
+    CLSIDFromString(ll_convert<std::wstring>(input).c_str(), &guid);
 }
 
 std::string string_from_guid(const GUID &guid)
@@ -222,7 +232,7 @@ std::string string_from_guid(const GUID &guid)
 
     // use guidString...
 
-    std::string res = ll_convert_wide_to_string(std::wstring(guidString));
+    std::string res = ll_convert<std::string>(std::wstring(guidString));
     // ensure memory is freed
     ::CoTaskMemFree(guidString);
 
@@ -245,54 +255,55 @@ void LLViewerJoystick::updateEnabled(bool autoenable)
 {
     if (mDriverState == JDS_UNINITIALIZED)
     {
-        gSavedSettings.setBOOL("JoystickEnabled", FALSE );
+        gSavedSettings.setBOOL("JoystickEnabled", false);
     }
     else
     {
         // autoenable if user specifically chose this device
         if (autoenable && (isLikeSpaceNavigator() || isDeviceUUIDSet()))
         {
-            gSavedSettings.setBOOL("JoystickEnabled", TRUE );
+            gSavedSettings.setBOOL("JoystickEnabled", true );
         }
     }
     if (!gSavedSettings.getBOOL("JoystickEnabled"))
     {
-        mOverrideCamera = FALSE;
+        if (gAgentCamera.isUsingFlycam())
+        {
+            gAgentCamera.toggleFlycam();
+        }
     }
 }
 
-void LLViewerJoystick::setOverrideCamera(bool val)
+bool LLViewerJoystick::getOverrideCamera()
 {
-    if (!mJoystickEnabled)
-    {
-        mOverrideCamera = FALSE;
-    }
-    else
-    {
-        mOverrideCamera = val;
-    }
-
-    if (mOverrideCamera)
-    {
-        gAgentCamera.changeCameraToDefault();
-    }
+    return gAgentCamera.isUsingFlycam();
 }
 
 // -----------------------------------------------------------------------------
 #if LIB_NDOF
 NDOF_HotPlugResult LLViewerJoystick::HotPlugAddCallback(NDOF_Device *dev)
 {
+    // Note: macOS only: hotplug callbacks never fire on Windows or Linux
     NDOF_HotPlugResult res = NDOF_DISCARD_HOTPLUGGED;
-    LLViewerJoystick* joystick(LLViewerJoystick::getInstance());
-    if (joystick->mDriverState == JDS_UNINITIALIZED)
+    if (dev)
     {
-        LL_INFOS("Joystick") << "HotPlugAddCallback: will use device:" << LL_ENDL;
-        ndof_dump(stderr, dev);
-        joystick->mNdofDev = dev;
-        joystick->mDriverState = JDS_INITIALIZED;
-        res = NDOF_KEEP_HOTPLUGGED;
+        LLViewerJoystick* joystick(LLViewerJoystick::getInstance());
+        if (joystick->mDriverState == JDS_UNINITIALIZED && is3DConnexionDevice(dev->product))
+        {
+            LL_INFOS("Joystick") << "HotPlugAddCallback: will use device: " << (void*)(dev) << LL_ENDL;
+            ndof_dump(stderr, dev);
+
+            // POTENTIAL LEAK: libndofdev has no per-device free and we belive its memory is
+            // only released by ndof_libcleanup().  We don't want to free it ourselves for
+            // worry it might still be used later, so we drop it.
+            joystick->mNdofDev = dev;
+
+            joystick->mDriverState = JDS_INITIALIZED;
+            joystick->mDeviceIs3DConnexion = true;
+            res = NDOF_KEEP_HOTPLUGGED;
+        }
+        joystick->updateEnabled(true);
     }
-    joystick->updateEnabled(true);
     return res;
 }
 #endif
@@ -301,6 +312,7 @@ NDOF_HotPlugResult LLViewerJoystick::HotPlugAddCallback(NDOF_Device *dev)
 #if LIB_NDOF
 void LLViewerJoystick::HotPlugRemovalCallback(NDOF_Device *dev)
 {
+    // Note: macOS only: hotplug callbacks never fire on Windows or Linux
     LLViewerJoystick* joystick(LLViewerJoystick::getInstance());
     if (joystick->mNdofDev == dev)
     {
@@ -308,6 +320,13 @@ void LLViewerJoystick::HotPlugRemovalCallback(NDOF_Device *dev)
                 << joystick->mNdofDev << "; removed device:" << LL_ENDL;
         ndof_dump(stderr, dev);
         joystick->mDriverState = JDS_UNINITIALIZED;
+        joystick->mDeviceIs3DConnexion = false;
+
+        // POTENTIAL LEAK: ndofdev_external.h doesn't say what becomes of 'dev' after this
+        // callback, so we don't free it or keep using it.  init() allocates a new struct if
+        // it needs one (and a replug hands us a new 'dev' via HotPlugAddCallback()).
+        // If libndofdev doesn't free 'dev' itself, its memory is lost until ndof_libcleanup().
+        joystick->mNdofDev = nullptr;
     }
     joystick->updateEnabled(true);
 }
@@ -315,107 +334,19 @@ void LLViewerJoystick::HotPlugRemovalCallback(NDOF_Device *dev)
 
 // -----------------------------------------------------------------------------
 LLViewerJoystick::LLViewerJoystick()
-:   mDriverState(JDS_UNINITIALIZED),
-    mNdofDev(NULL),
-    mResetFlag(false),
-    mCameraUpdated(true),
-    mOverrideCamera(false),
-    mJoystickRun(0)
 {
     for (int i = 0; i < 6; i++)
     {
         mAxes[i] = sDelta[i] = sLastDelta[i] = 0.0f;
     }
-
     memset(mBtn, 0, sizeof(mBtn));
 
     // factor in bandwidth? bandwidth = gViewerStats->mKBitStat
-    mPerfScale = 4000.f / gSysCPU.getMHz(); // hmm.  why?
+    // An unknown clock (0) leaves the scale alone rather than infinite.
+    const F64 cpu_mhz = gSysCPU.getMHz();
+    mPerfScale = cpu_mhz > 0.0 ? 4000.f / (F32)cpu_mhz : 1.f; // hmm.  why?
 
     mLastDeviceUUID = LLSD::Integer(1);
-
-    gSavedSettings.getControl("JoystickEnabled")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("JoystickAxis0")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickAxis1")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickAxis2")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickAxis3")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickAxis4")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickAxis5")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickAxis6")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("Cursor3D")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("AutoLeveling")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("ZoomDirect")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("JoystickAvatarEnabled")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickBuildEnabled")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickFlycamEnabled")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("AvatarAxisScale0")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("AvatarAxisScale1")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("AvatarAxisScale2")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("AvatarAxisScale3")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("AvatarAxisScale4")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("AvatarAxisScale5")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("BuildAxisScale0")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("BuildAxisScale1")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("BuildAxisScale2")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("BuildAxisScale3")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("BuildAxisScale4")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("BuildAxisScale5")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("FlycamAxisScale0")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisScale1")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisScale2")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisScale3")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisScale4")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisScale5")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisScale6")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("AvatarAxisDeadZone0")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("AvatarAxisDeadZone1")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("AvatarAxisDeadZone2")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("AvatarAxisDeadZone3")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("AvatarAxisDeadZone4")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("AvatarAxisDeadZone5")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("BuildAxisDeadZone0")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("BuildAxisDeadZone1")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("BuildAxisDeadZone2")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("BuildAxisDeadZone3")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("BuildAxisDeadZone4")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("BuildAxisDeadZone5")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("FlycamAxisDeadZone0")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisDeadZone1")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisDeadZone2")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisDeadZone3")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisDeadZone4")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisDeadZone5")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamAxisDeadZone6")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("AvatarFeathering")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("BuildFeathering")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("FlycamFeathering")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("JoystickInvertPitch")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    gSavedSettings.getControl("JoystickButtonRollLeft")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickButtonRollRight")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickButtonRollDefault")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickButtonZoomOut")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickButtonZoomIn")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickButtonZoomDefault")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickButtonJump")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickButtonCrouch")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickButtonFly")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickButtonMouselook")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickButtonFlycam")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-    gSavedSettings.getControl("JoystickButtonRunToggle")->getCommitSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD& old_val) { refreshFromSettings(); });
-
-    refreshFromSettings();
 }
 
 // -----------------------------------------------------------------------------
@@ -431,12 +362,11 @@ LLViewerJoystick::~LLViewerJoystick()
 void LLViewerJoystick::init(bool autoenable)
 {
 #if LIB_NDOF
-    static bool libinit = false;
     mDriverState = JDS_INITIALIZING;
 
     loadDeviceIdFromSettings();
 
-    if (libinit == false)
+    if (!sNdofLibInitialized)
     {
         // Note: The HotPlug callbacks are not actually getting called on Windows
         if (ndof_libinit(HotPlugAddCallback,
@@ -448,14 +378,18 @@ void LLViewerJoystick::init(bool autoenable)
         else
         {
             // NB: ndof_libinit succeeds when there's no device
-            libinit = true;
-
-            // allocate memory once for an eventual device
-            mNdofDev = ndof_create();
+            sNdofLibInitialized = true;
         }
     }
 
-    if (libinit)
+    if (sNdofLibInitialized && !mNdofDev)
+    {
+        // allocate memory for an eventual device; also after a hot-unplug
+        // (see HotPlugRemovalCallback()) or a failed ndof_create()
+        mNdofDev = ndof_create();
+    }
+
+    if (sNdofLibInitialized)
     {
         if (mNdofDev)
         {
@@ -463,7 +397,7 @@ void LLViewerJoystick::init(bool autoenable)
             void* win_callback = nullptr;
             std::function<bool(std::string&, LLSD&, void*)> osx_callback;
             // di8_devices_callback callback is immediate and happens in scope of getInputDevices()
-#if LL_WINDOWS && !LL_MESA_HEADLESS
+#if LL_WINDOWS
             // space navigator is marked as DI8DEVCLASS_GAMECTRL in ndof lib
             device_type = DI8DEVCLASS_GAMECTRL;
             win_callback = &di8_devices_callback;
@@ -487,7 +421,7 @@ void LLViewerJoystick::init(bool autoenable)
                 }
                 else
                 {
-                    mDriverState = JDS_INITIALIZED;
+                    acceptInitializedDevice();
                 }
             }
 #endif
@@ -497,10 +431,10 @@ void LLViewerJoystick::init(bool autoenable)
                 {
                     LL_INFOS("Joystick") << "Failed to gather input devices. Falling back to ndof's init" << LL_ENDL;
                     // Failed to gather devices, init first suitable one
-                    mLastDeviceUUID = LLSD();
-                    void *preffered_device = NULL;
-                    initDevice(preffered_device);
-                }
+                mLastDeviceUUID = LLSD();
+                void *preffered_device = NULL;
+                initDevice(preffered_device);
+            }
             }
 
             if (mDriverState == JDS_INITIALIZING)
@@ -518,7 +452,7 @@ void LLViewerJoystick::init(bool autoenable)
     // Autoenable the joystick for recognized devices if nothing was connected previously
     if (!autoenable)
     {
-        autoenable = gSavedSettings.getString("JoystickInitialized").empty() ? true : false;
+        autoenable = gSavedSettings.getString("JoystickInitialized").empty();
     }
     updateEnabled(autoenable);
 
@@ -547,92 +481,8 @@ void LLViewerJoystick::init(bool autoenable)
     }
 
     LL_INFOS("Joystick") << "ndof: mDriverState=" << mDriverState << "; mNdofDev="
-            << mNdofDev << "; libinit=" << libinit << LL_ENDL;
+            << (void*)(mNdofDev) << "; libinit=" << sNdofLibInitialized << LL_ENDL;
 #endif
-}
-
-void LLViewerJoystick::refreshFromSettings()
-{
-    mJoystickEnabled = gSavedSettings.getBOOL("JoystickEnabled");
-
-    mJoystickAxis[0] = gSavedSettings.getS32("JoystickAxis0");
-    mJoystickAxis[1] = gSavedSettings.getS32("JoystickAxis1");
-    mJoystickAxis[2] = gSavedSettings.getS32("JoystickAxis2");
-    mJoystickAxis[3] = gSavedSettings.getS32("JoystickAxis3");
-    mJoystickAxis[4] = gSavedSettings.getS32("JoystickAxis4");
-    mJoystickAxis[5] = gSavedSettings.getS32("JoystickAxis5");
-    mJoystickAxis[6] = gSavedSettings.getS32("JoystickAxis6");
-
-    m3DCursor = gSavedSettings.getBOOL("Cursor3D");
-    mAutoLeveling = gSavedSettings.getBOOL("AutoLeveling");
-    mZoomDirect = gSavedSettings.getBOOL("ZoomDirect");
-
-    mAvatarEnabled = gSavedSettings.getBOOL("JoystickAvatarEnabled");
-    mBuildEnabled = gSavedSettings.getBOOL("JoystickBuildEnabled");
-    mFlycamEnabled = gSavedSettings.getBOOL("JoystickFlycamEnabled");
-
-    mAvatarAxisScale[0] = gSavedSettings.getF32("AvatarAxisScale0");
-    mAvatarAxisScale[1] = gSavedSettings.getF32("AvatarAxisScale1");
-    mAvatarAxisScale[2] = gSavedSettings.getF32("AvatarAxisScale2");
-    mAvatarAxisScale[3] = gSavedSettings.getF32("AvatarAxisScale3");
-    mAvatarAxisScale[4] = gSavedSettings.getF32("AvatarAxisScale4");
-    mAvatarAxisScale[5] = gSavedSettings.getF32("AvatarAxisScale5");
-
-    mBuildAxisScale[0] = gSavedSettings.getF32("BuildAxisScale0");
-    mBuildAxisScale[1] = gSavedSettings.getF32("BuildAxisScale1");
-    mBuildAxisScale[2] = gSavedSettings.getF32("BuildAxisScale2");
-    mBuildAxisScale[3] = gSavedSettings.getF32("BuildAxisScale3");
-    mBuildAxisScale[4] = gSavedSettings.getF32("BuildAxisScale4");
-    mBuildAxisScale[5] = gSavedSettings.getF32("BuildAxisScale5");
-
-    mFlycamAxisScale[0] = gSavedSettings.getF32("FlycamAxisScale0");
-    mFlycamAxisScale[1] = gSavedSettings.getF32("FlycamAxisScale1");
-    mFlycamAxisScale[2] = gSavedSettings.getF32("FlycamAxisScale2");
-    mFlycamAxisScale[3] = gSavedSettings.getF32("FlycamAxisScale3");
-    mFlycamAxisScale[4] = gSavedSettings.getF32("FlycamAxisScale4");
-    mFlycamAxisScale[5] = gSavedSettings.getF32("FlycamAxisScale5");
-    mFlycamAxisScale[6] = gSavedSettings.getF32("FlycamAxisScale6");
-
-    mAvatarAxisDeadZone[0] = gSavedSettings.getF32("AvatarAxisDeadZone0");
-    mAvatarAxisDeadZone[1] = gSavedSettings.getF32("AvatarAxisDeadZone1");
-    mAvatarAxisDeadZone[2] = gSavedSettings.getF32("AvatarAxisDeadZone2");
-    mAvatarAxisDeadZone[3] = gSavedSettings.getF32("AvatarAxisDeadZone3");
-    mAvatarAxisDeadZone[4] = gSavedSettings.getF32("AvatarAxisDeadZone4");
-    mAvatarAxisDeadZone[5] = gSavedSettings.getF32("AvatarAxisDeadZone5");
-
-    mBuildAxisDeadZone[0] = gSavedSettings.getF32("BuildAxisDeadZone0");
-    mBuildAxisDeadZone[1] = gSavedSettings.getF32("BuildAxisDeadZone1");
-    mBuildAxisDeadZone[2] = gSavedSettings.getF32("BuildAxisDeadZone2");
-    mBuildAxisDeadZone[3] = gSavedSettings.getF32("BuildAxisDeadZone3");
-    mBuildAxisDeadZone[4] = gSavedSettings.getF32("BuildAxisDeadZone4");
-    mBuildAxisDeadZone[5] = gSavedSettings.getF32("BuildAxisDeadZone5");
-
-    mFlycamAxisDeadZone[0] = gSavedSettings.getF32("FlycamAxisDeadZone0");
-    mFlycamAxisDeadZone[1] = gSavedSettings.getF32("FlycamAxisDeadZone1");
-    mFlycamAxisDeadZone[2] = gSavedSettings.getF32("FlycamAxisDeadZone2");
-    mFlycamAxisDeadZone[3] = gSavedSettings.getF32("FlycamAxisDeadZone3");
-    mFlycamAxisDeadZone[4] = gSavedSettings.getF32("FlycamAxisDeadZone4");
-    mFlycamAxisDeadZone[5] = gSavedSettings.getF32("FlycamAxisDeadZone5");
-    mFlycamAxisDeadZone[6] = gSavedSettings.getF32("FlycamAxisDeadZone6");
-
-    mAvatarFeathering = gSavedSettings.getF32("AvatarFeathering"); // note: max feather is 32.0
-    mBuildFeathering = gSavedSettings.getF32("BuildFeathering");
-    mFlycamFeathering = gSavedSettings.getF32("FlycamFeathering");
-
-    mInvertPitch = gSavedSettings.getBOOL("JoystickInvertPitch");
-
-    mMappedButtons[ROLL_LEFT] = gSavedSettings.getS32("JoystickButtonRollLeft");
-    mMappedButtons[ROLL_RIGHT] = gSavedSettings.getS32("JoystickButtonRollRight");
-    mMappedButtons[ROLL_DEFAULT] = gSavedSettings.getS32("JoystickButtonRollDefault");
-    mMappedButtons[ZOOM_OUT] = gSavedSettings.getS32("JoystickButtonZoomOut");
-    mMappedButtons[ZOOM_IN] = gSavedSettings.getS32("JoystickButtonZoomIn");
-    mMappedButtons[ZOOM_DEFAULT] = gSavedSettings.getS32("JoystickButtonZoomDefault");
-    mMappedButtons[JUMP] = gSavedSettings.getS32("JoystickButtonJump");
-    mMappedButtons[CROUCH] = gSavedSettings.getS32("JoystickButtonCrouch");
-    mMappedButtons[FLY] = gSavedSettings.getS32("JoystickButtonFly");
-    mMappedButtons[MOUSELOOK] = gSavedSettings.getS32("JoystickButtonMouselook");
-    mMappedButtons[FLYCAM] = gSavedSettings.getS32("JoystickButtonFlycam");
-    mMappedButtons[TOGGLE_RUN] = gSavedSettings.getS32("JoystickButtonRunToggle");
 }
 
 void LLViewerJoystick::initDevice(LLSD &guid)
@@ -644,7 +494,11 @@ void LLViewerJoystick::initDevice(LLSD &guid)
     std::function<bool(std::string&, LLSD&, void*)> osx_callback;
     mDriverState = JDS_INITIALIZING;
 
-#if LL_WINDOWS && !LL_MESA_HEADLESS
+    if (!mNdofDev)
+    {
+        return;
+    }
+#if LL_WINDOWS
     // space navigator is marked as DI8DEVCLASS_GAMECTRL in ndof lib
     device_type = DI8DEVCLASS_GAMECTRL;
     win_callback = &di8_devices_callback;
@@ -667,7 +521,7 @@ void LLViewerJoystick::initDevice(LLSD &guid)
         }
         else
         {
-            mDriverState = JDS_INITIALIZED;
+            acceptInitializedDevice();
         }
     }
 #endif
@@ -692,10 +546,15 @@ void LLViewerJoystick::initDevice(LLSD &guid)
 #endif
 }
 
-bool LLViewerJoystick::initDevice(void * preffered_device /*LPDIRECTINPUTDEVICE8*/, std::string &name, LLSD &guid)
+bool LLViewerJoystick::initDevice(void * preffered_device /*LPDIRECTINPUTDEVICE8*/, const std::string &name, const LLSD &guid)
 {
 #if LIB_NDOF
     mLastDeviceUUID = guid;
+
+    if (!mNdofDev)
+    {
+        return false;
+    }
 
 #if LL_DARWIN
     if (guid.isMap())
@@ -712,10 +571,7 @@ bool LLViewerJoystick::initDevice(void * preffered_device /*LPDIRECTINPUTDEVICE8
         mNdofDev->manufacturer[0] = '\0';
     }
 #else
-    size_t dest_size = sizeof(mNdofDev->product);
-    strncpy(mNdofDev->product, name.c_str(), dest_size);
-    mNdofDev->product[dest_size-1] = '\0';
-
+    strncpy(mNdofDev->product, name.c_str(), sizeof(mNdofDev->product));
     mNdofDev->manufacturer[0] = '\0';
 #endif
 
@@ -728,6 +584,12 @@ bool LLViewerJoystick::initDevice(void * preffered_device /*LPDIRECTINPUTDEVICE8
 bool LLViewerJoystick::initDevice(void * preffered_device /* LPDIRECTINPUTDEVICE8* */)
 {
 #if LIB_NDOF
+    if (!mNdofDev)
+    {
+        mDriverState = JDS_UNINITIALIZED;
+        return false;
+    }
+
     // Different joysticks will return different ranges of raw values.
     // Since we want to handle every device in the same uniform way,
     // we initialize the mNdofDev struct and we set the range
@@ -754,9 +616,30 @@ bool LLViewerJoystick::initDevice(void * preffered_device /* LPDIRECTINPUTDEVICE
     }
     else
     {
+        return acceptInitializedDevice();
+    }
+#endif
+    return false;
+}
+
+bool LLViewerJoystick::acceptInitializedDevice()
+{
+#if LIB_NDOF
+    // ndof_init_first() will open any joystick-like device (e.g. an Xbox
+    // controller via DirectInput), but ndof is only meant to drive 3Dconnexion
+    // devices: everything else is handled by LLGameControl (SDL).  Accepting a
+    // generic controller here would have both paths drive the flycam from the
+    // same physical input.
+    mDeviceIs3DConnexion = is3DConnexionDevice(mNdofDev->product);
+    if (mDeviceIs3DConnexion)
+    {
         mDriverState = JDS_INITIALIZED;
+        mSessionDevices.try_emplace(ll_safe_string(mNdofDev->product), false);
         return true;
     }
+    LL_INFOS("Joystick") << "Ignoring non-3Dconnexion device: " << ll_safe_string(mNdofDev->product) << LL_ENDL;
+    // Leave the state as INITIALIZING so callers still report "no matching device"
+    mDriverState = JDS_INITIALIZING;
 #endif
     return false;
 }
@@ -765,11 +648,13 @@ bool LLViewerJoystick::initDevice(void * preffered_device /* LPDIRECTINPUTDEVICE
 void LLViewerJoystick::terminate()
 {
 #if LIB_NDOF
-    if (mNdofDev != NULL)
+    if (sNdofLibInitialized)
     {
         ndof_libcleanup(); // frees alocated memory in mNdofDev
+        sNdofLibInitialized = false;
         mDriverState = JDS_UNINITIALIZED;
         mNdofDev = NULL;
+        mDeviceIs3DConnexion = false;
         LL_INFOS("Joystick") << "Terminated connection with NDOF device." << LL_ENDL;
     }
 #endif
@@ -779,23 +664,34 @@ void LLViewerJoystick::terminate()
 void LLViewerJoystick::updateStatus()
 {
 #if LIB_NDOF
-    if (!mNdofDev || !mNdofDev->private_data)
+    if (mNdofDev != NULL && mDriverState == JDS_INITIALIZED)
     {
-        return;
+        ndof_update(mNdofDev);
+        for (int i=0; i<6; i++)
+        {
+            mAxes[i] = (F32) mNdofDev->axes[i] / mNdofDev->axes_max;
+        }
+        for (int i=0; i<16; i++)
+        {
+            mBtn[i] = mNdofDev->buttons[i];
+        }
+
+        // Remember that this device produced real input, for the viewer stats.
+        // The threshold ignores small resting drift on the axes.
+        constexpr F32 USED_AXIS_THRESHOLD = 0.1f;
+        bool used = std::any_of(std::begin(mAxes), std::end(mAxes),
+                        [](F32 axis) { return fabsf(axis) > USED_AXIS_THRESHOLD; })
+                    || std::any_of(std::begin(mBtn), std::end(mBtn),
+                        [](long btn) { return btn != 0; });
+        if (used)
+        {
+            auto it = mSessionDevices.find(ll_safe_string(mNdofDev->product));
+            if (it != mSessionDevices.end())
+            {
+                it->second = true;
+            }
+        }
     }
-
-    ndof_update(mNdofDev);
-
-    for (int i=0; i<6; i++)
-    {
-        mAxes[i] = (F32) mNdofDev->axes[i] / mNdofDev->axes_max;
-    }
-
-    for (int i=0; i<16; i++)
-    {
-        mBtn[i] = mNdofDev->buttons[i];
-    }
-
 #endif
 }
 
@@ -825,8 +721,7 @@ void LLViewerJoystick::handleRun(F32 inc)
     // Decide whether to walk or run by applying a threshold, with slight
     // hysteresis to avoid oscillating between the two with input spikes.
     // Analog speed control would be better, but not likely any time soon.
-    static LLCachedControl<F32> joy_run_threshold(gSavedSettings, "JoystickRunThreshold");
-    if (inc > joy_run_threshold)
+    if (inc > gSavedSettings.getF32("JoystickRunThreshold"))
     {
         if (1 == mJoystickRun)
         {
@@ -900,7 +795,7 @@ void LLViewerJoystick::agentFly(F32 inc)
         if (! (gAgent.getFlying() ||
                !gAgent.canFly() ||
                gAgent.upGrabbed() ||
-               !ALControlCache::AutomaticFly) )
+               !gSavedSettings.getBOOL("AutomaticFly")) )
         {
             gAgent.setFlying(true);
         }
@@ -932,8 +827,7 @@ void LLViewerJoystick::agentPitch(F32 pitch_inc)
 void LLViewerJoystick::agentYaw(F32 yaw_inc)
 {
     // Cannot steer some vehicles in mouselook if the script grabs the controls
-    static LLCachedControl<bool> joy_mouse_yaw(gSavedSettings, "JoystickMouselookYaw");
-    if (gAgentCamera.cameraMouselook() && !joy_mouse_yaw)
+    if (gAgentCamera.cameraMouselook() && !gSavedSettings.getBOOL("JoystickMouselookYaw"))
     {
         gAgent.rotate(-yaw_inc, gAgent.getReferenceUpVector());
     }
@@ -971,127 +865,87 @@ void LLViewerJoystick::moveObjects(bool reset)
     static bool toggle_send_to_sim = false;
 
     if (!gFocusMgr.getAppHasFocus() || mDriverState != JDS_INITIALIZED
-        || !mJoystickEnabled || !mBuildEnabled)
+        || !gSavedSettings.getBOOL("JoystickEnabled") || !gSavedSettings.getBOOL("JoystickBuildEnabled"))
     {
         return;
     }
+
+    S32 axis[] =
+    {
+        gSavedSettings.getS32("JoystickAxis0"),
+        gSavedSettings.getS32("JoystickAxis1"),
+        gSavedSettings.getS32("JoystickAxis2"),
+        gSavedSettings.getS32("JoystickAxis3"),
+        gSavedSettings.getS32("JoystickAxis4"),
+        gSavedSettings.getS32("JoystickAxis5"),
+    };
 
     if (reset || mResetFlag)
     {
-        resetDeltas(mJoystickAxis);
+        resetDeltas(axis);
         return;
     }
 
+    F32 axis_scale[] =
+    {
+        gSavedSettings.getF32("BuildAxisScale0"),
+        gSavedSettings.getF32("BuildAxisScale1"),
+        gSavedSettings.getF32("BuildAxisScale2"),
+        gSavedSettings.getF32("BuildAxisScale3"),
+        gSavedSettings.getF32("BuildAxisScale4"),
+        gSavedSettings.getF32("BuildAxisScale5"),
+    };
+
+    F32 dead_zone[] =
+    {
+        gSavedSettings.getF32("BuildAxisDeadZone0"),
+        gSavedSettings.getF32("BuildAxisDeadZone1"),
+        gSavedSettings.getF32("BuildAxisDeadZone2"),
+        gSavedSettings.getF32("BuildAxisDeadZone3"),
+        gSavedSettings.getF32("BuildAxisDeadZone4"),
+        gSavedSettings.getF32("BuildAxisDeadZone5"),
+    };
+
     F32 cur_delta[6];
     F32 time = gFrameIntervalSeconds.value();
-    bool is_zero = true;
 
-    static LLCachedControl<bool> blackdragon(gSavedSettings, "BlackDragonControls", false);
-    if(blackdragon)
+    // avoid making ridicously big movements if there's a big drop in fps
+    if (time > .2f)
     {
-        //BD - Avoid making ridicously big movements if there's a big drop in fps
-        time = llclamp(time, 0.016f, 0.033f);
-
-    //  //BD - Remappable Joystick Controls
-
-
-        for (U32 i = 0; i < 6; i++)
-        {
-            cur_delta[i] = -getJoystickAxis(mJoystickAxis[i]);
-
-            if (i == CAM_X_AXIS)
-            {
-                cur_delta[i] -= (F32)getJoystickButton(mMappedButtons[ROLL_LEFT]);
-                cur_delta[i] += (F32)getJoystickButton(mMappedButtons[ROLL_RIGHT]);
-            }
-            if (i == Z_AXIS)
-            {
-                cur_delta[i] += (F32)getJoystickButton(mMappedButtons[JUMP]);
-                cur_delta[i] -= (F32)getJoystickButton(mMappedButtons[CROUCH]);
-            }
-
-    //      //BD - Invertable Pitch Controls
-            if (mInvertPitch && i == 4)
-                cur_delta[4] *= -1.f;
-
-            F32 tmp = cur_delta[i];
-            F32 axis_deadzone = mBuildAxisDeadZone[i];
-            if (m3DCursor || llabs(cur_delta[i]) < axis_deadzone)
-            {
-                cur_delta[i] = cur_delta[i] - sLastDelta[i];
-            }
-            sLastDelta[i] = tmp;
-            is_zero = is_zero && (cur_delta[i] == 0.f);
-
-            //BD - We assume that delta 1.0 is the maximum.
-            if (llabs(cur_delta[i]) > axis_deadzone)
-            {
-                //BD - Clamp the delta between 1 and -1 while taking the deadzone into account.
-                if (cur_delta[i] > 0)
-                {
-                    cur_delta[i] = llclamp(cur_delta[i] - axis_deadzone, 0.f, 1.f - axis_deadzone);
-                }
-                else
-                {
-                    cur_delta[i] = llclamp(cur_delta[i] + axis_deadzone, -1.f + axis_deadzone, 0.f);
-                }
-                //BD - Rescale the remaining delta to match the maximum to get a new clean 0 to 1 range.
-                cur_delta[i] = cur_delta[i] / (1.f - axis_deadzone);
-            }
-            cur_delta[i] *= mBuildAxisScale[i];
-
-            if (!m3DCursor)
-            {
-                cur_delta[i] *= time;
-            }
-
-            sDelta[i] = sDelta[i] + (cur_delta[i] - sDelta[i]) * time * mBuildFeathering;
-        }
+        time = .2f;
     }
-    else
+
+    // max feather is 32
+    F32 feather = gSavedSettings.getF32("BuildFeathering");
+    bool is_zero = true, absolute = gSavedSettings.getBOOL("Cursor3D");
+
+    for (U32 i = 0; i < 6; i++)
     {
-        // avoid making ridicously big movements if there's a big drop in fps
-        if (time > .2f)
+        cur_delta[i] = -mAxes[axis[i]];
+        F32 tmp = cur_delta[i];
+        if (absolute)
         {
-            time = .2f;
+            cur_delta[i] = cur_delta[i] - sLastDelta[i];
+        }
+        sLastDelta[i] = tmp;
+        is_zero = is_zero && (cur_delta[i] == 0.f);
+
+        if (cur_delta[i] > 0)
+        {
+            cur_delta[i] = llmax(cur_delta[i]-dead_zone[i], 0.f);
+        }
+        else
+        {
+            cur_delta[i] = llmin(cur_delta[i]+dead_zone[i], 0.f);
+        }
+        cur_delta[i] *= axis_scale[i];
+
+        if (!absolute)
+        {
+            cur_delta[i] *= time;
         }
 
-        // max feather is 32
-        F32 feather = mBuildFeathering;
-        bool absolute = m3DCursor;
-
-        for (U32 i = 0; i < 6; i++)
-        {
-            cur_delta[i] = -mAxes[mJoystickAxis[i]];
-    //      //BD - Invertable Pitch Controls
-            if (!mInvertPitch && i == 4)
-                cur_delta[i] = -cur_delta[i];
-
-            F32 tmp = cur_delta[i];
-            if (absolute)
-            {
-                cur_delta[i] = cur_delta[i] - sLastDelta[i];
-            }
-            sLastDelta[i] = tmp;
-            is_zero = is_zero && (cur_delta[i] == 0.f);
-
-            if (cur_delta[i] > 0)
-            {
-                cur_delta[i] = llmax(cur_delta[i]- mBuildAxisDeadZone[i], 0.f);
-            }
-            else
-            {
-                cur_delta[i] = llmin(cur_delta[i]+ mBuildAxisDeadZone[i], 0.f);
-            }
-            cur_delta[i] *= mBuildAxisScale[i];
-
-            if (!absolute)
-            {
-                cur_delta[i] *= time;
-            }
-
-            sDelta[i] = sDelta[i] + (cur_delta[i]-sDelta[i])*time*feather;
-        }
+        sDelta[i] = sDelta[i] + (cur_delta[i]-sDelta[i])*time*feather;
     }
 
     U32 upd_type = UPD_NONE;
@@ -1103,6 +957,10 @@ void LLViewerJoystick::moveObjects(bool reset)
         if (gAwayTimer.getElapsedTimeF32() > LLAgent::MIN_AFK_TIME)
         {
             gAgent.clearAFK();
+        }
+        else
+        {
+            gAwayTriggerTimer.reset();
         }
 
         if (sDelta[0] || sDelta[1] || sDelta[2])
@@ -1133,14 +991,26 @@ void LLViewerJoystick::moveObjects(bool reset)
 void LLViewerJoystick::moveAvatar(bool reset)
 {
     if (!gFocusMgr.getAppHasFocus() || mDriverState != JDS_INITIALIZED
-        || !mJoystickEnabled || !mAvatarEnabled)
+        || !gSavedSettings.getBOOL("JoystickEnabled") || !gSavedSettings.getBOOL("JoystickAvatarEnabled"))
     {
         return;
     }
 
+    S32 axis[] =
+    {
+        // [1 0 2 4  3  5]
+        // [Z X Y RZ RX RY]
+        gSavedSettings.getS32("JoystickAxis0"),
+        gSavedSettings.getS32("JoystickAxis1"),
+        gSavedSettings.getS32("JoystickAxis2"),
+        gSavedSettings.getS32("JoystickAxis3"),
+        gSavedSettings.getS32("JoystickAxis4"),
+        gSavedSettings.getS32("JoystickAxis5")
+    };
+
     if (reset || mResetFlag)
     {
-        resetDeltas(mJoystickAxis);
+        resetDeltas(axis);
         if (reset)
         {
             // Note: moving the agent triggers agent camera mode;
@@ -1150,664 +1020,371 @@ void LLViewerJoystick::moveAvatar(bool reset)
         return;
     }
 
-    static LLCachedControl<bool> blackdragon(gSavedSettings, "BlackDragonControls", false);
-    if (blackdragon)
-    {
-        bool is_zero = true;
-        static bool button_held = false;
-        //BD
-        static bool w_button_held = false;
-        static bool m_button_held = false;
+    bool is_zero = true;
+    static bool button_held = false;
 
-    //  //BD - Remappable Joystick Controls
-        if (getJoystickButton(mMappedButtons[FLY]) == 1 && !button_held)
+    if (mBtn[1] == 1)
+    {
+        // If AutomaticFly is enabled, then button1 merely causes a
+        // jump (as the up/down axis already controls flying) if on the
+        // ground, or cease flight if already flying.
+        // If AutomaticFly is disabled, then button1 toggles flying.
+        if (gSavedSettings.getBOOL("AutomaticFly"))
+        {
+            if (!gAgent.getFlying())
+            {
+                gAgent.moveUp(1);
+            }
+            else if (!button_held)
+            {
+                button_held = true;
+                gAgent.setFlying(false);
+            }
+        }
+        else if (!button_held)
         {
             button_held = true;
+            gAgent.setFlying(!gAgent.getFlying());
+        }
+
+        is_zero = false;
+    }
+    else
+    {
+        button_held = false;
+    }
+
+    F32 axis_scale[] =
+    {
+        gSavedSettings.getF32("AvatarAxisScale0"),
+        gSavedSettings.getF32("AvatarAxisScale1"),
+        gSavedSettings.getF32("AvatarAxisScale2"),
+        gSavedSettings.getF32("AvatarAxisScale3"),
+        gSavedSettings.getF32("AvatarAxisScale4"),
+        gSavedSettings.getF32("AvatarAxisScale5")
+    };
+
+    F32 dead_zone[] =
+    {
+        gSavedSettings.getF32("AvatarAxisDeadZone0"),
+        gSavedSettings.getF32("AvatarAxisDeadZone1"),
+        gSavedSettings.getF32("AvatarAxisDeadZone2"),
+        gSavedSettings.getF32("AvatarAxisDeadZone3"),
+        gSavedSettings.getF32("AvatarAxisDeadZone4"),
+        gSavedSettings.getF32("AvatarAxisDeadZone5")
+    };
+
+    // time interval in seconds between this frame and the previous
+    F32 time = gFrameIntervalSeconds.value();
+
+    // avoid making ridicously big movements if there's a big drop in fps
+    if (time > .2f)
+    {
+        time = .2f;
+    }
+
+    // note: max feather is 32.0
+    F32 feather = gSavedSettings.getF32("AvatarFeathering");
+
+    F32 cur_delta[6];
+    F32 val, dom_mov = 0.f;
+    U32 dom_axis = Z_I;
+#if LIB_NDOF
+    bool absolute = mNdofDev != NULL && (gSavedSettings.getBOOL("Cursor3D") && mNdofDev->absolute);
+#else
+    bool absolute = false;
+#endif
+    // remove dead zones and determine biggest movement on the joystick
+    for (U32 i = 0; i < 6; i++)
+    {
+        cur_delta[i] = -mAxes[axis[i]];
+        if (absolute)
+        {
+            F32 tmp = cur_delta[i];
+            cur_delta[i] = cur_delta[i] - sLastDelta[i];
+            sLastDelta[i] = tmp;
+        }
+
+        if (cur_delta[i] > 0)
+        {
+            cur_delta[i] = llmax(cur_delta[i]-dead_zone[i], 0.f);
+        }
+        else
+        {
+            cur_delta[i] = llmin(cur_delta[i]+dead_zone[i], 0.f);
+        }
+
+        // we don't care about Roll (RZ) and Z is calculated after the loop
+        if (i != Z_I && i != RZ_I)
+        {
+            // find out the axis with the biggest joystick motion
+            val = fabs(cur_delta[i]);
+            if (val > dom_mov)
+            {
+                dom_axis = i;
+                dom_mov = val;
+            }
+        }
+
+        is_zero = is_zero && (cur_delta[i] == 0.f);
+    }
+
+    if (!is_zero)
+    {
+        // Clear AFK state if moved beyond the deadzone
+        if (gAwayTimer.getElapsedTimeF32() > LLAgent::MIN_AFK_TIME)
+        {
+            gAgent.clearAFK();
+        }
+        else
+        {
+            gAwayTriggerTimer.reset();
+        }
+
+        setCameraNeedsUpdate(true);
+    }
+
+    // forward|backward movements overrule the real dominant movement if
+    // they're bigger than its 20%. This is what you want 'cos moving forward
+    // is what you do most. We also added a special (even more lenient) case
+    // for RX|RY to allow walking while pitching and turning
+    if (fabs(cur_delta[Z_I]) > .2f * dom_mov
+        || ((dom_axis == RX_I || dom_axis == RY_I)
+        && fabs(cur_delta[Z_I]) > .05f * dom_mov))
+    {
+        dom_axis = Z_I;
+    }
+
+    sDelta[X_I] = -cur_delta[X_I] * axis_scale[X_I];
+    sDelta[Y_I] = -cur_delta[Y_I] * axis_scale[Y_I];
+    sDelta[Z_I] = -cur_delta[Z_I] * axis_scale[Z_I];
+    cur_delta[RX_I] *= -axis_scale[RX_I] * mPerfScale;
+    cur_delta[RY_I] *= -axis_scale[RY_I] * mPerfScale;
+
+    if (!absolute)
+    {
+        cur_delta[RX_I] *= time;
+        cur_delta[RY_I] *= time;
+    }
+    sDelta[RX_I] += (cur_delta[RX_I] - sDelta[RX_I]) * time * feather;
+    sDelta[RY_I] += (cur_delta[RY_I] - sDelta[RY_I]) * time * feather;
+
+    handleRun((F32) sqrt(sDelta[Z_I]*sDelta[Z_I] + sDelta[X_I]*sDelta[X_I]));
+
+    // Allow forward/backward movement some priority
+    if (dom_axis == Z_I)
+    {
+        agentPush(sDelta[Z_I]);         // forward/back
+
+        if (fabs(sDelta[X_I])  > .1f)
+        {
+            agentSlide(sDelta[X_I]);    // move sideways
+        }
+
+        if (fabs(sDelta[Y_I])  > .1f)
+        {
+            agentFly(sDelta[Y_I]);      // up/down & crouch
+        }
+
+        // too many rotations during walking can be confusing, so apply
+        // the deadzones one more time (quick & dirty), at 50%|30% power
+        F32 eff_rx = .3f * dead_zone[RX_I];
+        F32 eff_ry = .3f * dead_zone[RY_I];
+
+        if (sDelta[RX_I] > 0)
+        {
+            eff_rx = llmax(sDelta[RX_I] - eff_rx, 0.f);
+        }
+        else
+        {
+            eff_rx = llmin(sDelta[RX_I] + eff_rx, 0.f);
+        }
+
+        if (sDelta[RY_I] > 0)
+        {
+            eff_ry = llmax(sDelta[RY_I] - eff_ry, 0.f);
+        }
+        else
+        {
+            eff_ry = llmin(sDelta[RY_I] + eff_ry, 0.f);
+        }
+
+
+        if (fabs(eff_rx) > 0.f || fabs(eff_ry) > 0.f)
+        {
             if (gAgent.getFlying())
             {
-                gAgent.setFlying(FALSE);
+                agentPitch(eff_rx);
+                agentYaw(eff_ry);
             }
             else
             {
-                gAgent.setFlying(TRUE);
+                agentPitch(eff_rx);
+                agentYaw(2.f * eff_ry);
             }
         }
-        else if (getJoystickButton(mMappedButtons[FLY]) == 0 && button_held)
-        {
-            button_held = false;
-        }
-
-        if (getJoystickButton(mMappedButtons[TOGGLE_RUN]) == 1 && !w_button_held)
-        {
-            w_button_held = true;
-            if (gAgent.getAlwaysRun())
-            {
-                gAgent.clearAlwaysRun();
-            }
-            else
-            {
-                gAgent.setAlwaysRun();
-            }
-        }
-        else if (getJoystickButton(mMappedButtons[TOGGLE_RUN]) == 0 && w_button_held)
-        {
-            w_button_held = false;
-        }
-
-        if (getJoystickButton(mMappedButtons[MOUSELOOK]) == 1 && !m_button_held)
-        {
-            m_button_held = true;
-            if (gAgentCamera.cameraMouselook())
-            {
-                gAgentCamera.changeCameraToDefault();
-            }
-            else
-            {
-                gAgentCamera.changeCameraToMouselook();
-            }
-        }
-        else if (getJoystickButton(mMappedButtons[MOUSELOOK]) == 0 && m_button_held)
-        {
-            m_button_held = false;
-        }
-
-        // time interval in seconds between this frame and the previous
-        F32 time = gFrameIntervalSeconds.value();
-
-        //BD - Avoid making ridicously big movements if there's a big drop in fps
-        time = llclamp(time, 0.016f, 0.033f);
-
-        // note: max feather is 32.0
-
-        F32 cur_delta[6] = {};
-        F32 val, dom_mov = 0.f;
-        U32 dom_axis = Z_I;
-
-        // remove dead zones and determine biggest movement on the joystick
-        for (U32 i = 0; i < 6; i++)
-        {
-            cur_delta[i] = -getJoystickAxis(mJoystickAxis[i]);
-
-            if(i == Z_AXIS)
-            {
-                cur_delta[i] += (F32)getJoystickButton(mMappedButtons[JUMP]);
-                cur_delta[i] -= (F32)getJoystickButton(mMappedButtons[CROUCH]);
-            }
-
-            F32 axis_deadzone = mAvatarAxisDeadZone[i];
-
-            //BD - We assume that delta 1.0 is the maximum.
-            if (llabs(cur_delta[i]) > axis_deadzone)
-            {
-                //BD - Clamp the delta between 1 and -1 while taking the deadzone into account.
-                if (cur_delta[i] > 0)
-                {
-                    cur_delta[i] = llclamp(cur_delta[i] - axis_deadzone, 0.f, 1.f - axis_deadzone);
-                }
-                else
-                {
-                    cur_delta[i] = llclamp(cur_delta[i] + axis_deadzone, -1.f + axis_deadzone, 0.f);
-                }
-                //BD - Rescale the remaining delta to match the maximum to get a new clean 0 to 1 range.
-                cur_delta[i] = cur_delta[i] / (1.f - axis_deadzone);
-            }
-            else
-            {
-                cur_delta[i] = 0.f;
-            }
-
-            // we don't care about Roll (RZ) and Z is calculated after the loop
-            if (i != Z_I && i != RZ_I)
-            {
-                // find out the axis with the biggest joystick motion
-                val = fabs(cur_delta[i]);
-                if (val > dom_mov)
-                {
-                    dom_axis = i;
-                    dom_mov = val;
-                }
-            }
-
-            cur_delta[i] *= mAvatarAxisScale[i] * time;
-
-            //sDelta[i] = sDelta[i] + (cur_delta[i] - sDelta[i]) * time;
-            is_zero = is_zero && (cur_delta[i] == 0.f);
-        }
-
-        if (!is_zero)
-        {
-            // Clear AFK state if moved beyond the deadzone
-            if (gAwayTimer.getElapsedTimeF32() > LLAgent::MIN_AFK_TIME)
-            {
-                gAgent.clearAFK();
-            }
-
-            setCameraNeedsUpdate(true);
-        }
-
-    //  //BD - Invertable Pitch Controls
-        if (!mInvertPitch)
-            cur_delta[RX_I] = -cur_delta[RX_I];
-
-        // forward|backward movements overrule the real dominant movement if
-        // they're bigger than its 20%. This is what you want 'cos moving forward
-        // is what you do most. We also added a special (even more lenient) case
-        // for RX|RY to allow walking while pitching and turning
-        if (fabs(cur_delta[Z_I]) > .2f * dom_mov
-            || ((dom_axis == RX_I || dom_axis == RY_I)
-            && fabs(cur_delta[Z_I]) > .05f * dom_mov))
-        {
-            dom_axis = Z_I;
-        }
-
-        sDelta[X_I] = -cur_delta[X_I];
-        sDelta[Y_I] = -cur_delta[Y_I];
-        sDelta[Z_I] = -cur_delta[Z_I];
-        cur_delta[RX_I] *= -mAvatarAxisScale[RX_I];
-        cur_delta[RY_I] *= -mAvatarAxisScale[RY_I];
-
-        sDelta[RX_I] += (cur_delta[RX_I] - sDelta[RX_I]) * time * mAvatarFeathering;
-        sDelta[RY_I] += (cur_delta[RY_I] - sDelta[RY_I]) * time * mAvatarFeathering;
-
-        handleRun((F32) sqrt(sDelta[Z_I]*sDelta[Z_I] + sDelta[X_I]*sDelta[X_I]));
-
-    //  //BD - Xbox360 Controller Support
-        //     Use raw deltas, do not add any stupid limitations or extra dead zones
-        //     otherwise alot controllers will cry and camera movement will bug out
-        //     or be completely ignored on some controllers. Especially fixes Xbox 360
-        //     controller avatar movement.
+    }
+    else
+    {
         agentSlide(sDelta[X_I]);        // move sideways
         agentFly(sDelta[Y_I]);          // up/down & crouch
         agentPush(sDelta[Z_I]);         // forward/back
         agentPitch(sDelta[RX_I]);       // pitch
         agentYaw(sDelta[RY_I]);         // turn
     }
-    else
-    {
-        bool is_zero = true;
-        static bool button_held = false;
-
-        if (mBtn[1] == 1)
-        {
-            // If AutomaticFly is enabled, then button1 merely causes a
-            // jump (as the up/down axis already controls flying) if on the
-            // ground, or cease flight if already flying.
-            // If AutomaticFly is disabled, then button1 toggles flying.
-            if (ALControlCache::AutomaticFly)
-            {
-                if (!gAgent.getFlying())
-                {
-                    gAgent.moveUp(1);
-                }
-                else if (!button_held)
-                {
-                    button_held = true;
-                    gAgent.setFlying(FALSE);
-                }
-            }
-            else if (!button_held)
-            {
-                button_held = true;
-                gAgent.setFlying(!gAgent.getFlying());
-            }
-
-            is_zero = false;
-        }
-        else
-        {
-            button_held = false;
-        }
-
-        // time interval in seconds between this frame and the previous
-        F32 time = gFrameIntervalSeconds.value();
-
-        // avoid making ridicously big movements if there's a big drop in fps
-        if (time > .2f)
-        {
-            time = .2f;
-        }
-
-        // note: max feather is 32.0
-        F32 feather = mAvatarFeathering;
-
-        F32 cur_delta[6];
-        F32 val, dom_mov = 0.f;
-        U32 dom_axis = Z_I;
-    #if LIB_NDOF
-        bool absolute = (m3DCursor && mNdofDev->absolute);
-    #else
-        bool absolute = false;
-    #endif
-        // remove dead zones and determine biggest movement on the joystick
-        for (U32 i = 0; i < 6; i++)
-        {
-            cur_delta[i] = -mAxes[mJoystickAxis[i]];
-
-            if (!mInvertPitch && i == 4)
-                cur_delta[i] = -cur_delta[i];
-
-            if (absolute)
-            {
-                F32 tmp = cur_delta[i];
-                cur_delta[i] = cur_delta[i] - sLastDelta[i];
-                sLastDelta[i] = tmp;
-            }
-
-            if (cur_delta[i] > 0)
-            {
-                cur_delta[i] = llmax(cur_delta[i]- mAvatarAxisDeadZone[i], 0.f);
-            }
-            else
-            {
-                cur_delta[i] = llmin(cur_delta[i]+ mAvatarAxisDeadZone[i], 0.f);
-            }
-
-            // we don't care about Roll (RZ) and Z is calculated after the loop
-            if (i != Z_I && i != RZ_I)
-            {
-                // find out the axis with the biggest joystick motion
-                val = fabs(cur_delta[i]);
-                if (val > dom_mov)
-                {
-                    dom_axis = i;
-                    dom_mov = val;
-                }
-            }
-
-            is_zero = is_zero && (cur_delta[i] == 0.f);
-        }
-
-        if (!is_zero)
-        {
-            // Clear AFK state if moved beyond the deadzone
-            if (gAwayTimer.getElapsedTimeF32() > LLAgent::MIN_AFK_TIME)
-            {
-                gAgent.clearAFK();
-            }
-
-            setCameraNeedsUpdate(true);
-        }
-
-        // forward|backward movements overrule the real dominant movement if
-        // they're bigger than its 20%. This is what you want 'cos moving forward
-        // is what you do most. We also added a special (even more lenient) case
-        // for RX|RY to allow walking while pitching and turning
-        if (fabs(cur_delta[Z_I]) > .2f * dom_mov
-            || ((dom_axis == RX_I || dom_axis == RY_I)
-            && fabs(cur_delta[Z_I]) > .05f * dom_mov))
-        {
-            dom_axis = Z_I;
-        }
-
-        sDelta[X_I] = -cur_delta[X_I] * mAvatarAxisScale[X_I];
-        sDelta[Y_I] = -cur_delta[Y_I] * mAvatarAxisScale[Y_I];
-        sDelta[Z_I] = -cur_delta[Z_I] * mAvatarAxisScale[Z_I];
-        cur_delta[RX_I] *= -mAvatarAxisScale[RX_I] * mPerfScale;
-        cur_delta[RY_I] *= -mAvatarAxisScale[RY_I] * mPerfScale;
-
-        if (!absolute)
-        {
-            cur_delta[RX_I] *= time;
-            cur_delta[RY_I] *= time;
-        }
-        sDelta[RX_I] += (cur_delta[RX_I] - sDelta[RX_I]) * time * feather;
-        sDelta[RY_I] += (cur_delta[RY_I] - sDelta[RY_I]) * time * feather;
-
-        handleRun((F32) sqrt(sDelta[Z_I]*sDelta[Z_I] + sDelta[X_I]*sDelta[X_I]));
-
-        // Allow forward/backward movement some priority
-        if (dom_axis == Z_I)
-        {
-            agentPush(sDelta[Z_I]);         // forward/back
-
-            if (fabs(sDelta[X_I])  > .1f)
-            {
-                agentSlide(sDelta[X_I]);    // move sideways
-            }
-
-            if (fabs(sDelta[Y_I])  > .1f)
-            {
-                agentFly(sDelta[Y_I]);      // up/down & crouch
-            }
-
-            // too many rotations during walking can be confusing, so apply
-            // the deadzones one more time (quick & dirty), at 50%|30% power
-            F32 eff_rx = .3f * mAvatarAxisDeadZone[RX_I];
-            F32 eff_ry = .3f * mAvatarAxisDeadZone[RY_I];
-
-            if (sDelta[RX_I] > 0)
-            {
-                eff_rx = llmax(sDelta[RX_I] - eff_rx, 0.f);
-            }
-            else
-            {
-                eff_rx = llmin(sDelta[RX_I] + eff_rx, 0.f);
-            }
-
-            if (sDelta[RY_I] > 0)
-            {
-                eff_ry = llmax(sDelta[RY_I] - eff_ry, 0.f);
-            }
-            else
-            {
-                eff_ry = llmin(sDelta[RY_I] + eff_ry, 0.f);
-            }
-
-
-            if (fabs(eff_rx) > 0.f || fabs(eff_ry) > 0.f)
-            {
-                if (gAgent.getFlying())
-                {
-                    agentPitch(eff_rx);
-                    agentYaw(eff_ry);
-                }
-                else
-                {
-                    agentPitch(eff_rx);
-                    agentYaw(2.f * eff_ry);
-                }
-            }
-        }
-        else
-        {
-            agentSlide(sDelta[X_I]);        // move sideways
-            agentFly(sDelta[Y_I]);          // up/down & crouch
-            agentPush(sDelta[Z_I]);         // forward/back
-            agentPitch(sDelta[RX_I]);       // pitch
-            agentYaw(sDelta[RY_I]);         // turn
-        }
-    }
 }
 
 // -----------------------------------------------------------------------------
 void LLViewerJoystick::moveFlycam(bool reset)
 {
-    static LLQuaternion         sFlycamRotation;
-    static LLVector3            sFlycamPosition;
-    static F32                  sFlycamZoom;
-
     if (!gFocusMgr.getAppHasFocus() || mDriverState != JDS_INITIALIZED
-        || !mJoystickEnabled || !mFlycamEnabled)
+        || !gSavedSettings.getBOOL("JoystickEnabled") || !gSavedSettings.getBOOL("JoystickFlycamEnabled"))
     {
         return;
     }
+
+    S32 axis[] =
+    {
+        gSavedSettings.getS32("JoystickAxis0"),
+        gSavedSettings.getS32("JoystickAxis1"),
+        gSavedSettings.getS32("JoystickAxis2"),
+        gSavedSettings.getS32("JoystickAxis3"),
+        gSavedSettings.getS32("JoystickAxis4"),
+        gSavedSettings.getS32("JoystickAxis5"),
+        gSavedSettings.getS32("JoystickAxis6")
+    };
 
     bool in_build_mode = LLToolMgr::getInstance()->inBuildMode();
     if (reset || mResetFlag)
     {
-        sFlycamPosition = LLViewerCamera::getInstance()->getOrigin();
-        sFlycamRotation = LLViewerCamera::getInstance()->getQuaternion();
-        sFlycamZoom = LLViewerCamera::getInstance()->getView();
+        gAgentCamera.resetFlycamToCurrentView();
 
-        resetDeltas(mJoystickAxis);
+        for (U32 i = 0; i < 6; i++)
+        {
+            mJoystickFlycamLastDelta[i] = -getJoystickAxis(axis[i]);
+            mJoystickFlycamDelta[i] = 0.f;
+        }
+        mJoystickFlycamLastDelta[6] = mJoystickFlycamDelta[6] = 0.f;
+        mResetFlag = false;
 
         return;
     }
 
-    static LLCachedControl<F32> build_mode_scale(gSavedSettings, "FlycamBuildModeScale", 1.0);
-
-    static LLCachedControl<bool> blackdragon(gSavedSettings, "BlackDragonControls", false);
-    if (blackdragon)
+    F32 axis_scale[] =
     {
-        F32 time = gFrameIntervalSeconds.value();
+        gSavedSettings.getF32("FlycamAxisScale0"),
+        gSavedSettings.getF32("FlycamAxisScale1"),
+        gSavedSettings.getF32("FlycamAxisScale2"),
+        gSavedSettings.getF32("FlycamAxisScale3"),
+        gSavedSettings.getF32("FlycamAxisScale4"),
+        gSavedSettings.getF32("FlycamAxisScale5"),
+        gSavedSettings.getF32("FlycamAxisScale6")
+    };
 
-        //BD - Avoid making ridiculously big movements if there's a big drop in fps
-        time = llclamp(time, 0.016f, 0.033f);
+    F32 dead_zone[] =
+    {
+        gSavedSettings.getF32("FlycamAxisDeadZone0"),
+        gSavedSettings.getF32("FlycamAxisDeadZone1"),
+        gSavedSettings.getF32("FlycamAxisDeadZone2"),
+        gSavedSettings.getF32("FlycamAxisDeadZone3"),
+        gSavedSettings.getF32("FlycamAxisDeadZone4"),
+        gSavedSettings.getF32("FlycamAxisDeadZone5"),
+        gSavedSettings.getF32("FlycamAxisDeadZone6")
+    };
 
-        F32 flycam_feather = mFlycamFeathering;
-        F32 cur_delta[MAX_AXES];
-        F32 max_angle = LLViewerCamera::getInstance()->getMaxView();
-        F32 min_angle = LLViewerCamera::getInstance()->getMinView();
+    F32 time = gFrameIntervalSeconds.value();
 
-        //BD - Slam zoom back to default and kill any delta we might have.
-        if (getJoystickButton(mMappedButtons[ZOOM_DEFAULT]) == 1)
+    // avoid making ridiculously big movements if there's a big drop in fps
+    if (time > .2f)
+    {
+        time = .2f;
+    }
+
+    F32 cur_delta[7];
+    F32 feather = gSavedSettings.getF32("FlycamFeathering");
+    bool absolute = gSavedSettings.getBOOL("Cursor3D");
+    bool is_zero = true;
+
+    for (U32 i = 0; i < 7; i++)
+    {
+        cur_delta[i] = -getJoystickAxis(axis[i]);
+
+
+        F32 tmp = cur_delta[i];
+        if (absolute)
         {
-            sFlycamZoom = gSavedSettings.getF32("CameraAngle");
-            sDelta[CAM_W_AXIS] = 0.0f;
+            cur_delta[i] = cur_delta[i] - mJoystickFlycamLastDelta[i];
         }
+        mJoystickFlycamLastDelta[i] = tmp;
 
-        //BD - Only smooth flycam zoom if we are not capping at the min/max otherwise the feathering
-        //     ends up working against previous input, delaying zoom in movement when we just zoomed
-        //     out beyond capped max for a bit and vise versa.
-        if ((sFlycamZoom <= min_angle
-            || sFlycamZoom >= max_angle))
+        if (cur_delta[i] > 0)
         {
-            flycam_feather = 3.0f;
-        }
-
-        bool is_zero = true;
-        for (U32 i = 0; i < 7; i++)
-        {
-            cur_delta[i] = -getJoystickAxis(mJoystickAxis[i]);
-
-            if (i == CAM_W_AXIS)
-            {
-                cur_delta[i] -= (F32)getJoystickButton(mMappedButtons[ZOOM_OUT]);
-                cur_delta[i] += (F32)getJoystickButton(mMappedButtons[ZOOM_IN]);
-            }
-            if (i == Z_AXIS)
-            {
-                cur_delta[i] += (F32)getJoystickButton(mMappedButtons[JUMP]);
-                cur_delta[i] -= (F32)getJoystickButton(mMappedButtons[CROUCH]);
-            }
-            if (i == CAM_X_AXIS)
-            {
-                cur_delta[i] -= (F32)getJoystickButton(mMappedButtons[ROLL_LEFT]);
-                cur_delta[i] += (F32)getJoystickButton(mMappedButtons[ROLL_RIGHT]);
-            }
-
-            F32 tmp = cur_delta[i];
-            F32 axis_deadzone = mFlycamAxisDeadZone[i];
-            if (m3DCursor || llabs(cur_delta[i]) < axis_deadzone)
-            {
-                cur_delta[i] = cur_delta[i] - sLastDelta[i];
-            }
-            sLastDelta[i] = tmp;
-
-            //BD - We assume that delta 1.0 is the maximum.
-            if (llabs(cur_delta[i]) > axis_deadzone)
-            {
-                //BD - Clamp the delta between 1 and -1 while taking the deadzone into account.
-                if (cur_delta[i] > 0)
-                {
-                    cur_delta[i] = llclamp(cur_delta[i] - axis_deadzone, 0.f, 1.f - axis_deadzone);
-                }
-                else
-                {
-                    cur_delta[i] = llclamp(cur_delta[i] + axis_deadzone, -1.f + axis_deadzone, 0.f);
-                }
-                //BD - Rescale the remaining delta to match the maximum to get a new clean 0 to 1 range.
-                cur_delta[i] = cur_delta[i] / (1.f - axis_deadzone);
-            }
-
-            // We may want to scale camera movements up or down in build mode.
-            // NOTE: this needs to remain after the deadzone calculation, otherwise
-            // we have issues with flycam "jumping" when the build dialog is opened/closed  -Nyx
-            if (LLToolMgr::getInstance()->inBuildMode())
-            {
-                if (i == X_I || i == Y_I || i == Z_I)
-                {
-                    cur_delta[i] *= build_mode_scale;
-                }
-            }
-
-            cur_delta[i] *= mFlycamAxisScale[i];
-
-            if (!m3DCursor)
-            {
-                cur_delta[i] *= time;
-            }
-
-            sDelta[i] = sDelta[i] + (cur_delta[i] - sDelta[i]) * time * flycam_feather;
-            is_zero = is_zero && (cur_delta[i] == 0.f);
-        }
-
-    //  //BD - Invertable Pitch Controls
-        if (mInvertPitch)
-            cur_delta[CAM_Y_AXIS] = -cur_delta[CAM_Y_AXIS];
-
-        // Clear AFK state if moved beyond the deadzone
-        if (!is_zero && gAwayTimer.getElapsedTimeF32() > LLAgent::MIN_AFK_TIME)
-        {
-            gAgent.clearAFK();
-        }
-
-        sFlycamPosition += LLVector3(sDelta.data()) * sFlycamRotation;
-        LLMatrix3 rot_mat(sDelta[CAM_X_AXIS], sDelta[CAM_Y_AXIS], sDelta[CAM_Z_AXIS]);
-        sFlycamRotation = LLQuaternion(rot_mat)*sFlycamRotation;
-
-        if (mAutoLeveling || getJoystickButton(mMappedButtons[ROLL_DEFAULT]) == 1)
-        {
-            LLMatrix3 level(sFlycamRotation);
-
-            LLVector3 x = LLVector3(level.mMatrix[0]);
-            LLVector3 y = LLVector3(level.mMatrix[1]);
-            LLVector3 z = LLVector3(level.mMatrix[2]);
-
-            y.mV[2] = 0.f;
-            y.normVec();
-
-            level.setRows(x,y,z);
-            level.orthogonalize();
-
-            LLQuaternion quat(level);
-            LLQuaternion lerp = nlerp(llmin(flycam_feather * time, 1.f), sFlycamRotation, quat);
-            sFlycamRotation = getJoystickButton(mMappedButtons[ROLL_DEFAULT]) == 1 ? quat : lerp;
-        }
-
-        if (mZoomDirect)
-        {
-            sFlycamZoom = sLastDelta[CAM_W_AXIS] * mFlycamAxisScale[FLYCAM_AXIS_6] + mFlycamAxisScale[FLYCAM_AXIS_6];
+            cur_delta[i] = llmax(cur_delta[i]-dead_zone[i], 0.f);
         }
         else
         {
-            //BD - We need to cap zoom otherwise it internally counts higher causing
-            //     the zoom level to not react until that extra has been removed first.
-            sFlycamZoom = llclamp(sFlycamZoom + sDelta[CAM_W_AXIS], LLViewerCamera::getInstance()->getMinView(), LLViewerCamera::getInstance()->getMaxView());
+            cur_delta[i] = llmin(cur_delta[i]+dead_zone[i], 0.f);
         }
+
+        // We may want to scale camera movements up or down in build mode.
+        // NOTE: this needs to remain after the deadzone calculation, otherwise
+        // we have issues with flycam "jumping" when the build dialog is opened/closed  -Nyx
+        if (in_build_mode)
+        {
+            if (i == X_I || i == Y_I || i == Z_I)
+            {
+                static LLCachedControl<F32> build_mode_scale(gSavedSettings,"FlycamBuildModeScale", 1.0);
+                cur_delta[i] *= build_mode_scale;
+            }
+        }
+
+        cur_delta[i] *= axis_scale[i];
+
+        if (!absolute)
+        {
+            cur_delta[i] *= time;
+        }
+
+        mJoystickFlycamDelta[i] = mJoystickFlycamDelta[i] + (cur_delta[i]-mJoystickFlycamDelta[i])*time*feather;
+
+        is_zero = is_zero && (cur_delta[i] == 0.f);
+
     }
-    else
+
+    // Clear AFK state if moved beyond the deadzone
+    if (!is_zero)
     {
-        F32 time = gFrameIntervalSeconds.value();
-
-        // avoid making ridiculously big movements if there's a big drop in fps
-        if (time > .2f)
-        {
-            time = .2f;
-        }
-
-        F32 cur_delta[7];
-        F32 feather = mFlycamFeathering;
-        bool absolute = m3DCursor;
-        bool is_zero = true;
-
-        for (U32 i = 0; i < 7; i++)
-        {
-            cur_delta[i] = -getJoystickAxis(mJoystickAxis[i]);
-
-            if (!mInvertPitch && i == 4)
-                cur_delta[i] = -cur_delta[i];
-
-            F32 tmp = cur_delta[i];
-            if (absolute)
-            {
-                cur_delta[i] = cur_delta[i] - sLastDelta[i];
-            }
-            sLastDelta[i] = tmp;
-
-            if (cur_delta[i] > 0)
-            {
-                cur_delta[i] = llmax(cur_delta[i]- mFlycamAxisDeadZone[i], 0.f);
-            }
-            else
-            {
-                cur_delta[i] = llmin(cur_delta[i]+ mFlycamAxisDeadZone[i], 0.f);
-            }
-
-            // We may want to scale camera movements up or down in build mode.
-            // NOTE: this needs to remain after the deadzone calculation, otherwise
-            // we have issues with flycam "jumping" when the build dialog is opened/closed  -Nyx
-            if (in_build_mode)
-            {
-                if (i == X_I || i == Y_I || i == Z_I)
-                {
-                    cur_delta[i] *= build_mode_scale;
-                }
-            }
-
-            cur_delta[i] *= mFlycamAxisScale[i];
-
-            if (!absolute)
-            {
-                cur_delta[i] *= time;
-            }
-
-            sDelta[i] = sDelta[i] + (cur_delta[i]-sDelta[i])*time*feather;
-
-            is_zero = is_zero && (cur_delta[i] == 0.f);
-
-        }
-
-        // Clear AFK state if moved beyond the deadzone
-        if (!is_zero && gAwayTimer.getElapsedTimeF32() > LLAgent::MIN_AFK_TIME)
-        {
-            gAgent.clearAFK();
-        }
-
-        sFlycamPosition += LLVector3(sDelta.data()) * sFlycamRotation;
-
-        LLMatrix3 rot_mat(sDelta[3], sDelta[4], sDelta[5]);
-        sFlycamRotation = LLQuaternion(rot_mat)*sFlycamRotation;
-
-        if (mAutoLeveling)
-        {
-            LLMatrix3 level(sFlycamRotation);
-
-            LLVector3 x = LLVector3(level.mMatrix[0]);
-            LLVector3 y = LLVector3(level.mMatrix[1]);
-            LLVector3 z = LLVector3(level.mMatrix[2]);
-
-            y.mV[2] = 0.f;
-            y.normVec();
-
-            level.setRows(x,y,z);
-            level.orthogonalize();
-
-            LLQuaternion quat(level);
-            sFlycamRotation = nlerp(llmin(feather*time,1.f), sFlycamRotation, quat);
-        }
-
-        if (mZoomDirect)
-        {
-            sFlycamZoom = sLastDelta[6]* mFlycamAxisScale[6]+ mFlycamAxisDeadZone[6];
-        }
+        if (gAwayTimer.getElapsedTimeF32() > LLAgent::MIN_AFK_TIME)
+    {
+        gAgent.clearAFK();
+    }
         else
         {
-            //BD - We need to cap zoom otherwise it internally counts higher causing
-            //     the zoom level to not react until that extra has been removed first.
-            sFlycamZoom = llclamp(sFlycamZoom + sDelta[6], LLViewerCamera::getInstance()->getMinView(), LLViewerCamera::getInstance()->getMaxView());
+            gAwayTriggerTimer.reset();
         }
     }
 
-    LLMatrix3 mat(sFlycamRotation);
+    bool auto_level = gSavedSettings.getBOOL("AutoLeveling");
+    F32 auto_level_fraction = llmin(feather*time, 1.f);
+    bool zoom_direct = gSavedSettings.getBOOL("ZoomDirect");
+    F32 direct_view_value = mJoystickFlycamLastDelta[6]*axis_scale[6]+dead_zone[6];
 
-    LLViewerCamera::getInstance()->setView(sFlycamZoom);
-    LLViewerCamera::getInstance()->setOrigin(sFlycamPosition);
-    LLViewerCamera::getInstance()->mXAxis = LLVector3(mat.mMatrix[0]);
-    LLViewerCamera::getInstance()->mYAxis = LLVector3(mat.mMatrix[1]);
-    LLViewerCamera::getInstance()->mZAxis = LLVector3(mat.mMatrix[2]);
+    gAgentCamera.applyNdofFlycamFrameDelta(mJoystickFlycamDelta, auto_level, auto_level_fraction, zoom_direct, direct_view_value);
 }
 
 // -----------------------------------------------------------------------------
 bool LLViewerJoystick::toggleFlycam()
 {
-    if (!mJoystickEnabled || !mFlycamEnabled)
+    if (!gSavedSettings.getBOOL("JoystickEnabled") || !gSavedSettings.getBOOL("JoystickFlycamEnabled"))
     {
-        mOverrideCamera = false;
+        if (gAgentCamera.isUsingFlycam())
+        {
+            gAgentCamera.toggleFlycam();
+        }
         return false;
     }
 
-    if (!mOverrideCamera)
+    if (!gAgentCamera.isUsingFlycam())
     {
         gAgentCamera.changeCameraToDefault();
     }
@@ -1816,9 +1393,13 @@ bool LLViewerJoystick::toggleFlycam()
     {
         gAgent.clearAFK();
     }
+    else
+    {
+        gAwayTriggerTimer.reset();
+    }
 
-    mOverrideCamera = !mOverrideCamera;
-    if (mOverrideCamera)
+    gAgentCamera.toggleFlycam();
+    if (gAgentCamera.isUsingFlycam())
     {
         moveFlycam(true);
 
@@ -1835,7 +1416,9 @@ bool LLViewerJoystick::toggleFlycam()
 
 void LLViewerJoystick::scanJoystick()
 {
-    if (mDriverState != JDS_INITIALIZED || !mJoystickEnabled)
+    if (mDriverState != JDS_INITIALIZED
+            || !gSavedSettings.getBOOL("JoystickEnabled")
+            || !mDeviceIs3DConnexion)
     {
         return;
     }
@@ -1843,7 +1426,7 @@ void LLViewerJoystick::scanJoystick()
 #if LL_WINDOWS
     // On windows, the flycam is updated syncronously with a timer, so there is
     // no need to update the status of the joystick here.
-    if (!mOverrideCamera)
+    if (!getOverrideCamera())
 #endif
     updateStatus();
 
@@ -1856,37 +1439,19 @@ void LLViewerJoystick::scanJoystick()
 
     static long toggle_flycam = 0;
 
-    static LLCachedControl<bool> blackdragon(gSavedSettings, "BlackDragonControls", false);
-    if (blackdragon)
+    if (mBtn[0] == 1)
     {
-        if (getJoystickButton(mMappedButtons[FLYCAM]) == 1)
+        if (mBtn[0] != toggle_flycam)
         {
-            if (getJoystickButton(mMappedButtons[FLYCAM]) != toggle_flycam)
-            {
-                toggle_flycam = toggleFlycam() ? 1 : 0;
-            }
-        }
-        else
-        {
-            toggle_flycam = 0;
+            toggle_flycam = toggleFlycam() ? 1 : 0;
         }
     }
     else
     {
-        if (mBtn[0] == 1)
-        {
-            if (mBtn[0] != toggle_flycam)
-            {
-                toggle_flycam = toggleFlycam() ? 1 : 0;
-            }
-        }
-        else
-        {
-            toggle_flycam = 0;
-        }
+        toggle_flycam = 0;
     }
 
-    if (!mOverrideCamera && !(LLToolMgr::getInstance()->inBuildMode() && mBuildEnabled))
+    if (!getOverrideCamera() && !(LLToolMgr::getInstance()->inBuildMode() && gSavedSettings.getBOOL("JoystickBuildEnabled")))
     {
         moveAvatar();
     }
@@ -1895,7 +1460,7 @@ void LLViewerJoystick::scanJoystick()
 // -----------------------------------------------------------------------------
 bool LLViewerJoystick::isDeviceUUIDSet()
 {
-#if LL_WINDOWS && !LL_MESA_HEADLESS
+#if LL_WINDOWS
     // for ease of comparison and to dial less with platform specific variables, we store id as LLSD binary
     return mLastDeviceUUID.isBinary();
 #elif LL_DARWIN
@@ -1912,7 +1477,7 @@ LLSD LLViewerJoystick::getDeviceUUID()
 
 std::string LLViewerJoystick::getDeviceUUIDString()
 {
-#if LL_WINDOWS && !LL_MESA_HEADLESS
+#if LL_WINDOWS
     // Might be simpler to just convert _GUID into string everywhere, store and compare as string
     if (mLastDeviceUUID.isBinary())
     {
@@ -1944,7 +1509,7 @@ std::string LLViewerJoystick::getDeviceUUIDString()
 
 void LLViewerJoystick::saveDeviceIdToSettings()
 {
-#if LL_WINDOWS && !LL_MESA_HEADLESS
+#if LL_WINDOWS
     // can't save as binary directly,
     // someone editing the xml will corrupt it
     // so convert to string first
@@ -1959,7 +1524,7 @@ void LLViewerJoystick::saveDeviceIdToSettings()
 void LLViewerJoystick::loadDeviceIdFromSettings()
 {
     LLSD dev_id = gSavedSettings.getLLSD("JoystickDeviceUUID");
-#if LL_WINDOWS && !LL_MESA_HEADLESS
+#if LL_WINDOWS
     // We can't save binary data to gSavedSettings, somebody editing the file will corrupt it,
     // so _GUID data gets converted to string (we probably can convert it to LLUUID with memcpy)
     // and here we need to convert it back to binary from string
@@ -2016,15 +1581,53 @@ std::string LLViewerJoystick::getDescription()
     return res;
 }
 
+// static
+bool LLViewerJoystick::is3DConnexionDevice(const std::string& full_name)
+{
+    // Linux (evdev) prefixes the product with the vendor, e.g. "3Dconnexion SpaceNavigator"
+    const std::string VENDOR_PREFIX("3Dconnexion ");
+    std::string device_name = full_name.compare(0, VENDOR_PREFIX.size(), VENDOR_PREFIX) == 0
+        ? full_name.substr(VENDOR_PREFIX.size())
+        : full_name;
+    bool answer = device_name.find("Space") == 0
+        && ( (device_name.find("SpaceNavigator") == 0)
+            || (device_name.find("SpaceExplorer") == 0)
+            || (device_name.find("SpaceTraveler") == 0)
+            || (device_name.find("SpacePilot") == 0)
+            || (device_name.find("SpaceMouse") == 0));
+    return answer;
+}
+
+LLSD LLViewerJoystick::getSessionStatsAsLLSD() const
+{
+    std::string current_device;
+#if LIB_NDOF
+    if (mNdofDev != nullptr && mDriverState == JDS_INITIALIZED)
+    {
+        current_device = ll_safe_string(mNdofDev->product);
+    }
+#endif
+
+    LLSD result;
+    result["enabled"] = gSavedSettings.getBOOL("JoystickEnabled");
+    LLSD& devices = result["devices"] = LLSD::emptyArray();
+    for (const auto& [name, used] : mSessionDevices)
+    {
+        LLSD entry;
+        entry["name"] = name;
+        entry["used"] = used;
+        entry["connected"] = (name == current_device);
+        devices.append(entry);
+    }
+    return result;
+}
+
 bool LLViewerJoystick::isLikeSpaceNavigator() const
 {
 #if LIB_NDOF
-    return (isJoystickInitialized()
-            && (strncmp(mNdofDev->product, "SpaceNavigator", 14) == 0
-                || strncmp(mNdofDev->product, "3Dconnexion SpaceNavigator", 26) == 0
-                || strncmp(mNdofDev->product, "SpaceExplorer", 13) == 0
-                || strncmp(mNdofDev->product, "SpaceTraveler", 13) == 0
-                || strncmp(mNdofDev->product, "SpacePilot", 10) == 0));
+    return (mNdofDev != NULL
+            && isJoystickInitialized()
+            && is3DConnexionDevice(mNdofDev->product));
 #else
     return false;
 #endif
@@ -2036,7 +1639,7 @@ void LLViewerJoystick::setSNDefaults()
 #if LL_DARWIN || LL_LINUX
     const float platformScale = 20.f;
     const float platformScaleAvXZ = 1.f;
-    // The SpaceNavigator doesn't act as a 3D cursor on OS X / Linux.
+    // The SpaceNavigator doesn't act as a 3D cursor on macOS / Linux.
     const bool is_3d_cursor = false;
 #else
     const float platformScale = 1.f;
@@ -2046,7 +1649,6 @@ void LLViewerJoystick::setSNDefaults()
 
     //gViewerWindow->alertXml("CacheWillClear");
     LL_INFOS("Joystick") << "restoring SpaceNavigator defaults..." << LL_ENDL;
-    gSavedSettings.setBOOL("BlackDragonControls", FALSE);
 
     gSavedSettings.setS32("JoystickAxis0", 1); // z (at)
     gSavedSettings.setS32("JoystickAxis1", 0); // x (slide)
@@ -2056,23 +1658,9 @@ void LLViewerJoystick::setSNDefaults()
     gSavedSettings.setS32("JoystickAxis5", 5); // yaw
     gSavedSettings.setS32("JoystickAxis6", -1);
 
-    gSavedSettings.setS32("JoystickButtonJump", -1);
-    gSavedSettings.setS32("JoystickButtonCrouch", -1);
-    gSavedSettings.setS32("JoystickButtonFly", -1);
-    gSavedSettings.setS32("JoystickButtonRunToggle", -1);
-    gSavedSettings.setS32("JoystickButtonMouselook", -1);
-    gSavedSettings.setS32("JoystickButtonZoomDefault", -1);
-    gSavedSettings.setS32("JoystickButtonFlycam", 0);
-    gSavedSettings.setS32("JoystickButtonZoomOut", -1);
-    gSavedSettings.setS32("JoystickButtonZoomIn", -1);
-    gSavedSettings.setS32("JoystickButtonRollLeft", -1);
-    gSavedSettings.setS32("JoystickButtonRollRight", -1);
-    gSavedSettings.setS32("JoystickButtonRollDefault", -1);
-
     gSavedSettings.setBOOL("Cursor3D", is_3d_cursor);
     gSavedSettings.setBOOL("AutoLeveling", true);
     gSavedSettings.setBOOL("ZoomDirect", false);
-    gSavedSettings.setBOOL("JoystickInvertPitch", true);
 
     gSavedSettings.setF32("AvatarAxisScale0", 1.f * platformScaleAvXZ);
     gSavedSettings.setF32("AvatarAxisScale1", 1.f * platformScaleAvXZ);
@@ -2117,81 +1705,4 @@ void LLViewerJoystick::setSNDefaults()
     gSavedSettings.setF32("AvatarFeathering", 6.f);
     gSavedSettings.setF32("BuildFeathering", 12.f);
     gSavedSettings.setF32("FlycamFeathering", 5.f);
-}
-
-//BD - Xbox360 Controller Support
-void LLViewerJoystick::setXboxDefaults()
-{
-    LL_INFOS() << "restoring Xbox Controller defaults..." << LL_ENDL;
-    gSavedSettings.setBOOL("BlackDragonControls", TRUE);
-
-    gSavedSettings.setS32("JoystickAxis0", 1);  // Z
-    gSavedSettings.setS32("JoystickAxis1", 0);  // X
-    gSavedSettings.setS32("JoystickAxis2", -1); // Y
-    gSavedSettings.setS32("JoystickAxis3", 2);  // Roll
-    gSavedSettings.setS32("JoystickAxis4", 4);  // Pitch
-    gSavedSettings.setS32("JoystickAxis5", 3);  // Yaw
-    gSavedSettings.setS32("JoystickAxis6", -1); // Zoom
-
-    gSavedSettings.setS32("JoystickButtonJump", 0);
-    gSavedSettings.setS32("JoystickButtonCrouch", 1);
-    gSavedSettings.setS32("JoystickButtonFly", 2);
-    gSavedSettings.setS32("JoystickButtonRunToggle", 8);
-    gSavedSettings.setS32("JoystickButtonMouselook", 9);
-    gSavedSettings.setS32("JoystickButtonZoomDefault", 6);
-    gSavedSettings.setS32("JoystickButtonFlycam", 7);
-    gSavedSettings.setS32("JoystickButtonZoomOut", 5);
-    gSavedSettings.setS32("JoystickButtonZoomIn", 4);
-    gSavedSettings.setS32("JoystickButtonRollLeft", -1);
-    gSavedSettings.setS32("JoystickButtonRollRight", -1);
-    gSavedSettings.setS32("JoystickButtonRollDefault", -1);
-
-    gSavedSettings.setBOOL("Cursor3D", false); // Xbox Gamepad, not 3D Mouse
-    gSavedSettings.setBOOL("AutoLeveling", false);
-    gSavedSettings.setBOOL("ZoomDirect", false);
-    gSavedSettings.setBOOL("JoystickInvertPitch", false);
-
-    gSavedSettings.setF32("AvatarAxisScale0", 1.f);
-    gSavedSettings.setF32("AvatarAxisScale2", 1.f);
-    gSavedSettings.setF32("AvatarAxisScale1", 1.f);
-    gSavedSettings.setF32("AvatarAxisScale4", 1.f);
-    gSavedSettings.setF32("AvatarAxisScale5", 1.f);
-    gSavedSettings.setF32("AvatarAxisScale3", 1.f);
-    gSavedSettings.setF32("BuildAxisScale0", 1.25f);
-    gSavedSettings.setF32("BuildAxisScale2", 1.25f);
-    gSavedSettings.setF32("BuildAxisScale1", 1.25f);
-    gSavedSettings.setF32("BuildAxisScale4", 1.f);
-    gSavedSettings.setF32("BuildAxisScale5", 1.f);
-    gSavedSettings.setF32("BuildAxisScale3", 1.f);
-    gSavedSettings.setF32("FlycamAxisScale0", 5.0f);
-    gSavedSettings.setF32("FlycamAxisScale2", 5.0f);
-    gSavedSettings.setF32("FlycamAxisScale1", 5.0f);
-    gSavedSettings.setF32("FlycamAxisScale4", 2.0f);
-    gSavedSettings.setF32("FlycamAxisScale5", 2.5f);
-    gSavedSettings.setF32("FlycamAxisScale3", 2.0f);
-    gSavedSettings.setF32("FlycamAxisScale6", 1.0f);
-
-    gSavedSettings.setF32("AvatarAxisDeadZone0", .6f);
-    gSavedSettings.setF32("AvatarAxisDeadZone2", .3f);
-    gSavedSettings.setF32("AvatarAxisDeadZone1", .6f);
-    gSavedSettings.setF32("AvatarAxisDeadZone3", .3f);
-    gSavedSettings.setF32("AvatarAxisDeadZone4", .3f);
-    gSavedSettings.setF32("AvatarAxisDeadZone5", .3f);
-    gSavedSettings.setF32("BuildAxisDeadZone0", .25f);
-    gSavedSettings.setF32("BuildAxisDeadZone2", .25f);
-    gSavedSettings.setF32("BuildAxisDeadZone1", .25f);
-    gSavedSettings.setF32("BuildAxisDeadZone3", .3f);
-    gSavedSettings.setF32("BuildAxisDeadZone4", .3f);
-    gSavedSettings.setF32("BuildAxisDeadZone5", .1f);
-    gSavedSettings.setF32("FlycamAxisDeadZone0", .25f);
-    gSavedSettings.setF32("FlycamAxisDeadZone2", .25f);
-    gSavedSettings.setF32("FlycamAxisDeadZone1", .25f);
-    gSavedSettings.setF32("FlycamAxisDeadZone3", .1f);
-    gSavedSettings.setF32("FlycamAxisDeadZone4", .3f);
-    gSavedSettings.setF32("FlycamAxisDeadZone5", .3f);
-    gSavedSettings.setF32("FlycamAxisDeadZone6", .1f);
-
-    gSavedSettings.setF32("AvatarFeathering", 20.0f);
-    gSavedSettings.setF32("BuildFeathering", 3.f);
-    gSavedSettings.setF32("FlycamFeathering", 1.0f);
 }

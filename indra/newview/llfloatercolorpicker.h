@@ -44,16 +44,18 @@ class LLFloaterColorPicker final
     : public LLFloater
 {
     public:
-        LLFloaterColorPicker (LLColorSwatchCtrl* swatch, BOOL show_apply_immediate = FALSE);
+    AL_VIEW_TYPE(LLFloaterColorPicker, LLFloater);
+
+        LLFloaterColorPicker (LLColorSwatchCtrl* swatch, bool show_apply_immediate = false);
         virtual ~LLFloaterColorPicker ();
 
         // overrides
-        virtual BOOL postBuild ();
-        virtual void draw ();
-        virtual BOOL handleMouseDown ( S32 x, S32 y, MASK mask );
-        virtual BOOL handleMouseUp ( S32 x, S32 y, MASK mask );
-        virtual BOOL handleHover ( S32 x, S32 y, MASK mask );
-        virtual void onMouseCaptureLost();
+        virtual bool postBuild () override;
+        virtual void draw () override;
+        virtual bool handleMouseDown ( S32 x, S32 y, MASK mask ) override;
+        virtual bool handleMouseUp ( S32 x, S32 y, MASK mask ) override;
+        virtual bool handleHover ( S32 x, S32 y, MASK mask ) override;
+        virtual void onMouseCaptureLost() override;
         virtual F32  getSwatchTransparency();
 
         // implicit methods
@@ -87,7 +89,7 @@ class LLFloaterColorPicker final
         F32  getCurL () { return curL; };
 
         // updates current RGB/HSL values based on point in picker
-        BOOL updateRgbHslFromPoint ( S32 xPosIn, S32 yPosIn );
+        bool updateRgbHslFromPoint ( S32 xPosIn, S32 yPosIn );
 
         // updates text entry fields with current RGB/HSL
         void updateTextEntry ();
@@ -95,16 +97,16 @@ class LLFloaterColorPicker final
         void stopUsingPipette();
 
         // mutator / accessor for mouse button pressed in region
-        void setMouseDownInHueRegion ( BOOL mouse_down_in_region );
-        BOOL getMouseDownInHueRegion () { return mMouseDownInHueRegion; };
+        void setMouseDownInHueRegion ( bool mouse_down_in_region );
+        bool getMouseDownInHueRegion () { return mMouseDownInHueRegion; };
 
-        void setMouseDownInLumRegion ( BOOL mouse_down_in_region );
-        BOOL getMouseDownInLumRegion () { return mMouseDownInLumRegion; };
+        void setMouseDownInLumRegion ( bool mouse_down_in_region );
+        bool getMouseDownInLumRegion () { return mMouseDownInLumRegion; };
 
-        void setMouseDownInSwatch (BOOL mouse_down_in_swatch);
-        BOOL getMouseDownInSwatch () { return mMouseDownInSwatch; }
+        void setMouseDownInSwatch (bool mouse_down_in_swatch);
+        bool getMouseDownInSwatch () { return mMouseDownInSwatch; }
 
-        BOOL isColorChanged ();
+        bool isColorChanged ();
 
         // called when text entries (RGB/HSL etc.) are changed by user
         void onTextEntryChanged ( LLUICtrl* ctrl );
@@ -113,7 +115,7 @@ class LLFloaterColorPicker final
         void hslToRgb ( F32 hValIn, F32 sValIn, F32 lValIn, F32& rValOut, F32& gValOut, F32& bValOut );
         F32  hueToRgb ( F32 val1In, F32 val2In, F32 valHUeIn );
 
-        void setActive(BOOL active);
+        void setActive(bool active);
 
     protected:
         // callbacks
@@ -128,6 +130,10 @@ class LLFloaterColorPicker final
         // mutators for color values, can raise event to preview changes at object
         void selectCurRgb ( F32 curRIn, F32 curGIn, F32 curBIn );
         void selectCurHsl ( F32 curHIn, F32 curSIn, F32 curLIn );
+
+        // utility functions for manipulating hex colors
+        bool isValidHexColor(std::string& hex_color, F32& hr, F32& hg, F32& hb);
+
         // draws color selection palette
         void drawPalette ();
 
@@ -143,9 +149,9 @@ class LLFloaterColorPicker final
 
         const S32 mComponents;
 
-        BOOL mMouseDownInLumRegion;
-        BOOL mMouseDownInHueRegion;
-        BOOL mMouseDownInSwatch;
+        bool mMouseDownInLumRegion;
+        bool mMouseDownInHueRegion;
+        bool mMouseDownInSwatch;
 
         const S32 mRGBViewerImageLeft;
         const S32 mRGBViewerImageTop;
@@ -168,7 +174,7 @@ class LLFloaterColorPicker final
 
         const S32 numPaletteColumns;
         const S32 numPaletteRows;
-        std::vector < LLColor4* > mPalette;
+        std::vector<std::unique_ptr<LLColor4>> mPalette;
         S32 highlightEntry;
         const S32 mPaletteRegionLeft;
         const S32 mPaletteRegionTop;
@@ -182,16 +188,17 @@ class LLFloaterColorPicker final
         LLColorSwatchCtrl* mSwatch;
 
         // are we actively tied to some output?
-        BOOL    mActive;
+        bool    mActive;
 
         // enable/disable immediate updates
         LLCheckBoxCtrl* mApplyImmediateCheck;
-        BOOL mCanApplyImmediately;
+        bool mCanApplyImmediately;
 
         LLButton* mSelectBtn;
         LLButton* mCancelBtn;
 
         LLButton* mPipetteBtn;
+
 
         F32       mContextConeOpacity;
         F32       mContextConeInAlpha;

@@ -64,9 +64,10 @@ public:
     bool isOlderThan(U32Days days) const;
 
     /*
-     * updates last interaction time
+     * Updates last interaction time to now or an explicit UTC archive time.
      */
     void updateTimestamp();
+    void updateTimestamp(const U64Seconds& utc_time);
 
     void updateHistoryFileName(const std::string &new_name) { mHistoryFileName = new_name; }
 
@@ -109,7 +110,7 @@ private:
  * To distinguish two conversations with the same sessionID it's also needed to compare their creation date.
  */
 
-class LLConversationLog final : public LLSingleton<LLConversationLog>, LLIMSessionObserver
+class LLConversationLog : public LLSingleton<LLConversationLog>, LLIMSessionObserver
 {
     LLSINGLETON(LLConversationLog);
 public:
@@ -125,7 +126,15 @@ public:
     void removeObserver(LLConversationLogObserver* observer);
 
     // LLIMSessionObserver triggers
-    virtual void sessionAdded(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id, BOOL has_offline_msg) override;
+    virtual void sessionAdded(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id, bool has_offline_msg) override;
+
+    // Publish or advance metadata for durable service history that has no live IM session.
+    void addServiceConversation(const LLUUID& session_id,
+                                const std::string& conversation_name,
+                                const std::string& history_filename,
+                                const LLUUID& participant_id,
+                                const U64Seconds& archived_time);
+
     virtual void sessionActivated(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id) override {}; // Stub
     virtual void sessionRemoved(const LLUUID& session_id) override{}                                            // Stub
     virtual void sessionVoiceOrIMStarted(const LLUUID& session_id) override{};                              // Stub
@@ -173,7 +182,7 @@ private:
     /**
      * adds conversation to the conversation list and notifies observers
      */
-    void logConversation(const LLUUID& session_id, BOOL has_offline_msg);
+    void logConversation(const LLUUID& session_id, bool has_offline_msg);
 
     void notifyParticularConversationObservers(const LLUUID& session_id, U32 mask);
 
@@ -185,7 +194,7 @@ private:
     void createConversation(const LLIMModel::LLIMSession* session);
     void updateConversationTimestamp(LLConversation* conversation);
     void updateConversationName(const LLIMModel::LLIMSession* session, const std::string& name);
-    void updateOfflineIMs(const LLIMModel::LLIMSession* session, BOOL new_messages);
+    void updateOfflineIMs(const LLIMModel::LLIMSession* session, bool new_messages);
 
 
 
@@ -199,6 +208,9 @@ private:
     boost::signals2::connection mAvatarNameCacheConnection;
 
     bool mLoggingEnabled;
+
+    // Test-only peer: model enabled/empty startup without filesystem or observer setup.
+    friend struct LLConversationLogTestAccess;
 };
 
 class LLConversationLogObserver

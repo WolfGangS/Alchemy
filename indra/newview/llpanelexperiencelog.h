@@ -35,12 +35,13 @@ class LLPanelExperienceLog final
     : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelExperienceLog, LLPanel);
 
     LLPanelExperienceLog();
 
     static LLPanelExperienceLog* create();
 
-    /*virtual*/ BOOL postBuild(void) override;
+    /*virtual*/ bool postBuild() override;
 
     void refresh() override;
 protected:

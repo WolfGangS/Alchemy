@@ -36,14 +36,16 @@ class LLSpinCtrl;
 class LLLineEditor;
 class LLPanelLandSelectObserver;
 
-class LLPanelLandInfo
+class LLPanelLandInfo final
 :   public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelLandInfo, LLPanel);
+
     LLPanelLandInfo();
     virtual ~LLPanelLandInfo();
 
-    void refresh();
+    void refresh() override;
     static void refreshAll();
 
 protected:
@@ -54,19 +56,19 @@ protected:
     void onClickAbout();
 
 protected:
-    virtual BOOL    postBuild();
+    bool postBuild() override;
 
     static LLPanelLandSelectObserver* sObserver;
     static LLPanelLandInfo* sInstance;
 private:
-    LLCheckBoxCtrl  *mCheckShowOwners;
-    LLButton* mButtonBuyLand;
-    LLButton* mButtonAbandonLand;
-    LLButton* mButtonSubdivLand;
-    LLButton* mButtonJoinLand;
-    LLButton* mButtonAboutLand;
-    LLTextBox* mTextArea;
-    LLTextBox* mTextAreaPrice;
+    LLCheckBoxCtrl  *mCheckShowOwners = nullptr;
+    LLButton* mButtonBuyLand = nullptr;
+    LLButton* mButtonAbandonLand = nullptr;
+    LLButton* mButtonSubdivLand = nullptr;
+    LLButton* mButtonJoinLand = nullptr;
+    LLButton* mButtonAboutLand = nullptr;
+    LLTextBox* mTextArea = nullptr;
+    LLTextBox* mTextAreaPrice = nullptr;
 };
 
 #endif

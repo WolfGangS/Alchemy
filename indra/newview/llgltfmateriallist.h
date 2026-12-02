@@ -32,7 +32,7 @@
 #include "llgltfmaterial.h"
 #include "llpointer.h"
 
-#include <unordered_map>
+#include <boost/unordered_map.hpp>
 
 class LLFetchedGLTFMaterial;
 class LLGLTFOverrideCacheEntry;
@@ -48,6 +48,7 @@ public:
     void addMaterial(const LLUUID& id, LLFetchedGLTFMaterial* material);
     void removeMaterial(const LLUUID& id);
 
+    // Lets go of the materials nothing has used for a while, and fetches again the failed ones whose retry is due
     void flushMaterials();
 
     // Queue an modification of a material that we want to send to the simulator.  Call "flushUpdates" to flush pending updates.
@@ -58,15 +59,20 @@ public:
     // NOTE: do not use to revert to asset when applying a new asset id, use queueApply below
     static void queueModify(const LLViewerObject* obj, S32 side, const LLGLTFMaterial* mat);
 
-    // Queue an application of a material asset we want to send to the simulator.  Call "flushUpdates" to flush pending updates.
+    // Queue an application of a material asset we want to send to the simulator.
+    //  Call "flushUpdates" to flush pending updates immediately.
+    //  Will be flushed automatically if queue is full.
     //  object_id - ID of object to apply material asset to
     //  side - TextureEntry index to apply material to, or -1 for all sides
     //  asset_id - ID of material asset to apply, or LLUUID::null to disassociate current material asset
     //
     // NOTE: Implicitly clears most override data if present
     static void queueApply(const LLViewerObject* obj, S32 side, const LLUUID& asset_id);
+    static void queueApply(const LLViewerObject* obj, S32 side, const LLUUID& asset_id, const std::string& override_json);
 
-    // Queue an application of a material asset we want to send to the simulator.  Call "flushUpdates" to flush pending updates.
+    // Queue an application of a material asset we want to send to the simulator.
+    //  Call "flushUpdates" to flush pending updates immediately.
+    //  Will be flushed automatically if queue is full.
     //  object_id - ID of object to apply material asset to
     //  side - TextureEntry index to apply material to, or -1 for all sides
     //  asset_id - ID of material asset to apply, or LLUUID::null to disassociate current material asset
@@ -79,21 +85,22 @@ public:
     static void flushUpdates(void(*done_callback)(bool) = nullptr);
 
     static void addSelectionUpdateCallback(void(*update_callback)(const LLUUID& object_id, S32 side));
-    
+
     // Queue an explicit LLSD ModifyMaterialParams update apply given override data
     //  overrides -- LLSD map (or array of maps) in the format:
     //      object_id   UUID(required)      id of object
     //      side        integer(required)   TE index of face to set, or -1 for all faces
     //      gltf_json   string(optional)    override data to set, empty string nulls out override data, omissions of this parameter keeps existing data
     //      asset_id    UUID(optional)      id of material asset to set, omission of this parameter keeps existing material asset id
-    //    
+    //
     // NOTE: Unless you already have a gltf_json string you want to send, strongly prefer using queueModify
     // If the queue/flush API is insufficient, extend it.
     static void queueUpdate(const LLSD& data);
 
     // Called by batch builder to give LLGLTMaterialList an opportunity to apply
-    // any override data that arrived before the object was ready to receive it
-    void applyQueuedOverrides(LLViewerObject* obj);
+    // any override data that arrived before the object was ready to receive it,
+    // and when a face's material completes, for that face (te).
+    void applyQueuedOverrides(LLViewerObject* obj, S32 te = -1);
 
     // Apply an override update with the given data
     void applyOverrideMessage(LLMessageSystem* msg, const std::string& data);
@@ -104,7 +111,22 @@ private:
     // NOTE: this is NOT for applying overrides from the UI, see queueModifyMaterial above
     void queueOverrideUpdate(const LLUUID& id, S32 side, LLGLTFMaterial* override_data);
 
-    static void modifyMaterialCoro(std::string cap_url, LLSD overrides, void(*done_callback)(bool));
+
+    class CallbackHolder
+    {
+    public:
+        CallbackHolder(void(*done_callback)(bool))
+            : mCallback(done_callback)
+        {}
+        ~CallbackHolder()
+        {
+            if (mCallback) mCallback(mSuccess);
+        }
+        std::function<void(bool)> mCallback = nullptr;
+        bool mSuccess = true;
+    };
+    static void flushUpdatesOnce(std::shared_ptr<CallbackHolder> callback_holder);
+    static void modifyMaterialCoro(std::string cap_url, LLSD overrides, std::shared_ptr<CallbackHolder> callback_holder);
 
 protected:
     static void onAssetLoadComplete(
@@ -114,11 +136,31 @@ protected:
         S32 status,
         LLExtStat ext_status);
 
-    typedef boost::unordered_map<LLUUID, LLPointer<LLFetchedGLTFMaterial > > uuid_mat_map_t;
+    // Asks the asset storage for the material's asset; onAssetLoadComplete completes the fetch, at once where the
+    // storage answers at once
+    static void fetchAsset(const LLUUID& id, LLFetchedGLTFMaterial* material);
+
+    // Completes a fetch of the material listed under id. A failure is fetched again on ALGLTFMaterialRetry's schedule
+    // while the list holds the material under id; a success, or the last failure, ends it.
+    void onFetchComplete(const LLUUID& id, LLFetchedGLTFMaterial* material, bool success);
+
+    // Fetches again each failed material whose retry is due and that something besides the list uses
+    void retryFailedMaterials();
+
+    typedef boost::unordered_map<LLUUID, LLPointer<LLFetchedGLTFMaterial>> uuid_mat_map_t;
     uuid_mat_map_t mList;
 
+    // The failed materials awaiting a retry, by ID, and when each is due. An entry holds no reference: a material the
+    // list lets go of meanwhile is let go of as it would be, and its entry, finding nothing when due, goes with it.
+    struct PendingRetry
+    {
+        LLUUID mID;
+        F64 mDue = 0.0;
+    };
+    std::vector<PendingRetry> mPendingRetries;
+
     typedef std::vector<LLPointer<LLGLTFMaterial> > override_list_t;
-    typedef std::unordered_map<LLUUID, override_list_t > queued_override_map_t;
+    typedef boost::unordered_map<LLUUID, override_list_t> queued_override_map_t;
     queued_override_map_t mQueuedOverrides;
 
     LLUUID mLastUpdateKey;
@@ -141,6 +183,7 @@ protected:
         S32 side = -1;
         LLUUID asset_id;
         LLPointer<LLGLTFMaterial> override_data;
+        std::string override_json;
     };
 
     typedef std::list<ApplyMaterialAssetData> apply_queue_t;

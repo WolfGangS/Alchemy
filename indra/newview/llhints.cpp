@@ -36,9 +36,10 @@
 #include "lliconctrl.h"
 #include "llsdparam.h"
 
-class LLHintPopup : public LLPanel
+class LLHintPopup final : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLHintPopup, LLPanel);
 
     typedef enum e_popup_direction
     {
@@ -110,7 +111,7 @@ public:
 
     LLHintPopup(const Params&);
 
-    /*virtual*/ BOOL postBuild();
+    /*virtual*/ bool postBuild() override;
 
     void onClickClose()
     {
@@ -120,7 +121,7 @@ public:
             LLNotifications::instance().cancel(mNotification);
         }
     }
-    void draw();
+    void draw() override;
     void hide() { if(!mHidden) {mHidden = true; mFadeTimer.reset();} }
 
 private:
@@ -180,7 +181,7 @@ LLHintPopup::LLHintPopup(const LLHintPopup::Params& p)
     }
 }
 
-BOOL LLHintPopup::postBuild()
+bool LLHintPopup::postBuild()
 {
     LLTextBox& hint_text = getChildRef<LLTextBox>("hint_text");
     hint_text.setText(mNotification->getMessage());
@@ -193,7 +194,7 @@ BOOL LLHintPopup::postBuild()
     reshape(getRect().getWidth(), getRect().getHeight() + delta_height);
     hint_text.reshape(hint_text.getRect().getWidth(), hint_text.getRect().getHeight() + delta_height);
 //  hint_text.translate(0, -delta_height);
-    return TRUE;
+    return true;
 }
 
 void LLHintPopup::draw()

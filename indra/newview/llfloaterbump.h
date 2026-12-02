@@ -37,14 +37,17 @@ class LLScrollListCtrl;
 class LLFloaterBump final
 : public LLFloater
 {
+public:
+    AL_VIEW_TYPE(LLFloaterBump, LLFloater);
+private:
     friend class LLFloaterReg;
 protected:
     void add(LLScrollListCtrl* list, LLMeanCollisionData *mcd);
     void onScrollListRightClicked(LLUICtrl* ctrl, S32 x, S32 y);
 
 public:
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& key);
+    bool postBuild() override;
+    void onOpen(const LLSD& key) override;
 
     static LLFloaterBump* getInstance();
 

@@ -27,15 +27,11 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llsurfacepatch.h"
-#include "llpatchvertexarray.h"
-#include "llregionhandle.h"
 #include "llviewerobjectlist.h"
 #include "llvosurfacepatch.h"
 #include "llsurface.h"
 #include "pipeline.h"
 #include "llagent.h"
-#include "llsky.h"
-#include "llviewercamera.h"
 
 // For getting composition values
 #include "llviewerregion.h"
@@ -43,19 +39,16 @@
 #include "lldrawpool.h"
 #include "noise.h"
 
-extern bool gShiftFrame;
-extern U64MicrosecondsImplicit gFrameTime;
 extern LLPipeline gPipeline;
 
 LLSurfacePatch::LLSurfacePatch()
-:   mHasReceivedData(FALSE),
-    mSTexUpdate(FALSE),
-    mDirty(FALSE),
-    mDirtyZStats(TRUE),
-    mHeightsGenerated(FALSE),
+:   mHasReceivedData(false),
+    mSTexUpdate(false),
+    mDirty(false),
+    mDirtyZStats(true),
+    mHeightsGenerated(false),
     mDataOffset(0),
     mDataZ(NULL),
-    mDataNorm(NULL),
     mVObjp(NULL),
     mOriginRegion(0.f, 0.f, 0.f),
     mCenterRegion(0.f, 0.f, 0.f),
@@ -69,17 +62,13 @@ LLSurfacePatch::LLSurfacePatch()
     // This flag is used to communicate between adjacent surfaces and is
     // set to non-zero values by higher classes.
     mConnectedEdge(NO_EDGE),
-    mLastUpdateTime(0),
+    mUpdateCount(0),
     mSurfacep(NULL)
 {
     S32 i;
     for (i = 0; i < 8; i++)
     {
         setNeighborPatch(i, NULL);
-    }
-    for (i = 0; i < 9; i++)
-    {
-        mNormalsInvalid[i] = TRUE;
     }
 }
 
@@ -103,12 +92,12 @@ void LLSurfacePatch::dirty()
         LL_WARNS("Terrain") << "No viewer object for this surface patch!" << LL_ENDL;
     }
 
-    mDirtyZStats = TRUE;
-    mHeightsGenerated = FALSE;
+    mDirtyZStats = true;
+    mHeightsGenerated = false;
 
     if (!mDirty)
     {
-        mDirty = TRUE;
+        mDirty = true;
         mSurfacep->dirtySurfacePatch(this);
     }
 }
@@ -138,7 +127,6 @@ void LLSurfacePatch::disconnectNeighbor(LLSurface *surfacep)
             if (getNeighborPatch(i)->mSurfacep == surfacep)
             {
                 setNeighborPatch(i, NULL);
-                mNormalsInvalid[i] = TRUE;
             }
         }
     }
@@ -201,365 +189,41 @@ LLVector2 LLSurfacePatch::getTexCoords(const U32 x, const U32 y) const
 }
 
 
-void LLSurfacePatch::eval(const U32 x, const U32 y, const U32 stride, LLVector3 *vertex, LLVector3 *normal,
-                          LLVector2 *tex0, LLVector2 *tex1)
+void LLSurfacePatch::eval(const U32 x, const U32 y, LLVector3 *vertex, LLVector2 *tex1) const
 {
-    if (!mSurfacep || !mSurfacep->getRegion() || !mSurfacep->getGridsPerEdge() || !mVObjp)
+    if (!mSurfacep || !mSurfacep->getRegion() || !mSurfacep->getGridsPerEdge())
     {
         return; // failsafe
     }
-    llassert_always(vertex && normal && tex0 && tex1);
+    llassert_always(vertex && tex1);
 
-    U32 surface_stride = mSurfacep->getGridsPerEdge();
-    U32 point_offset = x + y*surface_stride;
+    const F32 meters_per_grid = mSurfacep->getMetersPerGrid();
+    const F32 x_region = mOriginRegion.mV[VX] + x * meters_per_grid;
+    const F32 y_region = mOriginRegion.mV[VY] + y * meters_per_grid;
+    vertex->set(x_region, y_region, *(mDataZ + x + y * mSurfacep->getGridsPerEdge()));
 
-    *normal = getNormal(x, y);
+    // The composition is a grid, the noise is a function of world metres.
+    const S32 gx = ll_round(mOriginRegion.mV[VX] / meters_per_grid) + (S32)x;
+    const S32 gy = ll_round(mOriginRegion.mV[VY] / meters_per_grid) + (S32)y;
+    tex1->mV[0] = mSurfacep->getRegion()->getCompositionXY(gx, gy);
+    tex1->mV[1] = terrain_composition_noise(mSurfacep->getOriginGlobal().mdV[VX] + x_region,
+                                            mSurfacep->getOriginGlobal().mdV[VY] + y_region);
+}
 
-    LLVector3 pos_agent = getOriginAgent();
-    pos_agent.mV[VX] += x * mSurfacep->getMetersPerGrid();
-    pos_agent.mV[VY] += y * mSurfacep->getMetersPerGrid();
-    pos_agent.mV[VZ]  = *(mDataZ + point_offset);
-    *vertex     = pos_agent-mVObjp->getRegion()->getOriginAgent();
-
-    LLVector3 rel_pos = pos_agent - mSurfacep->getOriginAgent();
-    // *NOTE: Only PBR terrain uses the UVs right now. Texture terrain just ignores it.
-    // *NOTE: In the future, UVs and horizontal position will no longer have a 1:1 relationship for PBR terrain
-    LLVector3 tex_pos = rel_pos;
-    tex0->mV[0]  = tex_pos.mV[0];
-    tex0->mV[1]  = tex_pos.mV[1];
-    tex1->mV[0] = mSurfacep->getRegion()->getCompositionXY(llfloor(mOriginRegion.mV[0])+x, llfloor(mOriginRegion.mV[1])+y);
-
+F32 terrain_composition_noise(F64 x_global, F64 y_global)
+{
     const F32 xyScale = 4.9215f*7.f; //0.93284f;
     const F32 xyScaleInv = (1.f / xyScale)*(0.2222222222f);
 
     F32 vec[3] = {
-                    (F32)fmod((F32)(mOriginGlobal.mdV[0] + x)*xyScaleInv, 256.f),
-                    (F32)fmod((F32)(mOriginGlobal.mdV[1] + y)*xyScaleInv, 256.f),
+                    (F32)fmod((F32)x_global*xyScaleInv, 256.f),
+                    (F32)fmod((F32)y_global*xyScaleInv, 256.f),
                     0.f
                 };
-    F32 rand_val = llclamp(noise2(vec)* 0.75f + 0.5f, 0.f, 1.f);
-    tex1->mV[1] = rand_val;
-
-
+    return llclamp(noise2(vec)* 0.75f + 0.5f, 0.f, 1.f);
 }
 
 
-template<>
-void LLSurfacePatch::calcNormal</*PBR=*/false>(const U32 x, const U32 y, const U32 stride)
-{
-    U32 patch_width = mSurfacep->mPVArray.mPatchWidth;
-    U32 surface_stride = mSurfacep->getGridsPerEdge();
-
-    const F32 mpg = mSurfacep->getMetersPerGrid() * stride;
-
-    S32 poffsets[2][2][3];
-    poffsets[0][0][0] = x - stride;
-    poffsets[0][0][1] = y - stride;
-    poffsets[0][0][2] = surface_stride;
-
-    poffsets[0][1][0] = x - stride;
-    poffsets[0][1][1] = y + stride;
-    poffsets[0][1][2] = surface_stride;
-
-    poffsets[1][0][0] = x + stride;
-    poffsets[1][0][1] = y - stride;
-    poffsets[1][0][2] = surface_stride;
-
-    poffsets[1][1][0] = x + stride;
-    poffsets[1][1][1] = y + stride;
-    poffsets[1][1][2] = surface_stride;
-
-    const LLSurfacePatch *ppatches[2][2];
-
-    // LLVector3 p1, p2, p3, p4;
-
-    ppatches[0][0] = this;
-    ppatches[0][1] = this;
-    ppatches[1][0] = this;
-    ppatches[1][1] = this;
-
-    U32 i, j;
-    for (i = 0; i < 2; i++)
-    {
-        for (j = 0; j < 2; j++)
-        {
-            if (poffsets[i][j][0] < 0)
-            {
-                if (!ppatches[i][j]->getNeighborPatch(WEST))
-                {
-                    poffsets[i][j][0] = 0;
-                }
-                else
-                {
-                    ppatches[i][j] = ppatches[i][j]->getNeighborPatch(WEST);
-                    poffsets[i][j][0] += patch_width;
-                    poffsets[i][j][2] = ppatches[i][j]->getSurface()->getGridsPerEdge();
-                }
-            }
-            if (poffsets[i][j][1] < 0)
-            {
-                if (!ppatches[i][j]->getNeighborPatch(SOUTH))
-                {
-                    poffsets[i][j][1] = 0;
-                }
-                else
-                {
-                    ppatches[i][j] = ppatches[i][j]->getNeighborPatch(SOUTH);
-                    poffsets[i][j][1] += patch_width;
-                    poffsets[i][j][2] = ppatches[i][j]->getSurface()->getGridsPerEdge();
-                }
-            }
-            if (poffsets[i][j][0] >= (S32)patch_width)
-            {
-                if (!ppatches[i][j]->getNeighborPatch(EAST))
-                {
-                    poffsets[i][j][0] = patch_width - 1;
-                }
-                else
-                {
-                    ppatches[i][j] = ppatches[i][j]->getNeighborPatch(EAST);
-                    poffsets[i][j][0] -= patch_width;
-                    poffsets[i][j][2] = ppatches[i][j]->getSurface()->getGridsPerEdge();
-                }
-            }
-            if (poffsets[i][j][1] >= (S32)patch_width)
-            {
-                if (!ppatches[i][j]->getNeighborPatch(NORTH))
-                {
-                    poffsets[i][j][1] = patch_width - 1;
-                }
-                else
-                {
-                    ppatches[i][j] = ppatches[i][j]->getNeighborPatch(NORTH);
-                    poffsets[i][j][1] -= patch_width;
-                    poffsets[i][j][2] = ppatches[i][j]->getSurface()->getGridsPerEdge();
-                }
-            }
-        }
-    }
-
-    LLVector3 p00(-mpg,-mpg,
-                  *(ppatches[0][0]->mDataZ
-                  + poffsets[0][0][0]
-                  + poffsets[0][0][1]*poffsets[0][0][2]));
-    LLVector3 p01(-mpg,+mpg,
-                  *(ppatches[0][1]->mDataZ
-                  + poffsets[0][1][0]
-                  + poffsets[0][1][1]*poffsets[0][1][2]));
-    LLVector3 p10(+mpg,-mpg,
-                  *(ppatches[1][0]->mDataZ
-                  + poffsets[1][0][0]
-                  + poffsets[1][0][1]*poffsets[1][0][2]));
-    LLVector3 p11(+mpg,+mpg,
-                  *(ppatches[1][1]->mDataZ
-                  + poffsets[1][1][0]
-                  + poffsets[1][1][1]*poffsets[1][1][2]));
-
-    LLVector3 c1 = p11 - p00;
-    LLVector3 c2 = p01 - p10;
-
-    LLVector3 normal = c1;
-    normal %= c2;
-    normal.normVec();
-
-    llassert(mDataNorm);
-    *(mDataNorm + surface_stride * y + x) = normal;
-}
-
-template<>
-void LLSurfacePatch::calcNormal</*PBR=*/true>(const U32 x, const U32 y, const U32 stride)
-{
-    llassert(mDataNorm);
-    constexpr U32 index = 0;
-
-    const U32 surface_stride = mSurfacep->getGridsPerEdge();
-    LLVector3& normal_out = *(mDataNorm + surface_stride * y + x);
-    calcNormalFlat(normal_out, x, y, index);
-}
-
-// Calculate the flat normal of a triangle whose least coordinate is specified by the given x,y values.
-// If index = 0, calculate the normal of the first triangle, otherwise calculate the normal of the second.
-void LLSurfacePatch::calcNormalFlat(LLVector3& normal_out, const U32 x, const U32 y, const U32 index)
-{
-    llassert(index == 0 || index == 1);
-
-    U32 patch_width = mSurfacep->mPVArray.mPatchWidth;
-    U32 surface_stride = mSurfacep->getGridsPerEdge();
-
-    // Vertex stride is always 1 because we want the flat surface of the current triangle face
-    constexpr U32 stride = 1;
-
-    const F32 mpg = mSurfacep->getMetersPerGrid() * stride;
-
-    S32 poffsets[2][2][2];
-    poffsets[0][0][0] = x;
-    poffsets[0][0][1] = y;
-
-    poffsets[0][1][0] = x;
-    poffsets[0][1][1] = y + stride;
-
-    poffsets[1][0][0] = x + stride;
-    poffsets[1][0][1] = y;
-
-    poffsets[1][1][0] = x + stride;
-    poffsets[1][1][1] = y + stride;
-
-    const LLSurfacePatch *ppatches[2][2];
-
-    // LLVector3 p1, p2, p3, p4;
-
-    ppatches[0][0] = this;
-    ppatches[0][1] = this;
-    ppatches[1][0] = this;
-    ppatches[1][1] = this;
-
-    U32 i, j;
-    for (i = 0; i < 2; i++)
-    {
-        for (j = 0; j < 2; j++)
-        {
-            if (poffsets[i][j][0] < 0)
-            {
-                if (!ppatches[i][j]->getNeighborPatch(WEST))
-                {
-                    poffsets[i][j][0] = 0;
-                }
-                else
-                {
-                    poffsets[i][j][0] += patch_width;
-                    ppatches[i][j] = ppatches[i][j]->getNeighborPatch(WEST);
-                }
-            }
-            if (poffsets[i][j][1] < 0)
-            {
-                if (!ppatches[i][j]->getNeighborPatch(SOUTH))
-                {
-                    poffsets[i][j][1] = 0;
-                }
-                else
-                {
-                    poffsets[i][j][1] += patch_width;
-                    ppatches[i][j] = ppatches[i][j]->getNeighborPatch(SOUTH);
-                }
-            }
-            if (poffsets[i][j][0] >= (S32)patch_width)
-            {
-                if (!ppatches[i][j]->getNeighborPatch(EAST))
-                {
-                    poffsets[i][j][0] = patch_width - 1;
-                }
-                else
-                {
-                    poffsets[i][j][0] -= patch_width;
-                    ppatches[i][j] = ppatches[i][j]->getNeighborPatch(EAST);
-                }
-            }
-            if (poffsets[i][j][1] >= (S32)patch_width)
-            {
-                if (!ppatches[i][j]->getNeighborPatch(NORTH))
-                {
-                    poffsets[i][j][1] = patch_width - 1;
-                }
-                else
-                {
-                    poffsets[i][j][1] -= patch_width;
-                    ppatches[i][j] = ppatches[i][j]->getNeighborPatch(NORTH);
-                }
-            }
-        }
-    }
-
-    LLVector3 p00(-mpg,-mpg,
-                  *(ppatches[0][0]->mDataZ
-                  + poffsets[0][0][0]
-                  + poffsets[0][0][1]*surface_stride));
-    LLVector3 p01(-mpg,+mpg,
-                  *(ppatches[0][1]->mDataZ
-                  + poffsets[0][1][0]
-                  + poffsets[0][1][1]*surface_stride));
-    LLVector3 p10(+mpg,-mpg,
-                  *(ppatches[1][0]->mDataZ
-                  + poffsets[1][0][0]
-                  + poffsets[1][0][1]*surface_stride));
-    LLVector3 p11(+mpg,+mpg,
-                  *(ppatches[1][1]->mDataZ
-                  + poffsets[1][1][0]
-                  + poffsets[1][1][1]*surface_stride));
-
-    // Triangle index / coordinate convention
-    // for a single surface patch
-    //
-    // p01          p11
-    //
-    // ^   ._____.
-    // |   |\    |
-    // |   | \ 1 |
-    // |   |  \  |
-    //     | 0 \ |
-    // y   |____\|
-    //
-    // p00  x --->  p10
-    //
-    // (z up / out of the screen due to right-handed coordinate system)
-
-    LLVector3 normal;
-    if (index == 0)
-    {
-        LLVector3 c1 = p10 - p00;
-        LLVector3 c2 = p01 - p00;
-
-        normal = c1;
-        normal %= c2;
-        normal.normVec();
-    }
-    else // index == 1
-    {
-        LLVector3 c1 = p11 - p01;
-        LLVector3 c2 = p11 - p10;
-
-        normal = c1;
-        normal %= c2;
-        normal.normVec();
-    }
-
-    llassert(&normal_out);
-    normal_out = normal;
-}
-
-const LLVector3 &LLSurfacePatch::getNormal(const U32 x, const U32 y) const
-{
-    U32 surface_stride = mSurfacep->getGridsPerEdge();
-    llassert(mDataNorm);
-    return *(mDataNorm + surface_stride * y + x);
-}
-
-
-void LLSurfacePatch::updateCameraDistanceRegion(const LLVector3 &pos_region)
-{
-    if (LLPipeline::sDynamicLOD)
-    {
-        if (!gShiftFrame)
-        {
-            LLVector3 dv = pos_region;
-            dv -= mCenterRegion;
-            mVisInfo.mDistance = llmax(0.f, (F32)(dv.magVec() - mRadius))/
-                llmax(LLVOSurfacePatch::sLODFactor, 0.1f);
-        }
-    }
-    else
-    {
-        mVisInfo.mDistance = 0.f;
-    }
-}
-
-F32 LLSurfacePatch::getDistance() const
-{
-    return mVisInfo.mDistance;
-}
-
-
-// Called when a patch has changed its height field
-// data.
 void LLSurfacePatch::updateVerticalStats()
 {
     if (!mDirtyZStats)
@@ -612,211 +276,96 @@ void LLSurfacePatch::updateVerticalStats()
 
     mSurfacep->mMaxZ = llmax(mMaxZ, mSurfacep->mMaxZ);
     mSurfacep->mMinZ = llmin(mMinZ, mSurfacep->mMinZ);
-    mSurfacep->mHasZData = TRUE;
+    mSurfacep->mHasZData = true;
     mSurfacep->getRegion()->calculateCenterGlobal();
 
     if (mVObjp)
     {
         mVObjp->dirtyPatch();
     }
-    mDirtyZStats = FALSE;
+    mDirtyZStats = false;
 }
 
 
-template<bool PBR>
-void LLSurfacePatch::updateNormals()
+bool LLSurfacePatch::updateNorthEastCorner()
 {
-    if (mSurfacep->mType == 'w')
-    {
-        return;
-    }
     U32 grids_per_patch_edge = mSurfacep->getGridsPerPatchEdge();
     U32 grids_per_edge = mSurfacep->getGridsPerEdge();
 
-    BOOL dirty_patch = FALSE;
+    F32* corner = mDataZ + grids_per_patch_edge + grids_per_patch_edge*grids_per_edge;
+    const F32 before = *corner;
+    const F32 own_diagonal = *(mDataZ + grids_per_patch_edge - 1 + (grids_per_patch_edge - 1)*grids_per_edge);
 
-    U32 i, j;
-    // update the east edge
-    if (mNormalsInvalid[EAST] || mNormalsInvalid[NORTHEAST] || mNormalsInvalid[SOUTHEAST])
+    if (!getNeighborPatch(NORTHEAST))
     {
-        for (j = 0; j <= grids_per_patch_edge; j++)
+        if (!getNeighborPatch(NORTH))
         {
-            calcNormal<PBR>(grids_per_patch_edge, j, 2);
-            calcNormal<PBR>(grids_per_patch_edge - 1, j, 2);
-            calcNormal<PBR>(grids_per_patch_edge - 2, j, 2);
-        }
-
-        dirty_patch = TRUE;
-    }
-
-    // update the north edge
-    if (mNormalsInvalid[NORTHEAST] || mNormalsInvalid[NORTH] || mNormalsInvalid[NORTHWEST])
-    {
-        for (i = 0; i <= grids_per_patch_edge; i++)
-        {
-            calcNormal<PBR>(i, grids_per_patch_edge, 2);
-            calcNormal<PBR>(i, grids_per_patch_edge - 1, 2);
-            calcNormal<PBR>(i, grids_per_patch_edge - 2, 2);
-        }
-
-        dirty_patch = TRUE;
-    }
-
-    // update the west edge
-    if (mNormalsInvalid[NORTHWEST] || mNormalsInvalid[WEST] || mNormalsInvalid[SOUTHWEST])
-    {
-        if (!getNeighborPatch(NORTH) && getNeighborPatch(NORTHWEST) && getNeighborPatch(NORTHWEST)->getHasReceivedData())
-        {
-            *(mDataZ + grids_per_patch_edge*grids_per_edge) = *(getNeighborPatch(NORTHWEST)->mDataZ + grids_per_patch_edge);
-        }
-
-        for (j = 0; j < grids_per_patch_edge; j++)
-        {
-            calcNormal<PBR>(0, j, 2);
-            calcNormal<PBR>(1, j, 2);
-        }
-        dirty_patch = TRUE;
-    }
-
-    // update the south edge
-    if (mNormalsInvalid[SOUTHWEST] || mNormalsInvalid[SOUTH] || mNormalsInvalid[SOUTHEAST])
-    {
-        if (!getNeighborPatch(EAST) && getNeighborPatch(SOUTHEAST) && getNeighborPatch(SOUTHEAST)->getHasReceivedData())
-        {
-            *(mDataZ + grids_per_patch_edge) = *(getNeighborPatch(SOUTHEAST)->mDataZ + grids_per_patch_edge * getNeighborPatch(SOUTHEAST)->getSurface()->getGridsPerEdge());
-        }
-
-        for (i = 0; i < grids_per_patch_edge; i++)
-        {
-            calcNormal<PBR>(i, 0, 2);
-            calcNormal<PBR>(i, 1, 2);
-        }
-        dirty_patch = TRUE;
-    }
-
-    // Invalidating the northeast corner is different, because depending on what the adjacent neighbors are,
-    // we'll want to do different things.
-    if (mNormalsInvalid[NORTHEAST])
-    {
-        if (!getNeighborPatch(NORTHEAST))
-        {
-            if (!getNeighborPatch(NORTH))
+            if (!getNeighborPatch(EAST))
             {
-                if (!getNeighborPatch(EAST))
-                {
-                    // No north or east neighbors.  Pull from the diagonal in your own patch.
-                    *(mDataZ + grids_per_patch_edge + grids_per_patch_edge*grids_per_edge) =
-                        *(mDataZ + grids_per_patch_edge - 1 + (grids_per_patch_edge - 1)*grids_per_edge);
-                }
-                else
-                {
-                    if (getNeighborPatch(EAST)->getHasReceivedData())
-                    {
-                        // East, but not north.  Pull from your east neighbor's northwest point.
-                        *(mDataZ + grids_per_patch_edge + grids_per_patch_edge*grids_per_edge) =
-                            *(getNeighborPatch(EAST)->mDataZ + (getNeighborPatch(EAST)->getSurface()->getGridsPerPatchEdge() - 1)
-                            *getNeighborPatch(EAST)->getSurface()->getGridsPerEdge());
-                    }
-                    else
-                    {
-                        *(mDataZ + grids_per_patch_edge + grids_per_patch_edge*grids_per_edge) =
-                            *(mDataZ + grids_per_patch_edge - 1 + (grids_per_patch_edge - 1)*grids_per_edge);
-                    }
-                }
+                // No north or east neighbors.  Pull from the diagonal in your own patch.
+                *corner = own_diagonal;
             }
             else
             {
-                // We have a north.
-                if (getNeighborPatch(EAST))
+                if (getNeighborPatch(EAST)->getHasReceivedData())
                 {
-                    // North and east neighbors, but not northeast.
-                    // Pull from diagonal in your own patch.
-                    *(mDataZ + grids_per_patch_edge + grids_per_patch_edge*grids_per_edge) =
-                        *(mDataZ + grids_per_patch_edge - 1 + (grids_per_patch_edge - 1)*grids_per_edge);
+                    // East, but not north.  Pull from your east neighbor's northwest point.
+                    *corner = *(getNeighborPatch(EAST)->mDataZ + (grids_per_patch_edge - 1)*grids_per_edge);
                 }
                 else
                 {
-                    if (getNeighborPatch(NORTH)->getHasReceivedData())
-                    {
-                        // North, but not east.  Pull from your north neighbor's southeast corner.
-                        *(mDataZ + grids_per_patch_edge + grids_per_patch_edge*grids_per_edge) =
-                            *(getNeighborPatch(NORTH)->mDataZ + (getNeighborPatch(NORTH)->getSurface()->getGridsPerPatchEdge() - 1));
-                    }
-                    else
-                    {
-                        *(mDataZ + grids_per_patch_edge + grids_per_patch_edge*grids_per_edge) =
-                            *(mDataZ + grids_per_patch_edge - 1 + (grids_per_patch_edge - 1)*grids_per_edge);
-                    }
+                    *corner = own_diagonal;
                 }
-            }
-        }
-        else if (getNeighborPatch(NORTHEAST)->mSurfacep != mSurfacep)
-        {
-            if (
-                (!getNeighborPatch(NORTH) || (getNeighborPatch(NORTH)->mSurfacep != mSurfacep))
-                &&
-                (!getNeighborPatch(EAST) || (getNeighborPatch(EAST)->mSurfacep != mSurfacep)))
-            {
-                U32 own_xpos, own_ypos, neighbor_xpos, neighbor_ypos;
-                S32 own_offset = 0, neighbor_offset = 0;
-                from_region_handle(mSurfacep->getRegion()->getHandle(), &own_xpos, &own_ypos);
-                from_region_handle(getNeighborPatch(NORTHEAST)->mSurfacep->getRegion()->getHandle(), &neighbor_xpos, &neighbor_ypos);
-                if (own_ypos >= neighbor_ypos)
-                    neighbor_offset = own_ypos - neighbor_ypos;
-                else
-                    own_offset = neighbor_ypos - own_ypos;
-
-                *(mDataZ + grids_per_patch_edge + grids_per_patch_edge*grids_per_edge) =
-                    *(getNeighborPatch(NORTHEAST)->mDataZ + (grids_per_edge + neighbor_offset - own_offset - 1) * getNeighborPatch(NORTHEAST)->getSurface()->getGridsPerEdge());
             }
         }
         else
         {
-            // We've got a northeast patch in the same surface.
-            // The z and normals will be handled by that patch.
-        }
-        calcNormal<PBR>(grids_per_patch_edge, grids_per_patch_edge, 2);
-        calcNormal<PBR>(grids_per_patch_edge, grids_per_patch_edge - 1, 2);
-        calcNormal<PBR>(grids_per_patch_edge - 1, grids_per_patch_edge, 2);
-        calcNormal<PBR>(grids_per_patch_edge - 1, grids_per_patch_edge - 1, 2);
-        dirty_patch = TRUE;
-    }
-
-    // update the middle normals
-    if (mNormalsInvalid[MIDDLE])
-    {
-        for (j=2; j < grids_per_patch_edge - 2; j++)
-        {
-            for (i=2; i < grids_per_patch_edge - 2; i++)
+            // We have a north.
+            if (getNeighborPatch(EAST))
             {
-                calcNormal<PBR>(i, j, 2);
+                // North and east neighbors, but not northeast.
+                // Pull from diagonal in your own patch.
+                *corner = own_diagonal;
+            }
+            else
+            {
+                if (getNeighborPatch(NORTH)->getHasReceivedData())
+                {
+                    // North, but not east.  Pull from your north neighbor's southeast corner.
+                    *corner = *(getNeighborPatch(NORTH)->mDataZ + (grids_per_patch_edge - 1));
+                }
+                else
+                {
+                    *corner = own_diagonal;
+                }
             }
         }
-        dirty_patch = TRUE;
     }
-
-    if (dirty_patch)
+    else if (getNeighborPatch(NORTHEAST)->mSurfacep != mSurfacep)
     {
-        mSurfacep->dirtySurfacePatch(this);
+        if (
+            (!getNeighborPatch(NORTH) || (getNeighborPatch(NORTH)->mSurfacep != mSurfacep))
+            &&
+            (!getNeighborPatch(EAST) || (getNeighborPatch(EAST)->mSurfacep != mSurfacep)))
+        {
+            *corner = *(getNeighborPatch(NORTHEAST)->mDataZ);
+        }
     }
-
-    for (i = 0; i < 9; i++)
+    else
     {
-        mNormalsInvalid[i] = FALSE;
+        // We've got a northeast patch in the same surface.
+        // The z will be handled by that patch.
     }
+    return *corner != before;
 }
 
-template void LLSurfacePatch::updateNormals</*PBR=*/false>();
-template void LLSurfacePatch::updateNormals</*PBR=*/true>();
 
 void LLSurfacePatch::updateEastEdge()
 {
     U32 grids_per_patch_edge = mSurfacep->getGridsPerPatchEdge();
     U32 grids_per_edge = mSurfacep->getGridsPerEdge();
 
-    U32 grids_per_edge_east = grids_per_edge;
-
-    U32 j, k, h;
+    U32 j, k;
     F32 *west_surface, *east_surface;
 
     if (!getNeighborPatch(EAST))
@@ -828,7 +377,6 @@ void LLSurfacePatch::updateEastEdge()
     {
         west_surface = mDataZ + grids_per_patch_edge;
         east_surface = getNeighborPatch(EAST)->mDataZ;
-        grids_per_edge_east = getNeighborPatch(EAST)->getSurface()->getGridsPerEdge();
     }
     else
     {
@@ -840,8 +388,7 @@ void LLSurfacePatch::updateEastEdge()
     for (j=0; j < grids_per_patch_edge; j++)
     {
         k = j * grids_per_edge;
-        h = j * grids_per_edge_east;
-        *(west_surface + k) = *(east_surface + h);  // update buffer Z
+        *(west_surface + k) = *(east_surface + k);  // update buffer Z
     }
 }
 
@@ -877,7 +424,7 @@ void LLSurfacePatch::updateNorthEdge()
 }
 
 
-BOOL LLSurfacePatch::updateTexture()
+bool LLSurfacePatch::updateTexture()
 {
     if (mSTexUpdate)        //  Update texture as needed
     {
@@ -900,11 +447,11 @@ BOOL LLSurfacePatch::updateTexture()
                 if (comp->generateHeights((F32)origin_region[VX], (F32)origin_region[VY],
                                           patch_size, patch_size))
                 {
-                    mHeightsGenerated = TRUE;
+                    mHeightsGenerated = true;
                 }
                 else
                 {
-                    return FALSE;
+                    return false;
                 }
             }
 
@@ -918,72 +465,37 @@ BOOL LLSurfacePatch::updateTexture()
                 }
             }
         }
-        return FALSE;
+        return false;
     }
     else
     {
-        return TRUE;
+        return true;
     }
 }
 
 void LLSurfacePatch::updateGL()
 {
-    LL_PROFILE_ZONE_SCOPED
-    F32 meters_per_grid = getSurface()->getMetersPerGrid();
-    F32 grids_per_patch_edge = (F32)getSurface()->getGridsPerPatchEdge();
-
-    LLViewerRegion *regionp = getSurface()->getRegion();
-    LLVector3d origin_region = getOriginGlobal() - getSurface()->getOriginGlobal();
-
-    LLVLComposition* comp = regionp->getComposition();
-
+    LL_PROFILE_ZONE_SCOPED;
     updateCompositionStats();
-    F32 tex_patch_size = meters_per_grid*grids_per_patch_edge;
-    if (comp->generateMinimapTileLand((F32)origin_region[VX], (F32)origin_region[VY],
-                              tex_patch_size, tex_patch_size))
-    {
-        mSTexUpdate = FALSE;
-
-        // Also generate the water texture
-        mSurfacep->generateWaterTexture((F32)origin_region.mdV[VX], (F32)origin_region.mdV[VY],
-                                        tex_patch_size, tex_patch_size);
-    }
+    mSTexUpdate = false;
 }
 
 void LLSurfacePatch::dirtyZ()
 {
-    mSTexUpdate = TRUE;
+    mSTexUpdate = true;
 
-    // Invalidate all normals in this patch
-    U32 i;
-    for (i = 0; i < 9; i++)
-    {
-        mNormalsInvalid[i] = TRUE;
-    }
-
-    // Invalidate normals in this and neighboring patches
-    for (i = 0; i < 8; i++)
+    // A neighbour's buffer edge, north-east corner and surface-map apron all
+    // read this patch's heights.
+    for (U32 i = 0; i < 8; i++)
     {
         if (getNeighborPatch(i))
         {
-            getNeighborPatch(i)->mNormalsInvalid[gDirOpposite[i]] = TRUE;
             getNeighborPatch(i)->dirty();
-            if (i < 4)
-            {
-                getNeighborPatch(i)->mNormalsInvalid[gDirAdjacent[gDirOpposite[i]][0]] = TRUE;
-                getNeighborPatch(i)->mNormalsInvalid[gDirAdjacent[gDirOpposite[i]][1]] = TRUE;
-            }
         }
     }
 
     dirty();
-    mLastUpdateTime = gFrameTime;
-}
-
-
-const U64 &LLSurfacePatch::getLastUpdateTime() const
-{
-    return mLastUpdateTime;
+    ++mUpdateCount;
 }
 
 F32 LLSurfacePatch::getMaxZ() const
@@ -1006,20 +518,11 @@ void LLSurfacePatch::setOriginGlobal(const LLVector3d &origin_global)
     mOriginRegion = origin_region;
     mCenterRegion.mV[VX] = origin_region.mV[VX] + 0.5f*mSurfacep->getGridsPerPatchEdge()*mSurfacep->getMetersPerGrid();
     mCenterRegion.mV[VY] = origin_region.mV[VY] + 0.5f*mSurfacep->getGridsPerPatchEdge()*mSurfacep->getMetersPerGrid();
-
-    mVisInfo.mbIsVisible = FALSE;
-    mVisInfo.mDistance = 512.0f;
-    mVisInfo.mRenderLevel = 0;
-    mVisInfo.mRenderStride = mSurfacep->getGridsPerPatchEdge();
-
 }
 
 void LLSurfacePatch::connectNeighbor(LLSurfacePatch *neighbor_patchp, const U32 direction)
 {
     llassert(neighbor_patchp);
-    if (!neighbor_patchp) return;
-    mNormalsInvalid[direction] = TRUE;
-    neighbor_patchp->mNormalsInvalid[gDirOpposite[direction]] = TRUE;
 
     setNeighborPatch(direction, neighbor_patchp);
     neighbor_patchp->setNeighborPatch(gDirOpposite[direction], this);
@@ -1046,81 +549,6 @@ void LLSurfacePatch::connectNeighbor(LLSurfacePatch *neighbor_patchp, const U32 
     }
 }
 
-void LLSurfacePatch::updateVisibility()
-{
-    if (mVObjp.isNull())
-    {
-        return;
-    }
-
-    const F32 DEFAULT_DELTA_ANGLE   = (0.15f);
-    U32 old_render_stride, max_render_stride;
-    U32 new_render_level;
-    F32 stride_per_distance = DEFAULT_DELTA_ANGLE / mSurfacep->getMetersPerGrid();
-    U32 grids_per_patch_edge = mSurfacep->getGridsPerPatchEdge();
-
-    LLVector4a center;
-    center.load3( (mCenterRegion + mSurfacep->getOriginAgent()).mV);
-    LLVector4a radius;
-    radius.splat(mRadius);
-
-    // sphere in frustum on global coordinates
-    if (LLViewerCamera::getInstance()->AABBInFrustumNoFarClip(center, radius))
-    {
-        // We now need to calculate the render stride based on patchp's distance
-        // from LLCamera render_stride is governed by a relation something like this...
-        //
-        //                       delta_angle * patch.distance
-        // render_stride <=  ----------------------------------------
-        //                           mMetersPerGrid
-        //
-        // where 'delta_angle' is the desired solid angle of the average polgon on a patch.
-        //
-        // Any render_stride smaller than the RHS would be 'satisfactory'.  Smaller
-        // strides give more resolution, but efficiency suggests that we use the largest
-        // of the render_strides that obey the relation.  Flexibility is achieved by
-        // modulating 'delta_angle' until we have an acceptable number of triangles.
-
-        old_render_stride = mVisInfo.mRenderStride;
-
-        // Calculate the render_stride using information in agent
-        max_render_stride = lltrunc(mVisInfo.mDistance * stride_per_distance);
-        max_render_stride = llmin(max_render_stride , 2*grids_per_patch_edge);
-
-        // We only use render_strides that are powers of two, so we use look-up tables to figure out
-        // the render_level and corresponding render_stride
-        new_render_level = mVisInfo.mRenderLevel = mSurfacep->getRenderLevel(max_render_stride);
-        mVisInfo.mRenderStride = mSurfacep->getRenderStride(new_render_level);
-
-        if ((mVisInfo.mRenderStride != old_render_stride))
-            // The reason we check !mbIsVisible is because non-visible patches normals
-            // are not updated when their data is changed.  When this changes we can get
-            // rid of mbIsVisible altogether.
-        {
-            if (mVObjp)
-            {
-                mVObjp->dirtyGeom();
-                LLSurfacePatch* neighbor = getNeighborPatch(WEST);
-                if (neighbor && neighbor->mVObjp.notNull())
-                {
-                    neighbor->mVObjp->dirtyGeom();
-                }
-                neighbor = getNeighborPatch(SOUTH);
-                if (neighbor && neighbor->mVObjp.notNull())
-                {
-                    neighbor->mVObjp->dirtyGeom();
-                }
-            }
-        }
-        mVisInfo.mbIsVisible = TRUE;
-    }
-    else
-    {
-        mVisInfo.mbIsVisible = FALSE;
-    }
-}
-
-
 const LLVector3d &LLSurfacePatch::getOriginGlobal() const
 {
     return mOriginGlobal;
@@ -1131,27 +559,12 @@ LLVector3 LLSurfacePatch::getOriginAgent() const
     return gAgent.getPosAgentFromGlobal(mOriginGlobal);
 }
 
-BOOL LLSurfacePatch::getVisible() const
-{
-    return mVisInfo.mbIsVisible;
-}
-
-U32 LLSurfacePatch::getRenderStride() const
-{
-    return mVisInfo.mRenderStride;
-}
-
-S32 LLSurfacePatch::getRenderLevel() const
-{
-    return mVisInfo.mRenderLevel;
-}
-
 void LLSurfacePatch::setHasReceivedData()
 {
-    mHasReceivedData = TRUE;
+    mHasReceivedData = true;
 }
 
-BOOL LLSurfacePatch::getHasReceivedData() const
+bool LLSurfacePatch::getHasReceivedData() const
 {
     return mHasReceivedData;
 }
@@ -1216,12 +629,6 @@ F32 LLSurfacePatch::getMaxComposition() const
 void LLSurfacePatch::setNeighborPatch(const U32 direction, LLSurfacePatch *neighborp)
 {
     mNeighborPatches[direction] = neighborp;
-    mNormalsInvalid[direction] = TRUE;
-    if (direction < 4)
-    {
-        mNormalsInvalid[gDirAdjacent[direction][0]] = TRUE;
-        mNormalsInvalid[gDirAdjacent[direction][1]] = TRUE;
-    }
 }
 
 LLSurfacePatch *LLSurfacePatch::getNeighborPatch(const U32 direction) const

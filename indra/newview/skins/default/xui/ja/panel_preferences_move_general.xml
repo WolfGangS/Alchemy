@@ -1,37 +1,43 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
-<panel label="移動" name="move_panel">
-	<icon name="camera_icon"/>
-	<slider label="視野角" name="camera_fov"/>
-	<slider label="距離" name="camera_offset_scale"/>
-	<check_box label="アバタークリック時にカメラの回転を抑止" tool_tip="このオプションを使うと、アバターや名札をクリックしたときにアバターが回転することなく、カメラを周回させることができます。" name="clicking_avatar_keeps_camera"/>
+<panel name="move_general_panel" label="移動">
+	<slider name="camera_fov" label="視野角"/>
+	<slider name="camera_offset_scale" label="距離"/>
+	<check_box name="clicking_avatar_keeps_camera" label="アバターをクリックしても回転させない" tool_tip="アバターや名前タグをクリックしたときに、アバターを回転させずにカメラを周回させられるようにします。"/>
 	<text name="heading2">
-		カメラ位置の自動調整：
+		自動で位置を調整：
 	</text>
-	<check_box label="ビルド／編集" name="edit_camera_movement" tool_tip="編集モードの開始時と終了時に自動カメラ位置を使用する。"/>
-	<check_box label="容姿" name="appearance_camera_movement" tool_tip="編集モードで自動カメラ位置調整を使用する。"/>
-	<icon name="avatar_icon"/>
+	<check_box name="edit_camera_movement" label="ビルド／編集" tool_tip="編集モードの開始時と終了時に、カメラの位置を自動的に調整します"/>
+	<check_box name="appearance_camera_movement" label="容姿" tool_tip="編集モード中に、カメラの位置を自動的に調整します"/>
 	<text name="keyboard_lbl">
 		キーボード：
 	</text>
-	<check_box label="移動キー押下時は常に移動するようにする" name="arrow_keys_move_avatar_check"/>
-	<check_box label="移動したときにカメラの位置をリセットする" name="motion_reset_camera_check"/>
-	<check_box label="移動キー２度押し＋長押しで走る" name="tap_tap_hold_to_run"/>
-	<check_box label="ジャンプキーかしゃがむキーを押し続けたときに飛行モードを切り替える" name="automatic_fly"/>
-	<check_box label="ムーンウォークを有効化する" tool_tip="後ろ向きに歩いているときに振り向かなくなります。これは、あなただけに反映されます" name="moon_walk"/>
+	<check_box name="arrow_keys_move_avatar_check" label="矢印キーで常にアバターを移動する"/>
+	<check_box name="motion_reset_camera_check" label="移動するとカメラの位置をリセットする"/>
+	<check_box name="tap_tap_hold_to_run" label="2回押して長押しで走る"/>
+	<check_box name="automatic_fly" label="ジャンプまたはしゃがむキーを長押しして飛行を開始／停止する"/>
+	<check_box name="moon_walk" label="ムーンウォークを有効にする" tool_tip="後ろに歩くときに向きを変えないようにします。自分にだけ見えます"/>
+	<text name="numpad_control_lbl">
+		テンキー：
+	</text>
+	<combo_box name="numpad_control_combo">
+		<combo_box.item name="0" label="矢印キーと同じ動作"/>
+		<combo_box.item name="1" label="NumLockがオフのときに移動"/>
+		<combo_box.item name="2" label="常に移動（NumLockを無視）"/>
+	</combo_box>
 	<text name="single_click_action_lbl">
 		土地をシングルクリック：
 	</text>
 	<combo_box name="single_click_action_combo">
-		<combo_box.item label="動作なし" name="0" value="0"/>
-		<combo_box.item label="クリック地点に移動" name="1" value="1"/>
+		<combo_box.item name="0" label="何もしない"/>
+		<combo_box.item name="1" label="クリックした場所へ移動"/>
 	</combo_box>
 	<text name="double_click_action_lbl">
 		土地をダブルクリック：
 	</text>
 	<combo_box name="double_click_action_combo">
-		<combo_box.item label="動作なし" name="0" value="0"/>
-		<combo_box.item label="ダブルクリック地点に移動" name="1" value="1"/>
-		<combo_box.item label="ダブルクリック地点にテレポート" name="2" value="2"/>
+		<combo_box.item name="0" label="何もしない"/>
+		<combo_box.item name="1" label="クリックした場所へ移動"/>
+		<combo_box.item name="2" label="クリックした場所へテレポート"/>
 	</combo_box>
-	<button label="その他のデバイス" name="joystick_setup_button"/>
+	<button name="joystick_setup_button" label="その他のデバイス"/>
 </panel>

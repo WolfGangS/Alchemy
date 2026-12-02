@@ -5,7 +5,6 @@
  * $LicenseInfo:firstyear=2001&license=viewerlgpl$
  * Second Life Viewer Source Code
  * Copyright (C) 2010, Linden Research, Inc.
- * Copyright (C) 2010-2017, Kitty Barnett
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -28,7 +27,8 @@
 #ifndef LL_LLIMVIEW_H
 #define LL_LLIMVIEW_H
 
-#include "lldockablefloater.h"
+#include "../llui/lldockablefloater.h"
+#include "llchatservicehistory.h"
 #include "lleventtimer.h"
 #include "llinstantmessage.h"
 
@@ -52,7 +52,7 @@ class LLSessionTimeoutTimer : public LLEventTimer
 public:
     LLSessionTimeoutTimer(const LLUUID& session_id, F32 period) : LLEventTimer(period), mSessionId(session_id) {}
     virtual ~LLSessionTimeoutTimer() {};
-    /* virtual */ BOOL tick();
+    /* virtual */ bool tick();
 
 private:
     LLUUID mSessionId;
@@ -62,7 +62,7 @@ private:
 /**
  * Model (MVC) for IM Sessions
  */
-class LLIMModel final :  public LLSingleton<LLIMModel>
+class LLIMModel :  public LLSingleton<LLIMModel>
 {
     LLSINGLETON(LLIMModel);
 
@@ -80,14 +80,12 @@ public:
             NONE_SESSION,
         } SType;
 
-// [SL:KB] - Patch: Chat-GroupSnooze | Checked: Catznip-3.6
         enum class SCloseAction
         {
             CLOSE_DEFAULT,
             CLOSE_LEAVE,
             CLOSE_SNOOZE
         };
-// [/SL:KB]
 
         LLIMSession(const LLUUID& session_id, const std::string& name,
             const EInstantMessage& type, const LLUUID& other_participant_id, const LLSD& voiceChannelInfo, const uuid_vec_t& ids, bool has_offline_msg);
@@ -126,16 +124,23 @@ public:
         /** ad-hoc sessions involve sophisticated chat history file naming schemes */
         void buildHistoryFileName();
 
+        // Direct history is an asynchronous overlay; these operations never discard live rows.
         void loadHistory();
+        void replaceHistoricalMessages(const chat_message_list_t& history);
+
+        // Account deletion is the explicit exception that clears both live and historical rows.
+        void clearForHistoryDeletion();
+        bool isChatHistoryLoading() const
+        {
+            return mChatServiceHistory.isLoading();
+        }
 
         LLUUID mSessionID;
         std::string mName;
         EInstantMessage mType;
         SType mSessionType;
-// [SL:KB] - Patch: Chat-GroupSnooze | Checked: Catznip-3.6
         SCloseAction mCloseAction = SCloseAction::CLOSE_DEFAULT;
-        int mSnoozeDuration = -1;
-// [/SL:KB]
+        S32 mSnoozeDuration = -1;
         LLUUID mOtherParticipantID;
         uuid_vec_t mInitialTargetIDs;
         std::string mHistoryFileName;
@@ -154,6 +159,9 @@ public:
         S32 mNumUnread;
 
         chat_message_list_t mMsgs;
+
+        // Historical rows are replaced as one overlay so live rows remain untouched.
+        LLChatServiceHistory::History mChatServiceHistory;
 
         LLVoiceChannel* mVoiceChannel;
         LLIMSpeakerMgr* mSpeakers;
@@ -185,7 +193,7 @@ public:
 
 
     /** Session id to session object */
-    boost::unordered_flat_map<LLUUID, LLIMSession*> mId2SessionMap;
+    std::map<LLUUID, LLIMSession*> mId2SessionMap;
 
     typedef boost::signals2::signal<void(const LLSD&)> session_signal_t;
     session_signal_t mNewMsgSignal;
@@ -196,6 +204,9 @@ public:
      * Returns NULL if the session does not exist
      */
     LLIMSession* findIMSession(const LLUUID& session_id) const;
+
+    // Reload every model-owned direct session, including sessions without an open floater.
+    void reloadDirectHistories();
 
     /**
      * Find an Ad-Hoc IM Session with specified participants
@@ -240,6 +251,7 @@ public:
      * Add a message to an IM Model - the message is saved in a message store associated with a session specified by session_id
      * and also saved into a file if log2file is specified.
      * It sends new message signal for each added message.
+     * history_context carries ChatService metadata through delivery and translation.
      */
     void addMessage(const LLUUID& session_id,
                     const std::string& from,
@@ -247,7 +259,8 @@ public:
                     const std::string& utf8_text,
                     bool log2file = true,
                     bool is_region_msg = false,
-                    U32 time_stamp = 0);
+                    U32 time_stamp = 0,
+                    LLSD history_context = LLSD());
 
     void processAddingMessage(const LLUUID& session_id,
                     const std::string& from,
@@ -255,13 +268,15 @@ public:
                     const std::string& utf8_text,
                     bool log2file,
                     bool is_region_msg,
-                    U32 time_stamp);
+                    U32 time_stamp,
+                    LLSD history_context = LLSD());
 
     /**
      * Similar to addMessage(...) above but won't send a signal about a new message added
      */
     LLIMModel::LLIMSession* addMessageSilently(const LLUUID& session_id, const std::string& from, const LLUUID& from_id,
-        const std::string& utf8_text, bool log2file = true, bool is_region_msg = false, U32 timestamp = 0);
+        const std::string& utf8_text, bool log2file = true, bool is_region_msg = false, U32 timestamp = 0,
+        LLSD history_context = LLSD());
 
     /**
      * Add a system message to an IM Model
@@ -314,7 +329,7 @@ public:
     static void sendLeaveSession(const LLUUID& session_id, const LLUUID& other_participant_id);
     static bool sendStartSession(const LLUUID& temp_session_id, const LLUUID& other_participant_id,
                           const uuid_vec_t& ids, EInstantMessage dialog, bool p2p_as_adhoc_call);
-    static void sendTypingState(LLUUID session_id, LLUUID other_participant_id, BOOL typing);
+    static void sendTypingState(LLUUID session_id, LLUUID other_participant_id, bool typing);
     static void sendMessage(const std::string& utf8_text, const LLUUID& im_session_id,
                                 const LLUUID& other_participant_id, EInstantMessage dialog);
 
@@ -347,7 +362,7 @@ class LLIMSessionObserver
 {
 public:
     virtual ~LLIMSessionObserver() {}
-    virtual void sessionAdded(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id, BOOL has_offline_msg) = 0;
+    virtual void sessionAdded(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id, bool has_offline_msg) = 0;
     virtual void sessionActivated(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id) = 0;
     virtual void sessionVoiceOrIMStarted(const LLUUID& session_id) = 0;
     virtual void sessionRemoved(const LLUUID& session_id) = 0;
@@ -355,7 +370,7 @@ public:
 };
 
 
-class LLIMMgr final : public LLSingleton<LLIMMgr>
+class LLIMMgr : public LLSingleton<LLIMMgr>
 {
     LLSINGLETON(LLIMMgr);
     friend class LLIMModel;
@@ -382,7 +397,10 @@ public:
                     const LLUUID& region_id = LLUUID::null,
                     const LLVector3& position = LLVector3::zero,
                     bool is_region_msg = false,
-                    U32 timestamp = 0);
+                    U32 timestamp = 0,
+                    LLUUID display_id = LLUUID::null,
+                    std::string_view display_name = "",
+                    const LLSD& original_text = LLSD());
 
     void addSystemMessage(const LLUUID& session_id, const std::string& message_name, const LLSD& args);
 
@@ -455,13 +473,10 @@ public:
     // good connection.
     void disconnectAllSessions();
 
-    BOOL hasSession(const LLUUID& session_id);
-
-// [SL:KB] - Patch: Chat-GroupSnooze | Checked: Catznip-3.3
+    bool hasSession(const LLUUID& session_id);
     bool checkSnoozeExpiration(const LLUUID& session_id) const;
     bool isSnoozedSession(const LLUUID& session_id) const;
     bool restoreSnoozedSession(const LLUUID& session_id);
-// [/SL:KB]
 
     static LLUUID computeSessionID(EInstantMessage dialog, const LLUUID& other_participant_id);
 
@@ -521,7 +536,7 @@ private:
     void noteOfflineUsers(const LLUUID& session_id, const std::vector<LLUUID>& ids);
     void noteMutedUsers(const LLUUID& session_id, const std::vector<LLUUID>& ids);
 
-    void processIMTypingCore(const LLUUID& from_id, const EInstantMessage im_type, BOOL typing);
+    void processIMTypingCore(const LLUUID& from_id, const EInstantMessage im_type, bool typing);
 
     static void onInviteNameLookup(LLSD payload, const LLUUID& id, const LLAvatarName& name);
 
@@ -548,13 +563,11 @@ private:
     LLSD mPendingInvitations;
     LLSD mPendingAgentListUpdates;
 
-// [SL:KB] - Patch: Chat-GroupSnooze | Checked: Catznip-3.3
-    typedef boost::unordered_flat_map<LLUUID, F64> snoozed_sessions_t;
+    typedef std::map<LLUUID, F64> snoozed_sessions_t;
     snoozed_sessions_t mSnoozedSessions;
-// [/SL:KB]
 };
 
-class LLCallDialogManager final : public LLSingleton<LLCallDialogManager>
+class LLCallDialogManager : public LLSingleton<LLCallDialogManager>
 {
     LLSINGLETON(LLCallDialogManager);
     ~LLCallDialogManager();
@@ -573,21 +586,25 @@ protected:
     std::string mCurrentSessionlName;
     LLIMModel::LLIMSession* mSession;
     LLVoiceChannel::EState mOldState;
+
+    boost::signals2::connection mVoiceChannelChanged;
 };
 
 class LLCallDialog : public LLDockableFloater
 {
 public:
+    AL_VIEW_TYPE(LLCallDialog, LLDockableFloater);
+
     LLCallDialog(const LLSD& payload);
     virtual ~LLCallDialog();
 
-    virtual BOOL postBuild();
+    virtual bool postBuild() override;
 
     void dockToToolbarButton(const std::string& toolbarButtonName);
 
     // check timer state
-    /*virtual*/ void draw();
-    /*virtual*/ void onOpen(const LLSD& key);
+    /*virtual*/ void draw() override;
+    /*virtual*/ void onOpen(const LLSD& key) override;
 
 protected:
     // lifetime timer for a notification
@@ -614,9 +631,11 @@ private:
     LLDockControl::DocAt getDockControlPos(const std::string& toolbarButtonName);
 };
 
-class LLIncomingCallDialog : public LLCallDialog
+class LLIncomingCallDialog final : public LLCallDialog
 {
 public:
+    AL_VIEW_TYPE(LLIncomingCallDialog, LLCallDialog);
+
     LLIncomingCallDialog(const LLSD& payload);
     ~LLIncomingCallDialog()
     {
@@ -626,8 +645,8 @@ public:
         }
     }
 
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& key);
+    /*virtual*/ bool postBuild() override;
+    /*virtual*/ void onOpen(const LLSD& key) override;
 
     static void onAccept(void* user_data);
     static void onReject(void* user_data);
@@ -644,15 +663,17 @@ private:
 
     boost::signals2::connection mAvatarNameCacheConnection;
 
-    /*virtual*/ void onLifetimeExpired();
+    /*virtual*/ void onLifetimeExpired() override;
 };
 
-class LLOutgoingCallDialog : public LLCallDialog
+class LLOutgoingCallDialog final : public LLCallDialog
 {
 public:
+    AL_VIEW_TYPE(LLOutgoingCallDialog, LLCallDialog);
+
     LLOutgoingCallDialog(const LLSD& payload);
 
-    /*virtual*/ BOOL postBuild();
+    /*virtual*/ bool postBuild() override;
     void show(const LLSD& key);
 
     static void onCancel(void* user_data);

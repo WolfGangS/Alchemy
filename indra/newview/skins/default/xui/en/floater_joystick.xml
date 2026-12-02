@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <floater
  legacy_header_height="18"
- height="700"
+ height="500"
  layout="topleft"
- name="Joystick"
+ name="3Dconnexion Device"
  help_topic="Viewerhelp:Joystick_Configuration"
- title="JOYSTICK CONFIGURATION"
- width="565">
+ title="3DCONNEXION DEVICE CONFIGURATION"
+ width="569">
     <floater.string
      name="JoystickDisabled">
         None
@@ -22,7 +22,7 @@
      width="50"
      mouse_opaque="false"
      name="joystick_lbl">
-      Joystick:
+      Device:
     </text>
     <combo_box
      allow_text_entry="false"
@@ -48,7 +48,7 @@
      width="140" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="JoystickAxis2"
      decimal_digits="0"
      increment="1"
@@ -62,7 +62,7 @@
      width="140" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="JoystickAxis0"
      decimal_digits="0"
      increment="1"
@@ -76,7 +76,7 @@
      width="140" />
     <spinner
      bottom="76"
-     height="10"     
+     height="10"
      control_name="JoystickAxis4"
      decimal_digits="0"
      increment="1"
@@ -90,7 +90,7 @@
      width="140" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="JoystickAxis5"
      decimal_digits="0"
      increment="1"
@@ -104,7 +104,7 @@
      width="140" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="JoystickAxis3"
      decimal_digits="0"
      increment="1"
@@ -118,7 +118,7 @@
      width="140" />
     <spinner
      bottom="96"
-     height="10"     
+     height="10"
      control_name="JoystickAxis6"
      decimal_digits="0"
      increment="1"
@@ -141,7 +141,7 @@
      width="60" />
     <check_box
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="Cursor3D"
      label="3D Cursor"
      layout="topleft"
@@ -150,7 +150,7 @@
      width="60" />
     <check_box
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="AutoLeveling"
      label="Auto Level"
      layout="topleft"
@@ -173,9 +173,9 @@
     </text>
     <check_box
      bottom="134"
-     height="10"     
+     height="10"
      control_name="JoystickAvatarEnabled"
-     halign="left"
+     halign="center"
      label="Avatar"
      layout="topleft"
      left="150"
@@ -183,9 +183,9 @@
      width="60" />
     <check_box
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="JoystickBuildEnabled"
-     halign="left"
+     halign="center"
      label="Build"
      layout="topleft"
      left="219"
@@ -193,17 +193,18 @@
      width="60" />
     <check_box
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="JoystickFlycamEnabled"
-     halign="left"
+     halign="center"
      label="Flycam"
      layout="topleft"
      left="289"
      name="JoystickFlycamEnabled"
+     tool_tip="Lets this device fly the camera."
      width="60" />
     <stat_view
      height="270"
-     label="Joystick Monitor"
+     label="Axis Monitor"
      layout="topleft"
      left="359"
      name="axis_view"
@@ -213,7 +214,7 @@
         <stat_bar
          bar_max="2"
          bar_min="-2"
-				 show_bar="true"
+         show_bar="true"
          label="Axis 0"
          label_spacing="1"
          layout="topleft"
@@ -225,7 +226,7 @@
         <stat_bar
          bar_max="2"
          bar_min="-2"
-				 show_bar="true"
+         show_bar="true"
          label="Axis 1"
          label_spacing="1"
          layout="topleft"
@@ -234,7 +235,7 @@
         <stat_bar
          bar_max="2"
          bar_min="-2"
-				 show_bar="true"
+         show_bar="true"
          label="Axis 2"
          label_spacing="1"
          layout="topleft"
@@ -243,7 +244,7 @@
         <stat_bar
          bar_max="2"
          bar_min="-2"
-				 show_bar="true"
+         show_bar="true"
          label="Axis 3"
          label_spacing="1"
          layout="topleft"
@@ -252,7 +253,7 @@
         <stat_bar
          bar_max="2"
          bar_min="-2"
-				 show_bar="true"
+         show_bar="true"
          label="Axis 4"
          label_spacing="1"
          layout="topleft"
@@ -262,7 +263,7 @@
          bar_max="2"
          bar_min="-2"
          label="Axis 5"
-				 show_bar="true"				 
+         show_bar="true"
          label_spacing="1"
          layout="topleft"
          name="axis5"
@@ -281,7 +282,7 @@
     </text>
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="AvatarAxisScale1"
      decimal_digits="2"
      label_width="0"
@@ -293,7 +294,7 @@
      width="56" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="BuildAxisScale1"
      decimal_digits="2"
      label_width="0"
@@ -305,7 +306,7 @@
      width="56" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="FlycamAxisScale1"
      decimal_digits="2"
      label_width="0"
@@ -328,7 +329,7 @@
     </text>
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="AvatarAxisScale2"
      decimal_digits="2"
      label_width="0"
@@ -340,7 +341,7 @@
      width="56" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="BuildAxisScale2"
      decimal_digits="2"
      label_width="0"
@@ -352,7 +353,7 @@
      width="56" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="FlycamAxisScale2"
      decimal_digits="2"
      label_width="0"
@@ -375,7 +376,7 @@
     </text>
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="AvatarAxisScale0"
      decimal_digits="2"
      label_width="0"
@@ -387,7 +388,7 @@
      width="56" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="BuildAxisScale0"
      decimal_digits="2"
      label_width="0"
@@ -399,7 +400,7 @@
      width="56" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="FlycamAxisScale0"
      decimal_digits="2"
      label_width="0"
@@ -422,7 +423,7 @@
     </text>
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="AvatarAxisScale4"
      decimal_digits="2"
      label_width="0"
@@ -434,7 +435,7 @@
      width="56" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="BuildAxisScale4"
      decimal_digits="2"
      label_width="0"
@@ -446,7 +447,7 @@
      width="56" />
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="FlycamAxisScale4"
      decimal_digits="2"
      label_width="0"
@@ -595,7 +596,7 @@
     </text>
     <spinner
      bottom_delta="0"
-     height="10"     
+     height="10"
      control_name="AvatarAxisDeadZone2"
      decimal_digits="2"
      increment="0.01"
@@ -892,1654 +893,6 @@
      left="290"
      name="FlycamAxisDeadZone6"
      width="56" />
-     <text
-     name="general_label"
-     follows="left|top"
-     layout="topleft"
-     top_pad="5" 
-     left="30" 
-     height="12"
-     width="94">
-     Button Mapping:
-     </text>
-       <text
-       top_pad="7"
-       height="18"
-       label_width="125"
-       layout="topleft"
-       left_delta="0"
-       name="JoystickButtonJump"
-       width="90" >
-       Jump
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonJump"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonJump"
-           top_delta="0"
-           width="170">
-           <icons_combo_box.drop_down_button
-           image_overlay="None"
-           image_overlay_alignment="left"
-           imgoverlay_label_space="3"
-           pad_left="3"/>
-           <icons_combo_box.item
-              name="none"
-              value="-1">
-              <item.columns
-                halign="left"
-                type="icontext"
-                label="None"
-                value="None"
-                width="20"/>
-            </icons_combo_box.item>
-           <icons_combo_box.item
-              name="btn_a"
-              value="0">
-              <item.columns
-                halign="left"
-                type="icontext"
-                label="Button A"
-                value="Button_A"
-                width="20"/>
-            </icons_combo_box.item>
-           <icons_combo_box.item
-              name="btn_b"
-              value="1">
-              <item.columns
-                halign="left"
-                type="icontext"
-                label="Button B"
-                value="Button_B"
-                width="20"/>
-            </icons_combo_box.item>
-           <icons_combo_box.item
-              name="btn_y"
-              value="3">
-              <item.columns
-                halign="left"
-                type="icontext"
-                label="Button Y"
-                value="Button_Y"
-                width="20"/>
-            </icons_combo_box.item>
-           <icons_combo_box.item
-              name="btn_x"
-              value="2">
-              <item.columns
-                halign="left"
-                type="icontext"
-                label="Button X"
-                value="Button_X"
-                width="20"/>
-            </icons_combo_box.item>
-           <icons_combo_box.item
-              name="back"
-              value="6">
-              <item.columns
-                halign="left"
-                type="icontext"
-                label="Back"
-                value="Button_Back"
-                width="20"/>
-            </icons_combo_box.item>
-           <icons_combo_box.item
-              name="start"
-              value="7">
-              <item.columns
-                halign="left"
-                type="icontext"
-                label="Start"
-                value="Button_Start"
-                width="20"/>
-            </icons_combo_box.item>
-           <icons_combo_box.item
-              name="button_left"
-              value="4">
-              <item.columns
-                halign="left"
-                type="icontext"
-                label="Left Shoulder Button"
-                value="Left_Button"
-                width="20"/>
-            </icons_combo_box.item>
-           <icons_combo_box.item
-              name="button_right"
-              value="5">
-              <item.columns
-                halign="left"
-                type="icontext"
-                label="Right Shoulder Button"
-                value="Right_Button"
-                width="20"/>
-            </icons_combo_box.item>
-           <icons_combo_box.item
-              name="thumb_l"
-              value="8">
-              <item.columns
-                halign="left"
-                type="icontext"
-                label="Thumbstick Left"
-                value="Left_Thumb_Press"
-                width="20"/>
-            </icons_combo_box.item>
-           <icons_combo_box.item
-              name="thumb_r"
-              value="9">
-              <item.columns
-                halign="left"
-                type="icontext"
-                label="Thumbstick Right"
-                value="Right_Thumb_Press"
-                width="20"/>
-            </icons_combo_box.item>
-        </icons_combo_box>
-        <text
-       top_pad="5"
-       layout="topleft"
-       left_delta="-90"
-       name="JoystickButtonCrouch"
-       width="90"
-       height="18" >
-       Crouch
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonCrouch"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonCrouch"
-           top_delta="0"
-           width="170">
-              <icons_combo_box.commit_callback
-              function="Joystick.Refresh"/>
-              <icons_combo_box.drop_down_button
-              image_overlay="None"
-              image_overlay_alignment="left"
-              imgoverlay_label_space="3"
-              pad_left="3"/>
-              <icons_combo_box.item
-                 name="none"
-                 value="-1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="None"
-                   value="None"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_a"
-                 value="0">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button A"
-                   value="Button_A"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_b"
-                 value="1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button B"
-                   value="Button_B"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_y"
-                 value="3">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button Y"
-                   value="Button_Y"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_x"
-                 value="2">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button X"
-                   value="Button_X"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="back"
-                 value="6">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Back"
-                   value="Button_Back"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="start"
-                 value="7">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Start"
-                   value="Button_Start"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_left"
-                 value="4">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Left Shoulder Button"
-                   value="Left_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_right"
-                 value="5">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Right Shoulder Button"
-                   value="Right_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_l"
-                 value="8">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Left"
-                   value="Left_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_r"
-                 value="9">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Right"
-                   value="Right_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-          </icons_combo_box>
-        <text
-       top_pad="5"
-       layout="topleft"
-       left_delta="-90"
-       name="JoystickButtonFly"
-       width="90" 
-       height="18">
-       Toggle Fly
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonFly"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonFly"
-           top_delta="0"
-           width="170">
-              <icons_combo_box.commit_callback
-              function="Joystick.Refresh"/>
-              <icons_combo_box.drop_down_button
-              image_overlay="None"
-              image_overlay_alignment="left"
-              imgoverlay_label_space="3"
-              pad_left="3"/>
-              <icons_combo_box.item
-                 name="none"
-                 value="-1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="None"
-                   value="None"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_a"
-                 value="0">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button A"
-                   value="Button_A"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_b"
-                 value="1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button B"
-                   value="Button_B"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_y"
-                 value="3">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button Y"
-                   value="Button_Y"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_x"
-                 value="2">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button X"
-                   value="Button_X"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="back"
-                 value="6">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Back"
-                   value="Button_Back"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="start"
-                 value="7">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Start"
-                   value="Button_Start"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_left"
-                 value="4">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Left Shoulder Button"
-                   value="Left_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_right"
-                 value="5">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Right Shoulder Button"
-                   value="Right_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_l"
-                 value="8">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Left"
-                   value="Left_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_r"
-                 value="9">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Right"
-                   value="Right_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-          </icons_combo_box>
-        <text
-       height="18"
-       top_pad="5"
-       layout="topleft"
-       left_delta="-90"
-       name="JoystickButtonRunToggle"
-       width="90" >
-       Toggle Run
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonRunToggle"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonRunToggle"
-           top_delta="0"
-           width="170">
-              <icons_combo_box.commit_callback
-              function="Joystick.Refresh"/>
-              <icons_combo_box.drop_down_button
-              image_overlay="None"
-              image_overlay_alignment="left"
-              imgoverlay_label_space="3"
-              pad_left="3"/>
-              <icons_combo_box.item
-                 name="none"
-                 value="-1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="None"
-                   value="None"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_a"
-                 value="0">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button A"
-                   value="Button_A"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_b"
-                 value="1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button B"
-                   value="Button_B"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_y"
-                 value="3">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button Y"
-                   value="Button_Y"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_x"
-                 value="2">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button X"
-                   value="Button_X"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="back"
-                 value="6">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Back"
-                   value="Button_Back"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="start"
-                 value="7">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Start"
-                   value="Button_Start"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_left"
-                 value="4">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Left Shoulder Button"
-                   value="Left_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_right"
-                 value="5">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Right Shoulder Button"
-                   value="Right_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_l"
-                 value="8">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Left"
-                   value="Left_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_r"
-                 value="9">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Right"
-                   value="Right_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-          </icons_combo_box>
-        <text
-       height="18"
-       top_pad="5"
-       layout="topleft"
-       left_delta="-90"
-       name="JoystickButtonMouselook"
-       width="90" >
-       Mouselook
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonMouselook"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonMouselook"
-           top_delta="0"
-           width="170">
-              <icons_combo_box.commit_callback
-              function="Joystick.Refresh"/>
-              <icons_combo_box.drop_down_button
-              image_overlay="None"
-              image_overlay_alignment="left"
-              imgoverlay_label_space="3"
-              pad_left="3"/>
-              <icons_combo_box.item
-                 name="none"
-                 value="-1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="None"
-                   value="None"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_a"
-                 value="0">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button A"
-                   value="Button_A"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_b"
-                 value="1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button B"
-                   value="Button_B"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_y"
-                 value="3">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button Y"
-                   value="Button_Y"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_x"
-                 value="2">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button X"
-                   value="Button_X"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="back"
-                 value="6">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Back"
-                   value="Button_Back"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="start"
-                 value="7">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Start"
-                   value="Button_Start"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_left"
-                 value="4">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Left Shoulder Button"
-                   value="Left_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_right"
-                 value="5">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Right Shoulder Button"
-                   value="Right_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_l"
-                 value="8">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Left"
-                   value="Left_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_r"
-                 value="9">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Right"
-                   value="Right_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-          </icons_combo_box>
-        <text
-       height="18"
-       top_pad="5"
-       layout="topleft"
-       left_delta="-90"
-       name="JoystickButtonFlycam"
-       width="90" >
-       Toggle Flycam
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonFlycam"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonFlycam"
-           top_delta="0"
-           width="170">
-              <icons_combo_box.commit_callback
-              function="Joystick.Refresh"/>
-              <icons_combo_box.drop_down_button
-              image_overlay="None"
-              image_overlay_alignment="left"
-              imgoverlay_label_space="3"
-              pad_left="3"/>
-              <icons_combo_box.item
-                 name="none"
-                 value="-1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="None"
-                   value="None"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_a"
-                 value="0">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button A"
-                   value="Button_A"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_b"
-                 value="1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button B"
-                   value="Button_B"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_y"
-                 value="3">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button Y"
-                   value="Button_Y"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_x"
-                 value="2">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button X"
-                   value="Button_X"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="back"
-                 value="6">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Back"
-                   value="Button_Back"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="start"
-                 value="7">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Start"
-                   value="Button_Start"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_left"
-                 value="4">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Left Shoulder Button"
-                   value="Left_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_right"
-                 value="5">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Right Shoulder Button"
-                   value="Right_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_l"
-                 value="8">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Left"
-                   value="Left_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_r"
-                 value="9">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Right"
-                   value="Right_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-          </icons_combo_box>
-        <text
-       height="18"
-       top_delta="-140"
-       label_width="125"
-       layout="topleft"
-       left_pad="10"
-       name="JoystickButtonZoomOut"
-       width="90" >
-       Zoom Out
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonZoomOut"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonZoomOut"
-           top_delta="0"
-           width="170">
-              <icons_combo_box.commit_callback
-              function="Joystick.Refresh"/>
-              <icons_combo_box.drop_down_button
-              image_overlay="None"
-              image_overlay_alignment="left"
-              imgoverlay_label_space="3"
-              pad_left="3"/>
-              <icons_combo_box.item
-                 name="none"
-                 value="-1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="None"
-                   value="None"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_a"
-                 value="0">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button A"
-                   value="Button_A"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_b"
-                 value="1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button B"
-                   value="Button_B"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_y"
-                 value="3">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button Y"
-                   value="Button_Y"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_x"
-                 value="2">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button X"
-                   value="Button_X"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="back"
-                 value="6">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Back"
-                   value="Button_Back"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="start"
-                 value="7">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Start"
-                   value="Button_Start"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_left"
-                 value="4">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Left Shoulder Button"
-                   value="Left_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_right"
-                 value="5">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Right Shoulder Button"
-                   value="Right_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_l"
-                 value="8">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Left"
-                   value="Left_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_r"
-                 value="9">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Right"
-                   value="Right_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-          </icons_combo_box>
-        <text
-       height="18"
-       top_pad="5"
-       label_width="125"
-       layout="topleft"
-       left_delta="-90"
-       name="JoystickButtonZoomIn"
-       width="90" >
-       Zoom In
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonZoomIn"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonZoomIn"
-           top_delta="0"
-           width="170">
-              <icons_combo_box.commit_callback
-              function="Joystick.Refresh"/>
-              <icons_combo_box.drop_down_button
-              image_overlay="None"
-              image_overlay_alignment="left"
-              imgoverlay_label_space="3"
-              pad_left="3"/>
-              <icons_combo_box.item
-                 name="none"
-                 value="-1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="None"
-                   value="None"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_a"
-                 value="0">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button A"
-                   value="Button_A"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_b"
-                 value="1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button B"
-                   value="Button_B"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_y"
-                 value="3">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button Y"
-                   value="Button_Y"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_x"
-                 value="2">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button X"
-                   value="Button_X"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="back"
-                 value="6">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Back"
-                   value="Button_Back"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="start"
-                 value="7">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Start"
-                   value="Button_Start"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_left"
-                 value="4">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Left Shoulder Button"
-                   value="Left_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_right"
-                 value="5">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Right Shoulder Button"
-                   value="Right_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_l"
-                 value="8">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Left"
-                   value="Left_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_r"
-                 value="9">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Right"
-                   value="Right_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-          </icons_combo_box>
-        <text
-       height="18"
-       top_pad="5"
-       label_width="125"
-       layout="topleft"
-       left_delta="-90"
-       name="JoystickButtonZoomDefault"
-       width="90" >
-       Zoom Default
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonZoomDefault"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonZoomDefault"
-           top_delta="0"
-           width="170">
-              <icons_combo_box.commit_callback
-              function="Joystick.Refresh"/>
-              <icons_combo_box.drop_down_button
-              image_overlay="None"
-              image_overlay_alignment="left"
-              imgoverlay_label_space="3"
-              pad_left="3"/>
-              <icons_combo_box.item
-                 name="none"
-                 value="-1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="None"
-                   value="None"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_a"
-                 value="0">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button A"
-                   value="Button_A"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_b"
-                 value="1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button B"
-                   value="Button_B"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_y"
-                 value="3">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button Y"
-                   value="Button_Y"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_x"
-                 value="2">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button X"
-                   value="Button_X"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="back"
-                 value="6">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Back"
-                   value="Button_Back"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="start"
-                 value="7">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Start"
-                   value="Button_Start"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_left"
-                 value="4">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Left Shoulder Button"
-                   value="Left_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_right"
-                 value="5">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Right Shoulder Button"
-                   value="Right_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_l"
-                 value="8">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Left"
-                   value="Left_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_r"
-                 value="9">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Right"
-                   value="Right_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-          </icons_combo_box>
-        <text
-        height="18"
-       top_pad="5"
-       label_width="125"
-       layout="topleft"
-       left_delta="-90"
-       name="JoystickButtonRollLeft"
-       width="90" >
-       Roll Left
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonRollLeft"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonRollLeft"
-           top_delta="0"
-           width="170">
-              <icons_combo_box.commit_callback
-              function="Joystick.Refresh"/>
-              <icons_combo_box.drop_down_button
-              image_overlay="None"
-              image_overlay_alignment="left"
-              imgoverlay_label_space="3"
-              pad_left="3"/>
-              <icons_combo_box.item
-                 name="none"
-                 value="-1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="None"
-                   value="None"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_a"
-                 value="0">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button A"
-                   value="Button_A"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_b"
-                 value="1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button B"
-                   value="Button_B"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_y"
-                 value="3">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button Y"
-                   value="Button_Y"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_x"
-                 value="2">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button X"
-                   value="Button_X"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="back"
-                 value="6">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Back"
-                   value="Button_Back"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="start"
-                 value="7">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Start"
-                   value="Button_Start"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_left"
-                 value="4">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Left Shoulder Button"
-                   value="Left_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_right"
-                 value="5">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Right Shoulder Button"
-                   value="Right_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_l"
-                 value="8">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Left"
-                   value="Left_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_r"
-                 value="9">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Right"
-                   value="Right_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-          </icons_combo_box>
-        <text
-       height="18"
-       top_pad="5"
-       label_width="125"
-       layout="topleft"
-       left_delta="-90"
-       name="JoystickButtonRollRight"
-       width="90" >
-       Roll Right
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonRollRight"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonRollRight"
-           top_delta="0"
-           width="170">
-              <icons_combo_box.commit_callback
-              function="Joystick.Refresh"/>
-              <icons_combo_box.drop_down_button
-              image_overlay="None"
-              image_overlay_alignment="left"
-              imgoverlay_label_space="3"
-              pad_left="3"/>
-              <icons_combo_box.item
-                 name="none"
-                 value="-1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="None"
-                   value="None"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_a"
-                 value="0">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button A"
-                   value="Button_A"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_b"
-                 value="1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button B"
-                   value="Button_B"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_y"
-                 value="3">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button Y"
-                   value="Button_Y"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_x"
-                 value="2">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button X"
-                   value="Button_X"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="back"
-                 value="6">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Back"
-                   value="Button_Back"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="start"
-                 value="7">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Start"
-                   value="Button_Start"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_left"
-                 value="4">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Left Shoulder Button"
-                   value="Left_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_right"
-                 value="5">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Right Shoulder Button"
-                   value="Right_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_l"
-                 value="8">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Left"
-                   value="Left_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_r"
-                 value="9">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Right"
-                   value="Right_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-          </icons_combo_box>
-        <text
-       height="18"
-       top_pad="5"
-       label_width="125"
-       layout="topleft"
-       left_delta="-90"
-       name="JoystickButtonRollDefault"
-       width="90" >
-       Roll Default
-       </text>
-        <icons_combo_box
-           follows="left|top|right"
-           control_name="JoystickButtonRollDefault"
-           height="23"
-           layout="topleft"
-           left_pad="0"
-           name="JoystickButtonRollDefault"
-           top_delta="0"
-           width="170">
-              <icons_combo_box.commit_callback
-              function="Joystick.Refresh"/>
-              <icons_combo_box.drop_down_button
-              image_overlay="None"
-              image_overlay_alignment="left"
-              imgoverlay_label_space="3"
-              pad_left="3"/>
-              <icons_combo_box.item
-                 name="none"
-                 value="-1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="None"
-                   value="None"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_a"
-                 value="0">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button A"
-                   value="Button_A"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_b"
-                 value="1">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button B"
-                   value="Button_B"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_y"
-                 value="3">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button Y"
-                   value="Button_Y"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="btn_x"
-                 value="2">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Button X"
-                   value="Button_X"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="back"
-                 value="6">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Back"
-                   value="Button_Back"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="start"
-                 value="7">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Start"
-                   value="Button_Start"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_left"
-                 value="4">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Left Shoulder Button"
-                   value="Left_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="button_right"
-                 value="5">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Right Shoulder Button"
-                   value="Right_Button"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_l"
-                 value="8">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Left"
-                   value="Left_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-              <icons_combo_box.item
-                 name="thumb_r"
-                 value="9">
-                 <item.columns
-                   halign="left"
-                   type="icontext"
-                   label="Thumbstick Right"
-                   value="Right_Thumb_Press"
-                   width="20"/>
-               </icons_combo_box.item>
-          </icons_combo_box>
-
     <button
      follows="left|top"
      height="22"
@@ -2547,16 +900,7 @@
      layout="topleft"
      left="359"
      name="SpaceNavigatorDefaults"
-     top="417"
-     width="200" />
-     <button
-     follows="left|top"
-     height="22"
-     label="Xbox Defaults"
-     layout="topleft"
-     left="359"
-     name="XboxDefaults"
-     top="445"
+     top="437"
      width="200" />
     <button
      follows="right|bottom"
@@ -2564,9 +908,9 @@
      label="OK"
      label_selected="OK"
      layout="topleft"
-     left="359"
+     left_delta="0"
      name="ok_btn"
-     top="650"
+     top_pad="9"
      width="98" />
     <button
      follows="right|bottom"

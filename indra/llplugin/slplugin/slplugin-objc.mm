@@ -7,21 +7,21 @@
  * $LicenseInfo:firstyear=2010&license=viewerlgpl$
  * Second Life Viewer Source Code
  * Copyright (C) 2010, Linden Research, Inc.
- * 
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation;
  * version 2.1 of the License only.
- * 
+ *
  * This library is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * Lesser General Public License for more details.
- * 
+ *
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
- * 
+ *
  * Linden Research, Inc., 945 Battery Street, San Francisco, CA  94111  USA
  * $/LicenseInfo$
  *
@@ -34,37 +34,104 @@
 
 #include "slplugin-objc.h"
 
+// libobjc runtime entry points used by @autoreleasepool; declared here so we
+// can push/pop pools across the C++ event-loop function boundaries in
+// slplugin.cpp where lexical @autoreleasepool blocks don't fit.
+extern "C" {
+    void *objc_autoreleasePoolPush(void);
+    void  objc_autoreleasePoolPop(void *pool);
+}
+
+// CEF on macOS requires the running NSApplication to implement the
+// CrAppProtocol / CefAppProtocol selectors -isHandlingSendEvent and
+// -setHandlingSendEvent:. CEF's message pump (CefDoMessageLoopWork, driven by
+// the CEF media plugin) sends -isHandlingSendEvent to NSApp directly; if the
+// app object doesn't respond it crashes with:
+//
+//     -[NSApplication isHandlingSendEvent]: unrecognized selector
+//
+// SLPlugin's NSApp comes from NSApplicationLoad() - a vanilla NSApplication
+// that doesn't implement these - so add them via a category. The ObjC runtime
+// installs categories at image load, before the event loop runs, so the pump
+// can never hit an unrecognized selector. processEvents() brackets its
+// -sendEvent: call (below) to keep the reported state accurate.
+static BOOL sHandlingSendEvent = NO;
+
+@interface NSApplication (SLPluginCefAppProtocol)
+- (BOOL)isHandlingSendEvent;
+- (void)setHandlingSendEvent:(BOOL)handlingSendEvent;
+@end
+
+@implementation NSApplication (SLPluginCefAppProtocol)
+- (BOOL)isHandlingSendEvent
+{
+    return sHandlingSendEvent;
+}
+- (void)setHandlingSendEvent:(BOOL)handlingSendEvent
+{
+    sHandlingSendEvent = handlingSendEvent;
+}
+@end
+
 //Note: NSApp is a global defined by cocoa which is an id to the application.
 
 void LLCocoaPlugin::setupCocoa()
 {
-	static bool inited = false;
-	
-	if(!inited)
-	{
+    static bool inited = false;
+
+    if(!inited)
+    {
         @autoreleasepool {
             // The following prevents the Cocoa command line parser from trying to open 'unknown' arguements as documents.
             // ie. running './secondlife -set Language fr' would cause a pop-up saying can't open document 'fr'
             // when init'ing the Cocoa App window.
             [[NSUserDefaults standardUserDefaults] setObject:@"NO" forKey:@"NSTreatUnknownArgumentsAsOpen"];
-            
-            //    Needed for Carbon based applications which call into Cocoa
+
+            // This is a bit of voodoo taken from the Apple sample code "CarbonCocoa_PictureCursor":
+            //   http://developer.apple.com/samplecode/CarbonCocoa_PictureCursor/index.html
+
+            //  Needed for Carbon based applications which call into Cocoa
             NSApplicationLoad();
-            
-            //    Must first call [[[NSWindow alloc] init] release] to get the NSWindow machinery set up so that NSCursor can use a window to cache the cursor image
+
+            //  Must first allocate an NSWindow to get the NSWindow machinery set up so that NSCursor can use a window to cache the cursor image
             (void)[[NSWindow alloc] init];
-            
+
             mPluginWindow = [NSApp mainWindow];
         }
-		
-		inited = true;
-	}
+
+        inited = true;
+    }
 }
 
-LLCocoaPlugin::LLCocoaPlugin():mHackState(0)
+// ARC autorelease pools are normally lexically scoped (@autoreleasepool { ... }),
+// but the C++ slplugin event loop pushes/pops pools across function boundaries,
+// so we go directly to the runtime entry points that back @autoreleasepool.
+static void *sPool = NULL;
+
+void LLCocoaPlugin::createAutoReleasePool()
+{
+    if (!sPool)
+    {
+        sPool = objc_autoreleasePoolPush();
+    }
+}
+
+void LLCocoaPlugin::deleteAutoReleasePool()
+{
+    if (sPool)
+    {
+        objc_autoreleasePoolPop(sPool);
+        sPool = NULL;
+    }
+}
+
+LLCocoaPlugin::LLCocoaPlugin():mFrontWindow(nullptr), mPluginWindow(nullptr), mHackState(0)
 {
     NSArray* window_list = [NSApp orderedWindows];
-    mFrontWindow = [window_list objectAtIndex:0];
+    if ([window_list count] > 0)
+    {
+        mFrontWindow = [window_list objectAtIndex:0];
+    }
 }
 
 void LLCocoaPlugin::processEvents()
@@ -72,7 +139,12 @@ void LLCocoaPlugin::processEvents()
      // Some plugins (webkit at least) will want an event loop.  This qualifies.
     NSEvent * event;
     event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
+    // Bracket the dispatch so CEF's -isHandlingSendEvent (see the category
+    // above) reports true while we're inside -sendEvent:, the way a hand-written
+    // CefAppProtocol app would.
+    [NSApp setHandlingSendEvent:YES];
     [NSApp sendEvent: event];
+    [NSApp setHandlingSendEvent:NO];
 }
 
 
@@ -86,12 +158,12 @@ void LLCocoaPlugin::setupGroup()
     //    {
     //        // Start out with a window layer that's way out in front (fixes the problem with the menubar not getting hidden on first switch to fullscreen youtube)
     //        SetWindowGroupName(layer_group, CFSTR("SLPlugin Layer"));
-    //        SetWindowGroupLevel(layer_group, kCGOverlayWindowLevel);		
+    //        SetWindowGroupLevel(layer_group, kCGOverlayWindowLevel);
     //    }
-    
+
 }
 
-void LLCocoaPlugin::updateWindows()  
+void LLCocoaPlugin::updateWindows()
 {
 //    NSArray* window_list = [NSApp orderedWindows];
 //    NSWindow* current_window = [window_list objectAtIndex:0];
@@ -99,38 +171,38 @@ void LLCocoaPlugin::updateWindows()
 //    bool this_is_front_process = false;
 //    bool parent_is_front_process = false;
 //
-//    
+//
 //    // Check for a change in this process's frontmost window.
 //    if ( current_window != mFrontWindow )
 //    {
 //        // and figure out whether this process or its parent are currently frontmost
 //        if ( current_window == parent_window ) parent_is_front_process = true;
 //        if ( current_window == mPluginWindow ) this_is_front_process = true;
-//    
+//
 //        if (current_window != NULL && mFrontWindow == NULL)
 //        {
 //            // Opening the first window
-//            
+//
 //            if(mHackState == 0)
 //            {
 //                // Next time through the event loop, lower the window group layer
 //                mHackState = 1;
 //            }
-//            
+//
 //            if(parent_is_front_process)
 //            {
 //                // Bring this process's windows to the front.
 //                [mPluginWindow makeKeyAndOrderFront:NSApp];
 //                [mPluginWindow setOrderedIndex:0];
 //            }
-//            
+//
 //            [NSApp activateIgnoringOtherApps:YES];
 //        }
-//        
+//
 //        else if (( current_window == NULL) && (mFrontWindow != NULL))
 //        {
 //            // Closing the last window
-//            
+//
 //            if(this_is_front_process)
 //            {
 //                // Try to bring this process's parent to the front
@@ -147,7 +219,7 @@ void LLCocoaPlugin::updateWindows()
 ////            }
 //            mHackState = 2;
 //        }
-//        
+//
 //        mFrontWindow = [window_list objectAtIndex:0];
 //    }
  }

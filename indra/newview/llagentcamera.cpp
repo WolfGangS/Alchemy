@@ -29,6 +29,7 @@
 
 #include "pipeline.h"
 
+#include "alfarplane.h"
 #include "aoengine.h"
 #include "llagent.h"
 #include "llanimationstates.h"
@@ -38,6 +39,8 @@
 #include "lljoystickbutton.h"
 #include "llmorphview.h"
 #include "llmoveview.h"
+#include "llnotificationsutil.h"
+#include "llrender.h"
 #include "llselectmgr.h"
 #include "llsmoothstep.h"
 #include "lltoolmgr.h"
@@ -55,9 +58,6 @@
 #include "rlvactions.h"
 #include "rlvhandler.h"
 // [/RLVa:KB]
-#include "llnotificationsutil.h"
-
-#include "alcinematicmode.h"
 
 using namespace LLAvatarAppearanceDefines;
 
@@ -90,6 +90,7 @@ const F32 CAMERA_FUDGE_FROM_OBJECT = 16.f;
 const F32 MAX_CAMERA_SMOOTH_DISTANCE = 50.0f;
 
 const F32 HEAD_BUFFER_SIZE = 0.3f;
+const F64 FOLLOW_CAM_PARAM_LOSS_GRACE_PERIOD = 3.0;
 
 const F32 CUSTOMIZE_AVATAR_CAMERA_ANIM_SLOP = 0.1f;
 
@@ -131,14 +132,14 @@ LLAgentCamera::LLAgentCamera() :
     mHUDTargetZoom(1.f),
     mHUDCurZoom(1.f),
 
-    mForceMouselook(FALSE),
+    mForceMouselook(false),
 
     mCameraMode( CAMERA_MODE_THIRD_PERSON ),
     mLastCameraMode( CAMERA_MODE_THIRD_PERSON ),
 
     mCameraPreset(CAMERA_PRESET_REAR_VIEW),
 
-    mCameraAnimating( FALSE ),
+    mCameraAnimating( false ),
     mAnimationCameraStartGlobal(),
     mAnimationFocusStartGlobal(),
     mAnimationTimer(),
@@ -154,21 +155,24 @@ LLAgentCamera::LLAgentCamera() :
     mTargetCameraDistance(2.f),
     mCameraZoomFraction(1.f),           // deprecated
     mThirdPersonHeadOffset(0.f, 0.f, 1.f),
-    mSitCameraEnabled(FALSE),
+    mSitCameraEnabled(false),
     mCameraSmoothingLastPositionGlobal(),
     mCameraSmoothingLastPositionAgent(),
+    mCameraSmoothingLastFocusGlobal(),
+    mCameraSmoothingLastFocusValid(false),
     mCameraSmoothingStop(false),
 
     mCameraUpVector(LLVector3::z_axis), // default is straight up
 
-    mFocusOnAvatar(TRUE),
-    mAllowChangeToFollow(FALSE),
+    mFocusOnAvatar(true),
+    mAllowChangeToFollow(false),
+    mLastValidFollowCamParamsTime(0.0),
     mFocusGlobal(),
     mFocusTargetGlobal(),
     mFocusObject(NULL),
     mFocusObjectDist(0.f),
     mFocusObjectOffset(),
-    mTrackFocusObject(TRUE),
+    mTrackFocusObject(true),
 
     mAtKey(0), // Either 1, 0, or -1... indicates that movement-key is pressed
     mWalkKey(0), // like AtKey, but causes less forward thrust
@@ -212,7 +216,8 @@ void LLAgentCamera::init()
 {
     // *Note: this is where LLViewerCamera::getInstance() used to be constructed.
 
-    mDrawDistance = gSavedSettings.getF32("RenderFarClip");
+    // LLPipeline::updateReverseZ clamps it again when the depth convention changes.
+    mDrawDistance = ALFarPlane::clampDrawDistance(gSavedSettings.getF32("RenderFarClip"), LLRender::sReverseZ);
 
     LLViewerCamera::getInstance()->setView(DEFAULT_FIELD_OF_VIEW);
     // Leave at 0.1 meters until we have real near clip management
@@ -290,7 +295,7 @@ LLAgentCamera::~LLAgentCamera()
 //-----------------------------------------------------------------------------
 // resetView()
 //-----------------------------------------------------------------------------
-void LLAgentCamera::resetView(BOOL reset_camera, BOOL change_camera)
+void LLAgentCamera::resetView(bool reset_camera, bool change_camera)
 {
     if (gDisconnected)
     {
@@ -299,7 +304,7 @@ void LLAgentCamera::resetView(BOOL reset_camera, BOOL change_camera)
 
     if (gAgent.getAutoPilot())
     {
-        gAgent.stopAutoPilot(TRUE);
+        gAgent.stopAutoPilot(true);
     }
 
     LLSelectMgr::getInstance()->unhighlightAll();
@@ -320,7 +325,7 @@ void LLAgentCamera::resetView(BOOL reset_camera, BOOL change_camera)
         gMenuHolder->hideMenus();
     }
 
-    if (change_camera && !LLPipeline::FreezeTime)
+    if (change_camera && !gSavedSettings.getBOOL("FreezeTime"))
     {
         changeCameraToDefault();
 
@@ -338,7 +343,6 @@ void LLAgentCamera::resetView(BOOL reset_camera, BOOL change_camera)
         //Camera Tool is needed for Free Camera Control Mode
         if (!LLFloaterCamera::inFreeCameraMode())
         {
-
             if (LLFloaterReg::instanceVisible("build"))
                 LLFloaterReg::hideInstance("build");
 
@@ -350,7 +354,7 @@ void LLAgentCamera::resetView(BOOL reset_camera, BOOL change_camera)
     }
 
 
-    if (reset_camera && !LLPipeline::FreezeTime)
+    if (reset_camera && !gSavedSettings.getBOOL("FreezeTime"))
     {
         if (!gViewerWindow->getLeftMouseDown() && cameraThirdPerson())
         {
@@ -361,7 +365,7 @@ void LLAgentCamera::resetView(BOOL reset_camera, BOOL change_camera)
             gAgent.resetAxes(lerp(gAgent.getAtAxis(), agent_at_axis, LLSmoothInterpolation::getInterpolant(0.3f)));
         }
 
-        setFocusOnAvatar(TRUE, ANIMATE);
+        setFocusOnAvatar(true, ANIMATE);
 
         mCameraFOVZoomFactor = 0.f;
 
@@ -396,7 +400,7 @@ void LLAgentCamera::unlockView()
         {
             setFocusGlobal(LLVector3d::zero, gAgentAvatarp->mID);
         }
-        setFocusOnAvatar(FALSE, FALSE); // no animation
+        setFocusOnAvatar(false, false); // no animation
     }
 }
 
@@ -416,9 +420,9 @@ void LLAgentCamera::slamLookAt(const LLVector3 &look_at)
 //-----------------------------------------------------------------------------
 LLVector3 LLAgentCamera::calcFocusOffset(LLViewerObject *object, LLVector3 original_focus_point, S32 x, S32 y)
 {
-    const LLMatrix4a& obj_matrix = object->getRenderMatrix();
-    const LLQuaternion obj_rot = object->getRenderRotation();
-    const LLVector3 obj_pos = object->getRenderPosition();
+    LLMatrix4 obj_matrix = object->getRenderMatrix().toMatrix4();
+    LLQuaternion obj_rot = object->getRenderRotation();
+    LLVector3 obj_pos = object->getRenderPosition();
 
     // if is avatar - don't do any funk heuristics to position the focal point
     // see DEV-30589
@@ -438,11 +442,8 @@ LLVector3 LLAgentCamera::calcFocusOffset(LLViewerObject *object, LLVector3 origi
     // make sure they object extents are non-zero
     object_extents.clamp(0.001f, F32_MAX);
 
-    auto& viewerCamera = LLViewerCamera::instance();
-    const auto& viewer_camera_origin = viewerCamera.getOrigin();
-
     // obj_to_cam_ray is unit vector pointing from object center to camera, in the coordinate frame of the object
-    LLVector3 obj_to_cam_ray = obj_pos - viewer_camera_origin;
+    LLVector3 obj_to_cam_ray = obj_pos - LLViewerCamera::getInstance()->getOrigin();
     obj_to_cam_ray.rotVec(inv_obj_rot);
     obj_to_cam_ray.normalize();
 
@@ -455,24 +456,24 @@ LLVector3 LLAgentCamera::calcFocusOffset(LLViewerObject *object, LLVector3 origi
 
     // find the largest ratio stored in obj_to_cam_ray_proportions
     // this corresponds to the object's local axial plane (XY, YZ, XZ) that is *most* facing the camera
-    LLVector4a focus_plane_normal;
+    LLVector3 longest_object_axis;
     // is x-axis longest?
     if (obj_to_cam_ray_proportions.mV[VX] > obj_to_cam_ray_proportions.mV[VY]
         && obj_to_cam_ray_proportions.mV[VX] > obj_to_cam_ray_proportions.mV[VZ])
     {
         // then grab it
-        focus_plane_normal = obj_matrix.getRow<LLMatrix4a::ROW_FWD>();
+        longest_object_axis.setVec(obj_matrix.getFwdRow4());
     }
     // is y-axis longest?
     else if (obj_to_cam_ray_proportions.mV[VY] > obj_to_cam_ray_proportions.mV[VZ])
     {
         // then grab it
-        focus_plane_normal = obj_matrix.getRow<LLMatrix4a::ROW_LEFT>();
+        longest_object_axis.setVec(obj_matrix.getLeftRow4());
     }
     // otherwise, use z axis
     else
     {
-        focus_plane_normal = obj_matrix.getRow<LLMatrix4a::ROW_UP>();
+        longest_object_axis.setVec(obj_matrix.getUpRow4());
     }
 
     // Use this axis as the normal to project mouse click on to plane with that normal, at the object center.
@@ -481,14 +482,15 @@ LLVector3 LLAgentCamera::calcFocusOffset(LLViewerObject *object, LLVector3 origi
     // We do this to allow the camera rotation tool to "tumble" the object by rotating the camera.
     // If the focus point were the object surface under the mouse, camera rotation would introduce an undesirable
     // eccentricity to the object orientation
-    focus_plane_normal.normalize3fast();
+    LLVector3 focus_plane_normal(longest_object_axis);
+    focus_plane_normal.normalize();
 
     LLVector3d focus_pt_global;
-    gViewerWindow->mousePointOnPlaneGlobal(focus_pt_global, x, y, gAgent.getPosGlobalFromAgent(obj_pos), LLVector3(focus_plane_normal.getF32ptr()));
+    gViewerWindow->mousePointOnPlaneGlobal(focus_pt_global, x, y, gAgent.getPosGlobalFromAgent(obj_pos), focus_plane_normal);
     LLVector3 focus_pt = gAgent.getPosAgentFromGlobal(focus_pt_global);
 
     // find vector from camera to focus point in object space
-    LLVector3 camera_to_focus_vec = focus_pt - viewer_camera_origin;
+    LLVector3 camera_to_focus_vec = focus_pt - LLViewerCamera::getInstance()->getOrigin();
     camera_to_focus_vec.rotVec(inv_obj_rot);
 
     // find vector from object origin to focus point in object coordinates
@@ -555,13 +557,13 @@ LLVector3 LLAgentCamera::calcFocusOffset(LLViewerObject *object, LLVector3 origi
     // NOTE: leave focus point in middle of avatars, since the behavior you want when alt-zooming on avatars
     // is almost always "tumble about middle" and not "spin around surface point"
     {
-        LLVector3 obj_rel = original_focus_point - obj_pos;
+        LLVector3 obj_rel = original_focus_point - object->getRenderPosition();
 
         //now that we have the object relative position, we should bias toward the center of the object
         //based on the distance of the camera to the focus point vs. the distance of the camera to the focus
 
-        F32 relDist = llabs(obj_rel * viewerCamera.getAtAxis());
-        F32 viewDist = dist_vec(obj_pos + obj_rel, viewer_camera_origin);
+        F32 relDist = llabs(obj_rel * LLViewerCamera::getInstance()->getAtAxis());
+        F32 viewDist = dist_vec(obj_pos + obj_rel, LLViewerCamera::getInstance()->getOrigin());
 
 
         LLBBox obj_bbox = object->getBoundingBoxAgent();
@@ -589,16 +591,16 @@ LLVector3 LLAgentCamera::calcFocusOffset(LLViewerObject *object, LLVector3 origi
 //-----------------------------------------------------------------------------
 // calcCameraMinDistance()
 //-----------------------------------------------------------------------------
-BOOL LLAgentCamera::calcCameraMinDistance(F32 &obj_min_distance)
+bool LLAgentCamera::calcCameraMinDistance(F32 &obj_min_distance)
 {
-    BOOL soft_limit = FALSE; // is the bounding box to be treated literally (volumes) or as an approximation (avatars)
+    bool soft_limit = false; // is the bounding box to be treated literally (volumes) or as an approximation (avatars)
 
     if (!mFocusObject || mFocusObject->isDead() ||
         mFocusObject->isMesh() ||
         isDisableCameraConstraints())
     {
         obj_min_distance = 0.f;
-        return TRUE;
+        return true;
     }
 
     if (mFocusObject->mDrawable.isNull())
@@ -610,7 +612,7 @@ BOOL LLAgentCamera::calcCameraMinDistance(F32 &obj_min_distance)
         LL_ERRS() << "Focus object with no drawable!" << LL_ENDL;
 #endif
         obj_min_distance = 0.f;
-        return TRUE;
+        return true;
     }
 
     LLQuaternion inv_object_rot = ~mFocusObject->getRenderRotation();
@@ -629,20 +631,20 @@ BOOL LLAgentCamera::calcCameraMinDistance(F32 &obj_min_distance)
         object_extents.mV[VX] *= AVATAR_ZOOM_MIN_X_FACTOR;
         object_extents.mV[VY] *= AVATAR_ZOOM_MIN_Y_FACTOR;
         object_extents.mV[VZ] *= AVATAR_ZOOM_MIN_Z_FACTOR;
-        soft_limit = TRUE;
+        soft_limit = true;
     }
     LLVector3 abs_target_offset = target_offset_origin;
     abs_target_offset.abs();
 
     LLVector3 target_offset_dir = target_offset_origin;
 
-    BOOL target_outside_object_extents = FALSE;
+    bool target_outside_object_extents = false;
 
     for (U32 i = VX; i <= VZ; i++)
     {
         if (abs_target_offset.mV[i] * 2.f > object_extents.mV[i] + OBJECT_EXTENTS_PADDING)
         {
-            target_outside_object_extents = TRUE;
+            target_outside_object_extents = true;
         }
         if (camera_offset_target.mV[i] > 0.f)
         {
@@ -739,11 +741,11 @@ BOOL LLAgentCamera::calcCameraMinDistance(F32 &obj_min_distance)
     {
         if (camera_offset_clip > 0.f && target_offset_clip > 0.f)
         {
-            return FALSE;
+            return false;
         }
         else if (camera_offset_clip < 0.f && target_offset_clip < 0.f)
         {
-            return FALSE;
+            return false;
         }
     }
 
@@ -752,7 +754,7 @@ BOOL LLAgentCamera::calcCameraMinDistance(F32 &obj_min_distance)
 
     obj_min_distance += LLViewerCamera::getInstance()->getNear() + (soft_limit ? 0.1f : 0.2f);
 
-    return TRUE;
+    return true;
 }
 
 F32 LLAgentCamera::getCameraZoomFraction(bool get_third_person)
@@ -764,11 +766,6 @@ F32 LLAgentCamera::getCameraZoomFraction(bool get_third_person)
     {
         // already [0,1]
         return mHUDTargetZoom;
-    }
-
-    if (isDisableCameraConstraints())
-    {
-        return mCameraZoomFraction;
     }
 
     if (get_third_person || (mFocusOnAvatar && cameraThirdPerson()))
@@ -784,6 +781,10 @@ F32 LLAgentCamera::getCameraZoomFraction(bool get_third_person)
 
     F32 min_zoom;
     F32 max_zoom = getCameraMaxZoomDistance();
+    if (isDisableCameraConstraints())
+    {
+        max_zoom = MAX_CAMERA_DISTANCE_FROM_OBJECT;
+    }
 
     F32 distance = (F32)mCameraFocusOffsetTarget.magVec();
     if (mFocusObject.notNull())
@@ -815,10 +816,6 @@ void LLAgentCamera::setCameraZoomFraction(F32 fraction)
     {
         mHUDTargetZoom = fraction;
     }
-    else if (isDisableCameraConstraints())
-    {
-        mCameraZoomFraction = fraction;
-    }
     else if (mFocusOnAvatar && cameraThirdPerson())
     {
         mCameraZoomFraction = rescale(fraction, 0.f, 1.f, MAX_ZOOM_FRACTION, MIN_ZOOM_FRACTION);
@@ -833,16 +830,23 @@ void LLAgentCamera::setCameraZoomFraction(F32 fraction)
     {
         F32 min_zoom = LAND_MIN_ZOOM;
         F32 max_zoom = getCameraMaxZoomDistance();
+        if (isDisableCameraConstraints())
+        {
+            max_zoom = MAX_CAMERA_DISTANCE_FROM_OBJECT;
+        }
 
         if (mFocusObject.notNull())
         {
-            if (mFocusObject->isAvatar())
+            if (mFocusObject.notNull())
             {
-                min_zoom = AVATAR_MIN_ZOOM;
-            }
-            else
-            {
-                min_zoom = OBJECT_MIN_ZOOM;
+                if (mFocusObject->isAvatar())
+                {
+                    min_zoom = AVATAR_MIN_ZOOM;
+                }
+                else
+                {
+                    min_zoom = OBJECT_MIN_ZOOM;
+                }
             }
         }
 
@@ -1010,6 +1014,10 @@ void LLAgentCamera::cameraZoomIn(const F32 fraction)
             new_distance = llclamp(new_distance, APPEARANCE_MIN_ZOOM, APPEARANCE_MAX_ZOOM);
         }
     }
+    else
+    {
+        new_distance = llmin(new_distance, getCameraMaxZoomDistance());
+    }
 
 // [RLVa:KB] - Checked: 2.0.0
     if ( (RlvActions::isRlvEnabled()) && (!allowFocusOffsetChange(new_distance * camera_offset_unit)) )
@@ -1033,10 +1041,10 @@ void LLAgentCamera::cameraOrbitIn(const F32 meters)
 
         mCameraZoomFraction = (mTargetCameraDistance - meters) / camera_offset_dist;
 
-        if (!LLPipeline::FreezeTime && mCameraZoomFraction < MIN_ZOOM_FRACTION && meters > 0.f)
+        if (!gSavedSettings.getBOOL("FreezeTime") && mCameraZoomFraction < MIN_ZOOM_FRACTION && meters > 0.f)
         {
             // No need to animate, camera is already there.
-            changeCameraToMouselook(FALSE);
+            changeCameraToMouselook(false);
         }
 
         if (!isDisableCameraConstraints())
@@ -1078,6 +1086,10 @@ void LLAgentCamera::cameraOrbitIn(const F32 meters)
                 new_distance = llclamp(new_distance, APPEARANCE_MIN_ZOOM, APPEARANCE_MAX_ZOOM);
             }
         }
+        else
+        {
+            new_distance = llmin(new_distance, getCameraMaxZoomDistance());
+        }
 
 // [RLVa:KB] - Checked: 2.0.0
         if ( (RlvActions::isRlvEnabled()) && (!allowFocusOffsetChange(new_distance * camera_offset_unit)) )
@@ -1088,6 +1100,13 @@ void LLAgentCamera::cameraOrbitIn(const F32 meters)
         mCameraFocusOffsetTarget = new_distance * camera_offset_unit;
         cameraZoomIn(1.f);
     }
+}
+
+void LLAgentCamera::setCameraSmoothingLastPositionGlobal(const LLVector3d& camera_position_global)
+{
+    mCameraSmoothingLastPositionGlobal = camera_position_global;
+    mCameraSmoothingLastFocusGlobal = mFocusGlobal;
+    mCameraSmoothingLastFocusValid = true;
 }
 
 //-----------------------------------------------------------------------------
@@ -1105,7 +1124,7 @@ void LLAgentCamera::cameraPanIn(F32 meters)
     // don't enforce zoom constraints as this is the only way for users to get past them easily
     updateFocusOffset();
     // NOTE: panning movements expect the camera to move exactly with the focus target, not animated behind -Nyx
-    mCameraSmoothingLastPositionGlobal = calcCameraPositionTargetGlobal();
+    setCameraSmoothingLastPositionGlobal(calcCameraPositionTargetGlobal());
 }
 
 //-----------------------------------------------------------------------------
@@ -1127,7 +1146,7 @@ void LLAgentCamera::cameraPanLeft(F32 meters)
     cameraZoomIn(1.f);
     updateFocusOffset();
     // NOTE: panning movements expect the camera to move exactly with the focus target, not animated behind - Nyx
-    mCameraSmoothingLastPositionGlobal = calcCameraPositionTargetGlobal();
+    setCameraSmoothingLastPositionGlobal(calcCameraPositionTargetGlobal());
 }
 
 //-----------------------------------------------------------------------------
@@ -1149,7 +1168,7 @@ void LLAgentCamera::cameraPanUp(F32 meters)
     cameraZoomIn(1.f);
     updateFocusOffset();
     // NOTE: panning movements expect the camera to move exactly with the focus target, not animated behind -Nyx
-    mCameraSmoothingLastPositionGlobal = calcCameraPositionTargetGlobal();
+    setCameraSmoothingLastPositionGlobal(calcCameraPositionTargetGlobal());
 }
 
 void LLAgentCamera::resetCameraPan()
@@ -1162,7 +1181,7 @@ void LLAgentCamera::resetCameraPan()
     cameraZoomIn(1.f);
     updateFocusOffset();
 
-    mCameraSmoothingLastPositionGlobal = calcCameraPositionTargetGlobal();
+    setCameraSmoothingLastPositionGlobal(calcCameraPositionTargetGlobal());
 
     resetPanDiff();
 }
@@ -1228,8 +1247,8 @@ void LLAgentCamera::updateLookAt(const S32 mouse_x, const S32 mouse_y)
             F32 y_from_center =
                 ((F32) mouse_y / (F32) gViewerWindow->getWorldViewHeightScaled() ) - 0.5f;
 
-            frameCamera.yaw( - x_from_center * ALControlCache::YawFromMousePosition * DEG_TO_RAD);
-            frameCamera.pitch( - y_from_center * ALControlCache::PitchFromMousePosition * DEG_TO_RAD);
+            frameCamera.yaw( - x_from_center * gSavedSettings.getF32("YawFromMousePosition") * DEG_TO_RAD);
+            frameCamera.pitch( - y_from_center * gSavedSettings.getF32("PitchFromMousePosition") * DEG_TO_RAD);
             lookAtType = LOOKAT_TARGET_FREELOOK;
         }
 
@@ -1240,23 +1259,19 @@ void LLAgentCamera::updateLookAt(const S32 mouse_x, const S32 mouse_y)
     }
 }
 
-static LLTrace::BlockTimerStatHandle FTM_UPDATE_CAMERA("Camera");
-
-extern BOOL gCubeSnapshot;
+extern bool gCubeSnapshot;
 
 //-----------------------------------------------------------------------------
 // updateCamera()
 //-----------------------------------------------------------------------------
 void LLAgentCamera::updateCamera()
 {
-    LL_RECORD_BLOCK_TIME(FTM_UPDATE_CAMERA);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VIEWER;
     if (gCubeSnapshot)
     {
         return;
     }
 
-    //BD - Camera Rolling
-    //     Make sure we always start with a neutral camera roll.
     // - changed camera_skyward to the new global "mCameraUpVector"
     mCameraUpVector = LLVector3::z_axis;
     //LLVector3 camera_skyward(0.f, 0.f, 1.f);
@@ -1265,14 +1280,14 @@ void LLAgentCamera::updateCamera()
     // Set focus back on our avie if something changed it
     if ( (gRlvHandler.hasBehaviour(RLV_BHVR_SETCAM_UNLOCK)) && ((cameraThirdPerson()) || (cameraFollow())) && (!getFocusOnAvatar()) )
     {
-        setFocusOnAvatar(TRUE, FALSE);
+        setFocusOnAvatar(true, false);
     }
 // [/RLVa:KB]
 
     U32 camera_mode = mCameraAnimating ? mLastCameraMode : mCameraMode;
 
     validateFocusObject();
-    static LLCachedControl<bool> useRealisticMouselook(gSavedSettings, "AlchemyRealisticMouselook", false);
+
     if (isAgentAvatarValid() &&
         gAgentAvatarp->isSitting() &&
         camera_mode == CAMERA_MODE_MOUSELOOK)
@@ -1283,8 +1298,8 @@ void LLAgentCamera::updateCamera()
 
     if (cameraThirdPerson() && (mFocusOnAvatar || mAllowChangeToFollow) && LLFollowCamMgr::getInstance()->getActiveFollowCamParams())
     {
-        mAllowChangeToFollow = FALSE;
-        mFocusOnAvatar = TRUE;
+        mAllowChangeToFollow = false;
+        mFocusOnAvatar = true;
         changeCameraToFollow();
     }
 
@@ -1317,8 +1332,6 @@ void LLAgentCamera::updateCamera()
                                                gAgentCamera.getPanDownKey() > 0.f);     // bottom
     }
 
-    auto& vwr_camera = LLViewerCamera::instance();
-
     // Handle camera movement based on keyboard.
     const F32 ORBIT_OVER_RATE = 90.f * DEG_TO_RAD;          // radians per second
     const F32 ORBIT_AROUND_RATE = 90.f * DEG_TO_RAD;        // radians per second
@@ -1328,41 +1341,47 @@ void LLAgentCamera::updateCamera()
     if (gAgentCamera.getOrbitUpKey() || gAgentCamera.getOrbitDownKey())
     {
         F32 input_rate = gAgentCamera.getOrbitUpKey() - gAgentCamera.getOrbitDownKey();
-        cameraOrbitOver( input_rate * ORBIT_OVER_RATE / gFPSClamped );
+        cameraOrbitOver( input_rate * ORBIT_OVER_RATE * gFrameDTClamped );
     }
 
     if (gAgentCamera.getOrbitLeftKey() || gAgentCamera.getOrbitRightKey())
     {
         F32 input_rate = gAgentCamera.getOrbitLeftKey() - gAgentCamera.getOrbitRightKey();
-        cameraOrbitAround(input_rate * ORBIT_AROUND_RATE / gFPSClamped);
+        cameraOrbitAround(input_rate * ORBIT_AROUND_RATE * gFrameDTClamped);
     }
 
     if (gAgentCamera.getOrbitInKey() || gAgentCamera.getOrbitOutKey())
     {
         F32 input_rate = gAgentCamera.getOrbitInKey() - gAgentCamera.getOrbitOutKey();
 
-        LLVector3d to_focus = gAgent.getPosGlobalFromAgent(vwr_camera.getOrigin()) - calcFocusPositionTargetGlobal();
+        LLVector3d to_focus = gAgent.getPosGlobalFromAgent(LLViewerCamera::getInstance()->getOrigin()) - calcFocusPositionTargetGlobal();
         F32 distance_to_focus = (F32)to_focus.magVec();
         // Move at distance (in meters) meters per second
-        cameraOrbitIn( input_rate * distance_to_focus / gFPSClamped );
+        cameraOrbitIn( input_rate * distance_to_focus * gFrameDTClamped );
     }
 
     if (gAgentCamera.getPanInKey() || gAgentCamera.getPanOutKey())
     {
         F32 input_rate = gAgentCamera.getPanInKey() - gAgentCamera.getPanOutKey();
-        cameraPanIn(input_rate * PAN_RATE / gFPSClamped);
+        cameraPanIn(input_rate * PAN_RATE * gFrameDTClamped);
     }
 
     if (gAgentCamera.getPanRightKey() || gAgentCamera.getPanLeftKey())
     {
         F32 input_rate = gAgentCamera.getPanRightKey() - gAgentCamera.getPanLeftKey();
-        cameraPanLeft(input_rate * -PAN_RATE / gFPSClamped );
+        cameraPanLeft(input_rate * -PAN_RATE * gFrameDTClamped );
     }
 
     if (gAgentCamera.getPanUpKey() || gAgentCamera.getPanDownKey())
     {
         F32 input_rate = gAgentCamera.getPanUpKey() - gAgentCamera.getPanDownKey();
-        cameraPanUp(input_rate * PAN_RATE / gFPSClamped );
+        cameraPanUp(input_rate * PAN_RATE * gFrameDTClamped );
+    }
+
+    if (getRollLeftKey() || getRollRightKey())
+    {
+        F32 input_rate = getRollRightKey() - getRollLeftKey();
+        cameraRollOver(input_rate * ROLL_RATE * gFrameDTClamped);
     }
 
     if (getRollLeftKey() || getRollRightKey())
@@ -1396,16 +1415,31 @@ void LLAgentCamera::updateCamera()
                 mFollowCam.copyParams(*current_cam);
                 mFollowCam.setSubjectPositionAndRotation( gAgentAvatarp->getRenderPosition(), avatarRotationForFollowCam );
                 mFollowCam.update();
+                mLastValidFollowCamParamsTime = LLFrameTimer::getTotalSeconds();
                 LLViewerJoystick::getInstance()->setCameraNeedsUpdate(true);
             }
             else
             {
-                changeCameraToThirdPerson(TRUE);
+                const F64 now = LLFrameTimer::getTotalSeconds();
+                if (mLastValidFollowCamParamsTime > 0.0 &&
+                    (now - mLastValidFollowCamParamsTime) < FOLLOW_CAM_PARAM_LOSS_GRACE_PERIOD)
+                {
+                    // Keep the last valid scripted follow-cam briefly to avoid
+                    // temporary source drops at parcel borders.
+                    mFollowCam.setSubjectPositionAndRotation(gAgentAvatarp->getRenderPosition(), avatarRotationForFollowCam);
+                    mFollowCam.update();
+                    LLViewerJoystick::getInstance()->setCameraNeedsUpdate(true);
+                }
+                else
+                {
+                    mLastValidFollowCamParamsTime = 0.0;
+                    changeCameraToThirdPerson(true);
+                }
             }
         }
     }
 
-    BOOL hit_limit;
+    bool hit_limit;
     LLVector3d camera_pos_global;
     LLVector3d camera_target_global = calcCameraPositionTargetGlobal(&hit_limit);
     mCameraVirtualPositionAgent = gAgent.getPosAgentFromGlobal(camera_target_global);
@@ -1415,7 +1449,7 @@ void LLAgentCamera::updateCamera()
     mCameraFOVZoomFactor = calcCameraFOVZoomFactor();
     camera_target_global = focus_target_global + (camera_target_global - focus_target_global) * (1.f + mCameraFOVZoomFactor);
 
-    gAgent.setShowAvatar(TRUE); // can see avatar by default
+    gAgent.setShowAvatar(true); // can see avatar by default
 
     // Adjust position for animation
     if (mCameraAnimating)
@@ -1428,8 +1462,8 @@ void LLAgentCamera::updateCamera()
         // linear interpolation
         F32 fraction_of_animation = time / mAnimationDuration;
 
-        BOOL isfirstPerson = mCameraMode == CAMERA_MODE_MOUSELOOK;
-        BOOL wasfirstPerson = mLastCameraMode == CAMERA_MODE_MOUSELOOK;
+        bool isfirstPerson = mCameraMode == CAMERA_MODE_MOUSELOOK;
+        bool wasfirstPerson = mLastCameraMode == CAMERA_MODE_MOUSELOOK;
         F32 fraction_animation_to_skip;
 
         if (mAnimationCameraStartGlobal == camera_target_global)
@@ -1448,7 +1482,7 @@ void LLAgentCamera::updateCamera()
         {
             if (fraction_of_animation < animation_start_fraction || fraction_of_animation > animation_finish_fraction )
             {
-                gAgent.setShowAvatar(FALSE);
+                gAgent.setShowAvatar(false);
             }
 
             // ...adjust position for animation
@@ -1459,13 +1493,13 @@ void LLAgentCamera::updateCamera()
         else
         {
             // ...animation complete
-            mCameraAnimating = FALSE;
+            mCameraAnimating = false;
 
             camera_pos_global = camera_target_global;
             mFocusGlobal = focus_target_global;
 
             gAgent.endAnimationUpdateUI();
-            gAgent.setShowAvatar(TRUE);
+            gAgent.setShowAvatar(true);
         }
 
         if (isAgentAvatarValid() && (mCameraMode != CAMERA_MODE_MOUSELOOK))
@@ -1477,11 +1511,11 @@ void LLAgentCamera::updateCamera()
     {
         camera_pos_global = camera_target_global;
         mFocusGlobal = focus_target_global;
-        gAgent.setShowAvatar(TRUE);
+        gAgent.setShowAvatar(true);
     }
 
     // smoothing
-    if (TRUE)
+    if (true)
     {
         LLVector3d agent_pos = gAgent.getPositionGlobal();
         LLVector3d camera_pos_agent = camera_pos_global - agent_pos;
@@ -1494,8 +1528,7 @@ void LLAgentCamera::updateCamera()
         {
             const F32 SMOOTHING_HALF_LIFE = 0.02f;
 
-            static const LLCachedControl<F32> cam_pos_smoothing(gSavedSettings, "CameraPositionSmoothing");
-            F32 smoothing = LLSmoothInterpolation::getInterpolant(cam_pos_smoothing * SMOOTHING_HALF_LIFE, FALSE);
+            F32 smoothing = LLSmoothInterpolation::getInterpolant(gSavedSettings.getF32("CameraPositionSmoothing") * SMOOTHING_HALF_LIFE, false);
 
             if (mFocusOnAvatar && !mFocusObject) // we differentiate on avatar mode
             {
@@ -1509,6 +1542,23 @@ void LLAgentCamera::updateCamera()
                     camera_pos_global = camera_pos_agent + agent_pos;
                 }
             }
+            else if (mTrackFocusObject && mFocusObject.notNull())
+            {
+                // Keep tracked-object translation exact and smooth only changes
+                // to the camera offset, as is done in avatar-relative mode.
+                // Skip during the focus-change pan indicated by mCameraAnimating, see #6467.
+                LLVector3d camera_pos_focus = camera_pos_global - mFocusGlobal;
+                LLVector3d last_camera_pos_focus =
+                    mCameraSmoothingLastPositionGlobal - mCameraSmoothingLastFocusGlobal;
+                LLVector3d delta = camera_pos_focus - last_camera_pos_focus;
+                if (!mCameraAnimating &&
+                    mCameraSmoothingLastFocusValid &&
+                    delta.magVec() < MAX_CAMERA_SMOOTH_DISTANCE)
+                {
+                    camera_pos_focus = lerp(last_camera_pos_focus, camera_pos_focus, smoothing);
+                    camera_pos_global = camera_pos_focus + mFocusGlobal;
+                }
+            }
             else
             {
                 LLVector3d delta = camera_pos_global - mCameraSmoothingLastPositionGlobal;
@@ -1519,31 +1569,31 @@ void LLAgentCamera::updateCamera()
             }
         }
 
-        mCameraSmoothingLastPositionGlobal = camera_pos_global;
+        setCameraSmoothingLastPositionGlobal(camera_pos_global);
         mCameraSmoothingLastPositionAgent = camera_pos_agent;
         mCameraSmoothingStop = false;
     }
 
 
-    mCameraCurrentFOVZoomFactor = ll_lerp(mCameraCurrentFOVZoomFactor, mCameraFOVZoomFactor, LLSmoothInterpolation::getInterpolant(FOV_ZOOM_HALF_LIFE));
+    mCameraCurrentFOVZoomFactor = lerp(mCameraCurrentFOVZoomFactor, mCameraFOVZoomFactor, LLSmoothInterpolation::getInterpolant(FOV_ZOOM_HALF_LIFE));
 
 //  LL_INFOS() << "Current FOV Zoom: " << mCameraCurrentFOVZoomFactor << " Target FOV Zoom: " << mCameraFOVZoomFactor << " Object penetration: " << mFocusObjectDist << LL_ENDL;
 
     LLVector3 focus_agent = gAgent.getPosAgentFromGlobal(mFocusGlobal);
+    LLVector3 position_agent = gAgent.getPosAgentFromGlobal(camera_pos_global);
 
-    mCameraPositionAgent = gAgent.getPosAgentFromGlobal(camera_pos_global);
+    // Try to move the camera
 
-    // Move the camera
-    vwr_camera.updateCameraLocation(mCameraPositionAgent, mCameraUpVector, focus_agent);
-    //LLViewerCamera::getInstance()->updateCameraLocation(mCameraPositionAgent, camera_skyward, focus_agent);
+    if (!LLViewerCamera::getInstance()->updateCameraLocation(position_agent, mCameraUpVector, focus_agent))
+        return;
 
     // Change FOV
-    vwr_camera.setView(vwr_camera.getDefaultFOV() / (1.f + mCameraCurrentFOVZoomFactor));
+    LLViewerCamera::getInstance()->setView(LLViewerCamera::getInstance()->getDefaultFOV() / (1.f + mCameraCurrentFOVZoomFactor));
 
     // follow camera when in customize mode
     if (cameraCustomizeAvatar())
     {
-        setLookAt(LOOKAT_TARGET_FOCUS, NULL, mCameraPositionAgent);
+        setLookAt(LOOKAT_TARGET_FOCUS, NULL, position_agent);
     }
 
     // update the travel distance stat
@@ -1562,8 +1612,8 @@ void LLAgentCamera::updateCamera()
         LLVector3 head_pos = gAgentAvatarp->mHeadp->getWorldPosition() +
             LLVector3(0.08f, 0.f, 0.05f) * gAgentAvatarp->mHeadp->getWorldRotation() +
             LLVector3(0.1f, 0.f, 0.f) * gAgentAvatarp->mPelvisp->getWorldRotation();
-        LLVector3 diff = mCameraPositionAgent - head_pos;
-        diff = diff * ~gAgentAvatarp->mRoot->getWorldRotation();
+        LLVector3 diff = position_agent - head_pos;
+        diff *= ~gAgentAvatarp->mRoot->getWorldRotation();
 
         LLJoint* torso_joint = gAgentAvatarp->mTorsop;
         LLJoint* chest_joint = gAgentAvatarp->mChestp;
@@ -1586,7 +1636,7 @@ void LLAgentCamera::updateCamera()
             diff.mV[VZ] = 0.f;
         }
 #endif
-
+        static LLCachedControl<bool> useRealisticMouselook(gSavedSettings, "AlchemyRealisticMouselook", false);
         if (useRealisticMouselook)
         {
             auto frame_agent = gAgent.getFrameAgent();
@@ -1606,7 +1656,10 @@ void LLAgentCamera::updateCamera()
                 }
             }
 
-            vwr_camera.updateCameraLocation(head_pos, mCameraUpVector, gAgentAvatarp->mHeadp->getWorldPosition() + LLVector3(1.0, 0.0, 0.0) * agent_rot);
+            LLViewerCamera::getInstance()->updateCameraLocation(head_pos,
+                                                               mCameraUpVector,
+                                                               gAgentAvatarp->mHeadp->getWorldPosition() +
+                                                                   LLVector3(1.0, 0.0, 0.0) * agent_rot);
         }
         else
         {
@@ -1616,11 +1669,16 @@ void LLAgentCamera::updateCamera()
 
         gAgentAvatarp->mRoot->updateWorldMatrixChildren();
 
-        for (auto& attach_point_pair : gAgentAvatarp->mAttachmentPoints)
+        for (LLVOAvatar::attachment_map_t::iterator iter = gAgentAvatarp->mAttachmentPoints.begin();
+             iter != gAgentAvatarp->mAttachmentPoints.end(); )
         {
-            LLViewerJointAttachment* attachment = attach_point_pair.second;
-            for (LLViewerObject* attached_object : attachment->mAttachedObjects)
+            LLVOAvatar::attachment_map_t::iterator curiter = iter++;
+            LLViewerJointAttachment* attachment = curiter->second;
+            for (LLViewerJointAttachment::attachedobjs_vec_t::iterator attachment_iter = attachment->mAttachedObjects.begin();
+                 attachment_iter != attachment->mAttachedObjects.end();
+                 ++attachment_iter)
             {
+                LLViewerObject *attached_object = attachment_iter->get();
                 if (attached_object && !attached_object->isDead() && attached_object->mDrawable.notNull())
                 {
                     // clear any existing "early" movements of attachment
@@ -1637,15 +1695,15 @@ void LLAgentCamera::updateCamera()
 
     //     We have do this at the very end to make sure it takes all previous calculations into
     //     account and then applies our roll on top of it, besides it wouldn't even work otherwise.
-    LLQuaternion rot_quat = vwr_camera.getQuaternion();
+    LLQuaternion rot_quat = LLViewerCamera::instance().getQuaternion();
     LLMatrix3 rot_mat(mRollAngle, 0.f, 0.f);
     rot_quat = LLQuaternion(rot_mat)*rot_quat;
 
     LLMatrix3 mat(rot_quat);
 
-    vwr_camera.mXAxis = LLVector3(mat.mMatrix[0]);
-    vwr_camera.mYAxis = LLVector3(mat.mMatrix[1]);
-    vwr_camera.mZAxis = LLVector3(mat.mMatrix[2]);
+    LLViewerCamera::instance().mXAxis = LLVector3(mat.mMatrix[0]);
+    LLViewerCamera::instance().mYAxis = LLVector3(mat.mMatrix[1]);
+    LLViewerCamera::instance().mZAxis = LLVector3(mat.mMatrix[2]);
 }
 
 void LLAgentCamera::updateLastCamera()
@@ -1721,33 +1779,8 @@ LLVector3d LLAgentCamera::calcFocusPositionTargetGlobal()
     {
         if (mFocusObject.notNull() && !mFocusObject->isDead() && mFocusObject->mDrawable.notNull())
         {
-            LLDrawable* drawablep = mFocusObject->mDrawable;
-
-            if (mTrackFocusObject &&
-                drawablep &&
-                drawablep->isActive())
-            {
-                if (!mFocusObject->isAvatar())
-                {
-                    if (mFocusObject->isSelected())
-                    {
-                        gPipeline.updateMoveNormalAsync(drawablep);
-                    }
-                    else
-                    {
-                        if (drawablep->isState(LLDrawable::MOVE_UNDAMPED))
-                        {
-                            gPipeline.updateMoveNormalAsync(drawablep);
-                        }
-                        else
-                        {
-                            gPipeline.updateMoveDampedAsync(drawablep);
-                        }
-                    }
-                }
-            }
             // if not tracking object, update offset based on new object position
-            else
+            if (!mTrackFocusObject)
             {
                 updateFocusOffset();
             }
@@ -1774,7 +1807,6 @@ LLVector3d LLAgentCamera::calcFocusPositionTargetGlobal()
 LLVector3d LLAgentCamera::calcThirdPersonFocusOffset()
 {
     // ...offset from avatar
-    LLVector3d focus_offset_initial;
     LLQuaternion agent_rot = gAgent.getFrameAgent().getQuaternion();
     if (isAgentAvatarValid() && gAgentAvatarp->getParent())
     {
@@ -1834,11 +1866,7 @@ F32 LLAgentCamera::calcCameraFOVZoomFactor()
     {
         // don't FOV zoom on mostly transparent objects
         F32 obj_min_dist = 0.f;
-        static LLCachedControl<bool> disable_camera_limits(gSavedSettings, "AlchemyCameraNoZoomLimit", false);
-        if (!disable_camera_limits)
-        {
-            calcCameraMinDistance(obj_min_dist);
-        }
+        calcCameraMinDistance(obj_min_dist);
         F32 current_distance = llmax(0.001f, camera_offset_dir.magVec());
 
         mFocusObjectDist = obj_min_dist - current_distance;
@@ -1857,15 +1885,14 @@ F32 LLAgentCamera::calcCameraFOVZoomFactor()
 //-----------------------------------------------------------------------------
 // calcCameraPositionTargetGlobal()
 //-----------------------------------------------------------------------------
-LLVector3d LLAgentCamera::calcCameraPositionTargetGlobal(BOOL *hit_limit)
+LLVector3d LLAgentCamera::calcCameraPositionTargetGlobal(bool *hit_limit)
 {
     // Compute base camera position and look-at points.
-    F32         camera_land_height;
     LLVector3d  frame_center_global = !isAgentAvatarValid() ?
         gAgent.getPositionGlobal() :
         gAgent.getPosGlobalFromAgent(getAvatarRootPosition());
 
-    BOOL        isConstrained = FALSE;
+    bool        isConstrained = false;
     LLVector3d  head_offset;
     head_offset.setVec(mThirdPersonHeadOffset);
 
@@ -1900,7 +1927,7 @@ LLVector3d LLAgentCamera::calcCameraPositionTargetGlobal(BOOL *hit_limit)
             head_offset.mdV[VX] += gAgentAvatarp->mHeadOffset.mV[VX];
             head_offset.mdV[VY] += gAgentAvatarp->mHeadOffset.mV[VY];
             head_offset.mdV[VZ] += gAgentAvatarp->mHeadOffset.mV[VZ];
-            const LLMatrix4 mat(((LLViewerObject*) gAgentAvatarp->getParent())->getRenderMatrix().getF32ptr());
+            const LLMatrix4 mat = ((LLViewerObject*) gAgentAvatarp->getParent())->getRenderMatrix().toMatrix4();
             camera_position_global = gAgent.getPosGlobalFromAgent
                                 ((gAgentAvatarp->getPosition()+
                                  LLVector3(head_offset)*gAgentAvatarp->getRotation()) * mat);
@@ -2001,7 +2028,7 @@ LLVector3d LLAgentCamera::calcCameraPositionTargetGlobal(BOOL *hit_limit)
             {
                 F32 camera_lerp_amt = LLSmoothInterpolation::getInterpolant(CAMERA_ZOOM_HALF_LIFE);
 
-                mCurrentCameraDistance = ll_lerp(mCurrentCameraDistance, mTargetCameraDistance, camera_lerp_amt);
+                mCurrentCameraDistance = lerp(mCurrentCameraDistance, mTargetCameraDistance, camera_lerp_amt);
             }
 
             // Make the camera distance current
@@ -2041,7 +2068,7 @@ LLVector3d LLAgentCamera::calcCameraPositionTargetGlobal(BOOL *hit_limit)
                     }
                     else
                     {
-                        LLCachedControl<F32> dynamic_camera_strength(gSavedSettings, "DynamicCameraStrength");
+                        static LLCachedControl<F32> dynamic_camera_strength(gSavedSettings, "DynamicCameraStrength");
                         target_lag = vel * dynamic_camera_strength / 30.f;
                     }
 
@@ -2077,11 +2104,9 @@ LLVector3d LLAgentCamera::calcCameraPositionTargetGlobal(BOOL *hit_limit)
         camera_position_global = focusPosGlobal + mCameraFocusOffset;
     }
 
-    auto& worldInst = LLWorld::instance();
-
     if (!isDisableCameraConstraints() && !gAgent.isGodlike())
     {
-        LLViewerRegion* regionp = worldInst.getRegionFromPosGlobal(camera_position_global);
+        LLViewerRegion* regionp = LLWorld::getInstance()->getRegionFromPosGlobal(camera_position_global);
         bool constrain = true;
         if(regionp && regionp->canManageEstate())
         {
@@ -2097,19 +2122,9 @@ LLVector3d LLAgentCamera::calcCameraPositionTargetGlobal(BOOL *hit_limit)
             if(camera_distance > max_dist)
             {
                 camera_position_global = gAgent.getPositionGlobal() + (max_dist/camera_distance)*camera_offset;
-                isConstrained = TRUE;
+                isConstrained = true;
             }
         }
-
-// JC - Could constrain camera based on parcel stuff here.
-//          LLViewerRegion *regionp = worldInst.getRegionFromPosGlobal(camera_position_global);
-//
-//          if (regionp && !regionp->mParcelOverlay->isBuildCameraAllowed(regionp->getPosRegionFromGlobal(camera_position_global)))
-//          {
-//              camera_position_global = last_position_global;
-//
-//              isConstrained = TRUE;
-//          }
     }
 
 // [RLVa:KB] - Checked: RLVa-2.0.0
@@ -2126,9 +2141,8 @@ LLVector3d LLAgentCamera::calcCameraPositionTargetGlobal(BOOL *hit_limit)
         bool fCamAvDistClamped, fCamAvDistLocked = false; float nCamAvDistLimitMin, nCamAvDistLimitMax;
         if ((fCamAvDistClamped = RlvActions::getCameraAvatarDistanceLimits(nCamAvDistLimitMin, nCamAvDistLimitMax)))
             fCamAvDistLocked = nCamAvDistLimitMin == nCamAvDistLimitMax;
-        bool fCamOriginDistClamped, fCamOriginDistLocked = false; float nCamOriginDistLimitMin, nCamOriginDistLimitMax;
-        if ((fCamOriginDistClamped = RlvActions::getCameraOriginDistanceLimits(nCamOriginDistLimitMin, nCamOriginDistLimitMax)))
-            fCamOriginDistLocked = nCamOriginDistLimitMin == nCamOriginDistLimitMax;
+        bool fCamOriginDistClamped = false; float nCamOriginDistLimitMin, nCamOriginDistLimitMax;
+        fCamOriginDistClamped = RlvActions::getCameraOriginDistanceLimits(nCamOriginDistLimitMin, nCamOriginDistLimitMax);
 
         // Check focus distance limits
         if ( (fCamOriginDistClamped) && (!fCamAvDistLocked) )
@@ -2140,7 +2154,7 @@ LLVector3d LLAgentCamera::calcCameraPositionTargetGlobal(BOOL *hit_limit)
             const LLVector3d offsetCamera(gAgent.getFrameAgent().rotateToAbsolute(offsetCameraLocal));
             const LLVector3d posFocusCam = frame_center_global + head_offset + offsetCamera;
             if (clampCameraPosition(camera_position_global, posFocusCam, nCamOriginDistLimitMin, nCamOriginDistLimitMax))
-                isConstrained = TRUE;
+                isConstrained = true;
         }
 
         // Check avatar distance limits
@@ -2148,19 +2162,20 @@ LLVector3d LLAgentCamera::calcCameraPositionTargetGlobal(BOOL *hit_limit)
         {
             const LLVector3d posAvatarCam = gAgent.getPosGlobalFromAgent( (isAgentAvatarValid()) ? gAgentAvatarp->mHeadp->getWorldPosition() : gAgent.getPositionAgent() );
             if (clampCameraPosition(camera_position_global, posAvatarCam, nCamAvDistLimitMin, nCamAvDistLimitMax))
-                isConstrained = TRUE;
+                isConstrained = true;
         }
     }
 // [/RLVa:KB]
 
-    // Don't let camera go underground
-    F32 camera_min_off_ground = getCameraMinOffGround();
-    camera_land_height = worldInst.resolveLandHeightGlobal(camera_position_global);
-    F32 minZ = llmax(F_ALMOST_ZERO, camera_land_height + camera_min_off_ground);
+    // Don't let camera go underground if constrained
+    // If not constrained, permit going 1000m below 0, use case: retrieving objects
+    F32 camera_min_off_ground = getCameraMinOffGround(); // checks isDisableCameraConstraints
+    F32 camera_land_height = LLWorld::getInstance()->resolveLandHeightGlobal(camera_position_global);
+    F32 minZ = camera_land_height + camera_min_off_ground;
     if (camera_position_global.mdV[VZ] < minZ)
     {
         camera_position_global.mdV[VZ] = minZ;
-        isConstrained = TRUE;
+        isConstrained = true;
     }
 
     if (hit_limit)
@@ -2180,8 +2195,8 @@ bool LLAgentCamera::allowFocusOffsetChange(const LLVector3d& offsetFocus)
         {
             const LLVector3d posFocusGlobal = calcFocusPositionTargetGlobal();
             // Don't allow moving the focus offset if at minimum and moving closer (or if at maximum and moving further) to prevent camera warping
-            F32 nCurDist = llabs((posFocusGlobal + mCameraFocusOffsetTarget - m_posRlvRefGlobal).magVec());
-            F32 nNewDist = llabs((posFocusGlobal + offsetFocus - m_posRlvRefGlobal).magVec());
+            F32 nCurDist = F32(llabs((posFocusGlobal + mCameraFocusOffsetTarget - m_posRlvRefGlobal).magVec()));
+            F32 nNewDist = F32(llabs((posFocusGlobal + offsetFocus - m_posRlvRefGlobal).magVec()));
             if ( ((m_fRlvMaxDist) && (nNewDist > nCurDist)) || ((m_fRlvMinDist) && (nNewDist < nCurDist)) )
                 return false;
         }
@@ -2193,7 +2208,7 @@ bool LLAgentCamera::clampCameraPosition(LLVector3d& posCamGlobal, const LLVector
 {
     const LLVector3d offsetCamera = posCamGlobal - posCamRefGlobal;
 
-    F32 nCamAvDist = llabs(offsetCamera.magVec()), nDistMult = NAN;
+    F32 nCamAvDist = F32(llabs(offsetCamera.magVec())), nDistMult = NAN;
     if (nCamAvDist > nDistMax)
     {
         nDistMult = nDistMax / nCamAvDist;
@@ -2269,13 +2284,19 @@ F32 LLAgentCamera::getCameraOffsetScale() const
 }
 // [/RLVa:KB]
 
-F32 LLAgentCamera::getCameraMaxZoomDistance(bool allow_disabled_constraints/* = false */)
+F32 LLAgentCamera::getCameraMaxZoomDistance()
 {
-    return (allow_disabled_constraints && ALControlCache::DisableCameraConstraints)
-               ? INT_MAX
-               : llmin(MAX_CAMERA_DISTANCE_FROM_OBJECT,
-                       mDrawDistance - 1,  // convenience, don't hit draw limit when focusing on something
-                       LLWorld::getInstance()->getRegionWidthInMeters() - CAMERA_FUDGE_FROM_OBJECT);
+    // SL-14706 / SL-14885 TPV have relaxed camera constraints allowing you to mousewheeel zoom WAY out.
+    static LLCachedControl<bool> s_disable_camera_constraints(gSavedSettings, "DisableCameraConstraints", false);
+    if (s_disable_camera_constraints)
+    {
+        return (F32)INT_MAX;
+    }
+
+    // Ignore "DisableCameraConstraints", we don't want to be out of draw range when we focus onto objects or avatars
+    return llmin(MAX_CAMERA_DISTANCE_FROM_OBJECT,
+                 mDrawDistance - 1, // convenience, don't hit draw limit when focusing on something
+                 LLWorld::getInstance()->getRegionWidthInMeters() - CAMERA_FUDGE_FROM_OBJECT);
 }
 
 LLVector3 LLAgentCamera::getAvatarRootPosition()
@@ -2287,16 +2308,63 @@ LLVector3 LLAgentCamera::getAvatarRootPosition()
 //-----------------------------------------------------------------------------
 // handleScrollWheel()
 //-----------------------------------------------------------------------------
-void LLAgentCamera::handleScrollWheel(S32 clicks)
+void LLAgentCamera::handleScrollWheel(F32 clicks)
+{
+    if (isUsingFlycam())
+    {
+        // Flycam preempts updateCamera() entirely (see the comment on
+        // mUsingFlycam in llagentcamera.h), so none of the mCameraMode-based
+        // zoom logic below applies to it; drive the flycam's own FOV-based
+        // "zoom" (LLFlycam::mView, also fed by the FLYCAM_ZOOM game-control
+        // channel in updateFlycam()) instead.
+        // Negative 'clicks' (forward/up scroll) narrows the FOV to zoom in,
+        // matching the sign convention used by the non-flycam paths below.
+        constexpr F32 FLYCAM_SCROLL_ZOOM_FACTOR_PER_CLICK = 0.9f;
+        F32 zoom_factor = (F32)pow(FLYCAM_SCROLL_ZOOM_FACTOR_PER_CLICK, -clicks);
+        mFlycam.setView(mFlycam.getView() * zoom_factor);
+        return;
+    }
+
+    // The Shift/Ctrl offset tweaks are wheel-only; everything else is shared with
+    // gamepad "Scroll" input via scrollCamera().
+    if (mFocusOnAvatar && mCameraMode == CAMERA_MODE_THIRD_PERSON && !mCameraAnimating)
+    {
+        LLObjectSelectionHandle selection = LLSelectMgr::getInstance()->getSelection();
+        if (!(selection->getObjectCount() && selection->getSelectType() == SELECT_TYPE_HUD))
+        {
+            MASK mask = gKeyboard->currentMask(true);
+            if (mask & MASK_SHIFT)
+            {
+                LLVector3d offset = gSavedSettings.getVector3d("FocusOffsetRearView");
+                offset.mdV[VZ] += 0.1f * (F32)clicks;
+                gSavedSettings.setVector3d("FocusOffsetRearView", offset);
+                return;
+            }
+            else if (mask & MASK_CONTROL)
+            {
+                LLVector3 offset = gSavedSettings.getVector3("CameraOffsetRearView");
+                offset.mV[VZ] += 0.1f * (F32)clicks;
+                gSavedSettings.setVector3("CameraOffsetRearView", offset);
+                return;
+            }
+        }
+    }
+
+    scrollCamera((F32)clicks);
+}
+
+void LLAgentCamera::scrollCamera(F32 clicks)
 {
     if (mCameraMode == CAMERA_MODE_FOLLOW && getFocusOnAvatar())
     {
         if (!mFollowCam.getPositionLocked()) // not if the followCam position is locked in place
         {
+            // LLFollowCam::zoom() takes fractional clicks, scaling its minimum
+            // step by them, so a per-frame gamepad scroll zooms smoothly.
             mFollowCam.zoom(clicks);
             if (mFollowCam.isZoomedToMinimumDistance())
             {
-                changeCameraToMouselook(FALSE);
+                changeCameraToMouselook(false);
             }
         }
     }
@@ -2313,34 +2381,18 @@ void LLAgentCamera::handleScrollWheel(S32 clicks)
 
         if (selection->getObjectCount() && selection->getSelectType() == SELECT_TYPE_HUD)
         {
-            F32 zoom_factor = (F32)pow(0.8, -clicks);
+            F32 zoom_factor = (F32)pow(0.8f, -clicks);
             cameraZoomIn(zoom_factor);
         }
         else if (mFocusOnAvatar && (mCameraMode == CAMERA_MODE_THIRD_PERSON))
         {
-            MASK mask = gKeyboard->currentMask(TRUE);
-            if (mask & MASK_SHIFT)
-            {
-                LLVector3d offset = gSavedSettings.getVector3d("FocusOffsetRearView");
-                offset.mdV[VZ] += 0.1f * (F32)clicks;
-                gSavedSettings.setVector3d("FocusOffsetRearView", offset);
-                return;
-            }
-            else if (mask & MASK_CONTROL)
-            {
-                LLVector3 offset = gSavedSettings.getVector3("CameraOffsetRearView");
-                offset.mV[VZ] += 0.1f * (F32)clicks;
-                gSavedSettings.setVector3("CameraOffsetRearView", offset);
-                return;
-            }
-
             F32 camera_offset_initial_mag = getCameraOffsetInitial().magVec();
 
 //          F32 current_zoom_fraction = mTargetCameraDistance / (camera_offset_initial_mag * gSavedSettings.getF32("CameraOffsetScale"));
 // [RLVa:KB] - @setcam_eyeoffsetscale
             F32 current_zoom_fraction = mTargetCameraDistance / (camera_offset_initial_mag * getCameraOffsetScale());
 // [/RLVa:KB]
-            current_zoom_fraction *= 1.f - pow(ROOT_ROOT_TWO, clicks);
+            current_zoom_fraction *= 1.f - (F32)pow(ROOT_ROOT_TWO, clicks);
 
 // [RLVa:KB] - @setcam_eyeoffsetscale
             cameraOrbitIn(current_zoom_fraction * camera_offset_initial_mag * getCameraOffsetScale());
@@ -2350,7 +2402,7 @@ void LLAgentCamera::handleScrollWheel(S32 clicks)
         else
         {
             F32 current_zoom_fraction = (F32)mCameraFocusOffsetTarget.magVec();
-            cameraOrbitIn(current_zoom_fraction * (1.f - pow(ROOT_ROOT_TWO, clicks)));
+            cameraOrbitIn(current_zoom_fraction * (1.f - (F32)pow(ROOT_ROOT_TWO, clicks)));
         }
     }
 }
@@ -2394,20 +2446,20 @@ void LLAgentCamera::resetCamera()
 //-----------------------------------------------------------------------------
 // changeCameraToMouselook()
 //-----------------------------------------------------------------------------
-void LLAgentCamera::changeCameraToMouselook(BOOL animate)
+void LLAgentCamera::changeCameraToMouselook(bool animate)
 {
     if (!gSavedSettings.getBOOL("EnableMouselook")
 // [RLVa:KB] - Checked: RLVa-2.0.0
         || ( (RlvActions::isRlvEnabled()) && (!RlvActions::canChangeToMouselook()) )
 // [/RLVa:KB]
-
-        || LLViewerJoystick::getInstance()->getOverrideCamera())
+        || gAgent.isCameraExternallyDriven())
     {
         return;
     }
 
     // visibility changes at end of animation
     gViewerWindow->getWindow()->resetBusyCount();
+    mLastValidFollowCamParamsTime = 0.0;
 
     // Menus should not remain open on switching to mouselook...
     LLMenuGL::sMenuContainer->hideMenus();
@@ -2435,13 +2487,8 @@ void LLAgentCamera::changeCameraToMouselook(BOOL animate)
 
         updateLastCamera();
         mCameraMode = CAMERA_MODE_MOUSELOOK;
-        AOEngine::getInstance()->inMouselook(TRUE);
-        const U32 old_flags = gAgent.getControlFlags();
+        AOEngine::getInstance()->inMouselook(true);
         gAgent.setControlFlags(AGENT_CONTROL_MOUSELOOK);
-        if (old_flags != gAgent.getControlFlags())
-        {
-            gAgent.setFlagsDirty();
-        }
 
         if (animate)
         {
@@ -2449,7 +2496,7 @@ void LLAgentCamera::changeCameraToMouselook(BOOL animate)
         }
         else
         {
-            mCameraAnimating = FALSE;
+            mCameraAnimating = false;
             gAgent.endAnimationUpdateUI();
         }
     }
@@ -2461,7 +2508,7 @@ void LLAgentCamera::changeCameraToMouselook(BOOL animate)
 //-----------------------------------------------------------------------------
 void LLAgentCamera::changeCameraToDefault()
 {
-    if (LLViewerJoystick::getInstance()->getOverrideCamera())
+    if (gAgent.isCameraExternallyDriven())
     {
         return;
     }
@@ -2474,7 +2521,7 @@ void LLAgentCamera::changeCameraToDefault()
     {
         changeCameraToThirdPerson();
     }
-    if (ALCinematicMode::isEnabled() ||  gSavedSettings.getBOOL("HideUIControls"))
+    if (gSavedSettings.getBOOL("HideUIControls"))
     {
         gViewerWindow->setUIVisibility(false);
         LLPanelStandStopFlying::getInstance()->setVisible(false);
@@ -2485,27 +2532,29 @@ void LLAgentCamera::changeCameraToDefault()
 //-----------------------------------------------------------------------------
 // changeCameraToFollow()
 //-----------------------------------------------------------------------------
-void LLAgentCamera::changeCameraToFollow(BOOL animate)
+void LLAgentCamera::changeCameraToFollow(bool animate)
 {
-    if (LLViewerJoystick::getInstance()->getOverrideCamera())
+    if (gAgent.isCameraExternallyDriven())
     {
         return;
     }
 
     if(mCameraMode != CAMERA_MODE_FOLLOW)
     {
+        mLastValidFollowCamParamsTime = 0.0;
         if (mCameraMode == CAMERA_MODE_MOUSELOOK)
         {
-            animate = FALSE;
+            animate = false;
         }
         startCameraAnimation();
 
         updateLastCamera();
         mCameraMode = CAMERA_MODE_FOLLOW;
-        AOEngine::getInstance()->inMouselook(FALSE);
+        AOEngine::getInstance()->inMouselook(false);
 
         // bang-in the current focus, position, and up vector of the follow cam
-        mFollowCam.reset(mCameraPositionAgent, LLViewerCamera::getInstance()->getPointOfInterest(), LLVector3::z_axis);
+        const LLViewerCamera& camera = LLViewerCamera::instance();
+        mFollowCam.reset(camera.getOrigin(), camera.getPointOfInterest(), LLVector3::z_axis);
 
         if (gBasicToolset)
         {
@@ -2531,7 +2580,7 @@ void LLAgentCamera::changeCameraToFollow(BOOL animate)
         }
         else
         {
-            mCameraAnimating = FALSE;
+            mCameraAnimating = false;
             gAgent.endAnimationUpdateUI();
         }
     }
@@ -2540,14 +2589,15 @@ void LLAgentCamera::changeCameraToFollow(BOOL animate)
 //-----------------------------------------------------------------------------
 // changeCameraToThirdPerson()
 //-----------------------------------------------------------------------------
-void LLAgentCamera::changeCameraToThirdPerson(BOOL animate)
+void LLAgentCamera::changeCameraToThirdPerson(bool animate)
 {
-    if (LLViewerJoystick::getInstance()->getOverrideCamera())
+    if (gAgent.isCameraExternallyDriven())
     {
         return;
     }
 
     gViewerWindow->getWindow()->resetBusyCount();
+    mLastValidFollowCamParamsTime = 0.0;
 
     mCameraZoomFraction = INITIAL_ZOOM_FRACTION;
 
@@ -2579,11 +2629,11 @@ void LLAgentCamera::changeCameraToThirdPerson(BOOL animate)
         {
             mCurrentCameraDistance = MIN_CAMERA_DISTANCE;
             mTargetCameraDistance = MIN_CAMERA_DISTANCE;
-            animate = FALSE;
+            animate = false;
         }
         updateLastCamera();
         mCameraMode = CAMERA_MODE_THIRD_PERSON;
-        AOEngine::getInstance()->inMouselook(FALSE);
+        AOEngine::getInstance()->inMouselook(false);
         gAgent.clearControlFlags(AGENT_CONTROL_MOUSELOOK);
     }
 
@@ -2603,7 +2653,7 @@ void LLAgentCamera::changeCameraToThirdPerson(BOOL animate)
     }
     else
     {
-        mCameraAnimating = FALSE;
+        mCameraAnimating = false;
         gAgent.endAnimationUpdateUI();
     }
 }
@@ -2613,7 +2663,7 @@ void LLAgentCamera::changeCameraToThirdPerson(BOOL animate)
 //-----------------------------------------------------------------------------
 void LLAgentCamera::changeCameraToCustomizeAvatar()
 {
-    if (LLViewerJoystick::getInstance()->getOverrideCamera() || !isAgentAvatarValid())
+    if (gAgent.isCameraExternallyDriven() || !isAgentAvatarValid())
     {
         return;
     }
@@ -2650,7 +2700,7 @@ void LLAgentCamera::changeCameraToCustomizeAvatar()
         gFocusMgr.setMouseCapture( NULL );
         if( gMorphView )
         {
-            gMorphView->setVisible( TRUE );
+            gMorphView->setVisible( true );
         }
         // Remove any pitch or rotation from the avatar
         LLVector3 at = gAgent.getAtAxis();
@@ -2659,7 +2709,7 @@ void LLAgentCamera::changeCameraToCustomizeAvatar()
         gAgent.resetAxes(at);
 
         gAgent.sendAnimationRequest(ANIM_AGENT_CUSTOMIZE, ANIM_REQUEST_START);
-        gAgent.setCustomAnim(TRUE);
+        gAgent.setCustomAnim(true);
         gAgentAvatarp->startMotion(ANIM_AGENT_CUSTOMIZE);
         LLMotion* turn_motion = gAgentAvatarp->findMotion(ANIM_AGENT_CUSTOMIZE);
 
@@ -2720,7 +2770,7 @@ void LLAgentCamera::switchCameraPreset(ECameraPreset preset)
     mCameraZoomFraction = 1.f;
 
     //focusing on avatar in that case means following him on movements
-    mFocusOnAvatar = TRUE;
+    mFocusOnAvatar = true;
 
     mCameraPreset = preset;
 
@@ -2759,7 +2809,7 @@ void LLAgentCamera::startCameraAnimation()
     mAnimationFocusStartGlobal = mFocusGlobal;
     setAnimationDuration(gSavedSettings.getF32("ZoomTime"));
     mAnimationTimer.reset();
-    mCameraAnimating = TRUE;
+    mCameraAnimating = true;
 }
 
 //-----------------------------------------------------------------------------
@@ -2767,7 +2817,7 @@ void LLAgentCamera::startCameraAnimation()
 //-----------------------------------------------------------------------------
 void LLAgentCamera::stopCameraAnimation()
 {
-    mCameraAnimating = FALSE;
+    mCameraAnimating = false;
 }
 
 void LLAgentCamera::clearFocusObject()
@@ -2794,7 +2844,7 @@ void LLAgentCamera::setFocusGlobal(const LLPickInfo& pick)
 {
     LLViewerObject* objectp = gObjectList.findObject(pick.mObjectID);
 
-    if (objectp && pick.mGLTFNodeIndex == -1)
+    if (objectp)
     {
         // focus on object plus designated offset
         // which may or may not be same as pick.mPosGlobal
@@ -2931,7 +2981,7 @@ void LLAgentCamera::setCameraPosAndFocusGlobal(const LLVector3d& camera_pos, con
 
     if (mCameraAnimating)
     {
-        const F64 ANIM_METERS_PER_SECOND = 50.0;
+        const F64 ANIM_METERS_PER_SECOND = 25.0;
         const F64 MIN_ANIM_SECONDS = 0.5;
         const F64 MAX_ANIM_SECONDS = 1.0;
         F64 anim_duration = llmax( MIN_ANIM_SECONDS, sqrt(focus_delta_squared) / ANIM_METERS_PER_SECOND );
@@ -2947,7 +2997,7 @@ void LLAgentCamera::setCameraPosAndFocusGlobal(const LLVector3d& camera_pos, con
 //-----------------------------------------------------------------------------
 void LLAgentCamera::setSitCamera(const LLUUID &object_id, const LLVector3 &camera_pos, const LLVector3 &camera_focus)
 {
-    BOOL camera_enabled = !object_id.isNull();
+    bool camera_enabled = !object_id.isNull();
 
     if (camera_enabled)
     {
@@ -2958,7 +3008,7 @@ void LLAgentCamera::setSitCamera(const LLUUID &object_id, const LLVector3 &camer
             mSitCameraPos = camera_pos;
             mSitCameraFocus = camera_focus;
             mSitCameraReferenceObject = reference_object;
-            mSitCameraEnabled = TRUE;
+            mSitCameraEnabled = true;
         }
     }
     else
@@ -2966,14 +3016,14 @@ void LLAgentCamera::setSitCamera(const LLUUID &object_id, const LLVector3 &camer
         mSitCameraPos.clearVec();
         mSitCameraFocus.clearVec();
         mSitCameraReferenceObject = NULL;
-        mSitCameraEnabled = FALSE;
+        mSitCameraEnabled = false;
     }
 }
 
 //-----------------------------------------------------------------------------
 // setFocusOnAvatar()
 //-----------------------------------------------------------------------------
-void LLAgentCamera::setFocusOnAvatar(BOOL focus_on_avatar, BOOL animate, BOOL reset_axes)
+void LLAgentCamera::setFocusOnAvatar(bool focus_on_avatar, bool animate, bool reset_axes)
 {
     if (focus_on_avatar != mFocusOnAvatar)
     {
@@ -3020,16 +3070,16 @@ void LLAgentCamera::setFocusOnAvatar(BOOL focus_on_avatar, BOOL animate, BOOL re
     {
         // keep camera focus point consistent, even though it is now unlocked
         setFocusGlobal(gAgent.getPositionGlobal() + calcThirdPersonFocusOffset(), gAgent.getID());
-        mAllowChangeToFollow = FALSE;
+        mAllowChangeToFollow = false;
     }
 
     mFocusOnAvatar = focus_on_avatar;
 }
 
 
-BOOL LLAgentCamera::setLookAt(ELookAtType target_type, LLViewerObject *object, LLVector3 position)
+bool LLAgentCamera::setLookAt(ELookAtType target_type, LLViewerObject *object, LLVector3 position)
 {
-    static LLCachedControl<bool> isPrivate(gSavedSettings, "AlchemyLookAtPrivate", false);
+    static LLCachedControl<bool> isPrivate(gSavedSettings, "EnableLookAtTarget", false);
     if (isPrivate)
     {
         target_type = LOOKAT_TARGET_NONE;
@@ -3103,7 +3153,7 @@ void LLAgentCamera::lookAtLastChat()
         new_camera_pos += left * 0.3f;
         new_camera_pos += up * 0.2f;
 
-        setFocusOnAvatar(FALSE, FALSE);
+        setFocusOnAvatar(false, false);
 
         if (chatter_av->mHeadp)
         {
@@ -3134,7 +3184,7 @@ void LLAgentCamera::lookAtLastChat()
         new_camera_pos += left * 0.3f;
         new_camera_pos += up * 0.2f;
 
-        setFocusOnAvatar(FALSE, FALSE);
+        setFocusOnAvatar(false, false);
 
         setFocusGlobal(chatter->getPositionGlobal(), gAgent.getLastChatter());
         mCameraFocusOffsetTarget = gAgent.getPosGlobalFromAgent(new_camera_pos) - chatter->getPositionGlobal();
@@ -3146,16 +3196,418 @@ bool LLAgentCamera::isfollowCamLocked()
     return mFollowCam.getPositionLocked();
 }
 
-BOOL LLAgentCamera::setPointAt(EPointAtType target_type, LLViewerObject *object, LLVector3 position)
+void LLAgentCamera::notifyFollowCamParamsCleared()
+{
+    mLastValidFollowCamParamsTime = 0.0;
+}
+
+//-----------------------------------------------------------------------------
+// resetFlycamToCurrentView()
+//-----------------------------------------------------------------------------
+void LLAgentCamera::resetFlycamToCurrentView()
+{
+    LLViewerCamera* camera = LLViewerCamera::getInstance();
+    mFlycam.setTransform(gAgent.getPosGlobalFromAgent(camera->getOrigin()), camera->getQuaternion());
+    mFlycam.setView(camera->getView());
+}
+
+//-----------------------------------------------------------------------------
+// toggleFlycam()
+//-----------------------------------------------------------------------------
+void LLAgentCamera::toggleFlycam()
+{
+    mUsingFlycam = !mUsingFlycam;
+    if (mUsingFlycam)
+    {
+        resetFlycamToCurrentView();
+        // Flycam starts from the current view, which in mouselook is inside the
+        // avatar's head: keep the avatar hidden until it's out of view.
+        mFlycamHidingAvatar = cameraMouselook();
+    }
+    else
+    {
+        bool was_revealed = !mFlycamHidingAvatar;
+        mFlycamHidingAvatar = false;
+        if (was_revealed && cameraMouselook() && isAgentAvatarValid())
+        {
+            // Back to the mouselook view: re-hide the attachments
+            // updateFlycamAvatarVisibility() revealed.
+            gAgentAvatarp->updateAttachmentVisibility(CAMERA_MODE_MOUSELOOK);
+        }
+    }
+}
+
+void LLAgentCamera::updateFlycamCursorVisibility(LLGameControl::AgentControlMode mode)
+{
+    // Seconds until the cursor hides again after the mouse moves...
+    constexpr F64 FLYCAM_CURSOR_MOUSE_TIMEOUT = 5.0;
+    // ...shortened to at most this while the flycam camera itself is moving.
+    constexpr F64 FLYCAM_CURSOR_CAMERA_TIMEOUT = 1.0;
+    // Tolerance when comparing mouse-move timestamps reconstructed from
+    // LLUI's F32 mouse idle time.
+    constexpr F64 MOUSE_MOVE_EPSILON = 0.005;
+
+    if (!gViewerWindow)
+    {
+        return;
+    }
+
+    // Mouselook (which flycam can be engaged from) manages its own hidden
+    // cursor, so leave the cursor alone while it is active.
+    bool mouselook = cameraMouselook();
+    bool want_hiding = mode == LLGameControl::CONTROL_MODE_FLYCAM
+        && LLGameControl::isFlycamHideCursorEnabled()
+        && !mouselook;
+
+    if (!want_hiding)
+    {
+        if (mFlycamCursorHidden && !mouselook)
+        {
+            gViewerWindow->showCursor();
+        }
+        mFlycamCursorHiding = false;
+        mFlycamCursorHidden = false;
+        return;
+    }
+
+    F64 now = LLFrameTimer::getUptimeSeconds();
+    // LLViewerWindow::handleMouseMove() resets LLUI's mouse idle timer
+    // whenever the mouse moves, so this is when it last moved.
+    F64 mouse_move_time = now - (F64)LLUI::getInstance()->getMouseIdleTime();
+
+    // Detect flycam camera motion by comparing its transform (global, so
+    // unaffected by region-origin rebases) and view angle against the
+    // previous frame's.
+    LLVector3d flycam_position;
+    LLQuaternion flycam_rotation;
+    mFlycam.getTransform(flycam_position, flycam_rotation);
+    F32 flycam_view = mFlycam.getView();
+    bool flycam_moved = flycam_position != mFlycamCursorLastPosition
+        || flycam_rotation != mFlycamCursorLastRotation
+        || flycam_view != mFlycamCursorLastView;
+    mFlycamCursorLastPosition = flycam_position;
+    mFlycamCursorLastRotation = flycam_rotation;
+    mFlycamCursorLastView = flycam_view;
+
+    if (!mFlycamCursorHiding)
+    {
+        // Just entered FlyCam mode: hide immediately.
+        mFlycamCursorHiding = true;
+        mFlycamCursorHidden = true;
+        mFlycamCursorMouseMoveTime = mouse_move_time;
+        gViewerWindow->hideCursor();
+        return;
+    }
+
+    if (mFlycamCursorHidden && !gViewerWindow->getCursorHidden())
+    {
+        // Something else re-showed the cursor behind our back: treat it as
+        // visible, with a fresh timeout.
+        mFlycamCursorHidden = false;
+        mFlycamCursorHideTime = now + FLYCAM_CURSOR_MOUSE_TIMEOUT;
+    }
+
+    if (mouse_move_time > mFlycamCursorMouseMoveTime + MOUSE_MOVE_EPSILON)
+    {
+        // The mouse moved: show the cursor (if hidden) and restart the timeout.
+        mFlycamCursorMouseMoveTime = mouse_move_time;
+        mFlycamCursorHideTime = mouse_move_time + FLYCAM_CURSOR_MOUSE_TIMEOUT;
+        if (mFlycamCursorHidden)
+        {
+            mFlycamCursorHidden = false;
+            gViewerWindow->showCursor();
+        }
+    }
+
+    if (mFlycamCursorHidden)
+    {
+        return;
+    }
+
+    if (flycam_moved)
+    {
+        mFlycamCursorHideTime = llmin(mFlycamCursorHideTime, now + FLYCAM_CURSOR_CAMERA_TIMEOUT);
+    }
+
+    if (now >= mFlycamCursorHideTime)
+    {
+        mFlycamCursorHidden = true;
+        gViewerWindow->hideCursor();
+    }
+}
+
+bool LLAgentCamera::isHidingAvatarForFirstPerson() const
+{
+    return cameraMouselook() && (!mUsingFlycam || mFlycamHidingAvatar);
+}
+
+//-----------------------------------------------------------------------------
+// updateFlycamAvatarVisibility()
+//-----------------------------------------------------------------------------
+void LLAgentCamera::updateFlycamAvatarVisibility()
+{
+    if (!mFlycamHidingAvatar)
+    {
+        return;
+    }
+    if (!cameraMouselook() || !isAgentAvatarValid())
+    {
+        // Nothing left to hide from (e.g. the camera mode changed underneath).
+        mFlycamHidingAvatar = false;
+        return;
+    }
+
+    // Bounding sphere of the avatar, including its attachments.
+    LLVector3 center = gAgentAvatarp->getRenderPosition();
+    F32 radius = 0.f;
+    if (gAgentAvatarp->mDrawable.notNull())
+    {
+        const LLVector4a* extents = gAgentAvatarp->mDrawable->getSpatialExtents();
+        LLVector3 min(extents[0].getF32ptr());
+        LLVector3 max(extents[1].getF32ptr());
+        center = (min + max) * 0.5f;
+        radius = (max - min).magVec() * 0.5f;
+    }
+    // Pad for stale extents and animation beyond the bounds.
+    constexpr F32 MIN_AVATAR_RADIUS = 1.f; // meters
+    constexpr F32 AVATAR_RADIUS_PADDING = 1.25f;
+    radius = llmax(radius * AVATAR_RADIUS_PADDING, MIN_AVATAR_RADIUS);
+
+    // Conservative test: the avatar is out of view if its bounding sphere lies
+    // entirely outside the cone that encloses the view frustum (half-angle to
+    // the frustum's corners).
+    const LLViewerCamera* camera = LLViewerCamera::getInstance();
+    LLVector3 to_avatar = center - camera->getOrigin();
+    F32 distance = to_avatar.normVec();
+    if (distance <= radius)
+    {
+        return; // camera is inside the bounds
+    }
+    F32 tan_half_view = tanf(0.5f * camera->getView());
+    F32 frustum_half_angle = atanf(tan_half_view * sqrtf(1.f + camera->getAspect() * camera->getAspect()));
+    F32 avatar_half_angle = asinf(radius / distance);
+    F32 angle_to_avatar = acosf(llclamp(to_avatar * camera->getAtAxis(), -1.f, 1.f));
+    if (angle_to_avatar > frustum_half_angle + avatar_half_angle)
+    {
+        mFlycamHidingAvatar = false;
+        gAgentAvatarp->updateAttachmentVisibility(getCameraMode());
+    }
+}
+
+//-----------------------------------------------------------------------------
+// applyNdofFlycamFrameDelta()
+//-----------------------------------------------------------------------------
+void LLAgentCamera::applyNdofFlycamFrameDelta(const F32 local_delta[7],
+                                               bool auto_level, F32 auto_level_fraction,
+                                               bool direct_view, F32 direct_view_value)
+{
+    mFlycam.applyFrameDelta(local_delta, auto_level, auto_level_fraction, direct_view, direct_view_value);
+
+    LLVector3d pos_global;
+    LLQuaternion rot;
+    mFlycam.getTransform(pos_global, rot);
+    LLVector3 pos = gAgent.getPosAgentFromGlobal(pos_global);
+    LLMatrix3 mat(rot);
+    LLViewerCamera::getInstance()->setOrigin(pos);
+    LLViewerCamera::getInstance()->mXAxis = LLVector3(mat.mMatrix[0]);
+    LLViewerCamera::getInstance()->mYAxis = LLVector3(mat.mMatrix[1]);
+    LLViewerCamera::getInstance()->mZAxis = LLVector3(mat.mMatrix[2]);
+
+    LLViewerCamera::getInstance()->setView(mFlycam.getView());
+
+    updateFlycamAvatarVisibility();
+}
+
+//-----------------------------------------------------------------------------
+// updateFlycam()
+//-----------------------------------------------------------------------------
+void LLAgentCamera::updateFlycam(F32 delta_time)
+{
+    // Note: flycam_inputs arrive in range [-1,1]
+    std::vector<F32> flycam_inputs;
+    U32 flycam_misc_actions = 0;
+    U32 flycam_modifiers = 0;
+    LLGameControl::getFlycamInputs(flycam_inputs, flycam_misc_actions, flycam_modifiers);
+
+    // The channel order is defined by LLGameControl::FlycamChannel.
+
+    // Defensive: getFlycamInputs() should return one value per channel.
+    if ((S32)flycam_inputs.size() < LLGameControl::FLYCAM_NUM_CHANNELS)
+    {
+        return;
+    }
+
+    if (flycam_misc_actions & LLGameControl::FLYCAM_ACTION_ESCAPE)
+    {
+        // Bail out of FlyCam mode immediately; no point applying this frame's
+        // (about to be abandoned) flycam deltas below.
+        gAgent.resetToAvatarMode();
+        return;
+    }
+
+    // Blend in keyboard-driven flycam input (independent of LLGameControl,
+    // which only sees a physical controller).  mFlycamKeyboardInput is
+    // level-triggered by flycam_axis_key<> in llviewerinput.cpp -- it must be
+    // re-set every frame a key is held, so clear it here once consumed.
+    for (U8 i = 0; i < LLGameControl::FLYCAM_NUM_CHANNELS; ++i)
+    {
+        flycam_inputs[i] = llclamp(flycam_inputs[i] + mFlycamKeyboardInput[i], -1.f, 1.f);
+    }
+    mFlycamKeyboardInput.fill(0.f);
+    bool flycam_key_unroll_requested = mFlycamKeyboardUnrollRequested;
+    mFlycamKeyboardUnrollRequested = false;
+
+    // Unroll only undoes roll, and roll is already kept at zero every frame
+    // (LLFlycam::setRollRate()/integrate()) whenever roll is disallowed, so
+    // treat an Unroll request as a no-op rather than kicking off a pointless
+    // startReset() lerp while "Allow Roll" is unchecked.
+    if (LLGameControl::isFlycamRollAllowed()
+        && ((flycam_misc_actions & LLGameControl::FLYCAM_ACTION_UNROLL) || flycam_key_unroll_requested))
+    {
+        // Re-orient the flycam in place: keep its current position and
+        // forward (local X) axis unchanged, but unroll it so its local vertical
+        // axis lies on the plane defined by forward axis and world-up, with positive
+        // dot-product with world-up.
+        // mFlycam.startReset() smoothly lerps into this transform (see
+        // LLFlycam::integrate()); flycam input has no effect until the lerp
+        // completes.
+        constexpr F32 FLYCAM_UNROLL_DURATION = 1.0f; // seconds; may be tuned later
+
+        LLVector3d current_position;
+        LLQuaternion current_rotation;
+        mFlycam.getTransform(current_position, current_rotation);
+
+        LLMatrix3 level(current_rotation);
+        LLVector3 forward(level.getFwdRow());
+        forward.normVec();
+
+        LLVector3 world_up = LLVector3::z_axis;
+        LLVector3 new_up = world_up - (world_up * forward) * forward;
+        constexpr F32 MIN_UNROLL_SIN = 0.01f; // ~0.6 degrees off vertical
+        if (new_up.lengthSquared() > MIN_UNROLL_SIN * MIN_UNROLL_SIN)
+        {
+            new_up.normVec();
+            // Right-handed (forward, left, up) basis, per
+            // LLMatrix3::orthogonalize()'s up = forward % left: up % forward == left.
+            LLVector3 new_left = new_up % forward;
+            level.setRows(forward, new_left, new_up);
+            level.orthogonalize(); // numerical cleanup only; rows are already orthonormal by construction
+
+            mFlycam.startReset(current_position, LLQuaternion(level), FLYCAM_UNROLL_DURATION);
+        }
+    }
+
+    // Orbit modifier: while held, Truck stops meaning strafe and instead adds
+    // into Pan's yaw (both sweep the camera left/right around the focal
+    // point), and Dolly stops meaning advance and instead adjusts the radius
+    // (see LLFlycam::setOrbitRadialRate()/integrate()).  Tilt, Roll, Boom,
+    // and Zoom keep their normal meaning either way: Tilt already rotates the
+    // camera about its own local left axis, which is exactly what swings it
+    // up/down around the focal point once position is derived from
+    // orientation; Roll still passes straight through (it just changes which
+    // region-frame axis Tilt's local axis happens to be next frame).
+    bool flycam_orbit_held = (flycam_modifiers & LLGameControl::FLYCAM_MODIFIER_ORBIT) != 0;
+    constexpr F32 FLYCAM_ORBIT_DEFAULT_FOCAL_DISTANCE = 20.0f; // meters; hard-coded for now, may be tuned later
+    constexpr F32 FLYCAM_ORBIT_MAX_TRACE_DISTANCE = 512.0f; // meters; matches the general world-raycast convention used elsewhere (e.g. LLViewerWindow::cursorIntersect)
+    F32 flycam_orbit_focal_distance = FLYCAM_ORBIT_DEFAULT_FOCAL_DISTANCE;
+    if (flycam_orbit_held && !mFlycam.isOrbitEngaged())
+    {
+        // Rising edge: ray-trace forward from the flycam to see what it's
+        // pointing at, so Orbit pivots around that instead of an arbitrary
+        // fixed distance whenever there's something in view; falls back to
+        // the default distance if nothing is hit within range.
+        LLVector3d camera_pos_global;
+        LLQuaternion camera_rot;
+        mFlycam.getTransform(camera_pos_global, camera_rot);
+        LLVector3 camera_pos = gAgent.getPosAgentFromGlobal(camera_pos_global);
+        LLVector3 forward(LLMatrix3(camera_rot).getFwdRow());
+        LLVector3 trace_end = camera_pos + forward * FLYCAM_ORBIT_MAX_TRACE_DISTANCE;
+
+        LLVector4a start, end;
+        start.load3(camera_pos.mV);
+        end.load3(trace_end.mV);
+
+        LLVector4a intersection;
+        S32 face_hit = -1;
+        LLViewerObject* hit_object = gPipeline.lineSegmentIntersectInWorld(
+            start, end,
+            /*pick_transparent=*/ false,
+            /*pick_rigged=*/ true,
+            /*pick_unselectable=*/ true,
+            /*pick_reflection_probe=*/ false,
+            &face_hit, nullptr, nullptr,
+            &intersection);
+        if (hit_object)
+        {
+            LLVector3 hit_pos;
+            hit_pos.set(intersection.getF32ptr());
+            flycam_orbit_focal_distance = (hit_pos - camera_pos).length();
+        }
+    }
+    mFlycam.setOrbitEngaged(flycam_orbit_held, flycam_orbit_focal_distance);
+
+    F32 yaw_input = flycam_inputs[LLGameControl::FLYCAM_PAN];
+    F32 truck_input = flycam_inputs[LLGameControl::FLYCAM_TRUCK];
+    F32 dolly_input = flycam_inputs[LLGameControl::FLYCAM_DOLLY];
+    if (flycam_orbit_held)
+    {
+        // Truck/Dolly are negated here (Pan/Tilt/Roll/Boom/Zoom are not) --
+        // determined empirically to match the expected orbit sweep/radial
+        // directions.
+        truck_input = -truck_input;
+        dolly_input = -dolly_input;
+        yaw_input = llclamp(yaw_input + truck_input, -1.f, 1.f);
+        truck_input = 0.f;
+        mFlycam.setOrbitRadialRate(dolly_input);
+        dolly_input = 0.f;
+    }
+    else
+    {
+        mFlycam.setOrbitRadialRate(0.f);
+    }
+
+    // Must precede setLinearVelocity()/setPitchRate()/setYawRate()/setRollRate():
+    // those setters apply mSpeedFactor/mAllowRoll immediately rather than at
+    // integrate() time.
+    mFlycam.setSpeedFactor(LLGameControl::getSpeedFactor(LLGameControl::getModeName(LLGameControl::CONTROL_MODE_FLYCAM)));
+    mFlycam.setAllowRoll(LLGameControl::isFlycamRollAllowed());
+
+    LLVector3 linear_velocity(dolly_input, truck_input, flycam_inputs[LLGameControl::FLYCAM_BOOM]);
+    constexpr F32 MAX_FLYCAM_SPEED = 10.0f;
+    mFlycam.setLinearVelocity(MAX_FLYCAM_SPEED * linear_velocity);
+
+    mFlycam.setPitchRate(flycam_inputs[LLGameControl::FLYCAM_TILT]);
+    mFlycam.setYawRate(yaw_input);
+    mFlycam.setRollRate(flycam_inputs[LLGameControl::FLYCAM_ROLL]);
+    mFlycam.setZoomRate(flycam_inputs[LLGameControl::FLYCAM_ZOOM]);
+
+    mFlycam.integrate(delta_time);
+
+    LLVector3d pos_global;
+    LLQuaternion rot;
+    mFlycam.getTransform(pos_global, rot);
+    LLVector3 pos = gAgent.getPosAgentFromGlobal(pos_global);
+    LLMatrix3 mat(rot);
+    LLViewerCamera::getInstance()->setOrigin(pos);
+    LLViewerCamera::getInstance()->mXAxis = LLVector3(mat.mMatrix[0]);
+    LLViewerCamera::getInstance()->mYAxis = LLVector3(mat.mMatrix[1]);
+    LLViewerCamera::getInstance()->mZAxis = LLVector3(mat.mMatrix[2]);
+
+    LLViewerCamera::getInstance()->setView(mFlycam.getView());
+
+    updateFlycamAvatarVisibility();
+}
+
+bool LLAgentCamera::setPointAt(EPointAtType target_type, LLViewerObject *object, LLVector3 position)
 {
     // disallow pointing at attachments and avatars
     if (object && (object->isAttachment() || object->isAvatar()))
     {
-        return FALSE;
+        return false;
     }
 
-    static LLCachedControl<bool> disablePointAt(gSavedSettings, "AlchemyPointAtPrivate", false);
-    if (disablePointAt)
+    static LLCachedControl<bool> enable_selection_hints(gSavedSettings, "EnableSelectionHints", false);
+    if (!enable_selection_hints)
     {
         target_type = POINTAT_TARGET_CLEAR;
         object = nullptr;
@@ -3295,4 +3747,3 @@ void LLAgentCamera::loadCameraPosition()
 }
 
 // EOF
-

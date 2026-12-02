@@ -30,6 +30,8 @@
 #include "llcolorswatch.h"
 
 // Linden library includes
+#include "llcontrol.h"
+#include "v3color.h"
 #include "v4color.h"
 #include "llwindow.h"   // setCursor()
 
@@ -59,8 +61,11 @@ LLColorSwatchCtrl::Params::Params()
 
 LLColorSwatchCtrl::LLColorSwatchCtrl(const Params& p)
 :   LLUICtrl(p),
-    mValid( TRUE ),
+    mValid( true ),
     mColor(p.color()),
+// [SL:KB] - Patch: Control-ColorSwatchCtrl | Checked: 2012-08-28 (Catznip-3.3)
+    mPrevColor(p.color()),
+// [/SL:KB]
     mCanApplyImmediately(p.can_apply_immediately),
     mAlphaGradientImage(p.alpha_background_image),
     mOnCancelCallback(p.cancel_callback()),
@@ -108,28 +113,28 @@ LLColorSwatchCtrl::~LLColorSwatchCtrl ()
     }
 }
 
-BOOL LLColorSwatchCtrl::handleDoubleClick(S32 x, S32 y, MASK mask)
+bool LLColorSwatchCtrl::handleDoubleClick(S32 x, S32 y, MASK mask)
 {
     return handleMouseDown(x, y, mask);
 }
 
-BOOL LLColorSwatchCtrl::handleHover(S32 x, S32 y, MASK mask)
+bool LLColorSwatchCtrl::handleHover(S32 x, S32 y, MASK mask)
 {
     getWindow()->setCursor(UI_CURSOR_HAND);
-    return TRUE;
+    return true;
 }
 
-BOOL LLColorSwatchCtrl::handleUnicodeCharHere(llwchar uni_char)
+bool LLColorSwatchCtrl::handleUnicodeCharHere(llwchar uni_char)
 {
     if( ' ' == uni_char )
     {
-        showPicker(TRUE);
+        showPicker(true);
     }
     return LLUICtrl::handleUnicodeCharHere(uni_char);
 }
 
 // [SL:KB] - Patch: Control-ColorSwatchCtrl | Checked: 2012-08-28 (Catznip-3.3)
-BOOL LLColorSwatchCtrl::isDirty() const
+bool LLColorSwatchCtrl::isDirty() const
 {
     return (mColor != mPrevColor);
 }
@@ -154,7 +159,7 @@ void LLColorSwatchCtrl::setOriginal(const LLColor4& color)
     }
 }
 
-void LLColorSwatchCtrl::set(const LLColor4& color, BOOL update_picker, BOOL from_event)
+void LLColorSwatchCtrl::set(const LLColor4& color, bool update_picker, bool from_event)
 {
     mColor = color;
 // [SL:KB] - Patch: Control-ColorSwatchCtrl | Checked: 2012-08-28 (Catznip-3.3)
@@ -176,17 +181,17 @@ void LLColorSwatchCtrl::setLabel(const std::string& label)
     mCaption->setText(label);
 }
 
-BOOL LLColorSwatchCtrl::handleMouseDown(S32 x, S32 y, MASK mask)
+bool LLColorSwatchCtrl::handleMouseDown(S32 x, S32 y, MASK mask)
 {
     // Route future Mouse messages here preemptively.  (Release on mouse up.)
     // No handler is needed for capture lost since this object has no state that depends on it.
     gFocusMgr.setMouseCapture( this );
 
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLColorSwatchCtrl::handleMouseUp(S32 x, S32 y, MASK mask)
+bool LLColorSwatchCtrl::handleMouseUp(S32 x, S32 y, MASK mask)
 {
     // We only handle the click if the click both started and ended within us
     if( hasMouseCapture() )
@@ -202,13 +207,13 @@ BOOL LLColorSwatchCtrl::handleMouseUp(S32 x, S32 y, MASK mask)
 
             // Focus the widget now in order to return the focus
             // after the color picker is closed.
-            setFocus(TRUE);
+            setFocus(true);
 
-            showPicker(FALSE);
+            showPicker(false);
         }
     }
 
-    return TRUE;
+    return true;
 }
 
 // assumes GL state is set for 2D
@@ -218,12 +223,13 @@ void LLColorSwatchCtrl::draw()
     F32 alpha = getTransparencyType() == TT_ACTIVE ? 1.0f : getCurrentTransparency();
 
     mBorder->setKeyboardFocusHighlight(hasFocus());
-    // Draw border
-    LLRect border( 0, getRect().getHeight(), getRect().getWidth(), mLabelHeight );
-    gl_rect_2d( border, mBorderColor.get(), FALSE );
 
-    LLRect interior = border;
+    LLRect gl_border(0, getRect().getHeight(), getRect().getWidth(), mLabelHeight);
+    LLColor4 gl_border_color = mBorderColor.get();
+    LLRect interior = gl_border;
     interior.stretch( -1 );
+
+    bool show_border_ctrl = true;
 
     // Check state
     if ( mValid )
@@ -235,7 +241,7 @@ void LLColorSwatchCtrl::draw()
         }
 
         // Draw the color swatch
-        gl_rect_2d(interior, mColor % alpha, TRUE);
+        gl_rect_2d(interior, mColor % alpha, true);
 
         if (!mColor.isOpaque())
         {
@@ -257,21 +263,28 @@ void LLColorSwatchCtrl::draw()
     {
         if (mFallbackImage.notNull())
         {
-            mFallbackImage->draw(interior.mLeft, interior.mBottom, interior.getWidth(), interior.getHeight(), LLColor4::white % alpha);
+            mFallbackImage->draw(interior.mLeft - 1, interior.mBottom - 1, mFallbackImage->getWidth(), mFallbackImage->getHeight(), LLColor4::white % alpha);
+            gl_border_color = LLUIColorTable::instance().getColor("ColorSwatchBorderColorGray").get();
+            show_border_ctrl = false;
         }
         else
         {
             // Draw grey and an X
-            gl_rect_2d(interior, LLColor4::grey % alpha, TRUE);
+            gl_rect_2d(interior, LLColor4::grey % alpha, true);
 
             gl_draw_x(interior, LLColor4::black % alpha);
         }
     }
 
+    mBorder->setVisible(show_border_ctrl);
+
+    // Draw border
+    gl_rect_2d(gl_border, gl_border_color, false);
+
     LLUICtrl::draw();
 }
 
-void LLColorSwatchCtrl::setEnabled( BOOL enabled )
+void LLColorSwatchCtrl::setEnabled( bool enabled )
 {
     mCaption->setEnabled( enabled );
     LLView::setEnabled( enabled );
@@ -290,7 +303,21 @@ void LLColorSwatchCtrl::setEnabled( BOOL enabled )
 
 void LLColorSwatchCtrl::setValue(const LLSD& value)
 {
-    set(LLColor4(value), TRUE, TRUE);
+    LLColor4 color(value);
+    // Color3 controls carry no meaningful alpha: a 3-element array reads as
+    // alpha 0 through LLColor4(LLSD), and a round-trip through the picker can
+    // persist that stale 0 as a 4th element. Show such colors opaque.
+    bool opaque = value.isArray() && value.size() == 3;
+    if (!opaque)
+    {
+        LLControlVariable* controlp = getControlVariable();
+        opaque = controlp && controlp->type() == TYPE_COL3;
+    }
+    if (opaque)
+    {
+        color.mV[VALPHA] = 1.f;
+    }
+    set(color, true, true);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -313,7 +340,17 @@ void LLColorSwatchCtrl::onColorChanged ( void* data, EColorPickOp pick_op )
             if (color_changed)
             {
                 subject->mColor = updatedColor;
-                subject->setControlValue(updatedColor.getValue());
+                LLControlVariable* controlp = subject->getControlVariable();
+                if (controlp && controlp->type() == TYPE_COL3)
+                {
+                    // Color3 controls store three components; writing the
+                    // swatch's four would persist a meaningless alpha.
+                    subject->setControlValue(LLColor3(updatedColor).getValue());
+                }
+                else
+                {
+                    subject->setControlValue(updatedColor.getValue());
+                }
             }
 
             if (pick_op == COLOR_CANCEL && subject->mOnCancelCallback)
@@ -334,7 +371,7 @@ void LLColorSwatchCtrl::onColorChanged ( void* data, EColorPickOp pick_op )
             {
                 // both select and cancel close LLFloaterColorPicker
                 // but COLOR_CHANGE does not
-                subject->setFocus(TRUE);
+                subject->setFocus(true);
             }
         }
     }
@@ -355,7 +392,7 @@ void LLColorSwatchCtrl::closeFloaterColorPicker()
     mPickerHandle.markDead();
 }
 
-void LLColorSwatchCtrl::setValid(BOOL valid )
+void LLColorSwatchCtrl::setValid(bool valid )
 {
     mValid = valid;
 
@@ -366,13 +403,30 @@ void LLColorSwatchCtrl::setValid(BOOL valid )
     }
 }
 
-void LLColorSwatchCtrl::showPicker(BOOL take_focus)
+void LLColorSwatchCtrl::showPicker(bool take_focus)
+{
+    // Both ways in -- the click and the space bar -- come through here, so
+    // this is the one place an owner can take the picking over.
+    if (mPickerOverride && mPickerOverride(this))
+    {
+        return;
+    }
+    showClassicPicker(take_focus);
+}
+
+void LLColorSwatchCtrl::showClassicPicker(bool take_focus)
 {
     LLFloaterColorPicker* pickerp = (LLFloaterColorPicker*)mPickerHandle.get();
     if (!pickerp)
     {
         pickerp = new LLFloaterColorPicker(this, mCanApplyImmediately);
         LLFloater* parent = gFloaterView->getParentFloater(this);
+        if (!parent)
+        {
+            // A window in a floater view of its own, as the snapshot floater
+            // is: the picker goes beside it, and into that view with it.
+            parent = getParentByType<LLFloater>();
+        }
         if (parent)
         {
             parent->addDependentFloater(pickerp);
@@ -388,7 +442,7 @@ void LLColorSwatchCtrl::showPicker(BOOL take_focus)
 
     if (take_focus)
     {
-        pickerp->setFocus(TRUE);
+        pickerp->setFocus(true);
     }
 }
 

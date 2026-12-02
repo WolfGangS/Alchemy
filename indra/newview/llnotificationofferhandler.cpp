@@ -36,11 +36,11 @@
 #include "llscriptfloater.h"
 #include "llimview.h"
 #include "llnotificationsutil.h"
+#include "llchannelmanager.h"
 // [RLVa:KB] - Checked: 2013-05-09 (RLVa-1.4.9)
 #include "rlvactions.h"
 // [/RLVa:KB]
-
-#include "llregex.h"
+#include "alregex.h"
 
 using namespace LLNotificationsUI;
 
@@ -72,20 +72,19 @@ void LLOfferHandler::initChannel()
 //--------------------------------------------------------------------------
 bool LLOfferHandler::processNotification(const LLNotificationPtr& notification, bool should_log)
 {
-    if(mChannel.isDead())
+    if (mChannel.isDead())
     {
         return false;
     }
 
     // arrange a channel on a screen
-    if(!mChannel.get()->getVisible())
+    if (!mChannel.get()->getVisible())
     {
         initChannel();
     }
 
-
-    if( notification->getPayload().has("give_inventory_notification")
-        && notification->getPayload()["give_inventory_notification"].asBoolean() == false)
+    if (notification->getPayload().has("give_inventory_notification") &&
+        !notification->getPayload()["give_inventory_notification"].asBoolean())
     {
         // This is an original inventory offer, so add a script floater
         LLScriptFloaterManager::instance().onAddNotification(notification->getID());
@@ -149,9 +148,15 @@ bool LLOfferHandler::processNotification(const LLNotificationPtr& notification, 
             p.force_show = notification->getOfferFromAgent();
             p.can_fade = notification->canFadeToast();
 
-            LLScreenChannel* channel = dynamic_cast<LLScreenChannel*>(mChannel.get());
+            LLScreenChannel* channel = ALViewType::as<LLScreenChannel>(mChannel.get());
             if(channel)
+            {
+                if (LLChannelManager::getInstance()->getStartUpToastInited() && notification->getOfferFromAgent())
+                {
+                    LLChannelManager::getInstance()->onStartUpToastClose();
+                }
                 channel->addToast(p);
+            }
 
         }
 
@@ -159,17 +164,20 @@ bool LLOfferHandler::processNotification(const LLNotificationPtr& notification, 
         {
             // log only to file if notif panel can be embedded to IM and IM is opened
             bool file_only = add_notif_to_im && LLHandlerUtil::isIMFloaterOpened(notification);
+            // Only a log paired with an inline offer may be hidden during replay.
+            const LLUUID notification_id = add_notif_to_im ? notification->getID() : LLUUID::null;
             if ((notification->getName() == "TeleportOffered"
                 || notification->getName() == "TeleportOffered_MaturityExceeded"
                 || notification->getName() == "TeleportOffered_MaturityBlocked"))
             {
-                static const boost::regex r("<icon\\s*>\\s*([^<]*)?\\s*</icon\\s*>( - )?", boost::regex::perl|boost::regex::icase);
-                std::string stripped_msg = ll_regex_replace(notification->getMessage(), r, "");
-                LLHandlerUtil::logToIMP2P(notification->getPayload()["from_id"], stripped_msg,file_only);
+                static const ALRegex icon("<icon\\s*>\\s*([^<]*)?\\s*</icon\\s*>( - )?", ALRegex::ICASE);
+                std::string stripped_msg = notification->getMessage();
+                icon.replaceAll(stripped_msg, "");
+                LLHandlerUtil::logToIMP2P(notification->getPayload()["from_id"], stripped_msg, file_only, notification_id);
             }
             else
             {
-                LLHandlerUtil::logToIMP2P(notification, file_only);
+                LLHandlerUtil::logToIMP2P(notification, file_only, notification_id);
             }
         }
     }
@@ -179,23 +187,22 @@ bool LLOfferHandler::processNotification(const LLNotificationPtr& notification, 
 
 /*virtual*/ void LLOfferHandler::onChange(LLNotificationPtr p)
 {
-    auto panelp = LLToastNotifyPanel::getInstance(p->getID());
-    if (panelp)
+    // An IM projection and a toast can coexist for one notification; refresh the former and still close the latter.
+    for (LLToastNotifyPanel& panel : LLToastNotifyPanel::instance_snapshot())
     {
-        //
-        // HACK: if we're dealing with a notification embedded in IM, update it
-        // otherwise remove its toast
-        //
-        if (dynamic_cast<LLIMToastNotifyPanel*>(panelp.get()))
+        if (panel.isDead() || panel.getID() != p->getID())
         {
-            panelp->updateNotification();
+            continue;
         }
-        else
+
+        if (LLIMToastNotifyPanel* im_panel = ALViewType::as<LLIMToastNotifyPanel>(&panel))
         {
-            // if notification has changed, hide it
-            mChannel.get()->removeToastByNotificationID(p->getID());
+            im_panel->updateNotification();
         }
     }
+
+    // A toast whose panel is already on its way out is still the channel's to close.
+    mChannel.get()->removeToastByNotificationID(p->getID());
 }
 
 
@@ -217,7 +224,7 @@ bool LLOfferHandler::processNotification(const LLNotificationPtr& notification, 
         //   -> the one and only time we need to decrease the unread IM count is when we've clicked any of the buttons on the *toast*
         //   -> since LLIMFloater::updateMessages() hides the toast when we open the IM (which resets the unread count to 0) we should
         //      *only* decrease the unread IM count if there's a visible toast since the unread count will be at 0 otherwise anyway
-        LLScreenChannel* pChannel = dynamic_cast<LLScreenChannel*>(mChannel.get());
+        LLScreenChannel* pChannel = ALViewType::as<LLScreenChannel>(mChannel.get());
         LLToast* pToast = (pChannel) ? pChannel->getToastByNotificationID(notification->getID()) : NULL;
         if ( (pToast) && (!pToast->getCanBeStored()) )
 // [/SL:KB]

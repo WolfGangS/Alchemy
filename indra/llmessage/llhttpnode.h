@@ -51,9 +51,6 @@ class LLChainIOFactory;
  * To implement a service, in most cases, subclass LLHTTPNode, implement
  * get() or post(), and create a global instance of LLHTTPRegistration<>.
  * This can all be done in a .cpp file, with no publically declared parts.
- *
- * To implement a server see lliohttpserver.h
- * @see LLHTTPWireServer
  */
 
 /**
@@ -102,7 +99,7 @@ public:
     class Response : public LLRefCount
     {
     protected:
-        virtual ~Response() = default;
+        virtual ~Response();
 
     public:
         /**
@@ -225,11 +222,13 @@ public:
          Usually, child nodes are add through LLHTTPRegistration, not
          by calling this interface directly.
 
-         The added node will be now owned by the parent node.
+         The added node will be now owned by the parent node. A path
+         that already has a node is refused: addNode returns false, and
+         the node it was given is still the caller's.
     */
     //@{
 
-    virtual void addNode(const std::string& path, LLHTTPNode* nodeToAdd);
+    virtual bool addNode(const std::string& path, LLHTTPNode* nodeToAdd);
 
     LLSD allNodePaths() const;
         ///< Returns an arrary of node paths at and under this node
@@ -298,7 +297,7 @@ private:
 
 
 
-class LLSimpleResponse final : public LLHTTPNode::Response
+class LLSimpleResponse : public LLHTTPNode::Response
 {
 public:
     static LLPointer<LLSimpleResponse> create();
@@ -314,7 +313,7 @@ public:
     std::string mMessage;
 
 protected:
-    ~LLSimpleResponse() = default;
+    ~LLSimpleResponse();
 
 private:
         LLSimpleResponse() : mCode(0) {} // Must be accessed through LLPointer.
@@ -350,7 +349,7 @@ public:
     class NodeFactory
     {
     public:
-        virtual ~NodeFactory() = default;
+        virtual ~NodeFactory();
         virtual LLHTTPNode* build() const = 0;
     };
 

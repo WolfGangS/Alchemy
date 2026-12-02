@@ -29,11 +29,11 @@
 
 #include "llimagej2c.h"
 
-class LLImageJ2COJ final : public LLImageJ2CImpl
+class LLImageJ2COJ : public LLImageJ2CImpl
 {
 public:
     LLImageJ2COJ();
-    virtual ~LLImageJ2COJ() = default;
+    virtual ~LLImageJ2COJ();
 protected:
     virtual bool getMetadata(LLImageJ2C &base);
     virtual bool decodeImpl(LLImageJ2C &base, LLImageRaw &raw_image, F32 decode_time, S32 first_channel, S32 max_channel_count);

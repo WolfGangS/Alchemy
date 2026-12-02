@@ -24,6 +24,8 @@
  * $/LicenseInfo$
  */
 
+#include "linden_common.h"
+
 #include "llbadgeholder.h"
 
 #include "llbadge.h"
@@ -34,7 +36,7 @@ bool LLBadgeHolder::addBadge(LLBadge * badge)
 {
     bool badge_added = false;
 
-    LLView * this_view = dynamic_cast<LLView *>(this);
+    LLView * this_view = badgeHolderView();
 
     if (this_view && mAcceptsBadge)
     {

@@ -35,10 +35,12 @@
 #include "llavatariconctrl.h"
 #include "llchatentry.h"
 #include "llchathistory.h"
+#include "llfloaterchatmentionpicker.h"
 #include "llchiclet.h"
 #include "llchicletbar.h"
 #include "lldraghandle.h"
 #include "llemojidictionary.h"
+#include "llemojihelper.h"
 #include "llfloaterreg.h"
 #include "llfloateremojipicker.h"
 #include "llfloaterimsession.h"
@@ -46,6 +48,8 @@
 #include "llfloaterimnearbychat.h"
 #include "llgroupiconctrl.h"
 #include "lllayoutstack.h"
+#include "lllogchat.h"
+#include "llnotificationsutil.h"
 #include "llpanelemojicomplete.h"
 #include "lltoolbarview.h"
 
@@ -78,7 +82,7 @@ LLFloaterIMSessionTab::LLFloaterIMSessionTab(const LLSD& session_id)
     mInputPanels(NULL),
     mChatLayoutPanelHeight(0)
 {
-    setAutoFocus(FALSE);
+    setAutoFocus(false);
     mSession = LLIMModel::getInstance()->findIMSession(mSessionID);
     LLIMMgr::instance().addSessionObserver(this);
 
@@ -104,26 +108,7 @@ LLFloaterIMSessionTab::~LLFloaterIMSessionTab()
 {
     delete mRefreshTimer;
     LLIMMgr::instance().removeSessionObserver(this);
-
-    LLFloaterIMContainer* im_container = LLFloaterIMContainer::findInstance();
-    if (im_container)
-    {
-        LLParticipantList* session = dynamic_cast<LLParticipantList*>(im_container->getSessionModel(mSessionID));
-        if (session)
-        {
-            for (const conversations_widgets_map::value_type& widget_pair : mConversationsWidgets)
-            {
-                LLFolderViewItem* widget = widget_pair.second;
-                LLFolderViewModelItem* item_vmi = widget->getViewModelItem();
-                if (item_vmi && item_vmi->getNumRefs() == 1)
-                {
-                    // This is the last pointer, remove participant from session
-                    // before participant gets deleted on destroyView.
-                    session->removeChild(item_vmi);
-                }
-            }
-        }
-    }
+    mEmojiCloseConn.disconnect();
 }
 
 // static
@@ -163,7 +148,7 @@ LLFloaterIMSessionTab* LLFloaterIMSessionTab::getConversation(const LLUUID& uuid
 };
 
 // virtual
-void LLFloaterIMSessionTab::setVisible(BOOL visible)
+void LLFloaterIMSessionTab::setVisible(bool visible)
 {
     if (visible && !mHasVisibleBeenInitialized)
     {
@@ -186,7 +171,7 @@ void LLFloaterIMSessionTab::setVisible(BOOL visible)
 }
 
 // virtual
-void LLFloaterIMSessionTab::setFocus(BOOL focus)
+void LLFloaterIMSessionTab::setFocus(bool focus)
 {
     super::setFocus(focus);
 
@@ -197,7 +182,7 @@ void LLFloaterIMSessionTab::setFocus(BOOL focus)
 
         if (mInputEditor)
         {
-            mInputEditor->setFocus(TRUE);
+            mInputEditor->setFocus(true);
         }
     }
 }
@@ -260,9 +245,9 @@ void LLFloaterIMSessionTab::assignResizeLimits()
 }
 
 // virtual
-BOOL LLFloaterIMSessionTab::postBuild()
+bool LLFloaterIMSessionTab::postBuild()
 {
-    BOOL result;
+    bool result;
 
     mContentsView = getChild<LLView>("contents_view");
     mBodyStack = getChild<LLLayoutStack>("main_stack");
@@ -300,6 +285,8 @@ BOOL LLFloaterIMSessionTab::postBuild()
 
     mEmojiPickerShowBtn = getChild<LLButton>("emoji_picker_show_btn");
     mEmojiPickerShowBtn->setClickedCallback([this](LLUICtrl*, const LLSD&) { onEmojiPickerShowBtnClicked(); });
+    mEmojiPickerShowBtn->setMouseDownCallback([this](LLUICtrl*, const LLSD&) { onEmojiPickerShowBtnDown(); });
+    mEmojiCloseConn = LLEmojiHelper::instance().setCloseCallback([this](LLUICtrl*, const LLSD&) { onEmojiPickerClosed(); });
 
     mGearBtn = getChild<LLButton>("gear_btn");
     mAddBtn = getChild<LLButton>("add_btn");
@@ -333,8 +320,8 @@ BOOL LLFloaterIMSessionTab::postBuild()
 
     mInputEditor->setTextExpandedCallback(boost::bind(&LLFloaterIMSessionTab::reshapeChatLayoutPanel, this));
     mInputEditor->setMouseUpCallback(boost::bind(&LLFloaterIMSessionTab::onInputEditorClicked, this));
-    mInputEditor->setCommitOnFocusLost( FALSE );
-    mInputEditor->setPassDelete(TRUE);
+    mInputEditor->setCommitOnFocusLost( false );
+    mInputEditor->setPassDelete(true);
     mInputEditor->setFont(LLViewerChat::getChatFont());
 
     mChatLayoutPanelHeight = mChatLayoutPanel->getRect().getHeight();
@@ -483,6 +470,7 @@ void LLFloaterIMSessionTab::onFocusReceived()
         LLIMModel::instance().sendNoUnreadMessages(mSessionID);
     }
 
+    LLFloaterChatMentionPicker::updateSessionID(mSessionID);
     super::onFocusReceived();
 }
 
@@ -521,40 +509,74 @@ void LLFloaterIMSessionTab::onInputEditorClicked()
 
 void LLFloaterIMSessionTab::onEmojiRecentPanelToggleBtnClicked()
 {
-    BOOL show = mEmojiRecentPanel->getVisible() ? FALSE : TRUE;
+    bool show = !mEmojiRecentPanel->getVisible();
     if (show)
     {
         initEmojiRecentPanel();
     }
 
     mEmojiRecentPanel->setVisible(show);
-    mInputEditor->setFocus(TRUE);
+    mInputEditor->setFocus(true);
 }
 
 void LLFloaterIMSessionTab::onEmojiPickerShowBtnClicked()
 {
-    mInputEditor->setFocus(TRUE);
-    mInputEditor->showEmojiHelper();
+    if (!mEmojiPickerShowBtn->getToggleState())
+    {
+        mInputEditor->hideEmojiHelper();
+        mInputEditor->setFocus(true);
+        mInputEditor->showEmojiHelper();
+        mEmojiPickerShowBtn->setToggleState(true); // in case hideEmojiHelper closed a visible instance
+    }
+    else
+    {
+        mInputEditor->hideEmojiHelper();
+        mEmojiPickerShowBtn->setToggleState(false);
+    }
+}
+
+void LLFloaterIMSessionTab::onEmojiPickerShowBtnDown()
+{
+    if (mEmojiHelperLastCallbackFrame == LLFrameTimer::getFrameCount())
+    {
+        // Helper gets closed by focus lost event on Down before before onEmojiPickerShowBtnDown
+        // triggers.
+        // If this condition is true, user pressed button and it was 'toggled' during press,
+        // restore 'toggled' state so that button will not reopen helper.
+        mEmojiPickerShowBtn->setToggleState(true);
+    }
+}
+
+void LLFloaterIMSessionTab::onEmojiPickerClosed()
+{
+    if (mEmojiPickerShowBtn->getToggleState())
+    {
+        mEmojiPickerShowBtn->setToggleState(false);
+        // Helper gets closed by focus lost event on Down before onEmojiPickerShowBtnDown
+        // triggers. If mEmojiHelperLastCallbackFrame is set and matches Down, means close
+        // was triggered by user's press.
+        // A bit hacky, but I can't think of a better way to handle this without rewriting helper.
+        mEmojiHelperLastCallbackFrame = LLFrameTimer::getFrameCount();
+    }
 }
 
 void LLFloaterIMSessionTab::initEmojiRecentPanel()
 {
-    std::list<llwchar>& recentlyUsed = LLFloaterEmojiPicker::getRecentlyUsed();
+    std::list<std::string>& recentlyUsed = LLFloaterEmojiPicker::getRecentlyUsed();
     if (recentlyUsed.empty())
     {
-        mEmojiRecentEmptyText->setVisible(TRUE);
-        mEmojiRecentContainer->setVisible(FALSE);
+        mEmojiRecentEmptyText->setVisible(true);
+        mEmojiRecentContainer->setVisible(false);
     }
     else
     {
-        LLWString emojis;
-        for (llwchar emoji : recentlyUsed)
-        {
-            emojis += emoji;
-        }
+        // Pass as a list-of-clusters so setEmojis can keep ZWJ sequences
+        // intact. A single concatenated string would collapse the groups
+        // back into ambiguous codepoints.
+        std::vector<std::string> emojis(recentlyUsed.begin(), recentlyUsed.end());
         mEmojiRecentIconsCtrl->setEmojis(emojis);
-        mEmojiRecentEmptyText->setVisible(FALSE);
-        mEmojiRecentContainer->setVisible(TRUE);
+        mEmojiRecentEmptyText->setVisible(false);
+        mEmojiRecentContainer->setVisible(true);
     }
 }
 
@@ -575,11 +597,10 @@ void LLFloaterIMSessionTab::onRecentEmojiPicked(const LLSD& value)
     LLSD::String str = value.asString();
     if (str.size())
     {
-        LLWString wstr = utf8string_to_wstring(str);
-        if (wstr.size())
+        if (!str.empty())
         {
-            llwchar emoji = wstr[0];
-            mInputEditor->insertEmoji(emoji);
+            // The whole string, so ZWJ / flag / keycap / tag clusters stay together.
+            mInputEditor->insertEmoji(str);
         }
     }
 }
@@ -598,17 +619,8 @@ void LLFloaterIMSessionTab::deleteAllChildren()
 
 std::string LLFloaterIMSessionTab::appendTime()
 {
-    static const std::string time_str = fmt::format(FMT_STRING("[{}]:[{}]"), LLTrans::getString("TimeHour"), LLTrans::getString("TimeMin"));
-    static const std::string time_str_seconds = fmt::format(FMT_STRING("[{}]:[{}]:[{}]"), LLTrans::getString("TimeHour"), LLTrans::getString("TimeMin"), LLTrans::getString("TimeSec"));
-    static const LLCachedControl<bool> show_timestamp_seconds(gSavedSettings, "ChatTimestampSeconds", false);
-
-    std::string timeStr = show_timestamp_seconds ? time_str_seconds : time_str;
-
-    LLSD substitution;
-    substitution["datetime"] = (S32)time_corrected();
-    LLStringUtil::format(timeStr, substitution);
-
-    return timeStr;
+    // Keep the original precision so the display preference can change later.
+    return LLLogChat::timestamp2LogString(0, false, true);
 }
 
 void LLFloaterIMSessionTab::appendMessage(const LLChat& chat, const LLSD& args)
@@ -636,22 +648,42 @@ void LLFloaterIMSessionTab::appendMessage(const LLChat& chat, const LLSD& args)
     chat_args["show_names_for_p2p_conv"] = !mIsP2PChat ||
             gSavedSettings.getBOOL("IMShowNamesForP2PConv");
 
-    mChatHistory->appendMessage(chat, chat_args);
+    static const LLStyle::Params input_append_params = LLStyle::Params();
+    mChatHistory->appendMessage(chat, chat_args, input_append_params);
 }
 
-void LLFloaterIMSessionTab::updateUsedEmojis(const LLWString& text)
+void LLFloaterIMSessionTab::updateUsedEmojis(std::string_view text)
 {
     LLEmojiDictionary* dictionary = LLEmojiDictionary::getInstance();
     llassert_always(dictionary);
 
     bool emojiSent = false;
-    for (llwchar c : text)
+
+    // Walk emoji clusters first: each cluster is a multi-codepoint sequence
+    // (ZWJ family, flag pair, keycap, tag subdivision) that must be
+    // recorded as a single emoji. Codepoints outside any cluster are
+    // handled with the single-codepoint path below.
+    const auto clusters = utf8str_find_emoji_clusters(text);
+    auto next_run = clusters.begin();
+    for (size_t i = 0; i < text.size(); )
     {
-        if (dictionary->isEmoji(c))
+        if (next_run != clusters.end() && next_run->first == i)
         {
-            LLFloaterEmojiPicker::onEmojiUsed(c);
+            LLFloaterEmojiPicker::onEmojiUsed(
+                std::string(text.substr(next_run->first, next_run->second - next_run->first)));
+            emojiSent = true;
+            i = next_run->second;
+            ++next_run;
+            continue;
+        }
+
+        const LLCodepointAt at = utf8str_decode_at(text, i);
+        if (dictionary->isEmoji(at.cp))
+        {
+            LLFloaterEmojiPicker::onEmojiUsed(utf8str_from_cp(at.cp));
             emojiSent = true;
         }
+        i = at.next;
     }
 
     if (!emojiSent)
@@ -665,10 +697,9 @@ void LLFloaterIMSessionTab::updateUsedEmojis(const LLWString& text)
     }
 }
 
-static LLTrace::BlockTimerStatHandle FTM_BUILD_CONVERSATION_VIEW_PARTICIPANT("Build Conversation View");
 void LLFloaterIMSessionTab::buildConversationViewParticipant()
 {
-    LL_RECORD_BLOCK_TIME(FTM_BUILD_CONVERSATION_VIEW_PARTICIPANT);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
     // Clear the widget list since we are rebuilding afresh from the model
     conversations_widgets_map::iterator widget_it = mConversationsWidgets.begin();
     while (widget_it != mConversationsWidgets.end())
@@ -691,7 +722,7 @@ void LLFloaterIMSessionTab::buildConversationViewParticipant()
     LLFolderViewModelItemCommon::child_list_t::const_iterator end_participant_model = item->getChildrenEnd();
     while (current_participant_model != end_participant_model)
     {
-        LLConversationItem* participant_model = dynamic_cast<LLConversationItem*>(*current_participant_model);
+        LLConversationItem* participant_model = dynamic_cast<LLConversationItem*>((*current_participant_model).get());
         if (participant_model)
         {
             addConversationViewParticipant(participant_model);
@@ -726,7 +757,7 @@ void LLFloaterIMSessionTab::addConversationViewParticipant(LLConversationItem* p
         mConversationsWidgets[uuid] = participant_view;
         participant_view->addToFolder(mConversationsRoot);
         participant_view->addToSession(mSessionID);
-        participant_view->setVisible(TRUE);
+        participant_view->setVisible(true);
     }
 }
 
@@ -735,27 +766,6 @@ void LLFloaterIMSessionTab::removeConversationViewParticipant(const LLUUID& part
     LLFolderViewItem* widget = get_ptr_in_map(mConversationsWidgets,participant_id);
     if (widget)
     {
-        LLFolderViewModelItem* item_vmi = widget->getViewModelItem();
-        if (item_vmi && item_vmi->getNumRefs() == 1)
-        {
-            // This is the last pointer, remove participant from session
-            // before participant gets deleted on destroyView.
-            //
-            // Floater (widget) and participant's view can simultaneously
-            // co-own the model, in which case view is responsible for
-            // the deletion and floater is free to clear and recreate
-            // the list, yet there are cases where only widget owns
-            // the pointer so it should do the cleanup.
-            // See "add_participant".
-            //
-            // Todo: If it keeps causing issues turn participants
-            // into LLPointers in the session
-            LLParticipantList* session = getParticipantList();
-            if (session)
-            {
-                session->removeChild(item_vmi);
-            }
-        }
         widget->destroyView();
     }
     mConversationsWidgets.erase(participant_id);
@@ -792,7 +802,7 @@ void LLFloaterIMSessionTab::refreshConversation()
         if (widget_it->second->getViewModelItem())
         {
             widget_it->second->refresh();
-            widget_it->second->setVisible(TRUE);
+            widget_it->second->setVisible(true);
         }
         ++widget_it;
     }
@@ -821,7 +831,7 @@ void LLFloaterIMSessionTab::refreshConversation()
             LLIMSpeakerMgr *speaker_mgr = LLIMModel::getInstance()->getSpeakerManager(mSessionID);
             while (current_participant_model != end_participant_model)
             {
-                LLConversationItemParticipant* participant_model = dynamic_cast<LLConversationItemParticipant*>(*current_participant_model);
+                LLConversationItemParticipant* participant_model = dynamic_cast<LLConversationItemParticipant*>((*current_participant_model).get());
                 if (speaker_mgr && participant_model)
                 {
                     LLSpeaker *participant_speaker = speaker_mgr->findSpeaker(participant_model->getUUID());
@@ -918,6 +928,11 @@ bool LLFloaterIMSessionTab::onIMShowModesMenuItemEnable(const LLSD& userdata)
 {
     std::string item = userdata.asString();
     bool plain_text = gSavedSettings.getS32("AlchemyChatHistoryStyle") >= 1;
+    if (item == "AlchemyIMShowSeconds")
+    {
+        // Expanded headers always show the time; plain text only when asked.
+        return !plain_text || gSavedSettings.getBOOL("IMShowTime");
+    }
     bool is_not_names = (item != "IMShowNamesForP2PConv");
     return (plain_text && (is_not_names || mIsP2PChat));
 }
@@ -938,8 +953,7 @@ void LLFloaterIMSessionTab::hideOrShowTitle()
 
 void LLFloaterIMSessionTab::updateSessionName(const std::string& name)
 {
-    static const std::string im_to_label_str = LLTrans::getString("IM_to_label");
-    mInputEditor->setLabel(fmt::format(FMT_STRING("{:s} {:s}"), im_to_label_str, name));
+    mInputEditor->setLabel(name);
 }
 
 void LLFloaterIMSessionTab::updateChatIcon(const LLUUID& id)
@@ -1050,20 +1064,32 @@ void LLFloaterIMSessionTab::forceReshape()
 
 void LLFloaterIMSessionTab::reshapeChatLayoutPanel()
 {
-    mChatLayoutPanel->reshape(mChatLayoutPanel->getRect().getWidth(), mInputEditor->getRect().getHeight() + mInputEditorPad, FALSE);
+    mChatLayoutPanel->reshape(mChatLayoutPanel->getRect().getWidth(), mInputEditor->getRect().getHeight() + mInputEditorPad, false);
 }
 
 // static
 void LLFloaterIMSessionTab::processChatHistoryStyleUpdate(bool clean_messages/* = false*/)
 {
+    if (clean_messages)
+    {
+        // Model-owned direct history is reloaded once, including sessions without a floater.
+        LLIMModel::instance().reloadDirectHistories();
+    }
+
+    // P2P floaters render the model reload above; other floaters retain their
+    // existing clean-and-reload behavior.
     LLFloaterReg::const_instance_list_t& inst_list = LLFloaterReg::getFloaterList("impanel");
     for (LLFloaterReg::const_instance_list_t::const_iterator iter = inst_list.begin();
             iter != inst_list.end(); ++iter)
     {
-        LLFloaterIMSession* floater = dynamic_cast<LLFloaterIMSession*>(*iter);
+        LLFloaterIMSession* floater = (*iter)->as<LLFloaterIMSession>();
         if (floater)
         {
-            floater->reloadMessages(clean_messages);
+            LLIMModel::LLIMSession* session =
+                LLIMModel::instance().findIMSession(floater->mSessionID);
+            const bool reload_model = clean_messages &&
+                (!session || !session->isP2P());
+            floater->reloadMessages(reload_model);
         }
     }
 
@@ -1081,7 +1107,7 @@ void LLFloaterIMSessionTab::reloadEmptyFloaters()
     for (LLFloaterReg::const_instance_list_t::const_iterator iter = inst_list.begin();
         iter != inst_list.end(); ++iter)
     {
-        LLFloaterIMSession* floater = dynamic_cast<LLFloaterIMSession*>(*iter);
+        LLFloaterIMSession* floater = (*iter)->as<LLFloaterIMSession>();
         if (floater && floater->getLastChatMessageIndex() == -1)
         {
             floater->reloadMessages(true);
@@ -1106,7 +1132,7 @@ void LLFloaterIMSessionTab::updateCallBtnState(bool callIsActive)
 
 void LLFloaterIMSessionTab::onSlide(LLFloaterIMSessionTab* self)
 {
-    LLFloaterIMContainer* host_floater = dynamic_cast<LLFloaterIMContainer*>(self->getHost());
+    LLFloaterIMContainer* host_floater = ALViewType::as<LLFloaterIMContainer>(self->getHost());
     bool should_be_expanded = false;
     if (host_floater)
     {
@@ -1138,7 +1164,7 @@ void LLFloaterIMSessionTab::onSlide(LLFloaterIMSessionTab* self)
 
 void LLFloaterIMSessionTab::onCollapseToLine(LLFloaterIMSessionTab* self)
 {
-    LLFloaterIMContainer* host_floater = dynamic_cast<LLFloaterIMContainer*>(self->getHost());
+    LLFloaterIMContainer* host_floater = ALViewType::as<LLFloaterIMContainer>(self->getHost());
     if (!host_floater)
     {
         bool expand = self->isMessagePaneExpanded();
@@ -1205,15 +1231,16 @@ void LLFloaterIMSessionTab::onOpen(const LLSD& key)
 {
     if (!checkIfTornOff())
     {
-        LLFloaterIMContainer* host_floater = dynamic_cast<LLFloaterIMContainer*>(getHost());
-        // Show the messages pane when opening a floater hosted in the Conversations
-        if (host_floater)
+        if(LLFloaterIMContainer* host_floater = ALViewType::as<LLFloaterIMContainer>(getHost()))
+        {
+            // Show the messages pane when opening a floater hosted in the Conversations
             host_floater->collapseMessagesPane(false);
+        }
     }
 
     mInputButtonPanel->setVisible(isTornOff());
 
-    setFocus(TRUE);
+    setFocus(true);
 }
 
 
@@ -1245,8 +1272,7 @@ void LLFloaterIMSessionTab::onTearOffClicked()
 
 void LLFloaterIMSessionTab::updateGearBtn()
 {
-
-    BOOL prevVisibility = mGearBtn->getVisible();
+    bool prevVisibility = mGearBtn->getVisible();
     mGearBtn->setVisible(checkIfTornOff() && mIsP2PChat);
 
 
@@ -1420,6 +1446,24 @@ void LLFloaterIMSessionTab::sessionRemoved(const LLUUID& session_id)
     }
 }
 
+// A colon that starts a text emoticon or an emoji shortcode is not a pose.
+static bool starts_with_emoticon(std::string_view text)
+{
+    const size_t len = text.length();
+    // ":D", ":P,", ":o hello": a single letter and then nothing, a space or punctuation.
+    if (len >= 2 && LLStringOps::isAlpha(text[1]) && (len == 2 || LLStringOps::isSpace(text[2]) || LLStringOps::isPunct(text[2])))
+    {
+        return true;
+    }
+    // ":smile:", ":+1:": an emoji shortcode.
+    size_t i = 1;
+    while (i < len && (LLStringOps::isAlnum(text[i]) || text[i] == '_' || text[i] == '+' || text[i] == '-'))
+    {
+        ++i;
+    }
+    return i > 1 && i < len && text[i] == ':';
+}
+
 void LLFloaterIMSessionTab::applyMUPose(std::string& text)
 {
     if (!gSavedSettings.getBOOL("EnableMUPoseChat"))
@@ -1427,16 +1471,22 @@ void LLFloaterIMSessionTab::applyMUPose(std::string& text)
         return;
     }
     if (text.at(0) == ':'
-        && text.length() > 3)
+        && text.length() > 3
+        && !starts_with_emoticon(text))
     {
-        if (text.find(":'") == 0)
+        // ":'s" is a possessive pose, ":'(" a tear.
+        if (text.find(":'") == 0 && LLStringOps::isAlpha(text[2]))
         {
             text.replace(0, 1, "/me");
         }
         // Account for emotes and smilies
-        else if (!isdigit(text.at(1))
-                 && !ispunct(text.at(1))
-                 && !isspace(text.at(1)))
+        // Through LLStringOps rather than <cctype> directly: char is signed,
+        // so the lead byte of anything above ASCII arrives negative and lands
+        // outside the domain those take, which is undefined and asserts in a
+        // debug CRT. Typing a colon in front of an accented word is enough.
+        else if (!LLStringOps::isDigit(text.at(1))
+                 && !LLStringOps::isPunct(text.at(1))
+                 && !LLStringOps::isSpace(text.at(1)))
         {
             text.replace(0, 1, "/me ");
         }
@@ -1485,9 +1535,9 @@ void LLFloaterIMSessionTab::applyOOCClose(std::string& message)
     }
 }
 
-BOOL LLFloaterIMSessionTab::handleKeyHere(KEY key, MASK mask )
+bool LLFloaterIMSessionTab::handleKeyHere(KEY key, MASK mask )
 {
-    BOOL handled = FALSE;
+    bool handled = false;
 
     if(mask == MASK_ALT)
     {
@@ -1495,18 +1545,35 @@ BOOL LLFloaterIMSessionTab::handleKeyHere(KEY key, MASK mask )
         if (KEY_RETURN == key && !isTornOff())
         {
             floater_container->expandConversation();
-            handled = TRUE;
+            handled = true;
         }
         if ((KEY_UP == key) || (KEY_LEFT == key))
         {
             floater_container->selectNextorPreviousConversation(false);
-            handled = TRUE;
+            handled = true;
         }
         if ((KEY_DOWN == key ) || (KEY_RIGHT == key))
         {
             floater_container->selectNextorPreviousConversation(true);
-            handled = TRUE;
+            handled = true;
         }
     }
     return handled;
+}
+
+void LLFloaterIMSessionTab::onClickCloseBtn(bool app_quitting)
+{
+    bool is_ad_hoc = (mSession ? mSession->isAdHocSessionType() : false);
+    if (is_ad_hoc && !app_quitting)
+    {
+        LLNotificationsUtil::add("ConfirmLeaveAdhoc", LLSD(), LLSD(), [this](const LLSD& notification, const LLSD& response)
+        {
+            if (0 == LLNotificationsUtil::getSelectedOption(notification, response))
+                closeFloater();
+        });
+    }
+    else
+    {
+        closeFloater();
+    }
 }

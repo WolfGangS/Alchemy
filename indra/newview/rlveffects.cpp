@@ -1,5 +1,6 @@
 /**
  *
+ * $LicenseInfo:firstyear=2021&license=viewerlgpl$
  * Copyright (c) 2021, Kitty Barnett
  *
  * The source code in this file is provided to you under the terms of the
@@ -17,7 +18,6 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llagent.h"
-#include "llfasttimer.h"
 #include "llviewershadermgr.h"
 #include "llviewertexturelist.h"
 #include "llviewerwindow.h"
@@ -85,7 +85,7 @@ void RlvOverlayEffect::clearImage()
 {
     if (m_pImage)
     {
-        m_pImage->setBoostLevel(m_nImageOrigBoost);
+        m_ImageBoost.release();
         m_pImage = nullptr;
     }
 }
@@ -105,12 +105,11 @@ void RlvOverlayEffect::setImage(const LLUUID& idTexture)
 
     clearImage();
     m_pImage = LLViewerTextureManager::getFetchedTexture(idTexture, FTT_DEFAULT, MIPMAP_YES, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
-    m_nImageOrigBoost = m_pImage->getBoostLevel();
-    m_pImage->setBoostLevel(LLGLTexture::BOOST_PREVIEW);
+    m_ImageBoost.hold(m_pImage, LLGLTexture::BOOST_PREVIEW);
     m_pImage->forceToSaveRawImage(0);
 }
 
-void RlvOverlayEffect::run(const LLVisualEffectParams*)
+void RlvOverlayEffect::run(LLVisualEffectParams*)
 {
     if (m_pImage)
     {
@@ -119,7 +118,7 @@ void RlvOverlayEffect::run(const LLVisualEffectParams*)
         int nWidth = gViewerWindow->getWorldViewWidthScaled();
         int nHeight = gViewerWindow->getWorldViewHeightScaled();
 
-        m_pImage->addTextureStats(nWidth * nHeight);
+        m_pImage->addTextureStats((F32)(nWidth * nHeight));
         m_pImage->setKnownDrawSize(nWidth, nHeight);
 
         gGL.pushMatrix();
@@ -129,13 +128,13 @@ void RlvOverlayEffect::run(const LLVisualEffectParams*)
         const LLVector2& displayScale = gViewerWindow->getDisplayScale();
         gGL.scalef(displayScale.mV[VX], displayScale.mV[VY], 1.f);
 
-        gGL.getTexUnit(0)->bind(m_pImage);
+        gGL.getTextureSlot(0)->bindSampled(m_pImage, ALSamplers::AnisoWrap);
         const LLColor3 col = m_Color.get();
         gGL.color4f(col.mV[0], col.mV[1], col.mV[2], llclamp(m_nAlpha.get(), 0.0f, 1.0f));
 
         gl_rect_2d_simple_tex(nWidth, nHeight);
 
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+        gGL.getTextureSlot(0)->unbind();
 
         gGL.popMatrix();
         gGL.flush();
@@ -298,7 +297,7 @@ ERlvCmdRet RlvSphereEffect::onValueMaxChanged(const LLUUID& idRlvObj, const boos
 
 void RlvSphereEffect::setShaderUniforms(LLGLSLShader* pShader)
 {
-    pShader->uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES, gPipeline.mRT->screen.getWidth(), gPipeline.mRT->screen.getHeight());
+    pShader->uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES, (GLfloat)gPipeline.mRT->screen.getWidth(), (GLfloat)gPipeline.mRT->screen.getHeight());
     pShader->uniform1i(LLShaderMgr::RLV_EFFECT_MODE, llclamp((int)m_eMode, 0, (int)ESphereMode::Count));
 
     // Pass the sphere origin to the shader
@@ -313,9 +312,9 @@ void RlvSphereEffect::setShaderUniforms(LLGLSLShader* pShader)
             posSphereOrigin.setVec((isAgentAvatarValid()) ? gAgentAvatarp->getRenderPosition() : gAgent.getPositionAgent(), 1.0f);
             break;
     }
-    LLVector4a posSphereOriginGl;
-    posSphereOriginGl.loadua(posSphereOrigin.mV);
-    get_current_modelview().rotate4(posSphereOriginGl, posSphereOriginGl);
+    LLVector4a posSphereOriginIn, posSphereOriginGl;
+    posSphereOriginIn.loadua(posSphereOrigin.mV);
+    LLViewerCamera::getCurrent().getModelview().transform4(posSphereOriginIn, posSphereOriginGl);
     pShader->uniform4fv(LLShaderMgr::RLV_EFFECT_PARAM1, 1, posSphereOriginGl.getF32ptr());
 
     // Pack min/max distance and alpha together
@@ -325,7 +324,7 @@ void RlvSphereEffect::setShaderUniforms(LLGLSLShader* pShader)
 
     // Pass dist extend
     int eDistExtend = (int)m_eDistExtend;
-    pShader->uniform2f(LLShaderMgr::RLV_EFFECT_PARAM3, eDistExtend & (int)ESphereDistExtend::Min, eDistExtend & (int)ESphereDistExtend::Max);
+    pShader->uniform2f(LLShaderMgr::RLV_EFFECT_PARAM3, (GLfloat)(eDistExtend & (int)ESphereDistExtend::Min), (GLfloat)(eDistExtend & (int)ESphereDistExtend::Max));
 
     // Pass effect params
     pShader->uniform4fv(LLShaderMgr::RLV_EFFECT_PARAM4, 1, m_Params.get().mV);
@@ -343,21 +342,20 @@ void RlvSphereEffect::renderPass(LLGLSLShader* pShader, const LLShaderEffectPara
         gGLViewport[1] = gViewerWindow->getWorldViewRectRaw().mBottom;
         gGLViewport[2] = gViewerWindow->getWorldViewRectRaw().getWidth();
         gGLViewport[3] = gViewerWindow->getWorldViewRectRaw().getHeight();
-        glViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+        gGL.setViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
     }
     RLV_ASSERT_DBG(pParams->m_pSrcBuffer);
 
-    S32 nDiffuseChannel = pShader->enableTexture(LLShaderMgr::DEFERRED_DIFFUSE, pParams->m_pSrcBuffer->getUsage());
+    S32 nDiffuseChannel = pShader->enableTexture(LLShaderMgr::DEFERRED_DIFFUSE);
     if (nDiffuseChannel > -1)
     {
-        pParams->m_pSrcBuffer->bindTexture(0, nDiffuseChannel);
-        gGL.getTexUnit(nDiffuseChannel)->setTextureFilteringOption(LLTexUnit::TFO_BILINEAR);
+        pParams->m_pSrcBuffer->bindTexture(0, nDiffuseChannel, ALSamplers::PointMirror);
     }
 
-    S32 nDepthChannel = pShader->enableTexture(LLShaderMgr::DEFERRED_DEPTH, gPipeline.mRT->deferredScreen.getUsage());
+    S32 nDepthChannel = pShader->enableTexture(LLShaderMgr::DEFERRED_DEPTH);
     if (nDepthChannel > -1)
     {
-        gGL.getTexUnit(nDepthChannel)->bind(&gPipeline.mRT->deferredScreen, TRUE);
+        gGL.getTextureSlot(nDepthChannel)->bind(&gPipeline.mRT->deferredScreen, true);
     }
 
     gPipeline.mScreenTriangleVB->setBuffer();
@@ -372,9 +370,9 @@ void RlvSphereEffect::renderPass(LLGLSLShader* pShader, const LLShaderEffectPara
     }
 }
 
-void RlvSphereEffect::run(const LLVisualEffectParams* pParams)
+void RlvSphereEffect::run(LLVisualEffectParams* pParams)
 {
-    LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("Post-process (RLVa sphere)");
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     if (gRlvSphereProgram.isComplete())
     {
         LLGLDepthTest depth(GL_FALSE, GL_FALSE);
@@ -382,23 +380,32 @@ void RlvSphereEffect::run(const LLVisualEffectParams* pParams)
         gRlvSphereProgram.bind();
         setShaderUniforms(&gRlvSphereProgram);
 
-        const LLShaderEffectParams* pShaderParams = static_cast<const LLShaderEffectParams*>(pParams);
+        LLShaderEffectParams* pShaderParams = static_cast<LLShaderEffectParams*>(pParams);
         switch (m_eMode)
         {
-        case ESphereMode::Blend:
-        case ESphereMode::ChromaticAberration:
-        case ESphereMode::Pixelate:
-            renderPass(&gRlvSphereProgram, pShaderParams);
-            break;
-        case ESphereMode::Blur:
-        case ESphereMode::BlurVariable:
-            gRlvSphereProgram.uniform2f(LLShaderMgr::RLV_EFFECT_PARAM5, 1.f, 0.f);
-            renderPass(&gRlvSphereProgram, pShaderParams);
-            gRlvSphereProgram.uniform2f(LLShaderMgr::RLV_EFFECT_PARAM5, 0.f, 1.f);
-            renderPass(&gRlvSphereProgram, pShaderParams);
-            break;
-        default:
-            llassert(true);
+            case ESphereMode::Blend:
+            case ESphereMode::ChromaticAberration:
+            case ESphereMode::Pixelate:
+                renderPass(&gRlvSphereProgram, pShaderParams);
+                break;
+            case ESphereMode::Blur:
+            case ESphereMode::BlurVariable:
+                // Separable: the vertical pass reads what the horizontal one wrote, so the
+                // buffers swap between them and the result ends in the destination the
+                // params are left with. The horizontal pass needs a buffer to land in: as the
+                // last effect drawn straight into what is bound (m_fBindLast) there is none, and
+                // only the vertical pass draws.
+                if (pShaderParams->m_pDstBuffer)
+                {
+                    gRlvSphereProgram.uniform2f(LLShaderMgr::RLV_EFFECT_PARAM5, 1.f, 0.f);
+                    renderPass(&gRlvSphereProgram, pShaderParams);
+                    pShaderParams->step(false);
+                }
+                gRlvSphereProgram.uniform2f(LLShaderMgr::RLV_EFFECT_PARAM5, 0.f, 1.f);
+                renderPass(&gRlvSphereProgram, pShaderParams);
+                break;
+            default:
+                llassert(true);
         }
 
         gRlvSphereProgram.unbind();

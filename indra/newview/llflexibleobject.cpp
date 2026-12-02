@@ -34,7 +34,6 @@
 #include "llrendersphere.h"
 #include "llviewerobject.h"
 #include "llagent.h"
-#include "llsky.h"
 #include "llviewercamera.h"
 #include "llviewertexturelist.h"
 #include "llviewercontrol.h"
@@ -60,8 +59,8 @@ LLVolumeImplFlexible::LLVolumeImplFlexible(LLViewerObject* vo, LLFlexibleObjectD
 {
     static U32 seed = 0;
     mID = seed++;
-    mInitialized = FALSE;
-    mUpdated = FALSE;
+    mInitialized = false;
+    mUpdated = false;
     mInitializedRes = -1;
     mSimulateRes = 0;
     mCollisionSphereRadius = 0.f;
@@ -72,13 +71,13 @@ LLVolumeImplFlexible::LLVolumeImplFlexible(LLViewerObject* vo, LLFlexibleObjectD
         mVO->mDrawable->makeActive() ;
     }
 
-    mInstanceIndex = sInstanceList.size();
+    mInstanceIndex = static_cast<S32>(sInstanceList.size());
     sInstanceList.push_back(this);
 }//-----------------------------------------------
 
 LLVolumeImplFlexible::~LLVolumeImplFlexible()
 {
-    S32 end_idx = sInstanceList.size()-1;
+    S32 end_idx = static_cast<S32>(sInstanceList.size()) - 1;
 
     if (end_idx != mInstanceIndex)
     {
@@ -94,7 +93,9 @@ void LLVolumeImplFlexible::updateClass()
 {
     LL_PROFILE_ZONE_SCOPED;
 
-    U64 virtual_frame_num = LLTimer::getElapsedSeconds() / SEC_PER_FLEXI_FRAME;
+    // On the frame clock, as doIdleUpdate() reads it: every flexi this frame, here and there,
+    // agrees on the virtual frame.
+    U64 virtual_frame_num = (U64)(LLFrameTimer::getUptimeSeconds() / SEC_PER_FLEXI_FRAME);
     for (std::vector<LLVolumeImplFlexible*>::iterator iter = sInstanceList.begin();
             iter != sInstanceList.end();
             ++iter)
@@ -119,7 +120,7 @@ LLQuaternion LLVolumeImplFlexible::getFrameRotation() const
     return mVO->getRenderRotation();
 }
 
-void LLVolumeImplFlexible::onParameterChanged(U16 param_type, LLNetworkData *data, BOOL in_use, bool local_origin)
+void LLVolumeImplFlexible::onParameterChanged(U16 param_type, LLNetworkData *data, bool in_use, bool local_origin)
 {
     if (param_type == LLNetworkData::PARAMS_FLEXIBLE)
     {
@@ -276,10 +277,10 @@ void LLVolumeImplFlexible::setAttributesOfAllSections(LLVector3* inScale)
 
     for ( int i=1; i<= num_sections; i++)
     {
-        mSection[i].mAxisRotation.setQuat(ll_lerp(begin_rot,end_rot,t),0,0,1);
+        mSection[i].mAxisRotation.setQuat(lerp(begin_rot,end_rot,t),0,0,1);
         mSection[i].mScale = LLVector2(
-            scale.mV[VX] * ll_lerp(bottom_scale.mV[0], top_scale.mV[0], t),
-            scale.mV[VY] * ll_lerp(bottom_scale.mV[1], top_scale.mV[1], t));
+            scale.mV[VX] * lerp(bottom_scale.mV[0], top_scale.mV[0], t),
+            scale.mV[VY] * lerp(bottom_scale.mV[1], top_scale.mV[1], t));
         t += t_inc;
     }
 }//-----------------------------------------------------------------------------------
@@ -302,8 +303,10 @@ void LLVolumeImplFlexible::updateRenderRes()
 #if 1 //optimal approximation of previous behavior that doesn't rely on atan2
     F32 app_angle = mVO->getScale().mV[2]/drawablep->mDistanceWRTCamera;
 
-    // Rendering sections increases with visible angle on the screen
-    mRenderRes = (S32) (12.f*app_angle);
+    // Rendering sections increases with visible angle on the screen. At no distance yet
+    // the angle is infinite, or NaN with no height, and either is the most there are.
+    F32 sections = 12.f*app_angle;
+    mRenderRes = sections < (F32)FLEXIBLE_OBJECT_MAX_SECTIONS ? (S32)sections : FLEXIBLE_OBJECT_MAX_SECTIONS;
 #else //legacy behavior
     //number of segments only cares about z axis
     F32 app_angle = ll_round((F32) atan2( mVO->getScale().mV[2]*2.f, drawablep->mDistanceWRTCamera) * RAD_TO_DEG, 0.01f);
@@ -324,7 +327,7 @@ void LLVolumeImplFlexible::updateRenderRes()
     {
         mSimulateRes = new_res;
         setAttributesOfAllSections();
-        mInitialized = TRUE;
+        mInitialized = true;
     }
 }
 //---------------------------------------------------------------------------------
@@ -357,12 +360,13 @@ void LLVolumeImplFlexible::doIdleUpdate()
                 // Note: Flexies afar will be rarely updated, closer ones will be updated more frequently.
                 // But frequency differences are extremely noticeable, so consider modifying update factor,
                 // or at least clamping value a bit more from both sides.
-                U32 update_period = (U32) (llmax((S32) (LLViewerCamera::getInstance()->getScreenPixelArea()*0.01f/(pixel_area*(sUpdateFactor+1.f))),0)+1);
-                // MAINT-1890 Clamp the update period to ensure that the update_period is no greater than 32 frames
-                update_period = llclamp(update_period, 1U, 32U);
+                F32 period = LLViewerCamera::getInstance()->getScreenPixelArea()*0.01f/(pixel_area*(sUpdateFactor+1.f));
+                // MAINT-1890 Clamp the update period to ensure that the update_period is no greater than 32 frames.
+                // Clamped as a real: a far flexi's period is past any integer, and NaN with no pixel area.
+                U32 update_period = period < 31.f ? (U32)llmax(period, 0.f) + 1 : 32U;
 
                 // We control how fast flexies update, buy splitting updates among frames
-                U64 virtual_frame_num = LLTimer::getElapsedSeconds() / SEC_PER_FLEXI_FRAME;
+                U64 virtual_frame_num = (U64)(LLFrameTimer::getUptimeSeconds() / SEC_PER_FLEXI_FRAME);
 
                 if  (visible)
                 {
@@ -403,6 +407,18 @@ void LLVolumeImplFlexible::doIdleUpdate()
                             gPipeline.markRebuild(drawablep, LLDrawable::REBUILD_POSITION);
                         }
                     }
+                    else if (pixel_area <= 256.f)
+                    {
+                        // Too small on screen to simulate. Come back on the same schedule as an
+                        // invisible flexi rather than next frame: this case wrote neither field, so
+                        // updateClass's test stayed true and a small visible flexi re-ran this every
+                        // frame for as long as it stayed small, never simulating. update_period comes
+                        // from its size, so this is about as often as it would be simulated if it were
+                        // just over the line. A flexi waiting on a rebuild still comes back every
+                        // frame, to be simulated as soon as the rebuild lands.
+                        mLastFrameNum = virtual_frame_num;
+                        mLastUpdatePeriod = update_period;
+                    }
                 }
                 else
                 {
@@ -433,7 +449,7 @@ void LLVolumeImplFlexible::doFlexibleUpdate()
     LLPath *path = &volume->getPath();
     if ((mSimulateRes == 0 || !mInitialized) && mVO->mDrawable->isVisible())
     {
-        BOOL force_update = mSimulateRes == 0 ? TRUE : FALSE;
+        bool force_update = mSimulateRes == 0;
         doIdleUpdate();
 
         if (!force_update || !gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_FLEXIBLE))
@@ -442,10 +458,10 @@ void LLVolumeImplFlexible::doFlexibleUpdate()
         }
     }
 
-    if(!mInitialized || !mAttributes)
+    if (!mInitialized || !mAttributes)
     {
         //the object is not visible
-        return ;
+        return;
     }
 
     // Fix for MAINT-1894
@@ -668,7 +684,7 @@ void LLVolumeImplFlexible::doFlexibleUpdate()
     S32 num_render_sections = 1<<mRenderRes;
     if (path->getPathLength() != num_render_sections+1)
     {
-        ((LLVOVolume*) mVO)->mVolumeChanged = TRUE;
+        ((LLVOVolume*) mVO)->mVolumeChanged = true;
         volume->resizePath(num_render_sections+1);
     }
 
@@ -696,7 +712,6 @@ void LLVolumeImplFlexible::doFlexibleUpdate()
                                 LLVector4(z_axis, 0.f),
                                 LLVector4(delta_pos, 1.f));
 
-    LL_CHECK_MEMORY
     for (i=0; i<=num_render_sections; ++i)
     {
         new_point = &path->mPath[i];
@@ -708,14 +723,14 @@ void LLVolumeImplFlexible::doFlexibleUpdate()
         if (!mUpdated || (np-pos).magVec()/mVO->mDrawable->mDistanceWRTCamera > 0.001f)
         {
             new_point->mPos.load3((newSection[i].mPosition * rel_xform).mV);
-            mUpdated = FALSE;
+            mUpdated = false;
         }
 
-        new_point->mRot.loadu(LLMatrix3(rot));
+        new_point->mRot.set(LLMatrix3(rot));
         new_point->mScale.set(newSection[i].mScale.mV[0], newSection[i].mScale.mV[1], 0,1);
         new_point->mTexT = ((F32)i)/(num_render_sections);
     }
-    LL_CHECK_MEMORY
+
     mLastSegmentRotation = parentSegmentRotation;
 }
 
@@ -741,17 +756,17 @@ void LLVolumeImplFlexible::doFlexibleRebuild(bool rebuild_volume)
         volume->regen();
     }
 
-    mUpdated = TRUE;
+    mUpdated = true;
 }
 
 //------------------------------------------------------------------
 
-void LLVolumeImplFlexible::onSetScale(const LLVector3& scale, BOOL damped)
+void LLVolumeImplFlexible::onSetScale(const LLVector3& scale, bool damped)
 {
     setAttributesOfAllSections((LLVector3*) &scale);
 }
 
-BOOL LLVolumeImplFlexible::doUpdateGeometry(LLDrawable *drawable)
+bool LLVolumeImplFlexible::doUpdateGeometry(LLDrawable *drawable)
 {
     LL_PROFILE_ZONE_SCOPED;
     LLVOVolume *volume = (LLVOVolume*)mVO;
@@ -770,21 +785,21 @@ BOOL LLVolumeImplFlexible::doUpdateGeometry(LLDrawable *drawable)
             LLVOAvatar* avatar = (LLVOAvatar*) parent;
             if (avatar->isImpostor() && !avatar->needsImpostorUpdate())
             {
-                return TRUE;
+                return true;
             }
         }
     }
 
     if (volume->mDrawable.isNull() || volume->mDrawable->isDead())
     {
-        return TRUE; // No update to complete
+        return true; // No update to complete
     }
 
     if (volume->mLODChanged)
     {
         LLVolumeParams volume_params = volume->getVolume()->getParams();
         volume->setVolume(volume_params, 0);
-        mUpdated = FALSE;
+        mUpdated = false;
     }
 
     volume->updateRelativeXform();
@@ -792,12 +807,12 @@ BOOL LLVolumeImplFlexible::doUpdateGeometry(LLDrawable *drawable)
     doFlexibleUpdate();
 
     // Object may have been rotated, which means it needs a rebuild.  See SL-47220
-    BOOL    rotated = FALSE;
+    bool    rotated = false;
     LLQuaternion cur_rotation = getFrameRotation();
     if ( cur_rotation != mLastFrameRotation )
     {
         mLastFrameRotation = cur_rotation;
-        rotated = TRUE;
+        rotated = true;
     }
 
     if (volume->mLODChanged || volume->mFaceMappingChanged ||
@@ -822,14 +837,14 @@ BOOL LLVolumeImplFlexible::doUpdateGeometry(LLDrawable *drawable)
         volume->genBBoxes(isVolumeGlobal());
     }
 
-    volume->mVolumeChanged = FALSE;
-    volume->mLODChanged = FALSE;
-    volume->mFaceMappingChanged = FALSE;
+    volume->mVolumeChanged = false;
+    volume->mLODChanged = false;
+    volume->mFaceMappingChanged = false;
 
     // clear UV flag
     drawable->clearState(LLDrawable::UV);
 
-    return TRUE;
+    return true;
 }
 
 //----------------------------------------------------------------------------------
@@ -905,35 +920,32 @@ LLQuaternion LLVolumeImplFlexible::getEndRotation()
 
 void LLVolumeImplFlexible::updateRelativeXform(bool force_identity)
 {
-
+    LLQuaternion delta_rot;
+    LLVector3 delta_pos, delta_scale;
     LLVOVolume* vo = (LLVOVolume*) mVO;
 
     bool use_identity = vo->mDrawable->isSpatialRoot() || force_identity;
 
-    vo->mRelativeXform.setIdentity();
-
     //matrix from local space to parent relative/global space
-    LLVector4a delta_pos;
-    LLQuaternion2 delta_rot;
-    if(use_identity)
-    {
-        delta_pos.set(0,0,0,1.f);
-        delta_rot.getVector4aRw() = delta_pos;
-    }
-    else
-    {
-        delta_pos.load3(vo->mDrawable->getPosition().mV,1.f);
-        delta_rot.getVector4aRw().loadua(vo->mDrawable->getRotation().mQ);
-        vo->mRelativeXform.getRow<0>().setRotated(delta_rot,vo->mRelativeXform.getRow<0>());
-        vo->mRelativeXform.getRow<1>().setRotated(delta_rot,vo->mRelativeXform.getRow<1>());
-        vo->mRelativeXform.getRow<2>().setRotated(delta_rot,vo->mRelativeXform.getRow<2>());
-    }
+    delta_rot = use_identity ? LLQuaternion() : vo->mDrawable->getRotation();
+    delta_pos = use_identity ? LLVector3(0,0,0) : vo->mDrawable->getPosition();
+    delta_scale = LLVector3(1,1,1);
 
-    vo->mRelativeXform.setRow<3>(delta_pos);
+    // Vertex transform (4x4)
+    LLVector3 x_axis = LLVector3(delta_scale.mV[VX], 0.f, 0.f) * delta_rot;
+    LLVector3 y_axis = LLVector3(0.f, delta_scale.mV[VY], 0.f) * delta_rot;
+    LLVector3 z_axis = LLVector3(0.f, 0.f, delta_scale.mV[VZ]) * delta_rot;
 
-    vo->mRelativeXformInvTrans = vo->mRelativeXform;
-    vo->mRelativeXformInvTrans.invert();
-    vo->mRelativeXformInvTrans.transpose();
+    vo->mRelativeXform.initRows(LLVector4(x_axis, 0.f),
+                            LLVector4(y_axis, 0.f),
+                            LLVector4(z_axis, 0.f),
+                            LLVector4(delta_pos, 1.f));
+
+    x_axis.normVec();
+    y_axis.normVec();
+    z_axis.normVec();
+
+    vo->mRelativeXformInvTrans.setRows(x_axis, y_axis, z_axis);
 }
 
 const LLMatrix4a& LLVolumeImplFlexible::getWorldMatrix(LLXformMatrix* xform) const

@@ -29,9 +29,13 @@
 #include "llagent.h"
 #include "llagentui.h"
 #include "llavatarnamecache.h"
+#include "llchatservicehistory.h"
 #include "lllogchat.h"
-#include "llregex.h"
+#include "alchattimestamp.h"
+#include "alregex.h"
 #include "lltrans.h"
+#include "llurlaction.h"
+#include "llurlentry.h"
 #include "llviewercontrol.h"
 
 #include "lldiriterator.h"
@@ -41,10 +45,16 @@
 
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/algorithm/string/replace.hpp>
-#include <boost/regex.hpp>
 #include <boost/date_time/gregorian/gregorian.hpp>
 #include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/date_time/local_time_adjustor.hpp>
+#include <memory>
+#include <mutex>
+
+#if !LL_WINDOWS
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 const S32 LOG_RECALL_SIZE = 20480;
 
@@ -77,15 +87,18 @@ const static std::string MULTI_LINE_PREFIX(" ");
  *  [2009/11/20 3:01]  Corba ProductEngine is Offline
  *
  * Note: "You" was used as an avatar names in viewers of previous versions
+ *
+ * ALChatTimestamp recognizes these timestamps with or without seconds.
  */
-const static boost::regex TIMESTAMP_AND_STUFF("^(\\[\\d{4}/\\d{1,2}/\\d{1,2}\\s+\\d{1,2}:\\d{2}\\]\\s+|\\[\\d{1,2}:\\d{2}\\]\\s+)?(.*)$");
-const static boost::regex TIMESTAMP("^(\\[\\d{4}/\\d{1,2}/\\d{1,2}\\s+\\d{1,2}:\\d{2}\\]|\\[\\d{1,2}:\\d{2}\\]).*");
 
 /**
  *  Regular expression suitable to match names like
- *  "You", "Second Life", "Igor ProductEngine", "Object", "Mega House"
+ *  "You", "Second Life", "Igor ProductEngine", "Object", "Mega House",
+ *  with the colon after them, at the head of what follows a timestamp; the
+ *  text is what follows the blanks after that.
  */
-const static boost::regex NAME_AND_TEXT("([^:]+[:]{1})?(\\s*)(.*)");
+const static ALRegex NAME_PREFIX("[^:]+:");
+const static ALRegex BLANKS("\\s*");
 
 /**
  * These are recognizers for matching the names of ad-hoc conferences when generating the log file name
@@ -94,8 +107,8 @@ const static boost::regex NAME_AND_TEXT("([^:]+[:]{1})?(\\s*)(.*)");
  * If the naming system for ad-hoc conferences are change in LLIMModel::LLIMSession::buildHistoryFileName()
  * then these definition need to be adjusted as well.
  */
-const static boost::regex INBOUND_CONFERENCE("^[a-zA-Z]{1,31} [a-zA-Z]{1,31} Conference [0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2} [0-9a-f]{4}");
-const static boost::regex OUTBOUND_CONFERENCE("^Ad-hoc Conference hash[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}");
+const static ALRegex INBOUND_CONFERENCE("^[a-zA-Z]{1,31} [a-zA-Z]{1,31} Conference [0-9]{4}/[0-9]{2}/[0-9]{2} [0-9]{2}:[0-9]{2} [0-9a-f]{4}");
+const static ALRegex OUTBOUND_CONFERENCE("^Ad-hoc Conference hash[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}");
 
 //is used to parse complex object names like "Xstreet SL Terminal v2.2.5 st"
 const static std::string NAME_TEXT_DIVIDER(": ");
@@ -104,13 +117,14 @@ const static std::string NAME_TEXT_DIVIDER(": ");
 const static char* DATE_FORMAT("%Y/%m/%d %H:%M");
 const static char* TIME_FORMAT("%H:%M");
 
-const static int IDX_TIMESTAMP = 1;
-const static int IDX_STUFF = 2;
-const static int IDX_NAME = 1;
-const static int IDX_TEXT = 3;
-
 using namespace boost::posix_time;
 using namespace boost::gregorian;
+
+namespace
+{
+    // A save and the deletion sweep linearize at this feature-private boundary.
+    LLMutex sTranscriptMutationMutex;
+}
 
 void append_to_last_message(std::list<LLSD>& messages, const std::string& line)
 {
@@ -131,7 +145,7 @@ const char* remove_utf8_bom(const char* buf)
     return start;
 }
 
-class LLLogChatTimeScanner final : public LLSingleton<LLLogChatTimeScanner>
+class LLLogChatTimeScanner: public LLSingleton<LLLogChatTimeScanner>
 {
     LLSINGLETON(LLLogChatTimeScanner);
 
@@ -140,7 +154,7 @@ public:
     {
         typedef boost::date_time::local_adjustor<ptime, -8, no_dst> pst;
         typedef boost::date_time::local_adjustor<ptime, -7, no_dst> pdt;
-        time_t t_time = time(NULL);
+        time_t t_time = time_corrected();
         ptime p_time = LLStringOps::getPacificDaylightTime()
             ? pdt::utc_to_local(from_time_t(t_time))
             : pst::utc_to_local(from_time_t(t_time));
@@ -150,6 +164,10 @@ public:
 
     void checkAndCutOffDate(std::string& time_str)
     {
+        if (time_str.find('/') == std::string::npos)
+        {
+            return;
+        }
         // Cuts off the "%Y/%m/%d" from string for todays timestamps.
         // Assume that passed string has at least "%H:%M" time format.
         date log_date(not_a_date_time);
@@ -166,20 +184,12 @@ public:
 
         if ( days_alive == zero_days )
         {
-            // Yep, today's so strip "%Y/%m/%d" info
-            ptime stripped_time(not_a_date_time);
-
-            mTimeStream.str(LLStringUtil::null);
-            mTimeStream << time_str;
-            mTimeStream >> stripped_time;
-            mTimeStream.clear();
-
-            time_str.clear();
-
-            mTimeStream.str(LLStringUtil::null);
-            mTimeStream << stripped_time;
-            mTimeStream >> time_str;
-            mTimeStream.clear();
+            size_t pos = time_str.find_first_of(' ');
+            if (pos != std::string::npos)
+            {
+                time_str.erase(0, pos + 1);
+                LLStringUtil::trim(time_str);
+            }
         }
 
         LL_DEBUGS("LLChatLogParser")
@@ -212,10 +222,14 @@ LLLogChatTimeScanner::LLLogChatTimeScanner()
 LLLogChat::LLLogChat()
 : mSaveHistorySignal(NULL) // only needed in preferences
 {
+    mHistoryThreadsMutex = new LLMutex();
 }
 
 LLLogChat::~LLLogChat()
 {
+    delete mHistoryThreadsMutex;
+    mHistoryThreadsMutex = NULL;
+
     if (mSaveHistorySignal)
     {
         mSaveHistorySignal->disconnect_all_slots();
@@ -233,9 +247,8 @@ std::string LLLogChat::makeLogFileName(std::string filename)
      * if it is then skip date stamping.
      **/
 
-    boost::match_results<std::string::const_iterator> matches;
-    bool inboundConf = ll_regex_match(filename, matches, INBOUND_CONFERENCE);
-    bool outboundConf = ll_regex_match(filename, matches, OUTBOUND_CONFERENCE);
+    bool inboundConf = INBOUND_CONFERENCE.match(filename);
+    bool outboundConf = OUTBOUND_CONFERENCE.match(filename);
     if (!(inboundConf || outboundConf))
     {
         if( gSavedPerAccountSettings.getBOOL("LogFileNamewithDate") )
@@ -299,22 +312,26 @@ std::string LLLogChat::cleanFileName(std::string filename)
     return filename;
 }
 
-std::string LLLogChat::timestamp2LogString(U32 timestamp, bool withdate)
+std::string LLLogChat::timestamp2LogString(U32 timestamp, bool withdate, bool withseconds)
 {
-    static const LLCachedControl<bool> show_timestamp_seconds(gSavedSettings, "ChatTimestampSeconds", false);
-
     std::string timeStr;
     if (withdate)
     {
-        static const std::string timestamp_long_fmt = fmt::format(FMT_STRING("[{}]/[{}]/[{}] [{}]:[{}]"), LLTrans::getString("TimeYear"), LLTrans::getString("TimeMonth"), LLTrans::getString("TimeDay"), LLTrans::getString("TimeHour"), LLTrans::getString("TimeMin"));
-        static const std::string timestamp_long_sec_fmt = fmt::format(FMT_STRING("[{}]/[{}]/[{}] [{}]:[{}]:[{}]"), LLTrans::getString("TimeYear"), LLTrans::getString("TimeMonth"), LLTrans::getString("TimeDay"), LLTrans::getString("TimeHour"), LLTrans::getString("TimeMin"), LLTrans::getString("TimeSec"));
-        timeStr = show_timestamp_seconds ? timestamp_long_sec_fmt : timestamp_long_fmt;
+        timeStr = "[" + LLTrans::getString("TimeYear") + "]/["
+            + LLTrans::getString("TimeMonth") + "]/["
+            + LLTrans::getString("TimeDay") + "] ";
     }
-    else
+
+    const bool use_24h = gSavedSettings.getBOOL("Use24HourClock");
+    timeStr += "[" + LLTrans::getString(use_24h ? "TimeHour" : "TimeHour12") + "]:["
+        + LLTrans::getString("TimeMin") + "]";
+    if (withseconds)
     {
-        static const std::string timestamp_short_fmt = fmt::format(FMT_STRING("[{}]:[{}]"), LLTrans::getString("TimeHour"), LLTrans::getString("TimeMin"));
-        static const std::string timestamp_short_sec_fmt = fmt::format(FMT_STRING("[{}]:[{}]:[{}]"), LLTrans::getString("TimeHour"), LLTrans::getString("TimeMin"), LLTrans::getString("TimeSec"));
-        timeStr = show_timestamp_seconds ? timestamp_short_sec_fmt : timestamp_short_fmt;
+        timeStr += ":[" + LLTrans::getString("TimeSec") + "]";
+    }
+    if (!use_24h)
+    {
+        timeStr += " [" + LLTrans::getString("TimeAMPM") + "]";
     }
 
     LLSD substitution;
@@ -348,6 +365,9 @@ void LLLogChat::saveHistory(const std::string& filename,
         return;
     }
 
+    // Keep open/write/close on one side of the deletion sweep, then unlock before
+    // notifying observers that may read or write transcripts.
+    std::unique_lock<LLMutex> mutation_lock(sTranscriptMutationMutex);
     llofstream file(LLLogChat::makeLogFileName(filename).c_str(), std::ios_base::app);
     if (!file.is_open())
     {
@@ -355,13 +375,30 @@ void LLLogChat::saveHistory(const std::string& filename,
         return;
     }
 
+    std::string altered_line = line;
+
+    // avoid costly regex calls
+    if (line.find("/mention") != std::string::npos)
+    {
+        static const ALRegex mention_regex(APP_HEADER_REGEX "/agent/[\\da-f-]+/mention", ALRegex::ICASE);
+
+        // replace mention URL with [@username](URL)
+        mention_regex.replaceEach(altered_line, [](const ALRegexMatch& match) -> std::string
+        {
+            std::string url = match.str();
+            std::string username = LLUrlAction::getURLLabel(url);
+            return "[" + username + "](" + url + ")";
+        });
+    }
+
     LLSD item;
 
     if (gSavedPerAccountSettings.getBOOL("LogTimestamp"))
-         item["time"] = LLLogChat::timestamp2LogString(0, gSavedPerAccountSettings.getBOOL("LogTimestampDate"));
+         item["time"] = LLLogChat::timestamp2LogString(0, gSavedPerAccountSettings.getBOOL("LogTimestampDate"),
+                                                     gSavedSettings.getBOOL("AlchemyIMShowSeconds"));
 
     item["from_id"] = from_id;
-    item["message"] = line;
+    item["message"] = altered_line;
 
     //adding "Second Life:" for all system messages to make chat log history parsing more reliable
     if (from.empty() && from_id.isNull())
@@ -376,6 +413,7 @@ void LLLogChat::saveHistory(const std::string& filename,
     file << LLChatLogFormatter(item) << std::endl;
 
     file.close();
+    mutation_lock.unlock();
 
     LLLogChat::getInstance()->triggerHistorySignal();
 }
@@ -383,13 +421,15 @@ void LLLogChat::saveHistory(const std::string& filename,
 // static
 void LLLogChat::loadChatHistory(const std::string& file_name, std::list<LLSD>& messages, const LLSD& load_params, bool is_group)
 {
+    if (LLChatServiceHistory::historySuppressed())
+    {
+        return;
+    }
     if (file_name.empty())
     {
         LL_WARNS("LLLogChat::loadChatHistory") << "Local history file name is empty!" << LL_ENDL;
         return ;
     }
-
-    bool load_all_history = load_params.has("load_all_history") ? load_params["load_all_history"].asBoolean() : false;
 
     // Stat the file to find it and get the last history entry time
     llstat stat_data;
@@ -428,71 +468,124 @@ void LLLogChat::loadChatHistory(const std::string& file_name, std::list<LLSD>& m
         }
     }
 
-    // If we got here, we managed to stat the file.
-    // Open the file to read
-    LLFILE* fptr = LLFile::fopen(log_file_name, "r");       /*Flawfinder: ignore*/
-    if (!fptr)
-    {   // Ok, this is strange but not really tragic in the big picture of things
-        LL_WARNS("ChatHistory") << "Unable to read file " << log_file_name << " after stat was successful" << LL_ENDL;
+    auto save_num_messages = messages.size();
+    loadChatHistoryExact(log_file_name, messages, load_params);
+
+    LL_DEBUGS("ChatHistory") << "Read " << (messages.size() - save_num_messages)
+        << " messages of chat history from " << log_file_name
+        << " file mod time " << (F64)stat_data.st_mtime << LL_ENDL;
+}
+
+// static
+void LLLogChat::loadChatHistoryExact(const std::string& path, std::list<LLSD>& messages,
+                                    const LLSD& load_params)
+{
+    if (path.empty())
+    {
         return;
     }
 
-    S32 save_num_messages = messages.size();
+    // Binary mode keeps transcript contents independent of platform EOF handling.
+    std::unique_ptr<LLFILE, int (*)(LLFILE*)> input(
+        LLFile::fopen(path, LLFILE_MODE("rb")), LLFile::close);
+    if (!input)
+    {
+        LL_WARNS("ChatHistory") << "Unable to read file " << path << LL_ENDL;
+        return;
+    }
 
-    char buffer[LOG_RECALL_SIZE];       /*Flawfinder: ignore*/
-    char *bptr;
-    S32 len;
-    bool firstline = TRUE;
-
-    if (load_all_history || fseek(fptr, (LOG_RECALL_SIZE - 1) * -1  , SEEK_END))
-    {   //We need to load the whole historyFile or it's smaller than recall size, so get it all.
-        firstline = FALSE;
-        if (fseek(fptr, 0, SEEK_SET))
+    // A bounded load seeks near EOF and discards the first partial line; full
+    // stitched reads parse from the beginning of each exact transcript path.
+    char buffer[LOG_RECALL_SIZE];
+    bool skip_partial_line = true;
+    if (load_params["load_all_history"].asBoolean() || fseek(input.get(), (LOG_RECALL_SIZE - 1) * -1, SEEK_END))
+    {
+        skip_partial_line = false;
+        if (fseek(input.get(), 0, SEEK_SET))
         {
-            fclose(fptr);
             return;
         }
     }
-    while (fgets(buffer, LOG_RECALL_SIZE, fptr)  && !feof(fptr))
-    {
-        len = strlen(buffer) - 1;       /*Flawfinder: ignore*/
-        // backfill any end of line characters with nulls
-        for (bptr = (buffer + len); (*bptr == '\n' || *bptr == '\r') && bptr>buffer; bptr--)    *bptr='\0';
 
-        if (firstline)
+    while (fgets(buffer, LOG_RECALL_SIZE, input.get()))
+    {
+        // Normalize either newline style before applying legacy multiline rules.
+        size_t length = strlen(buffer);
+        while (length && (buffer[length - 1] == '\n' || buffer[length - 1] == '\r'))
         {
-            firstline = FALSE;
+            buffer[--length] = '\0';
+        }
+
+        if (skip_partial_line)
+        {
+            skip_partial_line = false;
             continue;
         }
 
         std::string line(remove_utf8_bom(buffer));
 
-        //updated 1.23 plain text log format requires a space added before subsequent lines in a multilined message
-        if (' ' == line[0])
+        // Restore mention URLs only when the inexpensive marker indicates the
+        // formatter's markdown wrapper may be present.
+        if (line.find("/mention)") != std::string::npos)
+        {
+            // restore original mention URL from [@username](URL) format
+            static const ALRegex altered_mention_regex("\\[@([^\\]]+)\\]\\((" APP_HEADER_REGEX "/agent/[\\da-f-]+/mention)\\)",
+                                                       ALRegex::ICASE);
+
+            // group 2 captures the URL part
+            altered_mention_regex.replaceEach(line, [](const ALRegexMatch& match) { return match.str(2); });
+        }
+
+        // Indented lines continue the prior multiline message in the current
+        // plaintext format.
+        if (!line.empty() && line[0] == ' ')
         {
             line.erase(0, MULTI_LINE_PREFIX.length());
             append_to_last_message(messages, '\n' + line);
+            continue;
         }
-        else if (0 == len && ('\n' == line[0] || '\r' == line[0]))
-        {
-            //to support old format's multilined messages with new lines used to divide paragraphs
-            append_to_last_message(messages, line);
-        }
-        else
-        {
-            LLSD item;
-            if (!LLChatLogParser::parse(line, item, load_params))
-            {
-                item[LL_IM_TEXT] = line;
-            }
-            messages.push_back(item);
-        }
-    }
-    fclose(fptr);
 
-    LL_DEBUGS("ChatHistory") << "Read " << (messages.size() - save_num_messages)
-        << " messages of chat history from " << log_file_name
-        << " file mod time " << (F64)stat_data.st_mtime << LL_ENDL;
+        // Parser failures remain readable as plain transcript text.
+        LLSD item;
+        if (!LLChatLogParser::parse(line, item, load_params))
+        {
+            item[LL_IM_TEXT] = line;
+        }
+        messages.push_back(item);
+    }
+}
+
+// static
+void LLLogChat::getTranscriptFamily(const std::string& file_name, std::vector<std::string>& paths)
+{
+    paths.clear();
+    if (file_name.empty())
+    {
+        return;
+    }
+
+    const std::string stem = cleanFileName(file_name);
+    const std::string directory = gDirUtilp->getPerAccountChatLogsDir() +
+                                  gDirUtilp->getDirDelimiter();
+    const std::string ordinary = directory + stem + '.' + LL_TRANSCRIPT_FILE_EXTENSION;
+    if (LLFile::isfile(ordinary))
+    {
+        paths.push_back(ordinary);
+    }
+
+    // Monthly shards follow the ordinary file in lexical order for deterministic
+    // seam ordering across separate legacy files.
+    std::vector<std::string> shards;
+    // Split the glob before the separator so its question marks cannot form a C++ trigraph.
+    LLDirIterator iterator(directory, stem + "-????" "-??." + LL_TRANSCRIPT_FILE_EXTENSION);
+    std::string name;
+    while (iterator.next(name))
+    {
+        shards.push_back(directory + name);
+    }
+
+    std::sort(shards.begin(), shards.end());
+    paths.insert(paths.end(), shards.begin(), shards.end());
 }
 
 bool LLLogChat::historyThreadsFinished(LLUUID session_id)
@@ -514,17 +607,6 @@ bool LLLogChat::historyThreadsFinished(LLUUID session_id)
         finished = finished && dit->second->isFinished();
     }
     return finished;
-}
-
-LLLoadHistoryThread* LLLogChat::getLoadHistoryThread(LLUUID session_id)
-{
-    LLMutexLock lock(historyThreadsMutex());
-    std::map<LLUUID,LLLoadHistoryThread *>::iterator it = mLoadHistoryThreads.find(session_id);
-    if (it != mLoadHistoryThreads.end())
-    {
-        return it->second;
-    }
-    return NULL;
 }
 
 LLDeleteHistoryThread* LLLogChat::getDeleteHistoryThread(LLUUID session_id)
@@ -586,7 +668,7 @@ void LLLogChat::cleanupHistoryThreads()
 
 LLMutex* LLLogChat::historyThreadsMutex()
 {
-    return &mHistoryThreadsMutex;
+    return mHistoryThreadsMutex;
 }
 
 void LLLogChat::triggerHistorySignal()
@@ -693,29 +775,6 @@ void LLLogChat::getListOfTranscriptBackupFiles(std::vector<std::string>& list_of
     findTranscriptFiles(pattern, list_of_transcriptions);
 }
 
-// static
-bool LLLogChat::anyTranscriptsExist()
-{
-    // get Users log directory
-    std::string dirname = gDirUtilp->getPerAccountChatLogsDir();
-
-    // add final OS dependent delimiter
-    dirname += gDirUtilp->getDirDelimiter();
-
-    std::string pattern = "*." + LL_TRANSCRIPT_FILE_EXTENSION;
-    LLDirIterator iter(dirname, pattern);
-    std::string filename;
-    while (iter.next(filename))
-    {
-        std::string fullname = gDirUtilp->add(dirname, filename);
-        if (isTranscriptFileFound(fullname))
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 boost::signals2::connection LLLogChat::setSaveHistorySignal(const save_history_signal_t::slot_type& cb)
 {
     if (NULL == mSaveHistorySignal)
@@ -804,10 +863,31 @@ bool LLLogChat::moveTranscripts(const std::string currentDirectory,
 //static
 void LLLogChat::deleteTranscripts()
 {
-    std::vector<std::string> list_of_transcriptions;
-    getListOfTranscriptFiles(list_of_transcriptions);
-    getListOfTranscriptBackupFiles(list_of_transcriptions);
+    deleteTranscriptContent(gDirUtilp->getPerAccountChatLogsDir());
+    LLFloaterIMSessionTab::processChatHistoryStyleUpdate(true);
+}
 
+// static
+bool LLLogChat::deleteTranscriptContent(const std::string& directory)
+{
+    // Snapshot and remove the exact legacy targets while plaintext writers are excluded.
+    LLMutexLock mutation_lock(&sTranscriptMutationMutex);
+    std::vector<std::string> list_of_transcriptions;
+    const std::string separator = !directory.empty() &&
+        (directory.back() == '/' || directory.back() == '\\') ? "" : "/";
+    for (const std::string& pattern : { std::string("*.") + LL_TRANSCRIPT_FILE_EXTENSION,
+                                       std::string("*.") + LL_TRANSCRIPT_FILE_EXTENSION + ".backup*" })
+    {
+        LLDirIterator iterator(directory, pattern);
+        std::string filename;
+        while (iterator.next(filename))
+        {
+            list_of_transcriptions.push_back(directory + separator + filename);
+        }
+    }
+
+    // Retry each captured path independently while writers remain excluded. Any
+    // exhausted target keeps the durable account deletion in its pending state.
     for (const std::string& fullpath : list_of_transcriptions)
     {
         S32 retry_count = 0;
@@ -823,7 +903,7 @@ void LLLogChat::deleteTranscripts()
                 if(retry_count >= 5)
                 {
                     LL_WARNS("LLLogChat::deleteTranscripts") << "Failed to remove " << fullpath << LL_ENDL;
-                    return;
+                    return false;
                 }
 
                 ms_sleep(100);
@@ -839,19 +919,44 @@ void LLLogChat::deleteTranscripts()
         }
     }
 
-    LLFloaterIMSessionTab::processChatHistoryStyleUpdate(true);
+#if LL_WINDOWS
+    return true;
+#else
+    // Flush removed directory entries before durable Delete can publish completion.
+    const int descriptor = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+    if (descriptor < 0)
+    {
+        return false;
+    }
+
+    const bool synced = ::fsync(descriptor) == 0;
+    ::close(descriptor);
+    return synced;
+#endif
+}
+
+// static
+void LLLogChat::notifyTranscriptCreated()
+{
+    LLLogChat::getInstance()->triggerHistorySignal();
 }
 
 // static
 bool LLLogChat::isTranscriptExist(const LLUUID& avatar_id, bool is_group)
 {
+    // History actions share the deletion gate and both direct transcript sources.
+    if (LLChatServiceHistory::historySuppressed())
+    {
+        return false;
+    }
     LLAvatarName avatar_name;
     LLAvatarNameCache::get(avatar_id, &avatar_name);
     std::string avatar_user_name = avatar_name.getAccountName();
     if(!is_group)
     {
         std::replace(avatar_user_name.begin(), avatar_user_name.end(), '.', '_');
-        return isTranscriptFileFound(makeLogFileName(avatar_user_name));
+        return isTranscriptFileFound(makeLogFileName(avatar_user_name)) ||
+               LLChatServiceHistory::localHistoryExists(avatar_id);
     }
     else
     {
@@ -877,7 +982,7 @@ bool LLLogChat::isAdHocTranscriptExist(std::string file_name)
 bool LLLogChat::isTranscriptFileFound(std::string fullname)
 {
     bool result = false;
-    LLFILE * filep = LLFile::fopen(fullname, "rb");
+    LLFILE * filep = LLFile::fopen(fullname, LLFILE_MODE("rb"));
     if (NULL != filep)
     {
         if (makeLogFileName("chat") == fullname)
@@ -900,9 +1005,8 @@ bool LLLogChat::isTranscriptFileFound(std::string fullname)
         if (bytes_to_read > 0 && NULL != fgets(buffer, bytes_to_read, filep))
         {
             //matching a timestamp
-            boost::match_results<std::string::const_iterator> matches;
             std::string line(remove_utf8_bom(buffer));
-            if (ll_regex_match(line, matches, TIMESTAMP))
+            if (ALChatTimestamp::prefixLength(line) != 0)
             {
                 result = true;
             }
@@ -910,6 +1014,11 @@ bool LLLogChat::isTranscriptFileFound(std::string fullname)
         LLFile::close(filep);
     }
     return result;
+}
+
+std::string LLLogChat::getGroupChatSuffix()
+{
+    return GROUP_CHAT_SUFFIX;
 }
 
 //*TODO mark object's names in a special way so that they will be distinguishable form avatar name
@@ -981,14 +1090,11 @@ bool LLChatLogParser::parse(std::string& raw, LLSD& im, const LLSD& parse_params
     im = LLSD::emptyMap();
 
     //matching a timestamp
-    boost::match_results<std::string::const_iterator> matches;
-    if (!ll_regex_match(raw, matches, TIMESTAMP_AND_STUFF)) return false;
-
-    bool has_timestamp = matches[IDX_TIMESTAMP].matched;
-    if (has_timestamp)
+    const size_t timestamp_length = ALChatTimestamp::prefixLength(raw);
+    if (timestamp_length != 0)
     {
         //timestamp was successfully parsed
-        std::string timestamp = matches[IDX_TIMESTAMP];
+        std::string timestamp = raw.substr(0, timestamp_length);
         boost::trim(timestamp);
         timestamp.erase(0, 1);
         timestamp.erase(timestamp.length()-1, 1);
@@ -1008,19 +1114,13 @@ bool LLChatLogParser::parse(std::string& raw, LLSD& im, const LLSD& parse_params
         im[LL_IM_TIME] = "";
     }
 
-    bool has_stuff = matches[IDX_STUFF].matched;
-    if (!has_stuff)
-    {
-        return false;  //*TODO should return false or not?
-    }
+    // the rest of the line, after any timestamp
+    std::string stuff = raw.substr(timestamp_length);
 
     //matching a name and a text
-    std::string stuff = matches[IDX_STUFF];
-    boost::match_results<std::string::const_iterator> name_and_text;
-    if (!ll_regex_match(stuff, name_and_text, NAME_AND_TEXT)) return false;
-
-    bool has_name = name_and_text[IDX_NAME].matched;
-    std::string name = LLURI::unescape(name_and_text[IDX_NAME].str());
+    ALRegexMatch named;
+    bool has_name = NAME_PREFIX.search(stuff, &named, 0, true, 0);
+    std::string name = has_name ? LLURI::unescape(named.str()) : std::string();
 
     //we don't need a name/text separator
     if (has_name && name.length() && name[name.length()-1] == ':')
@@ -1054,9 +1154,6 @@ bool LLChatLogParser::parse(std::string& raw, LLSD& im, const LLSD& parse_params
         return true; //parse as a message from Second Life
     }
 
-    bool has_text = name_and_text[IDX_TEXT].matched;
-    if (!has_text) return false;
-
     //for parsing logs created in very old versions of a viewer
     if (name == "You")
     {
@@ -1070,7 +1167,9 @@ bool LLChatLogParser::parse(std::string& raw, LLSD& im, const LLSD& parse_params
         im[LL_IM_FROM] = name;
     }
 
-    im[LL_IM_TEXT] = name_and_text[IDX_TEXT];
+    // the text is what follows the name and the blanks after it
+    ALRegexMatch blanks;
+    im[LL_IM_TEXT] = BLANKS.search(stuff, &blanks, named.end(), true, 0) ? stuff.substr(blanks.end()) : stuff.substr(named.end());
     return true;  //parsed name and message text, maybe have a timestamp too
 }
 
@@ -1098,37 +1197,25 @@ void LLDeleteHistoryThread::run()
 }
 
 LLActionThread::LLActionThread(const std::string& name)
-    : LLThread(name),
-    mMutex(),
-    mRunCondition(),
-    mFinished(false)
+    : LLThread(name)
 {
 }
 
 LLActionThread::~LLActionThread()
 {
+    // Stopped before mFinished goes: a thread seen finished may still be notifying
+    // its waiters through it.
+    shutdown();
 }
 
 void LLActionThread::waitFinished()
 {
-    mMutex.lock();
-    if (!mFinished)
-    {
-        mMutex.unlock();
-        mRunCondition.wait();
-    }
-    else
-    {
-        mMutex.unlock();
-    }
+    mFinished.wait();
 }
 
 void LLActionThread::setFinished()
 {
-    mMutex.lock();
-    mFinished = true;
-    mMutex.unlock();
-    mRunCondition.signal();
+    mFinished.set_all();
 }
 
 LLLoadHistoryThread::LLLoadHistoryThread(const std::string& file_name, std::list<LLSD>* messages, const LLSD& load_params)
@@ -1136,8 +1223,7 @@ LLLoadHistoryThread::LLLoadHistoryThread(const std::string& file_name, std::list
     mMessages(messages),
     mFileName(file_name),
     mLoadParams(load_params),
-    mNewLoad(true),
-    mLoadEndSignal(NULL)
+    mNewLoad(true)
 {
 }
 
@@ -1150,7 +1236,7 @@ void LLLoadHistoryThread::run()
     if(mNewLoad)
     {
         loadHistory(mFileName, mMessages, mLoadParams);
-        int count = mMessages->size();
+        auto count = mMessages->size();
         LL_INFOS() << "mMessages->size(): " << count << LL_ENDL;
         setFinished();
     }
@@ -1165,7 +1251,7 @@ void LLLoadHistoryThread::loadHistory(const std::string& file_name, std::list<LL
     }
 
     bool load_all_history = load_params.has("load_all_history") ? load_params["load_all_history"].asBoolean() : false;
-    LLFILE* fptr = LLFile::fopen(LLLogChat::makeLogFileName(file_name), "r");/*Flawfinder: ignore*/
+    LLFILE* fptr = LLFile::fopen(LLLogChat::makeLogFileName(file_name), LLFILE_MODE("rb"));/*Flawfinder: ignore*/
 
     if (!fptr)
     {
@@ -1174,21 +1260,21 @@ void LLLoadHistoryThread::loadHistory(const std::string& file_name, std::list<LL
         {
             std::string old_name(file_name);
             old_name.erase(old_name.size() - GROUP_CHAT_SUFFIX.size());
-            fptr = LLFile::fopen(LLLogChat::makeLogFileName(old_name), "r");
+            fptr = LLFile::fopen(LLLogChat::makeLogFileName(old_name), LLFILE_MODE("rb"));
             if (fptr)
             {
                 fclose(fptr);
                 LLFile::copy(LLLogChat::makeLogFileName(old_name), LLLogChat::makeLogFileName(file_name));
             }
-            fptr = LLFile::fopen(LLLogChat::makeLogFileName(file_name), "r");
+            fptr = LLFile::fopen(LLLogChat::makeLogFileName(file_name), LLFILE_MODE("rb"));
         }
         if (!fptr)
         {
-            fptr = LLFile::fopen(LLLogChat::oldLogFileName(file_name), "r");/*Flawfinder: ignore*/
+            fptr = LLFile::fopen(LLLogChat::oldLogFileName(file_name), LLFILE_MODE("rb")); /*Flawfinder: ignore*/
             if (!fptr)
             {
                 mNewLoad = false;
-                (*mLoadEndSignal)(messages, file_name);
+                mLoadEndSignal(messages, file_name);
                 return;                     //No previous conversation with this name.
             }
         }
@@ -1197,17 +1283,17 @@ void LLLoadHistoryThread::loadHistory(const std::string& file_name, std::list<LL
     char buffer[LOG_RECALL_SIZE];       /*Flawfinder: ignore*/
 
     char *bptr;
-    S32 len;
-    bool firstline = TRUE;
+    size_t len;
+    bool firstline = true;
 
     if (load_all_history || fseek(fptr, (LOG_RECALL_SIZE - 1) * -1  , SEEK_END))
     {   //We need to load the whole historyFile or it's smaller than recall size, so get it all.
-        firstline = FALSE;
+        firstline = false;
         if (fseek(fptr, 0, SEEK_SET))
         {
             fclose(fptr);
             mNewLoad = false;
-            (*mLoadEndSignal)(messages, file_name);
+            mLoadEndSignal(messages, file_name);
             return;
         }
     }
@@ -1222,7 +1308,7 @@ void LLLoadHistoryThread::loadHistory(const std::string& file_name, std::list<LL
 
         if (firstline)
         {
-            firstline = FALSE;
+            firstline = false;
             continue;
         }
         std::string line(remove_utf8_bom(buffer));
@@ -1251,25 +1337,10 @@ void LLLoadHistoryThread::loadHistory(const std::string& file_name, std::list<LL
 
     fclose(fptr);
     mNewLoad = false;
-    (*mLoadEndSignal)(messages, file_name);
+    mLoadEndSignal(messages, file_name);
 }
 
 boost::signals2::connection LLLoadHistoryThread::setLoadEndSignal(const load_end_signal_t::slot_type& cb)
 {
-    if (NULL == mLoadEndSignal)
-    {
-        mLoadEndSignal = new load_end_signal_t();
-    }
-
-    return mLoadEndSignal->connect(cb);
-}
-
-void LLLoadHistoryThread::removeLoadEndSignal(const load_end_signal_t::slot_type& cb)
-{
-    if (NULL != mLoadEndSignal)
-    {
-        mLoadEndSignal->disconnect_all_slots();
-        delete mLoadEndSignal;
-    }
-    mLoadEndSignal = NULL;
+    return mLoadEndSignal.connect(cb);
 }

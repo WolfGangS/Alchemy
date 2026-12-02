@@ -30,6 +30,7 @@
 
 #include "llviewertexturelist.h"
 
+#include "llagent.h"
 #include "llgl.h" // fot gathering stats from GL
 #include "llimagegl.h"
 #include "llimagebmp.h"
@@ -41,6 +42,7 @@
 
 #include "llsdserialize.h"
 #include "llsys.h"
+#include "llfilesystem.h"
 #include "llxmltree.h"
 #include "message.h"
 
@@ -67,7 +69,23 @@ void (*LLViewerTextureList::sUUIDCallback)(void **, const LLUUID&) = NULL;
 
 S32 LLViewerTextureList::sNumImages = 0;
 
+// Per-frame traffic on the list, sampled and reset by updateImages.
+static U32 sFindCount = 0;
+static U32 sFindMissCount = 0;
+static U32 sCreateCount = 0;
+static U32 sDeleteCount = 0;
+
+// Per-frame shape of the update window's visits, sampled and reset the same way.
+static U32 sVisitCount = 0;
+static U32 sVisitBoostedCount = 0;   // skipped the face loop on boost level
+static U32 sVisitFacelessCount = 0;  // walked the channels and found no face
+static U32 sFaceWalkCount = 0;
+static U32 sFaceOffScreenCount = 0;
+static U32 sPixelAreaCalcCount = 0;
+
 LLViewerTextureList gTextureList;
+
+extern LLGLSLShader gCopyProgram;
 
 ETexListType get_element_type(S32 priority)
 {
@@ -82,7 +100,7 @@ textureType(TEX_LIST_STANDARD)
 {
 }
 
-LLTextureKey::LLTextureKey(LLUUID id, ETexListType tex_type)
+LLTextureKey::LLTextureKey(const LLUUID& id, ETexListType tex_type)
 : textureId(id), textureType(tex_type)
 {
 }
@@ -90,15 +108,19 @@ LLTextureKey::LLTextureKey(LLUUID id, ETexListType tex_type)
 ///////////////////////////////////////////////////////////////////////////////
 
 LLViewerTextureList::LLViewerTextureList()
-    : mForceResetTextureStats(FALSE),
-    mInitialized(FALSE)
+    : mForceResetTextureStats(false),
+    mInitialized(false)
 {
 }
 
 void LLViewerTextureList::init()
 {
-    mInitialized = TRUE ;
+    mInitialized = true ;
     sNumImages = 0;
+    // A busy region settles around 25k textures and a teleport overlaps two
+    // regions until the old one flushes; this covers that without a growth
+    // ladder at region entry. A peak above it costs one rehash.
+    mImages.reserve(32768);
     doPreloadImages();
 }
 
@@ -109,16 +131,18 @@ void LLViewerTextureList::doPreloadImages()
     LL_DEBUGS("ViewerImages") << "Preloading images..." << LL_ENDL;
 
     llassert_always(mInitialized) ;
-    llassert_always(mImageList.empty()) ;
-    llassert_always(mUUIDMap.empty()) ;
+    llassert_always(mImages.empty()) ;
 
     // Set the "missing asset" image
     LLViewerFetchedTexture::sMissingAssetImagep = LLViewerTextureManager::getFetchedTextureFromFile("missing_asset.tga", FTT_LOCAL_FILE, MIPMAP_NO, LLViewerFetchedTexture::BOOST_UI);
 
     // Set the "white" image
     LLViewerFetchedTexture::sWhiteImagep = LLViewerTextureManager::getFetchedTextureFromFile("white.tga", FTT_LOCAL_FILE, MIPMAP_NO, LLViewerFetchedTexture::BOOST_UI);
-    LLTexUnit::sWhiteTexture = LLViewerFetchedTexture::sWhiteImagep->getTexName();
+    ALTextureSlot::sWhiteTexture = LLViewerFetchedTexture::sWhiteImagep->getTexName();
     LLUIImageList* image_list = LLUIImageList::getInstance();
+
+    // Set default particle texture
+    LLViewerFetchedTexture::sDefaultParticleImagep = LLViewerTextureManager::getFetchedTextureFromFile("pixiesmall.j2c");
 
     // Set the default flat normal map
     // BLANK_OBJECT_NORMAL has a version on dataserver, but it has compression artifacts
@@ -135,75 +159,54 @@ void LLViewerTextureList::doPreloadImages()
     // PBR: irradiance
     LLViewerFetchedTexture::sDefaultIrradiancePBRp = LLViewerTextureManager::getFetchedTextureFromFile("default_irradiance.png", FTT_LOCAL_FILE, MIPMAP_YES, LLViewerFetchedTexture::BOOST_UI);
 
-    // Set the default particle image
-    LLViewerFetchedTexture::sPixieSmallImagep = LLViewerTextureManager::getFetchedTextureFromFile("pixiesmall.j2c", FTT_LOCAL_FILE, MIPMAP_YES, LLViewerFetchedTexture::BOOST_UI);
-
     image_list->initFromFile();
 
     // turn off clamping and bilinear filtering for uv picking images
-    //LLViewerFetchedTexture* uv_test = preloadUIImage("uv_test1.tga", LLUUID::null, FALSE);
-    //uv_test->setClamp(FALSE, FALSE);
-    //uv_test->setMipFilterNearest(TRUE, TRUE);
-    //uv_test = preloadUIImage("uv_test2.tga", LLUUID::null, FALSE);
-    //uv_test->setClamp(FALSE, FALSE);
-    //uv_test->setMipFilterNearest(TRUE, TRUE);
+    //LLViewerFetchedTexture* uv_test = preloadUIImage("uv_test1.tga", LLUUID::null, false);
+    //uv_test->setClamp(false, false);
+    //uv_test->setMipFilterNearest(true, true);
+    //uv_test = preloadUIImage("uv_test2.tga", LLUUID::null, false);
+    //uv_test->setClamp(false, false);
+    //uv_test->setMipFilterNearest(true, true);
 
-    LLViewerFetchedTexture* image = LLViewerTextureManager::getFetchedTextureFromFile("silhouette.j2c", FTT_LOCAL_FILE, MIPMAP_YES, LLViewerFetchedTexture::BOOST_UI);
+    LLViewerFetchedTexture* image = LLViewerTextureManager::getFetchedTextureFromFile("world/NoEntryLines.png", FTT_LOCAL_FILE, MIPMAP_YES, LLViewerFetchedTexture::BOOST_UI);
     if (image)
     {
-        image->setAddressMode(LLTexUnit::TAM_WRAP);
-        mImagePreloads.insert(image);
-    }
-    image = LLViewerTextureManager::getFetchedTextureFromFile("world/NoEntryLines.png", FTT_LOCAL_FILE, MIPMAP_YES, LLViewerFetchedTexture::BOOST_UI);
-    if (image)
-    {
-        image->setAddressMode(LLTexUnit::TAM_WRAP);
         mImagePreloads.insert(image);
     }
     image = LLViewerTextureManager::getFetchedTextureFromFile("world/NoEntryPassLines.png", FTT_LOCAL_FILE, MIPMAP_YES, LLViewerFetchedTexture::BOOST_UI);
     if (image)
     {
-        image->setAddressMode(LLTexUnit::TAM_WRAP);
         mImagePreloads.insert(image);
     }
     image = LLViewerTextureManager::getFetchedTextureFromFile("transparent.j2c", FTT_LOCAL_FILE, MIPMAP_YES, LLViewerFetchedTexture::BOOST_UI, LLViewerTexture::FETCHED_TEXTURE,
         0, 0, IMG_TRANSPARENT);
     if (image)
     {
-        image->setAddressMode(LLTexUnit::TAM_WRAP);
         mImagePreloads.insert(image);
     }
     image = LLViewerTextureManager::getFetchedTextureFromFile("alpha_gradient.tga", FTT_LOCAL_FILE, MIPMAP_YES, LLViewerFetchedTexture::BOOST_UI, LLViewerTexture::FETCHED_TEXTURE,
         GL_ALPHA8, GL_ALPHA, IMG_ALPHA_GRAD);
     if (image)
     {
-        image->setAddressMode(LLTexUnit::TAM_CLAMP);
         mImagePreloads.insert(image);
     }
     image = LLViewerTextureManager::getFetchedTextureFromFile("alpha_gradient_2d.j2c", FTT_LOCAL_FILE, MIPMAP_YES, LLViewerFetchedTexture::BOOST_UI, LLViewerTexture::FETCHED_TEXTURE,
         GL_ALPHA8, GL_ALPHA, IMG_ALPHA_GRAD_2D);
     if (image)
     {
-        image->setAddressMode(LLTexUnit::TAM_CLAMP);
         mImagePreloads.insert(image);
     }
     image = LLViewerTextureManager::getFetchedTextureFromFile("SoftDotNoBack.png", FTT_LOCAL_FILE, MIPMAP_YES, LLViewerFetchedTexture::BOOST_UI);
     if (image)
     {
-        image->setAddressMode(LLTexUnit::TAM_WRAP);
         mImagePreloads.insert(image);
     }
-    LLPointer<LLImageRaw> img_blak_square_tex(new LLImageRaw(2, 2, 3));
-    memset(img_blak_square_tex->getData(), 0, img_blak_square_tex->getDataSize());
-    LLPointer<LLViewerFetchedTexture> img_blak_square(new LLViewerFetchedTexture(img_blak_square_tex, FTT_DEFAULT, FALSE));
-    gBlackSquareID = img_blak_square->getID();
-    img_blak_square->setUnremovable(TRUE);
-    addImage(img_blak_square, TEX_LIST_STANDARD);
 }
 
 static std::string get_texture_list_name()
 {
-    if (LLGridManager::getInstance()->isInSLMain())
+    if (LLGridManager::getInstance()->isInProductionGrid())
     {
         return gDirUtilp->getExpandedFilename(LL_PATH_CACHE,
             "texture_list_" + gSavedSettings.getString("LoginLocation") + "." + gDirUtilp->getUserName() + ".xml");
@@ -231,17 +234,13 @@ void LLViewerTextureList::doPrefetchImages()
         imagep = LLViewerTextureManager::getFetchedTexture(DEFAULT_WATER_NORMAL, FTT_DEFAULT, MIPMAP_YES, LLViewerFetchedTexture::BOOST_UI);
         if (imagep)
         {
-            imagep->setAddressMode(LLTexUnit::TAM_WRAP);
             mImagePreloads.insert(imagep);
         }
     }
 
-    LLViewerFetchedTexture::sSmokeImagep = LLViewerTextureManager::getFetchedTexture(IMG_SMOKE, FTT_DEFAULT, MIPMAP_YES, LLGLTexture::BOOST_UI);
-    LLViewerFetchedTexture::sSmokeImagep->setNoDelete();
-
     LLViewerTextureManager::getFetchedTexture(IMG_SHOT);
     LLViewerTextureManager::getFetchedTexture(IMG_SMOKE_POOF);
-    LLViewerFetchedTexture::sSmokeImagep = LLViewerTextureManager::getFetchedTexture(IMG_SMOKE, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_UI);
+    LLViewerFetchedTexture::sSmokeImagep = LLViewerTextureManager::getFetchedTexture(IMG_SMOKE, FTT_DEFAULT, true, LLGLTexture::BOOST_UI);
     LLViewerFetchedTexture::sSmokeImagep->setNoDelete();
 
     LLStandardBumpmap::addstandard();
@@ -269,32 +268,26 @@ void LLViewerTextureList::doPrefetchImages()
         }
         file.close();
     }
-#ifdef SHOW_DEBUG
     S32 texture_count = 0;
-#endif
-    for (LLSD::array_const_iterator iter = imagelist.beginArray(), end = imagelist.endArray();
-         iter != end; ++iter)
+    for (LLSD::array_iterator iter = imagelist.beginArray();
+         iter != imagelist.endArray(); ++iter)
     {
         LLSD imagesd = *iter;
         LLUUID uuid = imagesd["uuid"];
         S32 pixel_area = imagesd["area"];
         S32 texture_type = imagesd["type"];
 
-        if(LLViewerTexture::FETCHED_TEXTURE == texture_type || LLViewerTexture::LOD_TEXTURE == texture_type)
+        if((LLViewerTexture::FETCHED_TEXTURE == texture_type || LLViewerTexture::LOD_TEXTURE == texture_type))
         {
             LLViewerFetchedTexture* image = LLViewerTextureManager::getFetchedTexture(uuid, FTT_DEFAULT, MIPMAP_TRUE, LLGLTexture::BOOST_NONE, texture_type);
             if (image)
             {
-#ifdef SHOW_DEBUG
                 texture_count += 1;
-#endif
                 image->addTextureStats((F32)pixel_area);
             }
         }
     }
-#ifdef SHOW_DEBUG
     LL_DEBUGS() << "fetched " << texture_count << " images from " << filename << LL_ENDL;
-#endif
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -312,8 +305,10 @@ void LLViewerTextureList::shutdown()
     // Write out list of currently loaded textures for precaching on startup
     typedef std::set<std::pair<S32,LLViewerFetchedTexture*> > image_area_list_t;
     image_area_list_t image_area_list;
-    for (LLViewerFetchedTexture* image : mImageList)
+    for (image_table_t::const_iterator iter = mImages.begin();
+         iter != mImages.end(); ++iter)
     {
+        LLViewerFetchedTexture* image = *iter;
         if (!image->hasGLTexture() ||
             !image->getUseDiscard() ||
             image->needsAux() ||
@@ -331,7 +326,7 @@ void LLViewerTextureList::shutdown()
         if (desired >= 0 && desired < MAX_DISCARD_LEVEL)
         {
             S32 pixel_area = image->getWidth(desired) * image->getHeight(desired);
-            image_area_list.emplace(pixel_area, image);
+            image_area_list.insert(std::make_pair(pixel_area, image));
         }
     }
 
@@ -356,9 +351,7 @@ void LLViewerTextureList::shutdown()
         std::string filename = get_texture_list_name();
         llofstream file;
         file.open(filename.c_str());
-#ifdef SHOW_DEBUG
         LL_DEBUGS() << "saving " << imagelist.size() << " image list entries" << LL_ENDL;
-#endif
         LLSDSerialize::toPrettyXML(imagelist, file);
     }
 
@@ -368,43 +361,39 @@ void LLViewerTextureList::shutdown()
     mCallbackList.clear();
 
     // Flush all of the references
-    mLoadingStreamList.clear();
-    mCreateTextureList.clear();
+    while (!mCreateTextureList.empty())
+    {
+        mCreateTextureList.front()->mCreatePending = false;
+        mCreateTextureList.pop();
+    }
     mFastCacheList.clear();
 
-    mUUIDMap.clear();
+    mImages.clear();
 
-    mImageList.clear();
-
-    mInitialized = FALSE ; //prevent loading textures again.
+    mInitialized = false ; //prevent loading textures again.
 }
 
 void LLViewerTextureList::dump()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     LL_INFOS() << "LLViewerTextureList::dump()" << LL_ENDL;
-    for (LLViewerFetchedTexture* image : mImageList)
+    for (image_table_t::const_iterator it = mImages.begin(); it != mImages.end(); ++it)
     {
+        LLViewerFetchedTexture* image = *it;
+
         LL_INFOS() << "priority " << image->getMaxVirtualSize()
         << " boost " << image->getBoostLevel()
         << " size " << image->getWidth() << "x" << image->getHeight()
         << " discard " << image->getDiscardLevel()
         << " desired " << image->getDesiredDiscardLevel()
-        << " references " << image->getNumRefs()
         << " http://asset.siva.lindenlab.com/" << image->getID() << ".texture"
         << LL_ENDL;
     }
 }
 
-void LLViewerTextureList::destroyGL(BOOL save_state)
+void LLViewerTextureList::destroyGL()
 {
-    LLImageGL::destroyGL(save_state);
-}
-
-void LLViewerTextureList::restoreGL()
-{
-    llassert_always(mInitialized) ;
-    LLImageGL::restoreGL();
+    LLImageGL::destroyGL();
 }
 
 /* Vertical tab container button image IDs
@@ -416,9 +405,9 @@ void LLViewerTextureList::restoreGL()
 
 ///////////////////////////////////////////////////////////////////////////////
 
-LLViewerFetchedTexture* LLViewerTextureList::getImageFromFile(const std::string& filename,
+LLViewerFetchedTexture* LLViewerTextureList::getImageFromFile(std::string_view filename,
                                                    FTType f_type,
-                                                   BOOL usemipmaps,
+                                                   bool usemipmaps,
                                                    LLViewerTexture::EBoostLevel boost_priority,
                                                    S8 texture_type,
                                                    LLGLint internal_format,
@@ -426,6 +415,7 @@ LLViewerFetchedTexture* LLViewerTextureList::getImageFromFile(const std::string&
                                                    const LLUUID& force_id)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    LL_PROFILE_ZONE_TEXT(filename.data(), filename.size());
     if(!mInitialized)
     {
         return NULL ;
@@ -436,7 +426,7 @@ LLViewerFetchedTexture* LLViewerTextureList::getImageFromFile(const std::string&
     {
         LL_WARNS() << "Failed to find local image file: " << filename << LL_ENDL;
         LLViewerTexture::EBoostLevel priority = LLGLTexture::BOOST_UI;
-        return LLViewerTextureManager::getFetchedTexture(IMG_DEFAULT, FTT_DEFAULT, TRUE, priority);
+        return LLViewerTextureManager::getFetchedTexture(IMG_DEFAULT, FTT_DEFAULT, true, priority);
     }
 
     std::string url = "file://" + full_path;
@@ -446,7 +436,7 @@ LLViewerFetchedTexture* LLViewerTextureList::getImageFromFile(const std::string&
 
 LLViewerFetchedTexture* LLViewerTextureList::getImageFromUrl(const std::string& url,
                                                    FTType f_type,
-                                                   BOOL usemipmaps,
+                                                   bool usemipmaps,
                                                    LLViewerTexture::EBoostLevel boost_priority,
                                                    S8 texture_type,
                                                    LLGLint internal_format,
@@ -470,16 +460,62 @@ LLViewerFetchedTexture* LLViewerTextureList::getImageFromUrl(const std::string& 
         new_id.generate(url);
     }
 
-    LLPointer<LLViewerFetchedTexture> imagep = findImage(new_id, get_element_type(boost_priority));
+    const ETexListType tex_type = get_element_type(boost_priority);
+    ++sFindCount;
 
-    if (!imagep.isNull())
+    // made keeps the new texture alive from construction until the table has
+    // taken its own reference
+    LLPointer<LLViewerFetchedTexture> made;
+    LLPointer<LLViewerFetchedTexture> imagep = mImages.findOrInsert(LLTextureKey(new_id, tex_type), [&]() -> LLViewerFetchedTexture*
+    {
+        ++sFindMissCount;
+        switch(texture_type)
+        {
+        case LLViewerTexture::FETCHED_TEXTURE:
+            made = new LLViewerFetchedTexture(url, f_type, new_id, usemipmaps);
+            break ;
+        case LLViewerTexture::LOD_TEXTURE:
+            made = new LLViewerLODTexture(url, f_type, new_id, usemipmaps);
+            break ;
+        default:
+            LL_ERRS() << "Invalid texture type " << texture_type << LL_ENDL ;
+        }
+
+        if (internal_format && primary_format)
+        {
+            made->setExplicitFormat(internal_format, primary_format);
+        }
+
+        made->setTextureListType(tex_type);
+        sNumImages++;
+
+        if (boost_priority != 0)
+        {
+            if (boost_priority == LLViewerFetchedTexture::BOOST_UI)
+            {
+                made->dontDiscard();
+            }
+            if (boost_priority == LLViewerFetchedTexture::BOOST_ICON
+                || boost_priority == LLViewerFetchedTexture::BOOST_THUMBNAIL)
+            {
+                // Agent and group Icons are downloadable content, nothing manages
+                // icon deletion yet, so they should not persist
+                made->dontDiscard();
+                made->forceActive();
+            }
+            made->setBoostLevel(boost_priority);
+        }
+        return made.get();
+    });
+    llassert(imagep.notNull());
+
+    if (made.isNull())
     {
         LLViewerFetchedTexture *texture = imagep.get();
         if (texture->getUrl().empty())
         {
             LL_WARNS() << "Requested texture " << new_id << " already exists but does not have a URL" << LL_ENDL;
         }
-#ifdef SHOW_DEBUG
         else if (texture->getUrl() != url)
         {
             // This is not an error as long as the images really match -
@@ -488,45 +524,6 @@ LLViewerFetchedTexture* LLViewerTextureList::getImageFromUrl(const std::string& 
                                 << " already exists with a different url, requested: " << url
                                 << " current: " << texture->getUrl() << LL_ENDL;
         }
-#endif
-    }
-    if (imagep.isNull())
-    {
-        switch(texture_type)
-        {
-        case LLViewerTexture::FETCHED_TEXTURE:
-            imagep = new LLViewerFetchedTexture(url, f_type, new_id, usemipmaps);
-            break ;
-        case LLViewerTexture::LOD_TEXTURE:
-            imagep = new LLViewerLODTexture(url, f_type, new_id, usemipmaps);
-            break ;
-        default:
-            LL_ERRS() << "Invalid texture type " << texture_type << LL_ENDL ;
-        }
-
-        if (internal_format && primary_format)
-        {
-            imagep->setExplicitFormat(internal_format, primary_format);
-        }
-
-        addImage(imagep, get_element_type(boost_priority));
-
-        if (boost_priority != 0)
-        {
-            if (boost_priority == LLViewerFetchedTexture::BOOST_UI)
-            {
-                imagep->dontDiscard();
-            }
-            if (boost_priority == LLViewerFetchedTexture::BOOST_ICON
-                || boost_priority == LLViewerFetchedTexture::BOOST_THUMBNAIL)
-            {
-                // Agent and group Icons are downloadable content, nothing manages
-                // icon deletion yet, so they should not persist
-                imagep->dontDiscard();
-                imagep->forceActive();
-            }
-            imagep->setBoostLevel(boost_priority);
-        }
     }
 
     imagep->setGLTextureCreated(true);
@@ -534,10 +531,43 @@ LLViewerFetchedTexture* LLViewerTextureList::getImageFromUrl(const std::string& 
     return imagep;
 }
 
+LLImageRaw* LLViewerTextureList::getRawImageFromMemory(const U8* data, U32 size, std::string_view mimetype)
+{
+    LLPointer<LLImageFormatted> image = LLImageFormatted::loadFromMemory(data, size, mimetype);
+
+    if (image)
+    {
+        LLImageRaw* raw_image = new LLImageRaw();
+        image->decode(raw_image, 0.f);
+        return raw_image;
+    }
+    else
+    {
+        return nullptr;
+    }
+}
+
+LLViewerFetchedTexture* LLViewerTextureList::getImageFromMemory(const U8* data, U32 size, std::string_view mimetype)
+{
+    LLPointer<LLImageRaw> raw_image = getRawImageFromMemory(data, size, mimetype);
+    if (raw_image.notNull())
+    {
+        LLViewerFetchedTexture* imagep = new LLViewerFetchedTexture(raw_image, FTT_LOCAL_FILE, true);
+        addImage(imagep, TEX_LIST_STANDARD);
+
+        imagep->dontDiscard();
+        imagep->setBoostLevel(LLViewerFetchedTexture::BOOST_PREVIEW);
+        return imagep;
+    }
+    else
+    {
+        return nullptr;
+    }
+}
 
 LLViewerFetchedTexture* LLViewerTextureList::getImage(const LLUUID &image_id,
                                                    FTType f_type,
-                                                   BOOL usemipmaps,
+                                                   bool usemipmaps,
                                                    LLViewerTexture::EBoostLevel boost_priority,
                                                    S8 texture_type,
                                                    LLGLint internal_format,
@@ -556,11 +586,23 @@ LLViewerFetchedTexture* LLViewerTextureList::getImage(const LLUUID &image_id,
 
     if (image_id.isNull())
     {
-        return (LLViewerTextureManager::getFetchedTexture(IMG_DEFAULT, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_UI));
+        return (LLViewerTextureManager::getFetchedTexture(IMG_DEFAULT, FTT_DEFAULT, true, LLGLTexture::BOOST_UI));
     }
 
-    LLPointer<LLViewerFetchedTexture> imagep = findImage(image_id, get_element_type(boost_priority));
-    if (!imagep.isNull())
+    ++sFindCount;
+
+    // made keeps the new texture alive from construction until the table has
+    // taken its own reference
+    LLPointer<LLViewerFetchedTexture> made;
+    LLPointer<LLViewerFetchedTexture> imagep = mImages.findOrInsert(LLTextureKey(image_id, get_element_type(boost_priority)), [&]() -> LLViewerFetchedTexture*
+    {
+        ++sFindMissCount;
+        made = createImage(image_id, f_type, usemipmaps, boost_priority, texture_type, internal_format, primary_format, request_from_host);
+        return made.get();
+    });
+    llassert(imagep.notNull());
+
+    if (made.isNull())
     {
         LLViewerFetchedTexture *texture = imagep.get();
         if (request_from_host.isOk() &&
@@ -579,11 +621,6 @@ LLViewerFetchedTexture* LLViewerTextureList::getImage(const LLUUID &image_id,
         {
             LL_WARNS() << "FTType mismatch: requested " << f_type << " image has " << imagep->getFTType() << LL_ENDL;
         }
-
-    }
-    if (imagep.isNull())
-    {
-        imagep = createImage(image_id, f_type, usemipmaps, boost_priority, texture_type, internal_format, primary_format, request_from_host) ;
     }
 
     imagep->setGLTextureCreated(true);
@@ -591,10 +628,11 @@ LLViewerFetchedTexture* LLViewerTextureList::getImage(const LLUUID &image_id,
     return imagep;
 }
 
-//when this function is called, there is no such texture in the gTextureList with image_id.
+// Builds a texture for getImage to insert; the caller owns the reference and
+// the table entry, so this touches neither.
 LLViewerFetchedTexture* LLViewerTextureList::createImage(const LLUUID &image_id,
                                                    FTType f_type,
-                                                   BOOL usemipmaps,
+                                                   bool usemipmaps,
                                                    LLViewerTexture::EBoostLevel boost_priority,
                                                    S8 texture_type,
                                                    LLGLint internal_format,
@@ -602,6 +640,7 @@ LLViewerFetchedTexture* LLViewerTextureList::createImage(const LLUUID &image_id,
                                                    LLHost request_from_host)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    ++sCreateCount;
 
     LLPointer<LLViewerFetchedTexture> imagep ;
     switch(texture_type)
@@ -621,7 +660,8 @@ LLViewerFetchedTexture* LLViewerTextureList::createImage(const LLUUID &image_id,
         imagep->setExplicitFormat(internal_format, primary_format);
     }
 
-    addImage(imagep, get_element_type(boost_priority));
+    imagep->setTextureListType(get_element_type(boost_priority));
+    sNumImages++;
 
     if (boost_priority != 0)
     {
@@ -647,7 +687,7 @@ LLViewerFetchedTexture* LLViewerTextureList::createImage(const LLUUID &image_id,
         imagep->forceActive() ;
     }
 
-    mFastCacheList.insert(imagep);
+    mFastCacheList.push_back(imagep);
     imagep->setInFastCacheList(true);
 
     return imagep ;
@@ -656,22 +696,26 @@ LLViewerFetchedTexture* LLViewerTextureList::createImage(const LLUUID &image_id,
 void LLViewerTextureList::findTexturesByID(const LLUUID &image_id, std::vector<LLViewerFetchedTexture*> &output)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-    LLTextureKey search_key(image_id, TEX_LIST_STANDARD);
-    uuid_map_t::iterator iter = mUUIDMap.lower_bound(search_key);
-    while (iter != mUUIDMap.end() && iter->first.textureId == image_id)
+    // One texture per list type at most, standard first.
+    if (LLViewerFetchedTexture* image = mImages.find(LLTextureKey(image_id, TEX_LIST_STANDARD)))
     {
-        output.push_back(iter->second);
-        iter++;
+        output.push_back(image);
+    }
+    if (LLViewerFetchedTexture* image = mImages.find(LLTextureKey(image_id, TEX_LIST_SCALE)))
+    {
+        output.push_back(image);
     }
 }
 
 LLViewerFetchedTexture *LLViewerTextureList::findImage(const LLTextureKey &search_key)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-    uuid_map_t::iterator iter = mUUIDMap.find(search_key);
-    if (iter == mUUIDMap.end())
-        return NULL;
-    return iter->second;
+    ++sFindCount;
+    LLViewerFetchedTexture* image = mImages.find(search_key);
+    if (!image)
+    {
+        ++sFindMissCount;
+    }
+    return image;
 }
 
 LLViewerFetchedTexture *LLViewerTextureList::findImage(const LLUUID &image_id, ETexListType tex_type)
@@ -679,151 +723,105 @@ LLViewerFetchedTexture *LLViewerTextureList::findImage(const LLUUID &image_id, E
     return findImage(LLTextureKey(image_id, tex_type));
 }
 
-void LLViewerTextureList::addImageToList(LLViewerFetchedTexture *image)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-    assert_main_thread();
-    llassert_always(mInitialized) ;
-    llassert(image);
-    if (image->isInImageList())
-    {   // Flag is already set?
-        LL_WARNS() << "LLViewerTextureList::addImageToList - image " << image->getID()  << " already in list" << LL_ENDL;
-    }
-    else
-    {
-    if((mImageList.insert(image)).second != true)
-    {
-            LL_WARNS() << "Error happens when insert image " << image->getID()  << " into mImageList!" << LL_ENDL ;
-    }
-    image->setInImageList(TRUE) ;
-}
-}
-
-void LLViewerTextureList::removeImageFromList(LLViewerFetchedTexture *image)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-    assert_main_thread();
-    llassert_always(mInitialized) ;
-    llassert(image);
-
-    S32 count = 0;
-    if (image->isInImageList())
-    {
-        count = mImageList.erase(image) ;
-        if(count != 1)
-        {
-            LL_INFOS() << "Image  " << image->getID()
-                << " had mInImageList set but mImageList.erase() returned " << count
-                << LL_ENDL;
-        }
-    }
-    else
-    {   // Something is wrong, image is expected in list or callers should check first
-        LL_INFOS() << "Calling removeImageFromList() for " << image->getID()
-            << " but doesn't have mInImageList set"
-            << " ref count is " << image->getNumRefs()
-            << LL_ENDL;
-        uuid_map_t::iterator iter = mUUIDMap.find(LLTextureKey(image->getID(), (ETexListType)image->getTextureListType()));
-        if(iter == mUUIDMap.end())
-        {
-            LL_INFOS() << "Image  " << image->getID() << " is also not in mUUIDMap!" << LL_ENDL ;
-        }
-        else if (iter->second != image)
-        {
-            LL_INFOS() << "Image  " << image->getID() << " was in mUUIDMap but with different pointer" << LL_ENDL ;
-    }
-        else
-    {
-            LL_INFOS() << "Image  " << image->getID() << " was in mUUIDMap with same pointer" << LL_ENDL ;
-        }
-        count = mImageList.erase(image) ;
-        llassert(count != 0);
-        if(count != 0)
-        {   // it was in the list already?
-            LL_WARNS() << "Image  " << image->getID()
-                << " had mInImageList false but mImageList.erase() returned " << count
-                << LL_ENDL;
-        }
-    }
-
-    image->setInImageList(FALSE) ;
-}
-
 void LLViewerTextureList::addImage(LLViewerFetchedTexture *new_image, ETexListType tex_type)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    assert_main_thread();
+    llassert_always(mInitialized) ;
     if (!new_image)
     {
         return;
     }
-    //llassert(new_image);
-    LLUUID image_id = new_image->getID();
-    LLTextureKey key(image_id, tex_type);
-
-    LLViewerFetchedTexture *image = findImage(key);
-    if (image)
+    LLTextureKey key(new_image->getID(), tex_type);
+    new_image->setTextureListType(tex_type);
+    if (!mImages.insert(key, new_image))
     {
-        LL_INFOS() << "Image with ID " << image_id << " already in list" << LL_ENDL;
+        LL_WARNS() << "Image with ID " << new_image->getID() << " already in list" << LL_ENDL;
+        return;
     }
     sNumImages++;
-
-    addImageToList(new_image);
-    mUUIDMap.insert_or_assign(key, new_image);
-    new_image->setTextureListType(tex_type);
 }
 
 
 void LLViewerTextureList::deleteImage(LLViewerFetchedTexture *image)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    assert_main_thread();
     if( image)
     {
+        ++sDeleteCount;
         if (image->hasCallbacks())
         {
             mCallbackList.erase(image);
         }
         LLTextureKey key(image->getID(), (ETexListType)image->getTextureListType());
-        llverify(mUUIDMap.erase(key) == 1);
+        // The table's reference is the last one the list holds. Keep it until
+        // this function returns, so the destructor cannot run while a caller
+        // still has the raw pointer in hand.
+        LLPointer<LLViewerFetchedTexture> removed = mImages.erase(key);
+        if (removed.isNull())
+        {
+            LL_WARNS() << "Image " << image->getID() << " is not in the list" << LL_ENDL;
+            return;
+        }
+        llassert(removed == image);
         sNumImages--;
-        removeImageFromList(image);
     }
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 
 
-////////////////////////////////////////////////////////////////////////////
-
-void LLViewerTextureList::dirtyImage(LLViewerFetchedTexture *image)
-{
-    mDirtyTextureList.insert(image);
-}
-
-////////////////////////////////////////////////////////////////////////////
-
 void LLViewerTextureList::updateImages(F32 max_time)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-    static BOOL cleared = FALSE;
+    LL_PROFILE_PLOT("TextureList: textures", (int64_t)mImages.size());
+    LL_PROFILE_PLOT("TextureList: finds", (int64_t)sFindCount);
+    LL_PROFILE_PLOT("TextureList: find misses", (int64_t)sFindMissCount);
+    LL_PROFILE_PLOT("TextureList: creates", (int64_t)sCreateCount);
+    LL_PROFILE_PLOT("TextureList: deletes", (int64_t)sDeleteCount);
+    LL_PROFILE_PLOT("TextureList: callback textures", (int64_t)mCallbackList.size());
+    LL_PROFILE_PLOT("TextureList: fast cache pending", (int64_t)mFastCacheList.size());
+    LL_PROFILE_PLOT("TextureList: visits", (int64_t)sVisitCount);
+    LL_PROFILE_PLOT("TextureList: visits boosted", (int64_t)sVisitBoostedCount);
+    LL_PROFILE_PLOT("TextureList: visits faceless", (int64_t)sVisitFacelessCount);
+    LL_PROFILE_PLOT("TextureList: faces walked", (int64_t)sFaceWalkCount);
+    LL_PROFILE_PLOT("TextureList: faces off screen", (int64_t)sFaceOffScreenCount);
+    LL_PROFILE_PLOT("TextureList: pixel area calcs", (int64_t)sPixelAreaCalcCount);
+    LL_PROFILE_PLOT("TextureList: discard bias", (double)LLViewerTexture::sDesiredDiscardBias);
+    sFindCount = sFindMissCount = sCreateCount = sDeleteCount = 0;
+    sVisitCount = sVisitBoostedCount = sVisitFacelessCount = 0;
+    sFaceWalkCount = sFaceOffScreenCount = sPixelAreaCalcCount = 0;
+
+    static bool cleared = false;
     if(gTeleportDisplay)
     {
         if(!cleared)
         {
             clearFetchingRequests();
             gPipeline.clearRebuildGroups();
-            cleared = TRUE;
+            cleared = true;
+            return;
         }
-        return;
+        // ARRIVING is a delay to let things decode, cache and process,
+        // so process textures like normal despite gTeleportDisplay
+        if (gAgent.getTeleportState() != LLAgent::TELEPORT_ARRIVING)
+        {
+            return;
+        }
     }
-    cleared = FALSE;
+    else
+    {
+        cleared = false;
+    }
 
-    LLAppViewer::getTextureFetch()->setTextureBandwidth(LLTrace::get_frame_recording().getPeriodMeanPerSec(LLStatViewer::TEXTURE_NETWORK_DATA_RECEIVED).value());
+    LLAppViewer::getTextureFetch()->setTextureBandwidth((F32)LLTrace::get_frame_recording().getPeriodMeanPerSec(LLStatViewer::TEXTURE_NETWORK_DATA_RECEIVED).value());
 
     {
         using namespace LLStatViewer;
         sample(NUM_IMAGES, sNumImages);
-        sample(NUM_RAW_IMAGES, LLImageRaw::sRawImageCount);
-        sample(FORMATTED_MEM, F64Bytes(LLImageFormatted::sGlobalFormattedMemory));
+        sample(NUM_RAW_IMAGES, LLImageRaw::sRawImageCount.load(std::memory_order_relaxed));
+        sample(FORMATTED_MEM, F64Bytes(LLImageFormatted::sGlobalFormattedMemory.load(std::memory_order_relaxed)));
     }
 
     // make sure each call below gets at least its "fair share" of time
@@ -840,12 +838,6 @@ void LLViewerTextureList::updateImages(F32 max_time)
 
     //handle results from decode threads
     updateImagesCreateTextures(remaining_time);
-
-    if (!mDirtyTextureList.empty())
-    {
-        gPipeline.dirtyPoolObjectTextures(mDirtyTextureList);
-        mDirtyTextureList.clear();
-    }
 
     bool didone = false;
     for (image_list_t::iterator iter = mCallbackList.begin();
@@ -878,107 +870,261 @@ void LLViewerTextureList::clearFetchingRequests()
 
     LLAppViewer::getTextureFetch()->deleteAllRequests();
 
-    for (LLViewerFetchedTexture* imagep : mImageList)
+    for (image_table_t::const_iterator iter = mImages.begin();
+         iter != mImages.end(); ++iter)
     {
+        LLViewerFetchedTexture* imagep = *iter;
         imagep->forceToDeleteRequest() ;
     }
 }
 
-static void touch_texture(LLViewerFetchedTexture* tex, F32 vsize)
+extern bool gCubeSnapshot;
+
+void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imagep, bool flush_images)
 {
-    if (tex)
-    {
-        tex->addTextureStats(vsize);
-    }
-}
-
-extern BOOL gCubeSnapshot;
-
-void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imagep)
-{
-    if (imagep->isInDebug() || imagep->isUnremovable())
-    {
-        //update_counter--;
-        return; //is in debug, ignore.
-    }
-
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     llassert(!gCubeSnapshot);
 
-    static LLCachedControl<F32> bias_distance_scale(gSavedSettings, "TextureBiasDistanceScale", 1.f);
+    constexpr F32 BIAS_TRS_OUT_OF_SCREEN = 1.5f;
+    constexpr F32 BIAS_TRS_ON_SCREEN = 1.f;
 
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE
+    ++sVisitCount;
+    U32 faces_walked = 0;
+
+    // A level asked for frame by frame and no longer asked for goes before the visit is decided by it.
+    imagep->lapseFrameBoost();
+    if (imagep->getBoostLevel() < LLViewerFetchedTexture::BOOST_HIGH)  // don't bother checking face list for boosted textures
     {
+        static LLCachedControl<F32> texture_scale_min(gSavedSettings, "TextureScaleMinAreaFactor", 0.0095f);
+        static LLCachedControl<F32> texture_scale_max(gSavedSettings, "TextureScaleMaxAreaFactor", 25.f);
+
+        F32 max_vsize = 0.f;
+        bool on_screen = false;
+
+        constexpr U32 max_faces_to_check = 1024;
+        // Faces one visit walks. The stat this feeds is a running max, so a
+        // texture with more faces than this converges on its largest face over
+        // a few visits. Above BIAS_TRS_OUT_OF_SCREEN the max is reset every
+        // visit; the slice's max is carried across a rotation of the list so
+        // the reset still sees the whole list, one rotation late.
+        constexpr U32 faces_per_visit = 32;
+
+        U32 channel_faces[LLRender::NUM_TEXTURE_CHANNELS];
+        U32 face_count = 0;
         for (U32 i = 0; i < LLRender::NUM_TEXTURE_CHANNELS; ++i)
         {
-            for (U32 fi = 0; fi < imagep->getNumFaces(i); ++fi)
+            channel_faces[i] = imagep->getNumFaces(i);
+            face_count += channel_faces[i];
+        }
+
+        if (face_count > 0 && face_count <= max_faces_to_check)
+        {
+            // get adjusted bias based on image resolution
+            LLImageGL* img = imagep->getGLTexture();
+            F32 max_discard = F32(img ? img->getMaxDiscardLevel() : MAX_DISCARD_LEVEL);
+            F32 bias = llclamp(max_discard - 2.f, 1.f, LLViewerTexture::sDesiredDiscardBias);
+
+            // convert bias into a vsize scaler
+            bias = (F32) llroundf(powf(4, bias - 1.f));
+
+            U32 to_walk = face_count;
+            U32 position = 0;
+            const bool sliced = face_count > faces_per_visit;
+            bool rotation_done = false;
+            if (sliced)
             {
-                LLFace* face = (*(imagep->getFaceList(i)))[fi];
+                to_walk = faces_per_visit;
+                position = imagep->mFaceWalkCursor % face_count;
+                imagep->mFaceWalkCursor = position + to_walk;
+                rotation_done = position + to_walk >= face_count;
+            }
 
-                if (face && face->getViewerObject() && face->getTextureEntry())
+            // position counts across the channels' lists laid end to end
+            U32 channel = 0;
+            while (position >= channel_faces[channel])
+            {
+                position -= channel_faces[channel];
+                ++channel;
+            }
+
+            for (U32 walked = 0; walked < to_walk; ++walked)
+            {
+                while (position >= channel_faces[channel])
                 {
-                    F32 vsize = face->getPixelArea();
+                    position = 0;
+                    channel = (channel + 1) % LLRender::NUM_TEXTURE_CHANNELS;
+                }
+                LLFace* face = (*(imagep->getFaceList(channel)))[position];
+                ++position;
 
-                    // scale desired texture resolution higher or lower depending on texture scale
-                    const LLTextureEntry* te = face->getTextureEntry();
-                    F32 min_scale = te ? llmin(fabsf(te->getScaleS()), fabsf(te->getScaleT())) : 1.f;
-                    min_scale = llmax(min_scale*min_scale, 0.1f);
-
-                    vsize /= min_scale;
-
-                    vsize /= LLViewerTexture::sDesiredDiscardBias;
-                    vsize /= llmax(1.f, (LLViewerTexture::sDesiredDiscardBias-1.f) * (1.f + face->getDrawable()->mDistanceWRTCamera * bias_distance_scale));
-
+                if (face && face->getViewerObject())
+                {
                     F32 radius;
                     F32 cos_angle_to_view_dir;
-                    BOOL in_frustum = face->calcPixelArea(cos_angle_to_view_dir, radius);
-                    if (!in_frustum || !face->getDrawable()->isVisible())
-                    { // further reduce by discard bias when off screen or occluded
-                        vsize /= LLViewerTexture::sDesiredDiscardBias;
+                    ++faces_walked;
+
+                    // A face whose group no camera has drawn asks for nothing. Geometry is no sign of it: a group is
+                    // built as soon as an object joins it, seen or not.
+                    LLDrawable* drawable = face->getDrawable();
+                    LLSpatialGroup* group = drawable ? drawable->getSpatialGroup() : nullptr;
+                    if (!group || !group->getAnyVisible())
+                    {
+                        continue;
                     }
 
-                    // if a GLTF material is present, ignore that face
-                    // as far as this texture stats go, but update the GLTF material
-                    // stats
-                    LLFetchedGLTFMaterial* mat = te ? (LLFetchedGLTFMaterial*)te->getGLTFRenderMaterial() : nullptr;
-                    llassert(mat == nullptr || dynamic_cast<LLFetchedGLTFMaterial*>(te->getGLTFRenderMaterial()) != nullptr);
-                    if (mat)
-                    {
-                        touch_texture(mat->mBaseColorTexture, vsize);
-                        touch_texture(mat->mNormalTexture, vsize);
-                        touch_texture(mat->mMetallicRoughnessTexture, vsize);
-                        touch_texture(mat->mEmissiveTexture, vsize);
+                    if ((gFrameCount - face->mLastTextureUpdate) > 10)
+                    { // only call calcPixelArea at most once every 10 frames for a given face
+                        // this helps eliminate redundant calls to calcPixelArea for faces that have multiple textures
+                        // assigned to them, such as is the case with GLTF materials or Blinn-Phong materials
+                        // Seen: its drawable was drawn this frame or the last, and its own box is in view.
+                        face->mInFrustum = face->calcPixelArea(cos_angle_to_view_dir, radius)
+                            && face->mBoxInFrustum
+                            && drawable->isRecentlyVisible();
+                        face->mLastTextureUpdate = gFrameCount;
+                        ++sPixelAreaCalcCount;
                     }
-                    else
+
+                    F32 vsize = face->getPixelArea();
+
+                    on_screen |= face->mInFrustum;
+                    if (!face->mInFrustum)
                     {
-                        imagep->addTextureStats(vsize);
+                        ++sFaceOffScreenCount;
+                    }
+
+                    // Scale desired texture resolution higher or lower depending on texture scale
+                    //
+                    // Minimum usage examples: a 1024x1024 texture with aplhabet (texture atlas),
+                    // runing string shows one letter at a time. If texture has ten 100px symbols
+                    // per side, minimal scale is (100/1024)^2 = 0.0095
+                    //
+                    // Maximum usage examples: huge chunk of terrain repeats texture
+                    // TODO: make this work with the GLTF texture transforms
+                    S32 te_offset = face->getTEOffset();  // offset is -1 if not inited
+                    LLViewerObject* objp = face->getViewerObject();
+                    const LLTextureEntry* te = (te_offset < 0 || te_offset >= objp->getNumTEs()) ? nullptr : objp->getTE(te_offset);
+                    F32 min_scale = te ? llmin(fabsf(te->getScaleS()), fabsf(te->getScaleT())) : 1.f;
+                    min_scale = llclamp(min_scale * min_scale, texture_scale_min(), texture_scale_max());
+                    vsize /= min_scale;
+
+                    // apply bias to offscreen faces all the time, but only to onscreen faces when bias is large
+                    // use mImportanceToCamera to make bias switch a bit more gradual
+                    if (!face->mInFrustum || LLViewerTexture::sDesiredDiscardBias > 1.9f + face->mImportanceToCamera / 2.f)
+                    {
+                        vsize /= bias;
+                    }
+
+                    // boost resolution of textures that are important to the camera
+                    if (face->mInFrustum)
+                    {
+                        static LLCachedControl<F32> texture_camera_boost(gSavedSettings, "TextureCameraBoost", 8.f);
+                        vsize *= llmax(face->mImportanceToCamera*texture_camera_boost, 1.f);
+                    }
+
+                    max_vsize = llmax(max_vsize, vsize);
+
+                    // addTextureStats limits size to sMaxVirtualSize
+                    if (max_vsize >= LLViewerFetchedTexture::sMaxVirtualSize
+                        && (on_screen || LLViewerTexture::sDesiredDiscardBias <= BIAS_TRS_ON_SCREEN))
+                    {
+                        break;
                     }
                 }
             }
+
+            if (sliced)
+            {
+                imagep->mFaceWalkMax = llmax(imagep->mFaceWalkMax, max_vsize);
+                if (rotation_done)
+                {
+                    imagep->mFaceWalkRotationMax = imagep->mFaceWalkMax;
+                    imagep->mFaceWalkMax = 0.f;
+                }
+                max_vsize = llmax(max_vsize, llmax(imagep->mFaceWalkMax, imagep->mFaceWalkRotationMax));
+            }
+            else
+            {
+                imagep->mFaceWalkMax = 0.f;
+                imagep->mFaceWalkRotationMax = 0.f;
+            }
         }
+
+        if (face_count > max_faces_to_check)
+        { // this texture is used in so many places we should just boost it and not bother checking its vsize
+            // this is especially important because the above is not time sliced and can hit multiple ms for a single texture
+            max_vsize = MAX_IMAGE_AREA;
+        }
+        else if (face_count == 0)
+        {
+            ++sVisitFacelessCount;
+        }
+        sFaceWalkCount += faces_walked;
+
+        if (imagep->getType() == LLViewerTexture::LOD_TEXTURE && imagep->getBoostLevel() == LLViewerTexture::BOOST_NONE)
+        { // conditionally reset max virtual size for unboosted LOD_TEXTURES
+          // this is an alternative to decaying mMaxVirtualSize over time
+          // that keeps textures from continously downrezzing and uprezzing in the background
+
+            if (LLViewerTexture::sDesiredDiscardBias > BIAS_TRS_OUT_OF_SCREEN ||
+                (!on_screen && LLViewerTexture::sDesiredDiscardBias > BIAS_TRS_ON_SCREEN))
+            {
+                imagep->mMaxVirtualSize = 0.f;
+            }
+        }
+
+        imagep->addTextureStats(max_vsize);
+    }
+    else
+    {
+        ++sVisitBoostedCount;
+    }
+    LL_PROFILE_ZONE_NUM(faces_walked);
+
+#if 0
+    imagep->setDebugText(llformat("%d/%d - %d/%d -- %d/%d",
+        (S32)sqrtf(max_vsize),
+        (S32)sqrtf(imagep->mMaxVirtualSize),
+        imagep->getDiscardLevel(),
+        imagep->getDesiredDiscardLevel(),
+        imagep->getWidth(),
+        imagep->getFullWidth()));
+#endif
+
+    // make sure to addTextureStats for any spotlights that are using this texture
+    for (S32 vi = 0; vi < imagep->getNumVolumes(LLRender::LIGHT_TEX); ++vi)
+    {
+        LLVOVolume* volume = (*imagep->getVolumeList(LLRender::LIGHT_TEX))[vi];
+        volume->updateSpotLightPriority();
     }
 
-    //imagep->setDebugText(llformat("%.3f - %d", sqrtf(imagep->getMaxVirtualSize()), imagep->getBoostLevel()));
+    F32 max_inactive_time = 20.f; // inactive time before deleting saved raw image
+    S32 min_refs = 2; // 1 for the list's table, and 1 for "entries" in updateImagesFetchTextures
 
-    F32 lazy_flush_timeout = 30.f; // stop decoding
-    F32 max_inactive_time = 20.f; // actually delete
-    S32 min_refs = 3; // 1 for mImageList, 1 for mUUIDMap, 1 for local reference
+    F32 lazy_flush_timeout = 30.f; // delete unused images after 30 seconds
 
     //
     // Flush formatted images using a lazy flush
     //
     S32 num_refs = imagep->getNumRefs();
-    if (num_refs == min_refs)
+    if (num_refs <= min_refs)
     {
-        if (imagep->getLastReferencedTimer()->getElapsedTimeF32() > lazy_flush_timeout)
+        // Unreferenced: without flush_images (the emergency purge) it neither goes nor has its wait restarted.
+        const F64 unreferenced = imagep->getLastReferencedTimer()->getElapsedTimeF64();
+        if (flush_images
+            && (unreferenced > lazy_flush_timeout || imagep->releasedWithRegionWithin(2.0 * lazy_flush_timeout)))
         {
             // Remove the unused image from the image list
             deleteImage(imagep);
-            imagep = NULL; // should destroy the image
+            return;
         }
-        return;
     }
     else
     {
+        // still referenced outside of image list, reset timer
+        imagep->getLastReferencedTimer()->reset();
+        // not by its region's dead objects, which are gone by then (ALRegionRetirement waits at most 5 s for them)
+        imagep->forgetReleasedWithRegion(10.0);
+
         if (imagep->hasSavedRawImage())
         {
             if (imagep->getElapsedLastReferencedSavedRawImageTime() > max_inactive_time)
@@ -990,26 +1136,6 @@ void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imag
         if (imagep->isDeleted())
         {
             return;
-        }
-        else if (imagep->isDeletionCandidate())
-        {
-            imagep->destroyTexture();
-            return;
-        }
-        else if (imagep->isInactive())
-        {
-            if (imagep->getLastReferencedTimer()->getElapsedTimeF32() > max_inactive_time)
-            {
-                imagep->setDeletionCandidate();
-            }
-            return;
-        }
-        else
-        {
-            imagep->getLastReferencedTimer()->reset();
-
-            //reset texture state.
-            imagep->setInactive();
         }
     }
 
@@ -1025,20 +1151,6 @@ void LLViewerTextureList::updateImageDecodePriority(LLViewerFetchedTexture* imag
     imagep->processTextureStats();
 }
 
-void LLViewerTextureList::setDebugFetching(LLViewerFetchedTexture* tex, S32 debug_level)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-    if(!tex->setDebugFetching(debug_level))
-    {
-        return;
-    }
-
-    const F32 DEBUG_PRIORITY = 100000.f;
-    removeImageFromList(tex);
-    tex->mMaxVirtualSize = DEBUG_PRIORITY;
-    addImageToList(tex);
-}
-
 F32 LLViewerTextureList::updateImagesCreateTextures(F32 max_time)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
@@ -1050,22 +1162,94 @@ F32 LLViewerTextureList::updateImagesCreateTextures(F32 max_time)
     //
 
     LLTimer create_timer;
-    image_list_t::iterator enditer = mCreateTextureList.begin();
-    for (image_list_t::iterator iter = mCreateTextureList.begin();
-         iter != mCreateTextureList.end();)
+
+    while (!mCreateTextureList.empty())
     {
-        image_list_t::iterator curiter = iter++;
-        enditer = iter;
-        LLViewerFetchedTexture *imagep = *curiter;
-        imagep->createTexture();
+        // Hold a smart pointer to keep the texture alive throughout processing,
+        // even if side effects (e.g. pipeline rebuilds, GL operations) indirectly
+        // cause other references to be released. (see: #5426)
+        LLPointer<LLViewerFetchedTexture> imagep = mCreateTextureList.front();
+        mCreateTextureList.pop();
+
+        if (!imagep)
+        {
+            continue;
+        }
+
+        llassert(imagep->mCreatePending);
+
+        // desired discard may change while an image is being decoded. If the texture in VRAM is sufficient
+        // for the current desired discard level, skip the texture creation.  This happens more often than it probably
+        // should
+        bool redundant_load = imagep->hasGLTexture() && imagep->getDiscardLevel() <= imagep->getDesiredDiscardLevel();
+
+        if (!redundant_load)
+        {
+           imagep->createTexture();
+        }
+
         imagep->postCreateTexture();
+        imagep->mCreatePending = false;
+
+        if (imagep->hasGLTexture() && imagep->getDiscardLevel() < imagep->getDesiredDiscardLevel() &&
+           (imagep->getDesiredDiscardLevel() <= MAX_DISCARD_LEVEL))
+        {
+            // NOTE: this may happen if the desired discard reduces while a decode is in progress and does not
+            // necessarily indicate a problem, but if log occurrences excede that of dsiplay_stats: FPS,
+            // something has probably gone wrong.
+            LL_WARNS_ONCE("Texture") << "Texture will be downscaled immediately after loading." << LL_ENDL;
+            imagep->scaleDown();
+        }
 
         if (create_timer.getElapsedTimeF32() > max_time)
         {
             break;
         }
     }
-    mCreateTextureList.erase(mCreateTextureList.begin(), enditer);
+
+    if (!mDownScaleQueue.empty() && gPipeline.mDownResMap.isComplete())
+    {
+        LLGLDisable blend(GL_BLEND);
+        gGL.setColorMask(true, true);
+
+        // just in case we downres textures, bind downresmap and copy program
+        gPipeline.mDownResMap.bindTarget();
+        gCopyProgram.bind();
+        gPipeline.mScreenTriangleVB->setBuffer();
+
+        // give time to downscaling first -- if mDownScaleQueue is not empty, we're running out of memory and need
+        // to free up memory by discarding off screen textures quickly
+
+        // do at least 5 and make sure we don't get too far behind even if it violates
+        // the time limit.  If we don't downscale quickly the viewer will hit swap and may
+        // freeze.
+        S32 min_count = (S32)mCreateTextureList.size() / 20 + 5;
+
+        create_timer.reset();
+        while (!mDownScaleQueue.empty())
+        {
+            LLViewerFetchedTexture* image = mDownScaleQueue.front();
+            llassert(image->mDownScalePending);
+
+            LLImageGL* img = image->getGLTexture();
+            if (img && img->getHasGLTexture())
+            {
+                img->scaleDown(image->getDesiredDiscardLevel());
+            }
+
+            image->mDownScalePending = false;
+            mDownScaleQueue.pop();
+
+            if (create_timer.getElapsedTimeF32() > max_time && --min_count <= 0)
+            {
+                break;
+            }
+        }
+
+        gCopyProgram.unbind();
+        gPipeline.mDownResMap.flush();
+    }
+
     return create_timer.getElapsedTimeF32();
 }
 
@@ -1083,34 +1267,42 @@ F32 LLViewerTextureList::updateImagesLoadingFastCache(F32 max_time)
     //
 
     LLTimer timer;
-    image_list_t::iterator enditer = mFastCacheList.begin();
-    for (image_list_t::iterator iter = mFastCacheList.begin();
-         iter != mFastCacheList.end();)
+    size_t loaded = 0;
     {
-        image_list_t::iterator curiter = iter++;
-        enditer = iter;
-        LLViewerFetchedTexture *imagep = *curiter;
-        imagep->loadFromFastCache();
+        // Prelock fast cache mutex to avoid waiting multiple times.
+        LLMutexTrylock fast_cache_lock(LLAppViewer::getTextureCache()->getFastCacheMutex());
+        if (!fast_cache_lock.isLocked())
+        {
+            // Cache is busy, skip this update cycle to avoid blocking the main thread.
+            //
+            // Generally fast cache operations are brief and rare in comparison to writing
+            // main texture body, but if disk is busy, it can get stuck for multiple
+            // seconds, waiting for that long is not practical.
+            // But some variant of a timed try lock for 0.1ms or less might be optimal.
+            return 0.0f;
+        }
+        // oldest first; the ones not reached wait at the front for the next call
+        for (const LLPointer<LLViewerFetchedTexture>& imagep : mFastCacheList)
+        {
+            imagep->loadFromFastCache();
+            ++loaded;
+            if (timer.getElapsedTimeF32() > max_time)
+                break;
+        }
     }
-    mFastCacheList.erase(mFastCacheList.begin(), enditer);
+    mFastCacheList.erase(mFastCacheList.begin(), mFastCacheList.begin() + loaded);
     return timer.getElapsedTimeF32();
 }
 
 void LLViewerTextureList::forceImmediateUpdate(LLViewerFetchedTexture* imagep)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-    if(!imagep)
+    if(!imagep || gCubeSnapshot)
     {
         return ;
     }
-    if(imagep->isInImageList())
-    {
-        removeImageFromList(imagep);
-    }
 
     imagep->processTextureStats();
-    imagep->sMaxVirtualSize = LLViewerFetchedTexture::sMaxVirtualSize;
-    addImageToList(imagep);
 
     return ;
 }
@@ -1118,62 +1310,82 @@ void LLViewerTextureList::forceImmediateUpdate(LLViewerFetchedTexture* imagep)
 F32 LLViewerTextureList::updateImagesFetchTextures(F32 max_time)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
-    typedef std::vector<LLPointer<LLViewerFetchedTexture> > entries_list_t;
-    entries_list_t entries;
 
-    // update N textures at beginning of mImageList
+    typedef std::vector<LLPointer<LLViewerFetchedTexture> > entries_list_t;
+    static entries_list_t entries;
+    static std::vector<U32> entry_positions; // where each entry sat in the window, for the rewind
+    entries.clear();
+    entry_positions.clear();
+
+    // update N textures from the table's cursor onwards
     U32 update_count = 0;
     static const S32 MIN_UPDATE_COUNT = gSavedSettings.getS32("TextureFetchUpdateMinCount");       // default: 32
-    // WIP -- dumb code here
+
+    // NOTE:  a texture may be deleted as a side effect of some of these updates
+    // Deletion rules check ref count, so be careful not to hold any LLPointer references to the textures here other than the one in entries.
+
     //update MIN_UPDATE_COUNT or 5% of other textures, whichever is greater
-    update_count = llmax((U32) MIN_UPDATE_COUNT, (U32) mUUIDMap.size()/20);
-    update_count = llmin(update_count, (U32) mUUIDMap.size());
-
+    update_count = llmax((U32) MIN_UPDATE_COUNT, (U32) mImages.size()/20);
+    if (LLViewerTexture::sDesiredDiscardBias > 1.f
+        && LLViewerTexture::sBiasTexturesUpdated < (U32)mImages.size())
     {
+        // We are over memory target. Bias affects discard rates, so update
+        // existing textures agresively to free memory faster.
+        update_count = (S32)(update_count * LLViewerTexture::sDesiredDiscardBias);
+
+        // This isn't particularly precise and can overshoot, but it doesn't need
+        // to be, just making sure it did a full circle and doesn't get stuck updating
+        // at bias = 4 with 4 times the rate permanently.
+        LLViewerTexture::sBiasTexturesUpdated += update_count;
+    }
+    update_count = llmin(update_count, (U32) mImages.size());
+
+    U32 visited = 0;
+    { // copy entries out of the table: deletion inside updateImageDecodePriority or updateFetch below moves items
         LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("vtluift - copy");
+        LL_PROFILE_ZONE_NUM(update_count);
 
-        // copy entries out of UUID map for updating
         entries.reserve(update_count);
-        uuid_map_t::iterator iter = mUUIDMap.upper_bound(mLastUpdateKey);
-        while (update_count-- > 0)
+        entry_positions.reserve(update_count);
+        U32 position = 0;
+        visited = mImages.visitWindow(update_count, [&](LLViewerFetchedTexture* imagep)
         {
-            if (iter == mUUIDMap.end())
+            if (imagep->getGLTexture())
             {
-                iter = mUUIDMap.begin();
+                entries.push_back(imagep);
+                entry_positions.push_back(position);
             }
-
-            if (iter->second->getGLTexture())
-            {
-                entries.push_back(iter->second);
-            }
-            ++iter;
-        }
+            ++position;
+        });
     }
 
     LLTimer timer;
 
-    LLPointer<LLViewerTexture> last_imagep = nullptr;
-
-    for (auto& imagep : entries)
     {
-        if (imagep && imagep->getNumRefs() > 1) // make sure this image hasn't been deleted before attempting to update (may happen as a side effect of some other image updating)
-
+        LL_PROFILE_ZONE_NAMED_CATEGORY_TEXTURE("vtluift - update");
+        U32 updated = 0;
+        for (auto& imagep : entries)
         {
-            updateImageDecodePriority(imagep);
-            imagep->updateFetch();
+            if (imagep->getNumRefs() > 1) // make sure this image hasn't been deleted before attempting to update (may happen as a side effect of some other image updating)
+            {
+                updateImageDecodePriority(imagep);
+                imagep->updateFetch();
+            }
+            ++updated;
+
+            if (timer.getElapsedTimeF32() > max_time)
+            {
+                break;
+            }
         }
-
-        last_imagep = imagep;
-
-        if (timer.getElapsedTimeF32() > max_time)
+        if (updated < entries.size())
         {
-            break;
+            // out of time: the next window starts right after the last entry processed
+            mImages.rewind(visited - (entry_positions[updated - 1] + 1));
         }
-    }
-
-    if (last_imagep)
-    {
-        mLastUpdateKey = LLTextureKey(last_imagep->getID(), (ETexListType)last_imagep->getTextureListType());
+        LL_PROFILE_ZONE_NUM(updated);
+        LL_PROFILE_PLOT("TextureList: window", (int64_t)entries.size());
+        LL_PROFILE_PLOT("TextureList: updated", (int64_t)updated);
     }
 
     return timer.getElapsedTimeF32();
@@ -1184,13 +1396,13 @@ void LLViewerTextureList::updateImagesUpdateStats()
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     if (mForceResetTextureStats)
     {
-        for (image_priority_list_t::iterator iter = mImageList.begin();
-             iter != mImageList.end(); )
+        for (image_table_t::const_iterator iter = mImages.begin();
+             iter != mImages.end(); )
         {
             LLViewerFetchedTexture* imagep = *iter++;
             imagep->resetTextureStats();
         }
-        mForceResetTextureStats = FALSE;
+        mForceResetTextureStats = false;
     }
 }
 
@@ -1200,37 +1412,26 @@ void LLViewerTextureList::decodeAllImages(F32 max_time)
     LLTimer timer;
 
     //loading from fast cache
-    updateImagesLoadingFastCache(max_time);
+    max_time -= updateImagesLoadingFastCache(max_time);
 
     // Update texture stats and priorities
-    std::vector<LLPointer<LLViewerFetchedTexture> > image_list;
-    for (image_priority_list_t::iterator iter = mImageList.begin();
-         iter != mImageList.end(); )
+    for (image_table_t::const_iterator iter = mImages.begin();
+         iter != mImages.end(); )
     {
         LLViewerFetchedTexture* imagep = *iter++;
-        image_list.emplace_back(imagep);
-        imagep->setInImageList(FALSE) ;
-    }
-
-    llassert_always(image_list.size() == mImageList.size()) ;
-    mImageList.clear();
-    for (LLViewerFetchedTexture* imagep : image_list)
-    {
         imagep->processTextureStats();
-        addImageToList(imagep);
     }
-    image_list.clear();
 
     // Update fetch (decode)
-    for (image_priority_list_t::iterator iter = mImageList.begin();
-         iter != mImageList.end(); )
+    for (image_table_t::const_iterator iter = mImages.begin();
+         iter != mImages.end(); )
     {
         LLViewerFetchedTexture* imagep = *iter++;
         imagep->updateFetch();
     }
     std::shared_ptr<LL::WorkQueue> main_queue = LLImageGLThread::sEnabledTextures ? LL::WorkQueue::getInstance("mainloop") : NULL;
     // Run threads
-    S32 fetch_pending = 0;
+    size_t fetch_pending = 0;
     while (1)
     {
         LLAppViewer::instance()->getTextureCache()->update(1); // unpauses the texture cache thread
@@ -1241,6 +1442,8 @@ void LLViewerTextureList::decodeAllImages(F32 max_time)
         {
             main_queue->runFor(std::chrono::milliseconds(1));
             fetch_pending += main_queue->size();
+            // Uploads still waiting on the GPU are not done either.
+            fetch_pending += LLImageGL::publishUploads();
         }
 
         if (fetch_pending == 0 || timer.getElapsedTimeF32() > max_time)
@@ -1249,25 +1452,20 @@ void LLViewerTextureList::decodeAllImages(F32 max_time)
         }
     }
     // Update fetch again
-    for (image_priority_list_t::iterator iter = mImageList.begin();
-         iter != mImageList.end(); )
+    for (image_table_t::const_iterator iter = mImages.begin();
+         iter != mImages.end(); )
     {
         LLViewerFetchedTexture* imagep = *iter++;
         imagep->updateFetch();
     }
     max_time -= timer.getElapsedTimeF32();
     max_time = llmax(max_time, .001f);
-#ifdef SHOW_DEBUG
-    F32 create_time =
-#endif
-        updateImagesCreateTextures(max_time);
+    F32 create_time = updateImagesCreateTextures(max_time);
 
-#ifdef SHOW_DEBUG
     LL_DEBUGS("ViewerImages") << "decodeAllImages() took " << timer.getElapsedTimeF32() << " seconds. "
     << " fetch_pending " << fetch_pending
     << " create_time " << create_time
     << LL_ENDL;
-#endif
 }
 
 bool LLViewerTextureList::createUploadFile(LLPointer<LLImageRaw> raw_image,
@@ -1276,6 +1474,8 @@ bool LLViewerTextureList::createUploadFile(LLPointer<LLImageRaw> raw_image,
                                            const S32 min_image_dimentions)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+
+    LLImageDataSharedLock lock(raw_image);
 
     // make a copy, since convertToUploadFile scales raw image
     LLPointer<LLImageRaw> scale_image = new LLImageRaw(
@@ -1320,63 +1520,72 @@ bool LLViewerTextureList::createUploadFile(const std::string& filename,
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     try
     {
-        // Load the image
-        LLPointer<LLImageFormatted> image = LLImageFormatted::createFromType(codec);
-        if (image.isNull())
-        {
-            LL_WARNS() << "Couldn't open the image to be uploaded." << LL_ENDL;
-            return false;
-        }
-        if (!image->load(filename))
-        {
-            image->setLastError("Couldn't load the image to be uploaded.");
-            return false;
-        }
-        // Decompress or expand it in a raw image structure
-        LLPointer<LLImageRaw> raw_image = new LLImageRaw;
-        if (!image->decode(raw_image, 0.0f))
-        {
-            image->setLastError("Couldn't decode the image to be uploaded.");
-            return false;
-        }
-        // Check the image constraints
-        if ((image->getComponents() != 3) && (image->getComponents() != 4))
-        {
-            image->setLastError("Image files with less than 3 or more than 4 components are not supported.");
-            return false;
-        }
-        if (image->getWidth() < min_image_dimentions || image->getHeight() < min_image_dimentions)
-        {
-            std::string reason = llformat("Images below %d x %d pixels are not allowed. Actual size: %d x %dpx",
-                                          min_image_dimentions,
-                                          min_image_dimentions,
-                                          image->getWidth(),
-                                          image->getHeight());
-            image->setLastError(reason);
-            return false;
-        }
-        // Convert to j2c (JPEG2000) and save the file locally
-        LLPointer<LLImageJ2C> compressedImage = convertToUploadFile(raw_image, max_image_dimentions, force_square);
-        if (compressedImage.isNull())
-        {
-            image->setLastError("Couldn't convert the image to jpeg2000.");
-            LL_INFOS() << "Couldn't convert to j2c, file : " << filename << LL_ENDL;
-            return false;
-        }
-        if (!compressedImage->save(out_filename))
-        {
-            image->setLastError("Couldn't create the jpeg2000 image for upload.");
-            LL_INFOS() << "Couldn't create output file : " << out_filename << LL_ENDL;
-            return false;
-        }
-        // Test to see if the encode and save worked
-        LLPointer<LLImageJ2C> integrity_test = new LLImageJ2C;
-        if (!integrity_test->loadAndValidate(out_filename))
-        {
-            image->setLastError("The created jpeg2000 image is corrupt.");
-            LL_INFOS() << "Image file : " << out_filename << " is corrupt" << LL_ENDL;
-            return false;
-        }
+    // Load the image
+    LLPointer<LLImageFormatted> image = LLImageFormatted::createFromType(codec);
+    if (image.isNull())
+    {
+        LL_WARNS() << "Couldn't open the image to be uploaded." << LL_ENDL;
+        return false;
+    }
+    if (!image->load(filename))
+    {
+        image->setLastError("Couldn't load the image to be uploaded.");
+        return false;
+    }
+
+    // calcDataSizeJ2C assumes maximum size is 2048 and for bigger images can
+    // assign discard to bring imige to needed size, but upload does the scaling
+    // as needed, so just reset discard.
+    // Assume file is full and has 'discard' 0 data.
+    // Todo: probably a better idea to have some setMaxDimentions in J2C
+    // called when loading from a local file
+    image->setDiscardLevel(0);
+
+    // Decompress or expand it in a raw image structure
+    LLPointer<LLImageRaw> raw_image = new LLImageRaw;
+    if (!image->decode(raw_image, 0.0f))
+    {
+        image->setLastError("Couldn't decode the image to be uploaded.");
+        return false;
+    }
+    // Check the image constraints
+    if ((image->getComponents() != 3) && (image->getComponents() != 4))
+    {
+        image->setLastError("Image files with less than 3 or more than 4 components are not supported.");
+        return false;
+    }
+    if (image->getWidth() < min_image_dimentions || image->getHeight() < min_image_dimentions)
+    {
+        std::string reason = llformat("Images below %d x %d pixels are not allowed. Actual size: %d x %dpx",
+            min_image_dimentions,
+            min_image_dimentions,
+            image->getWidth(),
+            image->getHeight());
+        image->setLastError(reason);
+        return false;
+    }
+    // Convert to j2c (JPEG2000) and save the file locally
+    LLPointer<LLImageJ2C> compressedImage = convertToUploadFile(raw_image, max_image_dimentions, force_square);
+    if (compressedImage.isNull())
+    {
+        image->setLastError("Couldn't convert the image to jpeg2000.");
+        LL_INFOS() << "Couldn't convert to j2c, file : " << filename << LL_ENDL;
+        return false;
+    }
+    if (!compressedImage->save(out_filename))
+    {
+        image->setLastError("Couldn't create the jpeg2000 image for upload.");
+        LL_INFOS() << "Couldn't create output file : " << out_filename << LL_ENDL;
+        return false;
+    }
+    // Test to see if the encode and save worked
+    LLPointer<LLImageJ2C> integrity_test = new LLImageJ2C;
+    if (!integrity_test->loadAndValidate( out_filename ))
+    {
+        image->setLastError("The created jpeg2000 image is corrupt.");
+        LL_INFOS() << "Image file : " << out_filename << " is corrupt" << LL_ENDL;
+        return false;
+    }
     }
     catch (...)
     {
@@ -1389,25 +1598,37 @@ bool LLViewerTextureList::createUploadFile(const std::string& filename,
 // note: modifies the argument raw_image!!!!
 LLPointer<LLImageJ2C> LLViewerTextureList::convertToUploadFile(LLPointer<LLImageRaw> raw_image, const S32 max_image_dimentions, bool force_square, bool force_lossless)
 {
+    return convertToUploadFile(raw_image, EJ2CContent::Colour, max_image_dimentions, force_square, force_lossless);
+}
+
+// note: modifies the argument raw_image!!!!
+LLPointer<LLImageJ2C> LLViewerTextureList::convertToUploadFile(LLPointer<LLImageRaw> raw_image, EJ2CContent content, const S32 max_image_dimentions, bool force_square, bool force_lossless)
+{
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
+    LLImageDataLock lock(raw_image);
+
+    LLPointer<LLImageJ2C> compressedImage = new LLImageJ2C();
+    compressedImage->setEncodeContent(content);
+
     if (force_square)
     {
         S32 biggest_side = llmax(raw_image->getWidth(), raw_image->getHeight());
         S32 square_size = raw_image->biasedDimToPowerOfTwo(biggest_side, max_image_dimentions);
 
-        raw_image->scale(square_size, square_size);
+        compressedImage->scaleForEncode(*raw_image, square_size, square_size);
     }
     else
     {
-        raw_image->biasedScaleToPowerOfTwo(max_image_dimentions);
+        compressedImage->scaleForEncode(*raw_image,
+                                        LLImageRaw::biasedDimToPowerOfTwo(raw_image->getWidth(), max_image_dimentions),
+                                        LLImageRaw::biasedDimToPowerOfTwo(raw_image->getHeight(), max_image_dimentions));
     }
-    LLPointer<LLImageJ2C> compressedImage = new LLImageJ2C();
 
     if (force_lossless ||
         (gSavedSettings.getBOOL("LosslessJ2CUpload") &&
             (raw_image->getWidth() * raw_image->getHeight() <= LL_IMAGE_REZ_LOSSLESS_CUTOFF * LL_IMAGE_REZ_LOSSLESS_CUTOFF)))
     {
-        compressedImage->setReversible(TRUE);
+        compressedImage->setReversible(true);
     }
 
 
@@ -1466,6 +1687,7 @@ void LLViewerTextureList::processImageNotInDatabase(LLMessageSystem *msg,void **
 // guaranteed.
 void LLUIImageList::cleanUp()
 {
+    LLUIImage::cleanupClass();
     mUIImages.clear();
     mUITextureList.clear() ;
 }
@@ -1483,13 +1705,13 @@ LLUIImagePtr LLUIImageList::getUIImageByID(const LLUUID& image_id, S32 priority)
         return found_it->second;
     }
 
-    const BOOL use_mips = FALSE;
+    const bool use_mips = false;
     const LLRect scale_rect = LLRect::null;
     const LLRect clip_rect = LLRect::null;
     return loadUIImageByID(image_id, use_mips, scale_rect, clip_rect, (LLViewerTexture::EBoostLevel)priority);
 }
 
-LLUIImagePtr LLUIImageList::getUIImage(const std::string& image_name, S32 priority)
+LLUIImagePtr LLUIImageList::getUIImage(std::string_view image_name, S32 priority)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     // look for existing image
@@ -1499,14 +1721,14 @@ LLUIImagePtr LLUIImageList::getUIImage(const std::string& image_name, S32 priori
         return found_it->second;
     }
 
-    const BOOL use_mips = FALSE;
+    const bool use_mips = false;
     const LLRect scale_rect = LLRect::null;
     const LLRect clip_rect = LLRect::null;
     return loadUIImageByName(image_name, image_name, use_mips, scale_rect, clip_rect, (LLViewerTexture::EBoostLevel)priority);
 }
 
-LLUIImagePtr LLUIImageList::loadUIImageByName(const std::string& name, const std::string& filename,
-                                              BOOL use_mips, const LLRect& scale_rect, const LLRect& clip_rect, LLViewerTexture::EBoostLevel boost_priority,
+LLUIImagePtr LLUIImageList::loadUIImageByName(std::string_view name, std::string_view filename,
+                                              bool use_mips, const LLRect& scale_rect, const LLRect& clip_rect, LLViewerTexture::EBoostLevel boost_priority,
                                               LLUIImage::EScaleStyle scale_style)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
@@ -1519,7 +1741,7 @@ LLUIImagePtr LLUIImageList::loadUIImageByName(const std::string& name, const std
 }
 
 LLUIImagePtr LLUIImageList::loadUIImageByID(const LLUUID& id,
-                                            BOOL use_mips, const LLRect& scale_rect, const LLRect& clip_rect, LLViewerTexture::EBoostLevel boost_priority,
+                                            bool use_mips, const LLRect& scale_rect, const LLRect& clip_rect, LLViewerTexture::EBoostLevel boost_priority,
                                             LLUIImage::EScaleStyle scale_style)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
@@ -1531,18 +1753,16 @@ LLUIImagePtr LLUIImageList::loadUIImageByID(const LLUUID& id,
     return loadUIImage(imagep, id.asString(), use_mips, scale_rect, clip_rect, scale_style);
 }
 
-LLUIImagePtr LLUIImageList::loadUIImage(LLViewerFetchedTexture* imagep, const std::string& name, BOOL use_mips, const LLRect& scale_rect, const LLRect& clip_rect,
+LLUIImagePtr LLUIImageList::loadUIImage(LLViewerFetchedTexture* imagep, std::string_view name, bool use_mips, const LLRect& scale_rect, const LLRect& clip_rect,
                                         LLUIImage::EScaleStyle scale_style)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     if (!imagep) return NULL;
 
-    imagep->setAddressMode(LLTexUnit::TAM_CLAMP);
 
     //don't compress UI images
-    imagep->getGLTexture()->setAllowCompression(false);
 
-    LLUIImagePtr new_imagep = new LLUIImage(name, imagep);
+    LLUIImagePtr new_imagep = new LLUIImage(std::string(name), imagep);
     new_imagep->setScaleStyle(scale_style);
 
     if (imagep->getBoostLevel() != LLGLTexture::BOOST_ICON
@@ -1552,7 +1772,7 @@ LLUIImagePtr LLUIImageList::loadUIImage(LLViewerFetchedTexture* imagep, const st
         // Don't add downloadable content into this list
         // all UI images are non-deletable and list does not support deletion
         imagep->setNoDelete();
-        mUIImages.emplace(name, new_imagep);
+        mUIImages.insert(std::make_pair(name, new_imagep));
         mUITextureList.push_back(imagep);
     }
 
@@ -1566,12 +1786,12 @@ LLUIImagePtr LLUIImageList::loadUIImage(LLViewerFetchedTexture* imagep, const st
         datap->mImageScaleRegion = scale_rect;
         datap->mImageClipRegion = clip_rect;
 
-        imagep->setLoadedCallback(onUIImageLoaded, 0, FALSE, FALSE, datap, NULL);
+        imagep->setLoadedCallback(onUIImageLoaded, 0, false, false, datap, NULL);
     }
     return new_imagep;
 }
 
-LLUIImagePtr LLUIImageList::preloadUIImage(const std::string& name, const std::string& filename, BOOL use_mips, const LLRect& scale_rect, const LLRect& clip_rect, LLUIImage::EScaleStyle scale_style)
+LLUIImagePtr LLUIImageList::preloadUIImage(const std::string& name, const std::string& filename, bool use_mips, const LLRect& scale_rect, const LLRect& clip_rect, LLUIImage::EScaleStyle scale_style)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     // look for existing image
@@ -1586,7 +1806,7 @@ LLUIImagePtr LLUIImageList::preloadUIImage(const std::string& name, const std::s
 }
 
 //static
-void LLUIImageList::onUIImageLoaded( BOOL success, LLViewerFetchedTexture *src_vi, LLImageRaw* src, LLImageRaw* src_aux, S32 discard_level, BOOL final, void* user_data )
+void LLUIImageList::onUIImageLoaded( bool success, LLViewerFetchedTexture *src_vi, LLImageRaw* src, LLImageRaw* src_aux, S32 discard_level, bool final, void* user_data )
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     if(!success || !user_data)

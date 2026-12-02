@@ -42,29 +42,19 @@
 // other Linden headers
 #include "../../../test/debug.h"
 #include "../../../test/lltestapp.h"
-#include "../../../test/lltut.h"
+#include "alteststateguard.h"
+#include "altestteardown.h"
+#include <catch2/catch_test_macros.hpp>
 #include "llevents.h"
 #include "lleventcoro.h"
 #include "llsd.h"
 #include "stringize.h"
 
-#if LL_WINDOWS
-#define skipwin(arg) skip(arg)
-#define skipmac(arg)
-#define skiplinux(arg)
-#elif LL_DARWIN
-#define skipwin(arg)
-#define skipmac(arg) skip(arg)
-#define skiplinux(arg)
-#elif LL_LINUX
-#define skipwin(arg)
-#define skipmac(arg)
-#define skiplinux(arg) skip(arg)
-#endif
-
 /*****************************************************************************
 *   Helper classes
 *****************************************************************************/
+namespace
+{
 // This is a listener to receive results from lllogin.
 class LoginListener: public LLEventTrackable
 {
@@ -101,19 +91,19 @@ public:
     LLSD waitFor(const std::string& desc, PRED&& pred, double seconds=2.0) const
     {
         // remember when we started waiting
-        auto start = std::chrono::system_clock::now();
+        auto start = std::chrono::steady_clock::now();
         // Break loop when the passed predicate returns true
         while (! std::forward<PRED>(pred)())
         {
             // but if we've been spinning here too long, test failed
             // how long have we been here, anyway?
-            auto now = std::chrono::system_clock::now();
+            auto now = std::chrono::steady_clock::now();
             // the default ratio for duration is seconds
             std::chrono::duration<double> elapsed = (now - start);
             if (elapsed.count() > seconds)
             {
-                tut::fail(STRINGIZE("LoginListener::waitFor() took more than "
-                                    << seconds << " seconds waiting for " << desc));
+                FAIL("LoginListener::waitFor() took more than "
+                     << seconds << " seconds waiting for " << desc);
             }
             // haven't yet received the new call, nor have we timed out --
             // just wait
@@ -137,19 +127,21 @@ public:
     }
 };
 
-class LLXMLRPCListener: public LLEventTrackable
+// Answers on the XMLRPC transaction pump in place of the viewer's XMLRPC code.
+class FakeXMLRPCListener: public LLEventTrackable
 {
     std::string mName;
     LLSD mEvent;
     bool mImmediateResponse;
     LLSD mResponse;
+    size_t mRequests{ 0 };
     Debug mDebug;
 
 public:
-    LLXMLRPCListener(const std::string& name,
-                     bool i = false,
-                     const LLSD& response = LLSD()
-                     ) :
+    FakeXMLRPCListener(const std::string& name,
+                       bool i = false,
+                       const LLSD& response = LLSD()
+                       ) :
         mName(name),
         mImmediateResponse(i),
         mResponse(response),
@@ -170,10 +162,15 @@ public:
         mResponse = r;
     }
 
+    // How many requests have come, and the last of them.
+    size_t requests() const { return mRequests; }
+    LLSD lastRequest() const { return mEvent; }
+
     bool handle_event(const LLSD& event)
     {
-        mDebug(STRINGIZE("LLXMLRPCListener called!: " << event));
+        mDebug(STRINGIZE("FakeXMLRPCListener called!: " << event));
         mEvent = event;
+        ++mRequests;
         if(mImmediateResponse)
         {
             sendReply();
@@ -188,39 +185,55 @@ public:
 
     LLBoundListener listenTo(LLEventPump& pump)
     {
-        return pump.listen(mName, boost::bind(&LLXMLRPCListener::handle_event, this, _1));
+        return pump.listen(mName, boost::bind(&FakeXMLRPCListener::handle_event, this, _1));
     }
 
-    friend std::ostream& operator<<(std::ostream& out, const LLXMLRPCListener& listener)
+    friend std::ostream& operator<<(std::ostream& out, const FakeXMLRPCListener& listener)
     {
-        return out << "LLXMLRPCListener(" << listener.mName << ')';
+        return out << "FakeXMLRPCListener(" << listener.mName << ')';
     }
 };
+}
 
 /*****************************************************************************
-*   TUT
+*   Tests
 *****************************************************************************/
-namespace tut
+namespace
 {
+    // One LLTestApp for the process. An LLApp sets LLCommon up as it is made
+    // and tears it down as it ends, APR and all, so one a case made and ended
+    // would leave the cases after it without APR, and LLTrace without a
+    // master recorder. This one ends with the harness's teardown.
+    void makeTestApp()
+    {
+        static LLTestApp* sApp = nullptr;
+        if (!sApp)
+        {
+            sApp = new LLTestApp;
+            ll_test::Teardown::add([] { delete sApp; });
+            // What making it changes on purpose: the LLApp, and the master
+            // recorder LLCommon puts in place of the harness's.
+            ll_test::StateGuard::accept("the LLApp");
+            ll_test::StateGuard::accept("the LLTrace master recorder");
+        }
+    }
+
     struct llviewerlogin_data
     {
         llviewerlogin_data() :
             pumps(LLEventPumps::instance())
-        {}
+        {
+            makeTestApp();
+        }
         ~llviewerlogin_data()
         {
             pumps.clear();
         }
         LLEventPumps& pumps;
-        LLTestApp testApp;
     };
 
-    typedef test_group<llviewerlogin_data> llviewerlogin_group;
-    typedef llviewerlogin_group::object llviewerlogin_object;
-    llviewerlogin_group llviewerlogingrp("LLViewerLogin");
 
-    template<> template<>
-    void llviewerlogin_object::test<1>()
+    TEST_CASE_METHOD(llviewerlogin_data, "LLViewerLogin: an immediate XMLRPC response still reaches the online state", "[LLViewerLogin]")
     {
         DEBUG;
         // Testing login with an immediate response from XMLPRC
@@ -231,7 +244,7 @@ namespace tut
         bool respond_immediately = true;
 
         // Have dummy XMLRPC respond immediately.
-        LLXMLRPCListener dummyXMLRPC("dummy_xmlrpc", respond_immediately);
+        FakeXMLRPCListener dummyXMLRPC("dummy_xmlrpc", respond_immediately);
         LLTempBoundListener conn1 = dummyXMLRPC.listenTo(xmlrpcPump);
 
         LLLogin login;
@@ -250,17 +263,15 @@ namespace tut
             [&listener]()->bool{ return listener.lastEvent()["state"].asString() == "online"; });
     }
 
-    template<> template<>
-    void llviewerlogin_object::test<2>()
+    TEST_CASE_METHOD(llviewerlogin_data, "LLViewerLogin: a complete response refusing the login goes offline", "[LLViewerLogin]")
     {
         DEBUG;
         // Test completed response, that fails to login.
-        set_test_name("LLLogin valid response, failure (eg. bad credentials)");
 
         // Testing normal login procedure.
         LLEventStream xmlrpcPump("LLXMLRPCTransaction"); // Dummy XMLRPC pump
 
-        LLXMLRPCListener dummyXMLRPC("dummy_xmlrpc");
+        FakeXMLRPCListener dummyXMLRPC("dummy_xmlrpc");
         LLTempBoundListener conn1 = dummyXMLRPC.listenTo(xmlrpcPump);
 
         LLLogin login;
@@ -275,7 +286,7 @@ namespace tut
         login.connect("login.bar.com", credentials);
         llcoro::suspend();
 
-        ensure_equals("Auth state", listener.lastEvent()["change"].asString(), "authenticating");
+        CHECK(listener.lastEvent()["change"].asString() == "authenticating");
 
         auto prev = listener.getCalls();
 
@@ -293,20 +304,18 @@ namespace tut
         // giving up
         listener.waitFor(prev, 11.0);
 
-        ensure_equals("Failed to offline", listener.lastEvent()["state"].asString(), "offline");
+        CHECK(listener.lastEvent()["state"].asString() == "offline");
     }
 
-    template<> template<>
-    void llviewerlogin_object::test<3>()
+    TEST_CASE_METHOD(llviewerlogin_data, "LLViewerLogin: an incomplete response ends the attempt offline", "[LLViewerLogin]")
     {
         DEBUG;
         // Test incomplete response, that end the attempt.
-        set_test_name("LLLogin valid response, failure (eg. bad credentials)");
 
         // Testing normal login procedure.
         LLEventStream xmlrpcPump("LLXMLRPCTransaction"); // Dummy XMLRPC pump
 
-        LLXMLRPCListener dummyXMLRPC("dummy_xmlrpc");
+        FakeXMLRPCListener dummyXMLRPC("dummy_xmlrpc");
         LLTempBoundListener conn1 = dummyXMLRPC.listenTo(xmlrpcPump);
 
         LLLogin login;
@@ -321,7 +330,7 @@ namespace tut
         login.connect("login.bar.com", credentials);
         llcoro::suspend();
 
-        ensure_equals("Auth state", listener.lastEvent()["change"].asString(), "authenticating");
+        CHECK(listener.lastEvent()["change"].asString() == "authenticating");
 
         auto prev = listener.getCalls();
 
@@ -338,6 +347,142 @@ namespace tut
         // giving up
         listener.waitFor(prev, 11.0);
 
-        ensure_equals("Failed to offline", listener.lastEvent()["state"].asString(), "offline");
+        CHECK(listener.lastEvent()["state"].asString() == "offline");
+    }
+
+    // A login's answer that sends it on to another URI.
+    LLSD redirectTo(const std::string& uri)
+    {
+        LLSD data;
+        data["status"] = "Complete";
+        data["errorcode"] = 0;
+        data["error"] = "dummy response";
+        data["transfer_rate"] = 0;
+        data["responses"]["login"] = "indeterminate";
+        data["responses"]["next_url"] = uri;
+        data["responses"]["next_method"] = "login_to_simulator";
+        return data;
+    }
+
+    // Starts a login at from_uri, answers it with a redirect to to_uri, and
+    // gives what the login does next: the event that ends it, or that of its
+    // next attempt, after which listener and the requests can be read.
+    LLSD afterRedirect(const std::string& from_uri, const std::string& to_uri,
+                       LLLogin& login, LoginListener& listener, FakeXMLRPCListener& xmlrpc)
+    {
+        LLSD credentials;
+        credentials["first"] = "who";
+        credentials["last"] = "what";
+        credentials["passwd"] = "secret";
+
+        login.connect(from_uri, credentials);
+        llcoro::suspend();
+        REQUIRE(xmlrpc.requests() == 1);
+
+        xmlrpc.setResponse(redirectTo(to_uri));
+        xmlrpc.sendReply();
+        return listener.waitFor(
+            "the login to end or try again",
+            [&listener]()->bool
+            {
+                const LLSD event(listener.lastEvent());
+                return event["change"].asString() == "fail.login"
+                    || event["data"]["attempt"].asInteger() == 2;
+            });
+    }
+
+    // Answers a login's attempt with a refusal, so that its coroutine ends.
+    void endLogin(LoginListener& listener, FakeXMLRPCListener& xmlrpc)
+    {
+        LLSD data;
+        data["status"] = "Complete";
+        data["errorcode"] = 0;
+        data["error"] = "dummy response";
+        data["transfer_rate"] = 0;
+        data["responses"]["login"] = "false";
+        xmlrpc.setResponse(data);
+        xmlrpc.sendReply();
+        listener.waitFor(
+            "the login to end",
+            [&listener]()->bool{ return listener.lastEvent()["change"].asString() == "fail.login"; });
+    }
+
+    TEST_CASE_METHOD(llviewerlogin_data, "LLViewerLogin: a secure login isn't sent on to a plain URI", "[LLViewerLogin]")
+    {
+        LLEventStream xmlrpcPump("LLXMLRPCTransaction");
+        FakeXMLRPCListener dummyXMLRPC("dummy_xmlrpc");
+        LLTempBoundListener conn1 = dummyXMLRPC.listenTo(xmlrpcPump);
+
+        LLLogin login;
+        LoginListener listener("test_ear");
+        LLTempBoundListener conn2 = listener.listenTo(login.getEventPump());
+
+        const LLSD event(afterRedirect("https://login.bar.com/", "http://login.bar.com/",
+                                       login, listener, dummyXMLRPC));
+
+        CHECK(event["state"].asString() == "offline");
+        CHECK(event["change"].asString() == "fail.login");
+        CHECK(event["data"]["reason"].asString() == "InsecureRedirect");
+        CHECK(event["data"]["message_id"].asString() == "LoginFailedInsecureRedirect");
+        CHECK(dummyXMLRPC.requests() == 1);
+    }
+
+    TEST_CASE_METHOD(llviewerlogin_data, "LLViewerLogin: a secure login isn't sent on to a URI with no scheme", "[LLViewerLogin]")
+    {
+        LLEventStream xmlrpcPump("LLXMLRPCTransaction");
+        FakeXMLRPCListener dummyXMLRPC("dummy_xmlrpc");
+        LLTempBoundListener conn1 = dummyXMLRPC.listenTo(xmlrpcPump);
+
+        LLLogin login;
+        LoginListener listener("test_ear");
+        LLTempBoundListener conn2 = listener.listenTo(login.getEventPump());
+
+        // The scheme's case doesn't make the login any less secure.
+        const LLSD event(afterRedirect("HTTPS://login.bar.com/", "login.bar.com",
+                                       login, listener, dummyXMLRPC));
+
+        CHECK(event["change"].asString() == "fail.login");
+        CHECK(dummyXMLRPC.requests() == 1);
+    }
+
+    TEST_CASE_METHOD(llviewerlogin_data, "LLViewerLogin: a secure login is sent on to another secure URI", "[LLViewerLogin]")
+    {
+        LLEventStream xmlrpcPump("LLXMLRPCTransaction");
+        FakeXMLRPCListener dummyXMLRPC("dummy_xmlrpc");
+        LLTempBoundListener conn1 = dummyXMLRPC.listenTo(xmlrpcPump);
+
+        LLLogin login;
+        LoginListener listener("test_ear");
+        LLTempBoundListener conn2 = listener.listenTo(login.getEventPump());
+
+        const LLSD event(afterRedirect("https://login.bar.com/", "HTTPS://login2.bar.com/",
+                                       login, listener, dummyXMLRPC));
+
+        CHECK(event["change"].asString() == "authenticating");
+        CHECK(dummyXMLRPC.requests() == 2);
+        CHECK(dummyXMLRPC.lastRequest()["uri"].asString() == "HTTPS://login2.bar.com/");
+        CHECK(dummyXMLRPC.lastRequest()["method"].asString() == "login_to_simulator");
+
+        endLogin(listener, dummyXMLRPC);
+    }
+
+    TEST_CASE_METHOD(llviewerlogin_data, "LLViewerLogin: a plain login is sent on to a plain URI", "[LLViewerLogin]")
+    {
+        LLEventStream xmlrpcPump("LLXMLRPCTransaction");
+        FakeXMLRPCListener dummyXMLRPC("dummy_xmlrpc");
+        LLTempBoundListener conn1 = dummyXMLRPC.listenTo(xmlrpcPump);
+
+        LLLogin login;
+        LoginListener listener("test_ear");
+        LLTempBoundListener conn2 = listener.listenTo(login.getEventPump());
+
+        const LLSD event(afterRedirect("http://localhost:8002/", "http://localhost:8003/",
+                                       login, listener, dummyXMLRPC));
+
+        CHECK(event["change"].asString() == "authenticating");
+        CHECK(dummyXMLRPC.requests() == 2);
+        CHECK(dummyXMLRPC.lastRequest()["uri"].asString() == "http://localhost:8003/");
+
+        endLogin(listener, dummyXMLRPC);
     }
 }

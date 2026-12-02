@@ -32,7 +32,7 @@
 
 const char* LLAutoReplace::SETTINGS_FILE_NAME = "autoreplace.xml";
 
-void LLAutoReplace::autoreplaceCallback(S32& replacement_start, S32& replacement_length, LLWString& replacement_string, S32& cursor_pos, const LLWString& input_text)
+void LLAutoReplace::autoreplaceCallback(S32& replacement_start, S32& replacement_length, std::string& replacement_string, S32& cursor_pos, const std::string& input_text)
 {
     // make sure these returned values are cleared in case there is no replacement
     replacement_start = 0;
@@ -44,47 +44,36 @@ void LLAutoReplace::autoreplaceCallback(S32& replacement_start, S32& replacement
     {
         S32 word_end = cursor_pos - 1;
 
-        bool at_space  = (input_text[word_end] == ' ');
-        bool have_word = (LLWStringUtil::isPartOfWord(input_text[word_end]));
-
-        if (at_space || have_word)
+        // Replacement only fires once the word is finished, which is what the
+        // just-typed space signals; the word itself is the one before it. The
+        // space is one byte, so it sits exactly one before the cursor, but what
+        // precedes it need not be -- hence the step back by a character rather
+        // than by a byte.
+        const bool at_space = word_end >= 0 && (size_t)word_end < input_text.size()
+                              && input_text[word_end] == ' ';
+        if (at_space && word_end > 0)
         {
-            if (at_space && word_end > 0)
-            {
-                // find out if this space immediately follows a word
-                word_end--;
-                have_word  = (LLWStringUtil::isPartOfWord(input_text[word_end]));
-            }
-            if (have_word)
-            {
-                // word_end points to the end of a word, now find the start of the word
-                std::string word;
-                S32 word_start = word_end;
-                for (S32 back_one = word_start - 1;
-                     back_one >= 0 && LLWStringUtil::isPartOfWord(input_text[back_one]);
-                     back_one--
-                    )
-                {
-                    word_start--; // walk word_start back to the beginning of the word
-                }
-                LL_DEBUGS("AutoReplace") << "word_start: " << word_start << " word_end: " << word_end << LL_ENDL;
-                LLWString old_string = input_text.substr(word_start, word_end - word_start + 1);
-                std::string last_word = wstring_to_utf8str(old_string);
-                std::string replacement_word(mSettings.replaceWord(last_word));
+            word_end = (S32)utf8str_grapheme_align_backward(input_text, (size_t)(word_end - 1));
+        }
 
-                if (replacement_word != last_word)
-                {
-                    // The last word is one for which we have a replacement
-                    if (at_space)
-                    {
-                        // return the replacement string
-                        replacement_start = word_start;
-                        replacement_length = word_end - word_start + 1;
-                        replacement_string = utf8str_to_wstring(replacement_word);
-                        S32 size_change = replacement_string.size() - old_string.size();
-                        cursor_pos += size_change;
-                    }
-                }
+        // Unicode bounds the word, so "don't" reaches the replacer whole rather
+        // than as "t" -- the walk this replaced stopped at the apostrophe.
+        const auto word_range = utf8str_word_range_at(input_text, (size_t)llmax(word_end, 0));
+        if (at_space && word_range.first != word_range.second)
+        {
+            const S32 word_start = (S32)word_range.first;
+            const S32 word_stop  = (S32)word_range.second;   // one past the word
+            LL_DEBUGS("AutoReplace") << "word_start: " << word_start << " word_end: " << (word_stop - 1) << LL_ENDL;
+            std::string last_word = input_text.substr(word_start, word_stop - word_start);
+            std::string replacement_word(mSettings.replaceWord(last_word));
+
+            if (replacement_word != last_word)
+            {
+                replacement_start = word_start;
+                replacement_length = word_stop - word_start;
+                replacement_string = replacement_word;
+                S32 size_change = static_cast<S32>(replacement_string.size() - last_word.size());
+                cursor_pos += size_change;
             }
         }
     }
@@ -236,27 +225,24 @@ LLAutoReplaceSettings::LLAutoReplaceSettings(const LLAutoReplaceSettings& settin
           list++
          )
     {
-        if ( (*list).isMap() ) // can fail due to LLSD-30: ignore it
+        LLSD listMap = LLSD::emptyMap();
+        std::string listName = (*list)[AUTOREPLACE_LIST_NAME];
+        listMap[AUTOREPLACE_LIST_NAME] = listName;
+        listMap[AUTOREPLACE_LIST_REPLACEMENTS] = LLSD::emptyMap();
+
+        for ( LLSD::map_const_iterator
+                  entry = (*list)[AUTOREPLACE_LIST_REPLACEMENTS].beginMap(),
+                  entriesEnd = (*list)[AUTOREPLACE_LIST_REPLACEMENTS].endMap();
+              entry != entriesEnd;
+              entry++
+             )
         {
-            LLSD listMap = LLSD::emptyMap();
-            std::string listName = (*list)[AUTOREPLACE_LIST_NAME];
-            listMap[AUTOREPLACE_LIST_NAME] = listName;
-            listMap[AUTOREPLACE_LIST_REPLACEMENTS] = LLSD::emptyMap();
-
-            for ( LLSD::map_const_iterator
-                      entry = (*list)[AUTOREPLACE_LIST_REPLACEMENTS].beginMap(),
-                      entriesEnd = (*list)[AUTOREPLACE_LIST_REPLACEMENTS].endMap();
-                  entry != entriesEnd;
-                  entry++
-                 )
-            {
-                std::string keyword = entry->first;
-                std::string replacement = entry->second.asString();
-                listMap[AUTOREPLACE_LIST_REPLACEMENTS].insert(keyword, LLSD(replacement));
-            }
-
-            mLists.append(listMap);
+            std::string keyword = entry->first;
+            std::string replacement = entry->second.asString();
+            listMap[AUTOREPLACE_LIST_REPLACEMENTS].insert(keyword, LLSD(replacement));
         }
+
+        mLists.append(listMap);
     }
 }
 
@@ -268,6 +254,7 @@ void LLAutoReplaceSettings::set(const LLAutoReplaceSettings& newSettings)
 bool LLAutoReplaceSettings::setFromLLSD(const LLSD& settingsFromLLSD)
 {
     bool settingsValid = true;
+    LLSD lists = LLSD::emptyArray();
 
     if ( settingsFromLLSD.isArray() )
     {
@@ -278,9 +265,11 @@ bool LLAutoReplaceSettings::setFromLLSD(const LLSD& settingsFromLLSD)
               list++
              )
         {
-            if ( (*list).isDefined() ) // can be undef due to LLSD-30: ignore it
+            // a saved file may hold undefined entries between its lists: they are dropped
+            if ( (*list).isDefined() )
             {
                 settingsValid = listIsValid(*list);
+                lists.append(*list);
             }
         }
     }
@@ -292,7 +281,7 @@ bool LLAutoReplaceSettings::setFromLLSD(const LLSD& settingsFromLLSD)
 
     if ( settingsValid )
     {
-        mLists = settingsFromLLSD;
+        mLists = lists;
     }
     else
     {
@@ -533,24 +522,18 @@ LLAutoReplaceSettings::AddListResult LLAutoReplaceSettings::replaceList(const LL
     {
         std::string listName = newList[AUTOREPLACE_LIST_NAME].asString();
         bool listFound = false;
-        S32 search_index;
-        LLSD targetList;
-        // The following is working around the fact that LLSD arrays containing maps also seem to have undefined entries... see LLSD-30
-        for ( search_index = 0, targetList = mLists[0];
+        for ( S32 search_index = 0;
               !listFound && search_index < mLists.size();
-              search_index += 1, targetList = mLists[search_index]
+              search_index += 1
              )
         {
-            if ( targetList.isMap() )
+            if ( listNameMatches( mLists.get(search_index), listName) )
             {
-                if ( listNameMatches( targetList, listName) )
-                {
-                    LL_DEBUGS("AutoReplace")<<"list to replace found at "<<search_index<<LL_ENDL;
-                    mLists.erase(search_index);
-                    mLists.insert(search_index, newList);
-                    listFound = true;
-                    result = AddListOk;
-                }
+                LL_DEBUGS("AutoReplace")<<"list to replace found at "<<search_index<<LL_ENDL;
+                mLists.erase(search_index);
+                mLists.insert(search_index, newList);
+                listFound = true;
+                result = AddListOk;
             }
         }
 
@@ -569,7 +552,7 @@ LLAutoReplaceSettings::AddListResult LLAutoReplaceSettings::replaceList(const LL
 bool LLAutoReplaceSettings::removeReplacementList(std::string listName)
 {
     bool found = false;
-    for( S32 index = 0; !found && mLists[index].isDefined(); index++ )
+    for( S32 index = 0; !found && index < mLists.size(); index++ )
     {
         if( listNameMatches(mLists.get(index), listName) )
         {
@@ -586,41 +569,27 @@ bool LLAutoReplaceSettings::increaseListPriority(std::string listName)
 {
     LL_DEBUGS("AutoReplace")<<listName<<LL_ENDL;
     bool found = false;
-    S32 search_index, previous_index;
-    LLSD targetList;
-    // The following is working around the fact that LLSD arrays containing maps also seem to have undefined entries... see LLSD-30
-    previous_index = -1;
-    for ( search_index = 0, targetList = mLists[0];
+    for ( S32 search_index = 0;
           !found && search_index < mLists.size();
-          search_index += 1, targetList = mLists[search_index]
+          search_index += 1
          )
     {
-        if ( targetList.isMap() )
+        LLSD targetList = mLists.get(search_index);
+        if ( listNameMatches( targetList, listName) )
         {
-            if ( listNameMatches( targetList, listName) )
+            LL_DEBUGS("AutoReplace")<<"found at "<<search_index<<LL_ENDL;
+            found = true;
+            if (search_index > 0)
             {
-                LL_DEBUGS("AutoReplace")<<"found at "<<search_index<<", previous is "<<previous_index<<LL_ENDL;
-                found = true;
-                if (previous_index >= 0)
-                {
-                    LL_DEBUGS("AutoReplace") << "erase "<<search_index<<LL_ENDL;
-                    mLists.erase(search_index);
-                    LL_DEBUGS("AutoReplace") << "insert at "<<previous_index<<LL_ENDL;
-                    mLists.insert(previous_index, targetList);
-                }
-                else
-                {
-                    LL_WARNS("AutoReplace") << "attempted to move top list up" << LL_ENDL;
-                }
+                LL_DEBUGS("AutoReplace") << "erase "<<search_index<<LL_ENDL;
+                mLists.erase(search_index);
+                LL_DEBUGS("AutoReplace") << "insert at "<<(search_index - 1)<<LL_ENDL;
+                mLists.insert(search_index - 1, targetList);
             }
             else
             {
-                previous_index = search_index;
+                LL_WARNS("AutoReplace") << "attempted to move top list up" << LL_ENDL;
             }
-        }
-        else
-        {
-            LL_DEBUGS("AutoReplace") << search_index<<" is "<<LLSD::typeString(targetList.type())<<LL_ENDL;
         }
     }
     return found;
@@ -637,7 +606,7 @@ bool LLAutoReplaceSettings::decreaseListPriority(std::string listName)
           search_index++
          )
     {
-        if ( listNameMatches( mLists[search_index], listName) )
+        if ( listNameMatches( mLists.get(search_index), listName) )
         {
             LL_DEBUGS("AutoReplace")<<"found at index "<<search_index<<LL_ENDL;
             found_index = search_index;
@@ -645,18 +614,10 @@ bool LLAutoReplaceSettings::decreaseListPriority(std::string listName)
     }
     if (found_index != -1)
     {
-        S32 next_index;
-        for ( next_index = found_index+1;
-              next_index < mLists.size() && ! mLists[next_index].isMap();
-              next_index++
-             )
-        {
-            // skipping over any undefined slots (see LLSD-30)
-            LL_WARNS("AutoReplace")<<next_index<<" ! not a map: "<<LLSD::typeString(mLists[next_index].type())<< LL_ENDL;
-        }
+        S32 next_index = found_index + 1;
         if ( next_index < mLists.size() )
         {
-            LLSD next_list = mLists[next_index];
+            LLSD next_list = mLists.get(next_index);
             LL_DEBUGS("AutoReplace") << "erase "<<next_index<<LL_ENDL;
             mLists.erase(next_index);
             LL_DEBUGS("AutoReplace") << "insert at "<<found_index<<LL_ENDL;
@@ -706,20 +667,19 @@ std::string LLAutoReplaceSettings::replaceWord(const std::string currentWord)
     return returnedWord;
 }
 
-bool LLAutoReplaceSettings::addEntryToList(LLWString keyword, LLWString replacement, std::string listName)
+bool LLAutoReplaceSettings::addEntryToList(std::string_view keyword, std::string_view replacement, std::string listName)
 {
     bool added = false;
 
     if ( ! keyword.empty() && ! replacement.empty() )
     {
-        bool isOneWord = true;
-        for (S32 character = 0; isOneWord && character < keyword.size(); character++ )
+        // One word by Unicode's reckoning, so a contraction is a usable keyword.
+        const auto keyword_range = utf8str_word_range_at(keyword, 0);
+        const bool isOneWord = (keyword_range.first == 0) && (keyword_range.second == keyword.size());
+        if (!isOneWord)
         {
-            if ( ! LLWStringUtil::isPartOfWord(keyword[character]) )
-            {
-                LL_WARNS("AutoReplace") << "keyword '" << wstring_to_utf8str(keyword) << "' not a single word (len "<<keyword.size()<<" '"<<character<<"')" << LL_ENDL;
-                isOneWord = false;
-            }
+            LL_WARNS("AutoReplace") << "keyword '" << keyword
+                                    << "' not a single word (len " << keyword.size() << ")" << LL_ENDL;
         }
 
         if ( isOneWord )
@@ -733,7 +693,7 @@ bool LLAutoReplaceSettings::addEntryToList(LLWString keyword, LLWString replacem
                 if ( listNameMatches(*list, listName) )
                 {
                     listFound = true;
-                    (*list)[AUTOREPLACE_LIST_REPLACEMENTS][wstring_to_utf8str(keyword)]=wstring_to_utf8str(replacement);
+                    (*list)[AUTOREPLACE_LIST_REPLACEMENTS][std::string(keyword)]=std::string(replacement);
                 }
             }
             if (listFound)

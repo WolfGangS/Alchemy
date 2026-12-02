@@ -27,6 +27,9 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "llviewerobject.h"
+#include "llscripteditorws.h"
+
+#include "alcompressedupdate.h"
 
 #include "llaudioengine.h"
 #include "indra_constants.h"
@@ -34,7 +37,6 @@
 #include "llflexibleobject.h"
 #include "llviewercontrol.h"
 #include "lldatapacker.h"
-#include "llfasttimer.h"
 #include "llfloaterreg.h"
 #include "llfontgl.h"
 #include "llframetimer.h"
@@ -54,6 +56,9 @@
 #include "object_flags.h"
 
 #include "alassetblocklist.h"
+#include "albakeproxies.h"
+#include "alobjectmotion.h"
+#include "alobjectupdate.h"
 #include "llaudiosourcevo.h"
 #include "llagent.h"
 #include "llagentcamera.h"
@@ -64,6 +69,7 @@
 #include "llcontrolavatar.h"
 #include "lldrawable.h"
 #include "llface.h"
+#include "llfloaterinspect.h"
 #include "llfloatertools.h"
 #include "llfollowcam.h"
 #include "llhudtext.h"
@@ -84,19 +90,16 @@
 #include "llvoavatar.h"
 #include "llvoavatarself.h"
 #include "llvograss.h"
-#include "llvosky.h"
 #include "llvolume.h"
 #include "llvolumemessage.h"
 #include "llvopartgroup.h"
 #include "llvosurfacepatch.h"
 #include "llvotree.h"
 #include "llvovolume.h"
-#include "llvowater.h"
 #include "llworld.h"
 #include "llui.h"
 #include "pipeline.h"
 #include "llviewernetwork.h"
-#include "llvowlsky.h"
 #include "llmanip.h"
 #include "lltrans.h"
 #include "llsdutil.h"
@@ -104,10 +107,10 @@
 #include "llfloaterperms.h"
 #include "llvocache.h"
 #include "llcleanup.h"
-#include "llcallstack.h"
 #include "llmeshrepository.h"
 #include "llgltfmateriallist.h"
 #include "llgl.h"
+#include "gltf/asset.h"
 // [RLVa:KB] - Checked: 2011-05-22 (RLVa-1.3.1a)
 #include "rlvactions.h"
 #include "rlvcommon.h"
@@ -116,26 +119,27 @@
 
 //#define DEBUG_UPDATE_TYPE
 
-BOOL        LLViewerObject::sVelocityInterpolate = TRUE;
-BOOL        LLViewerObject::sPingInterpolate = TRUE;
+bool        LLViewerObject::sVelocityInterpolate = true;
+bool        LLViewerObject::sPingInterpolate = true;
 
 U32         LLViewerObject::sNumZombieObjects = 0;
 S32         LLViewerObject::sNumObjects = 0;
-BOOL        LLViewerObject::sMapDebug = TRUE;
+bool        LLViewerObject::sMapDebug = true;
 LLColor4    LLViewerObject::sEditSelectColor(   1.0f, 1.f, 0.f, 0.3f);  // Edit OK
 LLColor4    LLViewerObject::sNoEditSelectColor( 1.0f, 0.f, 0.f, 0.3f);  // Can't edit
 S32         LLViewerObject::sAxisArrowLength(50);
 
 
-BOOL        LLViewerObject::sPulseEnabled(FALSE);
-BOOL        LLViewerObject::sUseSharedDrawables(FALSE); // TRUE
+bool        LLViewerObject::sPulseEnabled(false);
+bool        LLViewerObject::sUseSharedDrawables(false); // true
 
-// sMaxUpdateInterpolationTime must be greater than sPhaseOutUpdateInterpolationTime
-F64Seconds  LLViewerObject::sMaxUpdateInterpolationTime(3.0);       // For motion interpolation: after X seconds with no updates, don't predict object motion
-F64Seconds  LLViewerObject::sPhaseOutUpdateInterpolationTime(2.0);  // For motion interpolation: after Y seconds with no updates, taper off motion prediction
+// Defaults only: LLViewerObjectList::update overwrites these from settings. mMaxTime must stay
+// greater than mPhaseOutTime, or there is no room for the taper between them.
+ALMotionPredictor::Tuning LLViewerObject::sPredictionTuning;
 F64Seconds  LLViewerObject::sMaxRegionCrossingInterpolationTime(1.0);// For motion interpolation: don't interpolate over this time on region crossing
 
-boost::unordered_flat_map<std::string, U32> LLViewerObject::sObjectDataMap;
+std::map<std::string, U32> LLViewerObject::sObjectDataMap;
+boost::unordered_map<LLUUID, std::vector<LLViewerObject*>> LLViewerObject::sPendingUpdatesByOwner;
 
 // The maximum size of an object extra parameters binary (packed) block
 #define MAX_OBJECT_PARAMS_SIZE 1024
@@ -144,9 +148,8 @@ boost::unordered_flat_map<std::string, U32> LLViewerObject::sObjectDataMap;
 // to settle down at a reasonable rate.
 // JC 3/18/2003
 
-const F32 PHYSICS_TIMESTEP = 1.f / 45.f;
 const U32 MAX_INV_FILE_READ_FAILS = 25;
-const S32 MAX_OBJECT_BINARY_DATA_SIZE = 60 + 16;
+const S32 MAX_OBJECT_BINARY_DATA_SIZE = ALObjectMotion::MAX_LENGTH;
 
 const F64 INVENTORY_UPDATE_WAIT_TIME_DESYNC = 5; // seconds
 const F64 INVENTORY_UPDATE_WAIT_TIME_OUTDATED = 1;
@@ -155,20 +158,13 @@ const F64 INVENTORY_UPDATE_WAIT_TIME_OUTDATED = 1;
 LLViewerObject *LLViewerObject::createObject(const LLUUID &id, const LLPCode pcode, LLViewerRegion *regionp, S32 flags)
 {
     LL_PROFILE_ZONE_SCOPED;
-#ifdef SHOW_DEBUG
     LL_DEBUGS("ObjectUpdate") << "creating " << id << LL_ENDL;
-    dumpStack("ObjectUpdateStack");
-#endif
 
     LLViewerObject *res = NULL;
 
     if (gNonInteractive
         && pcode != LL_PCODE_LEGACY_AVATAR
         && pcode != LL_VO_SURFACE_PATCH
-        && pcode != LL_VO_WATER
-        && pcode != LL_VO_VOID_WATER
-        && pcode != LL_VO_WL_SKY
-        && pcode != LL_VO_SKY
         && pcode != LL_VO_PART_GROUP
         )
     {
@@ -234,18 +230,10 @@ LLViewerObject *LLViewerObject::createObject(const LLUUID &id, const LLPCode pco
       res = NULL; break;
     case LL_VO_SURFACE_PATCH:
       res = new LLVOSurfacePatch(id, pcode, regionp); break;
-    case LL_VO_SKY:
-      res = new LLVOSky(id, pcode, regionp); break;
-    case LL_VO_VOID_WATER:
-        res = new LLVOVoidWater(id, pcode, regionp); break;
-    case LL_VO_WATER:
-        res = new LLVOWater(id, pcode, regionp); break;
     case LL_VO_PART_GROUP:
       res = new LLVOPartGroup(id, pcode, regionp); break;
     case LL_VO_HUD_PART_GROUP:
       res = new LLVOHUDPartGroup(id, pcode, regionp); break;
-    case LL_VO_WL_SKY:
-      res = new LLVOWLSky(id, pcode, regionp); break;
     default:
       LL_WARNS() << "Unknown object pcode " << (S32)pcode << LL_ENDL;
       res = NULL; break;
@@ -254,7 +242,7 @@ LLViewerObject *LLViewerObject::createObject(const LLUUID &id, const LLPCode pco
     return res;
 }
 
-LLViewerObject::LLViewerObject(const LLUUID &id, const LLPCode pcode, LLViewerRegion *regionp, BOOL is_global)
+LLViewerObject::LLViewerObject(const LLUUID &id, const LLPCode pcode, LLViewerRegion *regionp, bool is_global)
 :   LLPrimitive(),
     mChildList(),
     mID(id),
@@ -264,7 +252,8 @@ LLViewerObject::LLViewerObject(const LLUUID &id, const LLPCode pcode, LLViewerRe
     mTEImages(NULL),
     mTENormalMaps(NULL),
     mTESpecularMaps(NULL),
-    mbCanSelect(TRUE),
+    mbCanSelect(true),
+    mIsLocalOnly(false),
     mFlags(0),
     mPhysicsShapeType(0),
     mPhysicsGravity(0),
@@ -272,8 +261,8 @@ LLViewerObject::LLViewerObject(const LLUUID &id, const LLPCode pcode, LLViewerRe
     mPhysicsDensity(0),
     mPhysicsRestitution(0),
     mDrawable(),
-    mCreateSelected(FALSE),
-    mRenderMedia(FALSE),
+    mCreateSelected(false),
+    mRenderMedia(false),
     mBestUpdatePrecision(0),
     mText(),
     mHudText(""),
@@ -283,7 +272,6 @@ LLViewerObject::LLViewerObject(const LLUUID &id, const LLPCode pcode, LLViewerRe
     mLastMessageUpdateSecs(0.f),
     mLatestRecvPacketID(0),
     mRegionCrossExpire(0),
-    mData(NULL),
     mAudioSourcep(NULL),
     mAudioGain(1.f),
     mSoundCutOffRadius(0.f),
@@ -294,14 +282,14 @@ LLViewerObject::LLViewerObject(const LLUUID &id, const LLPCode pcode, LLViewerRe
     mExpectedInventorySerialNum(0),
     mInvRequestState(INVENTORY_REQUEST_STOPPED),
     mInvRequestXFerId(0),
-    mInventoryDirty(FALSE),
+    mInventoryDirty(false),
     mRegionp(regionp),
-    mDead(FALSE),
-    mOrphaned(FALSE),
-    mUserSelected(FALSE),
-    mOnActiveList(FALSE),
-    mOnMap(FALSE),
-    mStatic(FALSE),
+    mDead(false),
+    mOrphaned(false),
+    mUserSelected(false),
+    mOnActiveList(false),
+    mOnMap(false),
+    mStatic(false),
     mSeatCount(0),
     mNumFaces(0),
     mRotTime(0.f),
@@ -318,8 +306,8 @@ LLViewerObject::LLViewerObject(const LLUUID &id, const LLPCode pcode, LLViewerRe
     mPhysicsShapeUnknown(true),
     mAttachmentItemID(LLUUID::null),
     mLastUpdateType(OUT_UNKNOWN),
-    mLastUpdateCached(FALSE),
-    mExtraParameterList(LLNetworkData::PARAMS_MAX >> 4),
+    mLastUpdateCached(false),
+    mExtraParameterList(LLNetworkData::SLOT_COUNT),
     mCachedMuteListUpdateTime(0),
     mCachedOwnerInMuteList(false),
     mRiggedAttachedWarned(false)
@@ -332,7 +320,11 @@ LLViewerObject::LLViewerObject(const LLUUID &id, const LLPCode pcode, LLViewerRe
     LLPrimitive::init_primitive(pcode);
 
     // CP: added 12/2/2005 - this was being initialised to 0, not the current frame time
-    mLastInterpUpdateSecs = LLFrameTimer::getElapsedSeconds();
+    // Both clocks need it: an object whose first update is rejected before the timestamps are
+    // stamped otherwise measures its update age from the start of the session, which is instantly
+    // past every phase-out threshold.
+    mLastInterpUpdateSecs = LLFrameTimer::getUptimeSeconds();
+    mLastMessageUpdateSecs = mLastInterpUpdateSecs;
 
     mPositionRegion = LLVector3(0.f, 0.f, 0.f);
 
@@ -352,7 +344,7 @@ LLViewerObject::~LLViewerObject()
     // unhook from reflection probe manager
     if (mReflectionProbe.notNull())
     {
-        mReflectionProbe->mViewerObject = nullptr;
+        mReflectionProbe->orphan();
         mReflectionProbe = nullptr;
     }
 
@@ -382,8 +374,8 @@ LLViewerObject::~LLViewerObject()
     for_each(mNameValuePairs.begin(), mNameValuePairs.end(), DeletePairedPointer()) ;
     mNameValuePairs.clear();
 
-    delete[] mData;
-    mData = NULL;
+    mData.clear();
+    mData.shrink_to_fit();
 
     delete mMedia;
     mMedia = NULL;
@@ -427,6 +419,13 @@ void LLViewerObject::markDead()
         LL_PROFILE_ZONE_SCOPED;
         //LL_INFOS() << "Marking self " << mLocalID << " as dead." << LL_ENDL;
 
+        // If this is a published root prim, notify the WS extension before teardown.
+        auto ws_server = LLScriptEditorWSServer::getServer();
+        if (ws_server && ws_server->isObjectPublished(mID))
+        {
+            ws_server->unpublishObject(mID, "deleted");
+        }
+
         // Root object of this hierarchy unlinks itself.
         if (getParent())
         {
@@ -447,7 +446,7 @@ void LLViewerObject::markDead()
         }
 
         // Mark itself as dead
-        mDead = TRUE;
+        mDead = true;
         if(mRegionp)
         {
             mRegionp->removeFromCreatedList(getLocalID());
@@ -526,9 +525,11 @@ void LLViewerObject::markDead()
 
         if (mReflectionProbe.notNull())
         {
-            mReflectionProbe->mViewerObject = nullptr;
+            mReflectionProbe->orphan();
             mReflectionProbe = nullptr;
         }
+
+        removeObjectFromPendingUpdate(this);
 
         sNumZombieObjects++;
     }
@@ -555,7 +556,7 @@ void LLViewerObject::dump() const
 {
     LL_INFOS() << "Type: " << pCodeToString(mPrimitiveCode) << LL_ENDL;
     LL_INFOS() << "Drawable: " << (LLDrawable *)mDrawable << LL_ENDL;
-    LL_INFOS() << "Update Age: " << LLFrameTimer::getElapsedSeconds() - mLastMessageUpdateSecs << LL_ENDL;
+    LL_INFOS() << "Update Age: " << LLFrameTimer::getUptimeSeconds() - mLastMessageUpdateSecs << LL_ENDL;
 
     LL_INFOS() << "Parent: " << getParent() << LL_ENDL;
     LL_INFOS() << "ID: " << mID << LL_ENDL;
@@ -617,7 +618,6 @@ void LLViewerObject::initVOClasses()
     LLVOTree::initClass();
     LL_INFOS() << "Viewer Object size: " << sizeof(LLViewerObject) << LL_ENDL;
     LLVOGrass::initClass();
-    LLVOWater::initClass();
     LLVOVolume::initClass();
 
     initObjectDataMap();
@@ -626,7 +626,6 @@ void LLViewerObject::initVOClasses()
 void LLViewerObject::cleanupVOClasses()
 {
     SUBSYSTEM_CLEANUP(LLVOGrass);
-    SUBSYSTEM_CLEANUP(LLVOWater);
     SUBSYSTEM_CLEANUP(LLVOTree);
     SUBSYSTEM_CLEANUP(LLVOAvatar);
     SUBSYSTEM_CLEANUP(LLVOVolume);
@@ -766,19 +765,33 @@ void LLViewerObject::setNameValueList(const std::string& name_value_list)
         }
         start = end+1;
     }
+
+    if (auto ws_server = LLScriptEditorWSServer::getServer())
+    {
+        LLNameValue* nv_name = getNVPair("Name");
+        LLNameValue* nv_desc = getNVPair("Desc");
+        if (nv_name || nv_desc)
+        {
+            std::string obj_name = nv_name ? nv_name->getString() : "";
+            std::string obj_desc = nv_desc ? nv_desc->getString() : "";
+            ws_server->onObjectPropertyChanged(mID, obj_name, obj_desc);
+        }
+    }
 }
 
-BOOL LLViewerObject::isAnySelected() const
+bool LLViewerObject::isAnySelected() const
 {
     bool any_selected = isSelected();
-    for (const LLViewerObject* child : mChildList)
+    for (child_list_t::const_iterator iter = mChildList.begin();
+         iter != mChildList.end(); iter++)
     {
+        const LLViewerObject* child = *iter;
         any_selected = any_selected || child->isSelected();
     }
     return any_selected;
 }
 
-void LLViewerObject::setSelected(BOOL sel)
+void LLViewerObject::setSelected(bool sel)
 {
     mUserSelected = sel;
     resetRot();
@@ -806,8 +819,10 @@ bool LLViewerObject::isReturnable()
 // [/RLVa:KB]
     std::vector<LLBBox> boxes;
     boxes.push_back(LLBBox(getPositionRegion(), getRotationRegion(), getScale() * -0.5f, getScale() * 0.5f).getAxisAligned());
-    for (const LLViewerObject* child : mChildList)
+    for (child_list_t::iterator iter = mChildList.begin();
+         iter != mChildList.end(); iter++)
     {
+        LLViewerObject* child = *iter;
         boxes.push_back( LLBBox(child->getPositionRegion(), child->getRotationRegion(), child->getScale() * -0.5f, child->getScale() * 0.5f).getAxisAligned());
     }
 
@@ -832,8 +847,9 @@ bool LLViewerObject::isReturnable()
             //to test for any edge overlap
             buildReturnablesForChildrenVO( returnables, this, pTargetRegion );
             //Add it's children
-            for (LLViewerObject* pChild : mChildList)
+            for (child_list_t::iterator iter = mChildList.begin();  iter != mChildList.end(); iter++)
             {
+                LLViewerObject* pChild = *iter;
                 buildReturnablesForChildrenVO( returnables, pChild, pTargetRegion );
             }
         }
@@ -871,8 +887,9 @@ void LLViewerObject::buildReturnablesForChildrenVO( std::vector<PotentialReturna
     constructAndAddReturnable( returnables, pChild, pTargetRegion );
 
     //We want to handle any children VO's as well
-    for (LLViewerObject* pChildofChild : mChildList)
+    for (child_list_t::iterator iter = pChild->mChildList.begin();  iter != pChild->mChildList.end(); iter++)
     {
+        LLViewerObject* pChildofChild = *iter;
         buildReturnablesForChildrenVO( returnables, pChildofChild, pTargetRegion );
     }
 }
@@ -907,20 +924,22 @@ bool LLViewerObject::crossesParcelBounds()
 {
     std::vector<LLBBox> boxes;
     boxes.push_back(LLBBox(getPositionRegion(), getRotationRegion(), getScale() * -0.5f, getScale() * 0.5f).getAxisAligned());
-    for (const LLViewerObject* child : mChildList)
+    for (child_list_t::iterator iter = mChildList.begin();
+         iter != mChildList.end(); iter++)
     {
+        LLViewerObject* child = *iter;
         boxes.push_back(LLBBox(child->getPositionRegion(), child->getRotationRegion(), child->getScale() * -0.5f, child->getScale() * 0.5f).getAxisAligned());
     }
 
     return mRegionp && mRegionp->objectsCrossParcel(boxes);
 }
 
-BOOL LLViewerObject::setParent(LLViewerObject* parent)
+bool LLViewerObject::setParent(LLViewerObject* parent)
 {
     if(mParent != parent)
     {
         LLViewerObject* old_parent = (LLViewerObject*)mParent ;
-        BOOL ret = LLPrimitive::setParent(parent);
+        bool ret = LLPrimitive::setParent(parent);
         if(ret && old_parent && parent)
         {
             old_parent->removeChild(this) ;
@@ -928,14 +947,14 @@ BOOL LLViewerObject::setParent(LLViewerObject* parent)
         return ret ;
     }
 
-    return FALSE ;
+    return false ;
 }
 
 void LLViewerObject::addChild(LLViewerObject *childp)
 {
-    for (const LLViewerObject* child : mChildList)
+    for (child_list_t::iterator i = mChildList.begin(); i != mChildList.end(); ++i)
     {
-        if (child == childp)
+        if (*i == childp)
         {   //already has child
             return;
         }
@@ -956,6 +975,24 @@ void LLViewerObject::addChild(LLViewerObject *childp)
         {
             mSeatCount++;
         }
+        else
+        {
+            if (auto ws_server = LLScriptEditorWSServer::getServer())
+            {
+                // If the child was itself a published root, unpublish it — it is now a child prim
+                if (ws_server->isObjectPublished(childp->getID()))
+                {
+                    ws_server->unpublishObject(childp->getID(), "linked");
+                }
+
+                // If our root is a published object, notify of the structural change
+                LLUUID root_id = getRootEdit()->getID();
+                if (ws_server->isObjectPublished(root_id))
+                {
+                    ws_server->onLinksetChildAdded(root_id, childp);
+                }
+            }
+        }
     }
 }
 
@@ -969,7 +1006,7 @@ void LLViewerObject::afterReparent()
 
 void LLViewerObject::removeChild(LLViewerObject *childp)
 {
-    for (auto i = mChildList.begin(), end = mChildList.end(); i != end; ++i)
+    for (child_list_t::iterator i = mChildList.begin(); i != mChildList.end(); ++i)
     {
         if (*i == childp)
         {
@@ -996,16 +1033,30 @@ void LLViewerObject::removeChild(LLViewerObject *childp)
     if (childp->isSelected())
     {
         LLSelectMgr::getInstance()->deselectObjectAndFamily(childp);
-        BOOL add_to_end = TRUE;
+        bool add_to_end = true;
         LLSelectMgr::getInstance()->selectObjectAndFamily(childp, add_to_end);
+    }
+
+    // Notify WS server of linkset structure change
+    if (!isDead() && !childp->isDead() && !childp->isAvatar())
+    {
+        if (auto ws_server = LLScriptEditorWSServer::getServer())
+        {
+            if (ws_server->isObjectPublished(getID()))
+            {
+                ws_server->onLinksetChildRemoved(getID(), childp->getID());
+            }
+        }
     }
 }
 
 void LLViewerObject::addThisAndAllChildren(std::vector<LLViewerObject*>& objects)
 {
     objects.push_back(this);
-    for (LLViewerObject* child : mChildList)
+    for (child_list_t::iterator iter = mChildList.begin();
+         iter != mChildList.end(); iter++)
     {
+        LLViewerObject* child = *iter;
         if (!child->isAvatar())
         {
             child->addThisAndAllChildren(objects);
@@ -1021,8 +1072,10 @@ void LLViewerObject::addThisAndNonJointChildren(std::vector<LLViewerObject*>& ob
     {
         return;
     }
-    for (LLViewerObject* child : mChildList)
+    for (child_list_t::iterator iter = mChildList.begin();
+         iter != mChildList.end(); iter++)
     {
+        LLViewerObject* child = *iter;
         if ( (!child->isAvatar()))
         {
             child->addThisAndNonJointChildren(objects);
@@ -1030,36 +1083,38 @@ void LLViewerObject::addThisAndNonJointChildren(std::vector<LLViewerObject*>& ob
     }
 }
 
-//BOOL LLViewerObject::isChild(LLViewerObject *childp) const
+//bool LLViewerObject::isChild(LLViewerObject *childp) const
 // [RLVa:KB] - Checked: 2011-05-28 (RLVa-1.4.0a) | Added: RLVa-1.4.0a
-BOOL LLViewerObject::isChild(const LLViewerObject *childp) const
+bool LLViewerObject::isChild(const LLViewerObject *childp) const
 // [/RLVa:KB]
 {
-    for (const LLViewerObject* testchild : mChildList)
+    for (child_list_t::const_iterator iter = mChildList.begin();
+         iter != mChildList.end(); iter++)
     {
+        LLViewerObject* testchild = *iter;
         if (testchild == childp)
-            return TRUE;
+            return true;
     }
-    return FALSE;
+    return false;
 }
 
-// returns TRUE if at least one avatar is sitting on this object
-BOOL LLViewerObject::isSeat() const
+// returns true if at least one avatar is sitting on this object
+bool LLViewerObject::isSeat() const
 {
     return mSeatCount > 0;
 }
 
-BOOL LLViewerObject::setDrawableParent(LLDrawable* parentp)
+bool LLViewerObject::setDrawableParent(LLDrawable* parentp)
 {
     if (mDrawable.isNull())
     {
-        return FALSE;
+        return false;
     }
 
-    BOOL ret = mDrawable->mXform.setParent(parentp ? &parentp->mXform : NULL);
+    bool ret = mDrawable->mXform.setParent(parentp ? &parentp->mXform : NULL);
     if(!ret)
     {
-        return FALSE ;
+        return false ;
     }
     LLDrawable* old_parent = mDrawable->mParent;
     mDrawable->mParent = parentp;
@@ -1075,11 +1130,11 @@ BOOL LLViewerObject::setDrawableParent(LLDrawable* parentp)
         || (parentp && parentp->isActive()))
     {
         // *TODO we should not be relying on setDrawable parent to call markMoved
-        gPipeline.markMoved(mDrawable, FALSE);
+        gPipeline.markMoved(mDrawable, false);
     }
     else if (!mDrawable->isAvatar())
     {
-        mDrawable->updateXform(TRUE);
+        mDrawable->updateXform(true);
         /*if (!mDrawable->getSpatialGroup())
         {
             mDrawable->movePartition();
@@ -1090,7 +1145,7 @@ BOOL LLViewerObject::setDrawableParent(LLDrawable* parentp)
 }
 
 // Show or hide particles, icon and HUD
-void LLViewerObject::hideExtraDisplayItems( BOOL hidden )
+void LLViewerObject::hideExtraDisplayItems( bool hidden )
 {
     if( mPartSourcep.notNull() )
     {
@@ -1120,7 +1175,7 @@ U32 LLViewerObject::checkMediaURL(const std::string &media_url)
         mMedia = new LLViewerObjectMedia;
         mMedia->mMediaURL = media_url;
         mMedia->mMediaType = LLViewerObject::MEDIA_SET;
-        mMedia->mPassedWhitelist = FALSE;
+        mMedia->mPassedWhitelist = false;
     }
     else if (mMedia)
     {
@@ -1142,7 +1197,7 @@ U32 LLViewerObject::checkMediaURL(const std::string &media_url)
                 retval |= MEDIA_URL_UPDATED;
             }
             mMedia->mMediaURL = media_url;
-            mMedia->mPassedWhitelist = FALSE;
+            mMedia->mPassedWhitelist = false;
         }
     }
     return retval;
@@ -1173,22 +1228,59 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                      LLDataPacker *dp)
 {
     LL_PROFILE_ZONE_SCOPED;
-#ifdef SHOW_DEBUG
     LL_DEBUGS_ONCE("SceneLoadTiming") << "Received viewer object data" << LL_ENDL;
 
     LL_DEBUGS("ObjectUpdate") << " mesgsys " << mesgsys << " dp " << dp << " id " << getID() << " update_type " << (S32) update_type << LL_ENDL;
-    dumpStack("ObjectUpdateStack");
-#endif
+
+    // The ObjectData field's forms are ALObjectMotion's. Each starts at the
+    // beginning of the field, and a longer form of a kind is a shorter one
+    // followed by data this viewer does not read, which allows new data in the
+    // future without breaking current viewers.
 
     U32 retval = 0x0;
 
-    auto& worldInst = LLWorld::instance();
-
     // If region is removed from the list it is also deleted.
-    if (!worldInst.isRegionListed(mRegionp))
+    if (!LLWorld::instance().isRegionListed(mRegionp))
     {
         LL_WARNS() << "Updating object in an invalid region" << LL_ENDL;
         return retval;
+    }
+
+    // Has this message been overtaken by one already applied? Decided here, before the decode can
+    // run setRegion() and zero the counter, and against the sender rather than the counter alone:
+    // packet ids are per circuit, so they only order messages from the sim that issued them, and
+    // the first message after a handoff must not be measured against the old sim's sequence.
+    //
+    // What a stale message loses depends on what it carries. A terse update is nothing but motion,
+    // and a newer packet has already said where this object is and how it moves, so the whole
+    // thing is dropped -- and dropped now, before any of it is read. A full update also carries the
+    // state the simulator only sends on change (parenting, textures, scale, flags, extra params),
+    // which no later packet repeats; that part is still applied below, and only the motion and the
+    // position are withheld. The full decode also has to run to the end for a subclass's sake:
+    // LLVOVolume reads its volume parameters and texture entries from the same data packer,
+    // starting wherever this function leaves it.
+    bool stale_update = false;
+    if (mesgsys != NULL)
+    {
+        U32 packet_id = mesgsys->getCurrentRecvPacketID();
+        if (mesgsys->getSender() != mRegionp->getHost())
+        {
+            mLatestRecvPacketID = packet_id;
+        }
+        else if (packet_id < mLatestRecvPacketID &&
+                 mLatestRecvPacketID - packet_id < 65536)
+        {
+            stale_update = true;
+        }
+        else
+        {
+            mLatestRecvPacketID = packet_id;
+        }
+
+        if (stale_update && update_type == OUT_TERSE_IMPROVED)
+        {
+            return retval;
+        }
     }
 
     // Coordinates of objects on simulators are region-local.
@@ -1197,14 +1289,16 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
     if(mesgsys != NULL)
     {
         mesgsys->getU64Fast(_PREHASH_RegionData, _PREHASH_RegionHandle, region_handle);
-        LLViewerRegion* regionp = worldInst.getRegionFromHandle(region_handle);
+        LLViewerRegion* regionp = LLWorld::getInstance()->getRegionFromHandle(region_handle);
         if(regionp != mRegionp && regionp && mRegionp)//region cross
         {
             //this is the redundant position and region update, but it is necessary in case the viewer misses the following
             //position and region update messages from sim.
             //this redundant update should not cause any problems.
-            LLVector3 delta_pos =  mRegionp->getOriginAgent() - regionp->getOriginAgent();
-            setPositionParent(getPosition() + delta_pos); //update to the new region position immediately.
+            if (const auto position = ALObjectUpdate::positionOnCrossing(getPosition(), mRegionp->getOriginAgent(), regionp->getOriginAgent(), isRoot()))
+            {
+                setPositionParent(*position); //update to the new region position immediately.
+            }
             setRegion(regionp) ; //change the region.
         }
         else
@@ -1229,7 +1323,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
         U32 x, y;
         from_region_handle(region_handle, &x, &y);
 
-        LL_ERRS() << "Object has invalid region " << x << ":" << y << "!" << LL_ENDL;
+        LL_WARNS("UpdateFail") << "Object has invalid region " << x << ":" << y << "!" << LL_ENDL;
         return retval;
     }
 
@@ -1246,19 +1340,22 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
     // Use getPosition, not getPositionRegion, since this is what we're comparing directly against.
     LLVector3 test_pos_parent = getPosition();
 
-    // This needs to match the largest size below. See switch(length)
+    // Where prediction had got to. test_pos_parent is the same value but gets quantized in the
+    // terse path to make the "did it move" comparison fair, so keep an unrounded copy for the
+    // prediction residual logged at the end of this function.
+    const LLVector3 predicted_pos_parent = test_pos_parent;
+
+    // This needs to match the largest form ALObjectMotion decodes
     U8  data[MAX_OBJECT_BINARY_DATA_SIZE];
 
-#ifdef LL_BIG_ENDIAN
-    U16 valswizzle[4];
-#endif
-    U16 *val;
-    const F32 size = mRegionp->getWidth();
-    const F32 MAX_HEIGHT = worldInst.getRegionMaxHeight();
-    const F32 MIN_HEIGHT = worldInst.getRegionMinHeight();
-    S32 length;
-    S32 count;
+    const F32 size = LLWorld::getInstance()->getRegionWidthInMeters();
+    const F32 MAX_HEIGHT = LLWorld::getInstance()->getRegionMaxHeight();
+    const F32 MIN_HEIGHT = LLWorld::getInstance()->getRegionMinHeight();
+    S32 length = 0;
     S32 this_update_precision = 32;     // in bits
+    // An ObjectData field of a length that is none of its forms leaves the
+    // object's motion as it was.
+    bool motion_read = true;
 
     // Temporaries, because we need to compare w/ previous to set dirty flags...
     LLVector3 new_pos_parent;
@@ -1268,6 +1365,11 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
     LLVector3 old_angv = getAngularVelocity();
     LLQuaternion new_rot;
     LLVector3 new_scale = getScale();
+
+    // The decode writes velocity and acceleration straight into the object. These are what a stale
+    // full update hands back once it has been decoded for everything else.
+    const LLVector3 old_vel = getVelocity();
+    const LLVector3 old_acc = getAcceleration();
 
     U32 parent_id = 0;
     U8  material = 0;
@@ -1294,7 +1396,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
 #endif
                 //clear cost and linkset cost
                 setObjectCostStale();
-                if (isSelected())
+                if (isSelected() && gFloaterTools)
                 {
                     gFloaterTools->dirty();
                 }
@@ -1317,7 +1419,10 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                 mesgsys->getU8Fast(  _PREHASH_ObjectData, _PREHASH_ClickAction, click_action, block_num);
                 mesgsys->getVector3Fast(_PREHASH_ObjectData, _PREHASH_Scale, new_scale, block_num );
                 length = mesgsys->getSizeFast(_PREHASH_ObjectData, block_num, _PREHASH_ObjectData);
-                mesgsys->getBinaryDataFast(_PREHASH_ObjectData, _PREHASH_ObjectData, data, length, block_num, MAX_OBJECT_BINARY_DATA_SIZE);
+                if (length > 0 && length <= MAX_OBJECT_BINARY_DATA_SIZE)
+                {
+                    mesgsys->getBinaryDataFast(_PREHASH_ObjectData, _PREHASH_ObjectData, data, length, block_num, MAX_OBJECT_BINARY_DATA_SIZE);
+                }
 
                 mTotalCRC = crc;
                 // Might need to update mSourceMuted here to properly pick up new radius
@@ -1332,160 +1437,42 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                     setMaterial(material);
                     if (mDrawable.notNull())
                     {
-                        gPipeline.markMoved(mDrawable, FALSE); // undamped
+                        gPipeline.markMoved(mDrawable, false); // undamped
                     }
                 }
                 setClickAction(click_action);
 
-                count = 0;
-                LLVector4 collision_plane;
-
-                switch(length)
+                ALObjectMotion motion;
+                if (motion.decodeFull(data, length))
                 {
-                case (60 + 16):
                     // pull out collision normal for avatar
-                    htolememcpy(collision_plane.mV, &data[count], MVT_LLVector4, sizeof(LLVector4));
-                    ((LLVOAvatar*)this)->setFootPlane(collision_plane);
-                    count += sizeof(LLVector4);
-                    // fall through
-                case 60:
+                    LLVOAvatar* avatar = asAvatar();
+                    if (motion.mHasFootPlane && avatar)
+                    {
+                        avatar->setFootPlane(motion.mFootPlane);
+                    }
+
+                    // this is a full precision update
                     this_update_precision = 32;
-                    // this is a terse update
-                    // pos
-                    htolememcpy(new_pos_parent.mV, &data[count], MVT_LLVector3, sizeof(LLVector3));
-                    count += sizeof(LLVector3);
-                    // vel
-                    htolememcpy((void*)getVelocity().mV, &data[count], MVT_LLVector3, sizeof(LLVector3));
-                    count += sizeof(LLVector3);
-                    // acc
-                    htolememcpy((void*)getAcceleration().mV, &data[count], MVT_LLVector3, sizeof(LLVector3));
-                    count += sizeof(LLVector3);
-                    // theta
-                    {
-                        LLVector3 vec;
-                        htolememcpy(vec.mV, &data[count], MVT_LLVector3, sizeof(LLVector3));
-                        new_rot.unpackFromVector3(vec);
-                    }
-                    count += sizeof(LLVector3);
-                    // omega
-                    htolememcpy((void*)new_angv.mV, &data[count], MVT_LLVector3, sizeof(LLVector3));
-                    if (new_angv.isExactlyZero())
+                    new_pos_parent = motion.mPosition;
+                    setVelocity(motion.mVelocity);
+                    setAcceleration(motion.mAcceleration);
+                    new_rot = motion.mRotation;
+                    new_angv = motion.mAngularVelocity;
+                    if (ALObjectUpdate::resetsSpin(new_angv, stale_update))
                     {
                         // reset rotation time
                         resetRot();
                     }
                     setAngularVelocity(new_angv);
-#if LL_DARWIN
-                    if (length == 76)
-                    {
-                        setAngularVelocity(LLVector3::zero);
-                    }
-#endif
-                    break;
-                case(32 + 16):
-                    // pull out collision normal for avatar
-                    htolememcpy(collision_plane.mV, &data[count], MVT_LLVector4, sizeof(LLVector4));
-                    ((LLVOAvatar*)this)->setFootPlane(collision_plane);
-                    count += sizeof(LLVector4);
-                    // fall through
-                case 32:
-                    this_update_precision = 16;
-                    test_pos_parent.quantize16(-0.5f*size, 1.5f*size, MIN_HEIGHT, MAX_HEIGHT);
-
-                    // This is a terse 16 update, so treat data as an array of U16's.
-#ifdef LL_BIG_ENDIAN
-                    htolememcpy(valswizzle, &data[count], MVT_U16Vec3, 6);
-                    val = valswizzle;
-#else
-                    val = (U16 *) &data[count];
-#endif
-                    count += sizeof(U16)*3;
-                    new_pos_parent.mV[VX] = U16_to_F32(val[VX], -0.5f*size, 1.5f*size);
-                    new_pos_parent.mV[VY] = U16_to_F32(val[VY], -0.5f*size, 1.5f*size);
-                    new_pos_parent.mV[VZ] = U16_to_F32(val[VZ], MIN_HEIGHT, MAX_HEIGHT);
-
-#ifdef LL_BIG_ENDIAN
-                    htolememcpy(valswizzle, &data[count], MVT_U16Vec3, 6);
-                    val = valswizzle;
-#else
-                    val = (U16 *) &data[count];
-#endif
-                    count += sizeof(U16)*3;
-                    setVelocity(LLVector3(U16_to_F32(val[VX], -size, size),
-                                                       U16_to_F32(val[VY], -size, size),
-                                                       U16_to_F32(val[VZ], -size, size)));
-
-#ifdef LL_BIG_ENDIAN
-                    htolememcpy(valswizzle, &data[count], MVT_U16Vec3, 6);
-                    val = valswizzle;
-#else
-                    val = (U16 *) &data[count];
-#endif
-                    count += sizeof(U16)*3;
-                    setAcceleration(LLVector3(U16_to_F32(val[VX], -size, size),
-                                                           U16_to_F32(val[VY], -size, size),
-                                                           U16_to_F32(val[VZ], -size, size)));
-
-#ifdef LL_BIG_ENDIAN
-                    htolememcpy(valswizzle, &data[count], MVT_U16Quat, 4);
-                    val = valswizzle;
-#else
-                    val = (U16 *) &data[count];
-#endif
-                    count += sizeof(U16)*4;
-                    new_rot.mQ[VX] = U16_to_F32(val[VX], -1.f, 1.f);
-                    new_rot.mQ[VY] = U16_to_F32(val[VY], -1.f, 1.f);
-                    new_rot.mQ[VZ] = U16_to_F32(val[VZ], -1.f, 1.f);
-                    new_rot.mQ[VW] = U16_to_F32(val[VW], -1.f, 1.f);
-
-#ifdef LL_BIG_ENDIAN
-                    htolememcpy(valswizzle, &data[count], MVT_U16Vec3, 6);
-                    val = valswizzle;
-#else
-                    val = (U16 *) &data[count];
-#endif
-                    new_angv.setVec(U16_to_F32(val[VX], -size, size),
-                                        U16_to_F32(val[VY], -size, size),
-                                        U16_to_F32(val[VZ], -size, size));
-                    if (new_angv.isExactlyZero())
-                    {
-                        // reset rotation time
-                        resetRot();
-                    }
-                    setAngularVelocity(new_angv);
-                    break;
-
-                case 16:
-                    this_update_precision = 8;
-                    test_pos_parent.quantize8(-0.5f*size, 1.5f*size, MIN_HEIGHT, MAX_HEIGHT);
-                    // this is a terse 8 update
-                    new_pos_parent.mV[VX] = U8_to_F32(data[0], -0.5f*size, 1.5f*size);
-                    new_pos_parent.mV[VY] = U8_to_F32(data[1], -0.5f*size, 1.5f*size);
-                    new_pos_parent.mV[VZ] = U8_to_F32(data[2], MIN_HEIGHT, MAX_HEIGHT);
-
-                    setVelocity(U8_to_F32(data[3], -size, size),
-                                U8_to_F32(data[4], -size, size),
-                                U8_to_F32(data[5], -size, size) );
-
-                    setAcceleration(U8_to_F32(data[6], -size, size),
-                                    U8_to_F32(data[7], -size, size),
-                                    U8_to_F32(data[8], -size, size) );
-
-                    new_rot.mQ[VX] = U8_to_F32(data[9], -1.f, 1.f);
-                    new_rot.mQ[VY] = U8_to_F32(data[10], -1.f, 1.f);
-                    new_rot.mQ[VZ] = U8_to_F32(data[11], -1.f, 1.f);
-                    new_rot.mQ[VW] = U8_to_F32(data[12], -1.f, 1.f);
-
-                    new_angv.setVec(U8_to_F32(data[13], -size, size),
-                                        U8_to_F32(data[14], -size, size),
-                                        U8_to_F32(data[15], -size, size) );
-                    if (new_angv.isExactlyZero())
-                    {
-                        // reset rotation time
-                        resetRot();
-                    }
-                    setAngularVelocity(new_angv);
-                    break;
+                }
+                else
+                {
+                    // length values 48, 32 and 16 were once in viewer code but
+                    //   are never sent by the SL simulator
+                    motion_read = false;
+                    LL_WARNS("UpdateFail") << "Unexpected ObjectData buffer size " << length
+                        << " for " << getID() << " with OUT_FULL message" << LL_ENDL;
                 }
 
                 ////////////////////////////////////////////////////
@@ -1516,22 +1503,47 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                 }
 
                 // Clear out any existing generic data
-                if (mData)
-                {
-                    delete [] mData;
-                }
+                mData.clear();
+
+                // Dec 2023 new generic data:
+                //    Trees work as before, this field contains genome data
+                //    Not a tree:  root objects send 1 byte with the number of
+                //      total prims in the linkset
+                //    If the generic data size is zero, then number of prims is 1
+                //
+                // Viewers should not check for specific data sizes exactly, but if
+                // the field has data, process it from the start and ignore the remainder.
 
                 // Check for appended generic data
+                const S32 GENERIC_DATA_BUFFER_SIZE = 16;
                 S32 data_size = mesgsys->getSizeFast(_PREHASH_ObjectData, block_num, _PREHASH_Data);
-                if (data_size <= 0)
-                {
-                    mData = NULL;
-                }
-                else
-                {
-                    // ...has generic data
-                    mData = new U8[data_size];
-                    mesgsys->getBinaryDataFast(_PREHASH_ObjectData, _PREHASH_Data, mData, data_size, block_num);
+                if (data_size > 0)
+                {    // has generic data
+                    if (getPCode() == LL_PCODE_LEGACY_TREE || getPCode() == LL_PCODE_TREE_NEW)
+                    {
+                        mData.resize(data_size);
+                        mesgsys->getBinaryDataFast(_PREHASH_ObjectData, _PREHASH_Data, mData.data(), data_size, block_num);
+                        LL_DEBUGS("NewObjectData") << "Read " << data_size << " bytes tree genome data for " << getID() << ", pcode "
+                                             << getPCodeString() << ", value " << (S32) mData[0] << LL_ENDL;
+                    }
+                    else
+                    {   // Extract number of prims
+                        // The field is read whole, its own size given as the
+                        // size to read: the reader holds any other to be an
+                        // error. A field of more than the buffer's bytes
+                        // takes them from the heap.
+                        boost::container::small_vector<U8, GENERIC_DATA_BUFFER_SIZE> generic_data(data_size);
+                        mesgsys->getBinaryDataFast(_PREHASH_ObjectData, _PREHASH_Data,
+                            generic_data.data(), data_size, block_num);
+                        // This is sample code to extract the number of prims
+                        //    Future viewers should use it for their own purposes
+                        if (!isAvatar())
+                        {
+                            S32 num_prims = (S32) generic_data[0];
+                            LL_DEBUGS("NewObjectData") << "Root prim " << getID() << " has "
+                                << num_prims << " prims in linkset" << LL_ENDL;
+                        }
+                    }
                 }
 
                 S32 text_size = mesgsys->getSizeFast(_PREHASH_ObjectData, block_num, _PREHASH_Text);
@@ -1564,7 +1576,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                     mHudText = temp_string;
                     mHudTextColor = LLColor4(coloru);
 
-                    setChanged(MOVED | SILHOUETTE);
+                    setChanged(MOVED);
                 }
                 else
                 {
@@ -1595,24 +1607,25 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                 S32 size = mesgsys->getSizeFast(_PREHASH_ObjectData, block_num, _PREHASH_ExtraParams);
                 if (size > 0)
                 {
-                    U8 *buffer = new U8[size];
-                    mesgsys->getBinaryDataFast(_PREHASH_ObjectData, _PREHASH_ExtraParams, buffer, size, block_num);
-                    LLDataPackerBinaryBuffer dp(buffer, size);
+                    // The field is at most 255 bytes, which fit in place.
+                    boost::container::small_vector<U8, 256> buffer(size);
+                    mesgsys->getBinaryDataFast(_PREHASH_ObjectData, _PREHASH_ExtraParams, buffer.data(), size, block_num);
+                    LLDataPackerBinaryBuffer dp(buffer.data(), size);
 
-                    U8 num_parameters;
-                    dp.unpackU8(num_parameters, "num_params");
-                    U8 param_block[MAX_OBJECT_PARAMS_SIZE];
-                    for (U8 param=0; param<num_parameters; ++param)
+                    // A block with an entry past its end has every parameter
+                    // switched off: each is marked unused above.
+                    LLNetworkData::Entries entries;
+                    if (LLNetworkData::unpackEntries(dp, entries))
                     {
-                        U16 param_type;
-                        S32 param_size;
-                        dp.unpackU16(param_type, "param_type");
-                        dp.unpackBinaryData(param_block, param_size, "param_data");
-                        //LL_INFOS() << "Param type: " << param_type << ", Size: " << param_size << LL_ENDL;
-                        LLDataPackerBinaryBuffer dp2(param_block, param_size);
-                        unpackParameterEntry(param_type, &dp2);
+                        for (const LLNetworkData::Entries::Entry& entry : entries.mEntries)
+                        {
+                            unpackParameterEntry(entry.mType, entries.mBytes.data() + entry.mOffset, entry.mSize);
+                        }
                     }
-                    delete[] buffer;
+                    else
+                    {
+                        LL_WARNS("UpdateFail") << "Extra parameter past the end of its block for " << getID() << LL_ENDL;
+                    }
                 }
 
                 for (size_t i = 0; i < mExtraParameterList.size(); ++i)
@@ -1621,7 +1634,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                     if (entry.in_use && !*entry.in_use)
                     {
                         // Send an update message in case it was formerly in use
-                        parameterChanged((i + 1) << 4, entry.data, FALSE, false);
+                        parameterChanged(((U16)i + 1) << 4, entry.data, false, false);
                     }
                 }
 
@@ -1634,146 +1647,41 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                 LL_INFOS() << "TI:" << getID() << LL_ENDL;
 #endif
                 length = mesgsys->getSizeFast(_PREHASH_ObjectData, block_num, _PREHASH_ObjectData);
-                mesgsys->getBinaryDataFast(_PREHASH_ObjectData, _PREHASH_ObjectData, data, length, block_num, MAX_OBJECT_BINARY_DATA_SIZE);
-                count = 0;
-                LLVector4 collision_plane;
-
-                switch(length)
+                if (length > 0 && length <= MAX_OBJECT_BINARY_DATA_SIZE)
                 {
-                case(60 + 16):
+                    mesgsys->getBinaryDataFast(_PREHASH_ObjectData, _PREHASH_ObjectData, data, length, block_num, MAX_OBJECT_BINARY_DATA_SIZE);
+                }
+
+                ALObjectMotion motion;
+                if (motion.decodeTerse(data, length, size, MIN_HEIGHT, MAX_HEIGHT))
+                {
                     // pull out collision normal for avatar
-                    htolememcpy(collision_plane.mV, &data[count], MVT_LLVector4, sizeof(LLVector4));
-                    ((LLVOAvatar*)this)->setFootPlane(collision_plane);
-                    count += sizeof(LLVector4);
-                    // fall through
-                case 60:
-                    // this is a terse 32 update
-                    // pos
-                    this_update_precision = 32;
-                    htolememcpy(new_pos_parent.mV, &data[count], MVT_LLVector3, sizeof(LLVector3));
-                    count += sizeof(LLVector3);
-                    // vel
-                    htolememcpy((void*)getVelocity().mV, &data[count], MVT_LLVector3, sizeof(LLVector3));
-                    count += sizeof(LLVector3);
-                    // acc
-                    htolememcpy((void*)getAcceleration().mV, &data[count], MVT_LLVector3, sizeof(LLVector3));
-                    count += sizeof(LLVector3);
-                    // theta
+                    LLVOAvatar* avatar = asAvatar();
+                    if (motion.mHasFootPlane && avatar)
                     {
-                        LLVector3 vec;
-                        htolememcpy(vec.mV, &data[count], MVT_LLVector3, sizeof(LLVector3));
-                        new_rot.unpackFromVector3(vec);
+                        avatar->setFootPlane(motion.mFootPlane);
                     }
-                    count += sizeof(LLVector3);
-                    // omega
-                    htolememcpy((void*)new_angv.mV, &data[count], MVT_LLVector3, sizeof(LLVector3));
-                    if (new_angv.isExactlyZero())
-                    {
-                        // reset rotation time
-                        resetRot();
-                    }
-                    setAngularVelocity(new_angv);
-#if LL_DARWIN
-                    if (length == 76)
-                    {
-                        setAngularVelocity(LLVector3::zero);
-                    }
-#endif
-                    break;
-                case(32 + 16):
-                    // pull out collision normal for avatar
-                    htolememcpy(collision_plane.mV, &data[count], MVT_LLVector4, sizeof(LLVector4));
-                    ((LLVOAvatar*)this)->setFootPlane(collision_plane);
-                    count += sizeof(LLVector4);
-                    // fall through
-                case 32:
-                    // this is a terse 16 update
+
+                    // this is a terse 16 bit quantized update
                     this_update_precision = 16;
                     test_pos_parent.quantize16(-0.5f*size, 1.5f*size, MIN_HEIGHT, MAX_HEIGHT);
 
-#ifdef LL_BIG_ENDIAN
-                    htolememcpy(valswizzle, &data[count], MVT_U16Vec3, 6);
-                    val = valswizzle;
-#else
-                    val = (U16 *) &data[count];
-#endif
-                    count += sizeof(U16)*3;
-                    new_pos_parent.mV[VX] = U16_to_F32(val[VX], -0.5f*size, 1.5f*size);
-                    new_pos_parent.mV[VY] = U16_to_F32(val[VY], -0.5f*size, 1.5f*size);
-                    new_pos_parent.mV[VZ] = U16_to_F32(val[VZ], MIN_HEIGHT, MAX_HEIGHT);
-
-#ifdef LL_BIG_ENDIAN
-                    htolememcpy(valswizzle, &data[count], MVT_U16Vec3, 6);
-                    val = valswizzle;
-#else
-                    val = (U16 *) &data[count];
-#endif
-                    count += sizeof(U16)*3;
-                    setVelocity(U16_to_F32(val[VX], -size, size),
-                                U16_to_F32(val[VY], -size, size),
-                                U16_to_F32(val[VZ], -size, size));
-
-#ifdef LL_BIG_ENDIAN
-                    htolememcpy(valswizzle, &data[count], MVT_U16Vec3, 6);
-                    val = valswizzle;
-#else
-                    val = (U16 *) &data[count];
-#endif
-                    count += sizeof(U16)*3;
-                    setAcceleration(U16_to_F32(val[VX], -size, size),
-                                    U16_to_F32(val[VY], -size, size),
-                                    U16_to_F32(val[VZ], -size, size));
-
-#ifdef LL_BIG_ENDIAN
-                    htolememcpy(valswizzle, &data[count], MVT_U16Quat, 8);
-                    val = valswizzle;
-#else
-                    val = (U16 *) &data[count];
-#endif
-                    count += sizeof(U16)*4;
-                    new_rot.mQ[VX] = U16_to_F32(val[VX], -1.f, 1.f);
-                    new_rot.mQ[VY] = U16_to_F32(val[VY], -1.f, 1.f);
-                    new_rot.mQ[VZ] = U16_to_F32(val[VZ], -1.f, 1.f);
-                    new_rot.mQ[VW] = U16_to_F32(val[VW], -1.f, 1.f);
-
-#ifdef LL_BIG_ENDIAN
-                    htolememcpy(valswizzle, &data[count], MVT_U16Vec3, 6);
-                    val = valswizzle;
-#else
-                    val = (U16 *) &data[count];
-#endif
-                    new_angv.set(U16_to_F32(val[VX], -size, size),
-                                        U16_to_F32(val[VY], -size, size),
-                                        U16_to_F32(val[VZ], -size, size));
+                    new_pos_parent = motion.mPosition;
+                    setVelocity(motion.mVelocity);
+                    setAcceleration(motion.mAcceleration);
+                    new_rot = motion.mRotation;
+                    new_angv = motion.mAngularVelocity;
                     setAngularVelocity(new_angv);
-                    break;
-
-                case 16:
-                    // this is a terse 8 update
-                    this_update_precision = 8;
-                    test_pos_parent.quantize8(-0.5f*size, 1.5f*size, MIN_HEIGHT, MAX_HEIGHT);
-                    new_pos_parent.mV[VX] = U8_to_F32(data[0], -0.5f*size, 1.5f*size);
-                    new_pos_parent.mV[VY] = U8_to_F32(data[1], -0.5f*size, 1.5f*size);
-                    new_pos_parent.mV[VZ] = U8_to_F32(data[2], MIN_HEIGHT, MAX_HEIGHT);
-
-                    setVelocity(U8_to_F32(data[3], -size, size),
-                                U8_to_F32(data[4], -size, size),
-                                U8_to_F32(data[5], -size, size) );
-
-                    setAcceleration(U8_to_F32(data[6], -size, size),
-                                    U8_to_F32(data[7], -size, size),
-                                    U8_to_F32(data[8], -size, size) );
-
-                    new_rot.mQ[VX] = U8_to_F32(data[9], -1.f, 1.f);
-                    new_rot.mQ[VY] = U8_to_F32(data[10], -1.f, 1.f);
-                    new_rot.mQ[VZ] = U8_to_F32(data[11], -1.f, 1.f);
-                    new_rot.mQ[VW] = U8_to_F32(data[12], -1.f, 1.f);
-
-                    new_angv.set(U8_to_F32(data[13], -size, size),
-                                        U8_to_F32(data[14], -size, size),
-                                        U8_to_F32(data[15], -size, size) );
-                    setAngularVelocity(new_angv);
-                    break;
+                }
+                else
+                {
+                    // Previous viewers had code for length 76, 60 or 16 byte length
+                    // with full precision or 8 bit quanitzation, but the
+                    // SL servers will never send those data formats.  If you ever see this
+                    // warning in Second Life, please file a bug report
+                    motion_read = false;
+                    LL_WARNS("UpdateFail") << "Unexpected ObjectData buffer size " << length << " for " << getID()
+                                           << " with OUT_FULL message" << LL_ENDL;
                 }
 
                 U8 state;
@@ -1783,13 +1691,13 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
             }
 
         default:
+            LL_WARNS("UpdateFail") << "Unknown uncompressed update type " << update_type << " for " << getID() << LL_ENDL;
             break;
-
         }
     }
     else
     {
-        // handle the compressed case
+        // handle the compressed case - have dp datapacker
         LLUUID sound_uuid;
         LLUUID  owner_id;
         F32    gain = 0;
@@ -1816,7 +1724,10 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                 {
                     LLVector4 collision_plane;
                     dp->unpackVector4(collision_plane, "Plane");
-                    ((LLVOAvatar*)this)->setFootPlane(collision_plane);
+                    if (LLVOAvatar* avatar = asAvatar())
+                    {
+                        avatar->setFootPlane(collision_plane);
+                    }
                 }
                 test_pos_parent = getPosition();
                 dp->unpackVector3(new_pos_parent, "Pos");
@@ -1858,7 +1769,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
 #endif
                 setObjectCostStale();
 
-                if (isSelected())
+                if (isSelected() && gFloaterTools)
                 {
                     gFloaterTools->dirty();
                 }
@@ -1872,7 +1783,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                     setMaterial(material);
                     if (mDrawable.notNull())
                     {
-                        gPipeline.markMoved(mDrawable, FALSE); // undamped
+                        gPipeline.markMoved(mDrawable, false); // undamped
                     }
                 }
                 dp->unpackU8(click_action, "ClickAction");
@@ -1906,26 +1817,9 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                     parent_id = 0;
                 }
 
-                S32 sp_size;
-                U32 size;
-                if (value & 0x2)
-                {
-                    sp_size = 1;
-                    delete [] mData;
-                    mData = new U8[1];
-                    dp->unpackU8(((U8*)mData)[0], "TreeData");
-                }
-                else if (value & 0x1)
-                {
-                    dp->unpackU32(size, "ScratchPadSize");
-                    delete [] mData;
-                    mData = new U8[size];
-                    dp->unpackBinaryData((U8 *)mData, sp_size, "PartData");
-                }
-                else
-                {
-                    mData = NULL;
-                }
+                // A tree's byte or a scratch pad, replacing the data before
+                // it, and none where the update holds neither.
+                unpackCompressedData(*dp, value, mData);
 
                 // Setup object text
                 if (!mText && (value & 0x4))
@@ -1984,25 +1878,40 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                     deleteParticleSource();
                 }
 
+                // Unpack extra params. An entry past the end of the update
+                // leaves nothing after it to read, so the update is refused:
+                // the object is dropped and asked for whole again.
+                LLNetworkData::Entries entries;
+                if (!LLNetworkData::unpackEntries(*dp, entries))
+                {
+                    LL_WARNS("UpdateFail") << "Extra parameter past the end of the compressed update for " << getID()
+                                           << ", refusing the update" << LL_ENDL;
+                    mRegionp->addCacheMissFull(getLocalID());
+                    gObjectList.killObject(this);
+                    return retval;
+                }
+
+                // So is one whose sound or name values run past its end,
+                // before any of what follows the entries is applied.
+                ALCompressedSoundAndNames sound_and_names;
+                if (!sound_and_names.unpack(*dp, value))
+                {
+                    LL_WARNS("UpdateFail") << "Sound or name values past the end of the compressed update for " << getID()
+                                           << ", refusing the update" << LL_ENDL;
+                    mRegionp->addCacheMissFull(getLocalID());
+                    gObjectList.killObject(this);
+                    return retval;
+                }
+
                 // Mark all extra parameters not used
                 for (auto& entry : mExtraParameterList)
                 {
                     if (entry.in_use) *entry.in_use = false;
                 }
 
-                // Unpack extra params
-                U8 num_parameters;
-                dp->unpackU8(num_parameters, "num_params");
-                U8 param_block[MAX_OBJECT_PARAMS_SIZE];
-                for (U8 param=0; param<num_parameters; ++param)
+                for (const LLNetworkData::Entries::Entry& entry : entries.mEntries)
                 {
-                    U16 param_type;
-                    S32 param_size;
-                    dp->unpackU16(param_type, "param_type");
-                    dp->unpackBinaryData(param_block, param_size, "param_data");
-                    //LL_INFOS() << "Param type: " << param_type << ", Size: " << param_size << LL_ENDL;
-                    LLDataPackerBinaryBuffer dp2(param_block, param_size);
-                    unpackParameterEntry(param_type, &dp2);
+                    unpackParameterEntry(entry.mType, entries.mBytes.data() + entry.mOffset, entry.mSize);
                 }
 
                 for (size_t i = 0; i < mExtraParameterList.size(); ++i)
@@ -2011,24 +1920,21 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                     if (entry.in_use && !*entry.in_use)
                     {
                         // Send an update message in case it was formerly in use
-                        parameterChanged((i + 1) << 4, entry.data, FALSE, false);
+                        parameterChanged(((U16)i + 1) << 4, entry.data, false, false);
                     }
                 }
 
                 if (value & 0x10)
                 {
-                    dp->unpackUUID(sound_uuid, "SoundUUID");
-                    dp->unpackF32(gain, "SoundGain");
-                    dp->unpackU8(sound_flags, "SoundFlags");
-                    dp->unpackF32(cutoff, "SoundRadius");
+                    sound_uuid = sound_and_names.mSoundID;
+                    gain = sound_and_names.mSoundGain;
+                    sound_flags = sound_and_names.mSoundFlags;
+                    cutoff = sound_and_names.mSoundRadius;
                 }
 
                 if (value & 0x100)
                 {
-                    std::string name_value_list;
-                    dp->unpackString(name_value_list, "NV");
-
-                    setNameValueList(name_value_list);
+                    setNameValueList(sound_and_names.mNameValues);
                 }
 
                 mTotalCRC = crc;
@@ -2050,6 +1956,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
             break;
 
         default:
+            LL_WARNS("UpdateFail") << "Unknown compressed update type " << update_type << " for " << getID() << LL_ENDL;
             break;
         }
     }
@@ -2057,7 +1964,9 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
     //
     // Fix object parenting.
     //
-    BOOL b_changed_status = FALSE;
+    bool b_changed_status = false;
+    // Whether this update names a parent the viewer has not got.
+    bool awaits_parent = false;
 
     if (OUT_TERSE_IMPROVED != update_type)
     {
@@ -2097,7 +2006,8 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                 if (sent_parentp && sent_parentp->getParent() == this)
                 {
                     // Try to recover if we attempt to attach a parent to its child
-                    LL_WARNS() << "Attempt to attach a parent to it's child: " << this->getID() << " to " << sent_parentp->getID() << LL_ENDL;
+                    LL_WARNS("UpdateFail") << "Attempt to attach a parent to it's child: " << this->getID() << " to "
+                                           << sent_parentp->getID() << LL_ENDL;
                     this->removeChild(sent_parentp);
                     sent_parentp->setDrawableParent(NULL);
                 }
@@ -2115,13 +2025,13 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                     //
 
                     // new parent is valid
-                    b_changed_status = TRUE;
+                    b_changed_status = true;
                     // ...no current parent, so don't try to remove child
                     if (mDrawable.notNull())
                     {
                         if (mDrawable->isDead() || !mDrawable->getVObj())
                         {
-                            LL_WARNS() << "Drawable is dead or no VObj!" << LL_ENDL;
+                            LL_WARNS("UpdateFail") << "Drawable is dead or no VObj!" << LL_ENDL;
                             sent_parentp->addChild(this);
                         }
                         else
@@ -2131,9 +2041,9 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                                 // Bad, we got a cycle somehow.
                                 // Kill both the parent and the child, and
                                 // set cache misses for both of them.
-                                LL_WARNS() << "Attempting to recover from parenting cycle!" << LL_ENDL;
-                                LL_WARNS() << "Killing " << sent_parentp->getID() << " and " << getID() << LL_ENDL;
-                                LL_WARNS() << "Adding to cache miss list" << LL_ENDL;
+                                LL_WARNS("UpdateFail") << "Attempting to recover from parenting cycle!  "
+                                            << "Killing " << sent_parentp->getID() << " and " << getID()
+                                            << ", Adding to cache miss list" << LL_ENDL;
                                 setParent(NULL);
                                 sent_parentp->setParent(NULL);
                                 getRegion()->addCacheMissFull(getLocalID());
@@ -2165,7 +2075,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                             // make sure this object gets a non-damped update
                             if (sent_parentp->mDrawable.notNull())
                             {
-                                gPipeline.markMoved(sent_parentp->mDrawable, FALSE); // undamped
+                                gPipeline.markMoved(sent_parentp->mDrawable, false); // undamped
                             }
                         }
                     }
@@ -2175,9 +2085,9 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                     }
 
                     // Show particles, icon and HUD
-                    hideExtraDisplayItems( FALSE );
+                    hideExtraDisplayItems( false );
 
-                    setChanged(MOVED | SILHOUETTE);
+                    setChanged(MOVED);
                 }
                 else
                 {
@@ -2200,9 +2110,10 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                         port = mRegionp->getHost().getPort();
                     }
                     gObjectList.orphanize(this, parent_id, ip, port);
+                    awaits_parent = true;
 
                     // Hide particles, icon and HUD
-                    hideExtraDisplayItems( TRUE );
+                    hideExtraDisplayItems( true );
                 }
             }
         }
@@ -2216,7 +2127,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
 
                 // Debugging for suspected problems with local ids.
                 //LLUUID parent_uuid;
-                //LLViewerObjectList::getUUIDFromLocal(parent_uuid, parent_id, mesgsys->getSenderIP(), mesgsys->getSenderPort() );
+                //gObjectList.getUUIDFromLocal(parent_uuid, parent_id, mesgsys->getSenderIP(), mesgsys->getSenderPort() );
                 //if (parent_uuid != cur_parentp->getID() )
                 //{
                 //  LL_ERRS() << "Local ID match but UUID mismatch of viewer object" << LL_ENDL;
@@ -2286,6 +2197,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
 
                         // We're an orphan, flag things appropriately.
                         gObjectList.orphanize(this, parent_id, ip, port);
+                        awaits_parent = true;
                     }
                 }
 
@@ -2293,7 +2205,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                 if (sent_parentp && sent_parentp != cur_parentp && sent_parentp != this)
                 {
                     // New parent is valid, detach and reattach
-                    b_changed_status = TRUE;
+                    b_changed_status = true;
                     if (mDrawable.notNull())
                     {
                         if (!setDrawableParent(sent_parentp->mDrawable)) // LLViewerObject::processUpdateMessage 2
@@ -2316,11 +2228,11 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
                     }
                     cur_parentp->removeChild(this);
                     sent_parentp->addChild(this);
-                    setChanged(MOVED | SILHOUETTE);
-                    sent_parentp->setChanged(MOVED | SILHOUETTE);
+                    setChanged(MOVED);
+                    sent_parentp->setChanged(MOVED);
                     if (sent_parentp->mDrawable.notNull())
                     {
-                        gPipeline.markMoved(sent_parentp->mDrawable, FALSE); // undamped
+                        gPipeline.markMoved(sent_parentp->mDrawable, false); // undamped
                     }
                 }
                 else if (!sent_parentp)
@@ -2342,7 +2254,7 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
 
                     if (remove_parent)
                     {
-                        b_changed_status = TRUE;
+                        b_changed_status = true;
                         if (mDrawable.notNull())
                         {
                             // clear parent to removeChild can put the drawable on the damped list
@@ -2351,22 +2263,29 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
 
                         cur_parentp->removeChild(this);
 
-                        setChanged(MOVED | SILHOUETTE);
+                        setChanged(MOVED);
 
                         if (mDrawable.notNull())
                         {
                             // make sure this object gets a non-damped update
-                            gPipeline.markMoved(mDrawable, FALSE); // undamped
+                            gPipeline.markMoved(mDrawable, false); // undamped
                         }
                     }
                 }
             }
         }
+
+        // An orphan goes by what its latest update says: where that names no parent, or one the viewer has, it waits
+        // no longer for the one it was given before.
+        if (mOrphaned && !awaits_parent)
+        {
+            gObjectList.unorphanize(this);
+        }
     }
 
     new_rot.normQuat();
 
-    if (sPingInterpolate && mesgsys != NULL)
+    if (sPingInterpolate && mesgsys != NULL && motion_read)
     {
         LLCircuitData *cdp = gMessageSystem->mCircuitInfo.findCircuit(mesgsys->getSender());
         if (cdp)
@@ -2389,24 +2308,22 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
     //
     //
 
-    // If we're going to skip this message, why are we
-    // doing all the parenting, etc above?
-    if(mesgsys != NULL)
+    // A stale full update stops here, with its parenting, textures, flags and extra params applied
+    // and its motion handed back. A newer packet has already reported this object's velocity, and
+    // that is what prediction continues from; the scale, position and rotation below are likewise
+    // older than what the object already holds.
+    if (stale_update)
     {
-    U32 packet_id = mesgsys->getCurrentRecvPacketID();
-    if (packet_id < mLatestRecvPacketID &&
-        mLatestRecvPacketID - packet_id < 65536)
-    {
-        //skip application of this message, it's old
+        setVelocity(old_vel);
+        setAcceleration(old_acc);
+        setAngularVelocity(old_angv);
         return retval;
-    }
-    mLatestRecvPacketID = packet_id;
     }
 
     // Set the change flags for scale
     if (new_scale != getScale())
     {
-        setChanged(SCALED | SILHOUETTE);
+        setChanged(SCALED);
         setScale(new_scale);  // Must follow setting permYouOwner()
     }
 
@@ -2417,11 +2334,12 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
     F32 vel_mag_sq = getVelocity().magVecSquared();
     F32 accel_mag_sq = getAcceleration().magVecSquared();
 
-    if (  ((b_changed_status)||(test_pos_parent != new_pos_parent))
-        ||(  (!isSelected())
-           &&(  (vel_mag_sq != 0.f)
-              ||(accel_mag_sq != 0.f)
-              ||(this_update_precision > mBestUpdatePrecision))))
+    if (motion_read
+        && (  ((b_changed_status)||(test_pos_parent != new_pos_parent))
+            ||(  (!isSelected())
+               &&(  (vel_mag_sq != 0.f)
+                  ||(accel_mag_sq != 0.f)
+                  ||(this_update_precision > mBestUpdatePrecision)))))
     {
         mBestUpdatePrecision = this_update_precision;
 
@@ -2453,8 +2371,9 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
         }
     }
 
-    if ((new_rot.isNotEqualEps(getRotation(), F_ALMOST_ZERO))
-        || (new_angv != old_angv))
+    if (motion_read
+        && ((new_rot.isNotEqualEps(getRotation(), F_ALMOST_ZERO))
+            || (new_angv != old_angv)))
     {
         if (new_rot != mPreviousRotation)
         {
@@ -2477,7 +2396,13 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
 
         // Set the rotation of the object followed by adjusting for the accumulated angular velocity (llSetTargetOmega)
         setRotation(new_rot * mAngularVelocityRot);
-        setChanged(ROTATED | SILHOUETTE);
+        if ((mFlags & FLAGS_SERVER_AUTOPILOT) && asAvatar() && asAvatar()->isSelf())
+        {
+            gAgent.resetAxes();
+            gAgent.rotate(new_rot);
+            gAgentCamera.resetView();
+        }
+        setChanged(ROTATED);
     }
 
     if ( gShowObjectUpdates )
@@ -2505,11 +2430,11 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
         (MAG_CUTOFF >= accel_mag_sq) &&
         (MAG_CUTOFF >= getAngularVelocity().magVecSquared()))
     {
-        mStatic = TRUE; // This object doesn't move!
+        mStatic = true; // This object doesn't move!
     }
     else
     {
-        mStatic = FALSE;
+        mStatic = false;
     }
 
 // BUG: This code leads to problems during group rotate and any scale operation.
@@ -2524,13 +2449,15 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
 //
     // Additionally, if any child is selected, need to update the dialogs and selection
     // center.
-    BOOL needs_refresh = mUserSelected;
-    for (const LLViewerObject* child : mChildList)
+    bool needs_refresh = mUserSelected;
+    for (child_list_t::iterator iter = mChildList.begin();
+         iter != mChildList.end(); iter++)
     {
+        LLViewerObject* child = *iter;
         needs_refresh = needs_refresh || child->mUserSelected;
     }
 
-    static LLCachedControl<bool> allow_select_avatar(gSavedSettings, "AllowSelectAvatar", FALSE);
+    static LLCachedControl<bool> allow_select_avatar(gSavedSettings, "AllowSelectAvatar", false);
     if (needs_refresh)
     {
         LLSelectMgr::getInstance()->updateSelectionCenter();
@@ -2550,8 +2477,33 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
     // much jumping and hopping around...
 
 //  U32 ping_delay = mesgsys->mCircuitInfo.getPingDelay();
-    mLastInterpUpdateSecs = LLFrameTimer::getElapsedSeconds();
-    mLastMessageUpdateSecs = mLastInterpUpdateSecs;
+    const F64 update_time = LLFrameTimer::getUptimeSeconds();
+
+    // Before the clocks move: how far the prediction had drifted by the time the real answer
+    // arrived. This is the reading that settles the direction of the timestep correction in
+    // ALMotionPredictor::finalVelocity -- under gravity the two candidate signs are about 44 mm
+    // apart over a 0.2 s update interval, which is far larger than the noise here.
+    if (mMotionPredictor.hasCadence() && !getAcceleration().isExactlyZero())
+    {
+        LL_DEBUGS("Interpolate") << "Prediction residual for " << getID()
+                                 << ": " << (predicted_pos_parent - getPosition())
+                                 << " after " << (update_time - mLastMessageUpdateSecs.value())
+                                 << "s, accel " << getAcceleration() << LL_ENDL;
+    }
+
+    if (motion_read)
+    {
+        // Record the arrival before the velocity is converted, so the observed rate is a property of
+        // the stream and not of what we then do with it.
+        mMotionPredictor.noteUpdate(update_time);
+
+        // The simulator reports velocity averaged over its own timestep. Convert once, here, rather
+        // than inside the per-frame integration where the correction picks up the viewer's frame rate.
+        setVelocity(ALMotionPredictor::finalVelocity(getVelocity(), getAcceleration()));
+
+        mLastInterpUpdateSecs = (F64Seconds)update_time;
+        mLastMessageUpdateSecs = mLastInterpUpdateSecs;
+    }
     if (mDrawable.notNull())
     {
         // Don't clear invisibility flag on update if still orphaned!
@@ -2574,9 +2526,9 @@ U32 LLViewerObject::processUpdateMessage(LLMessageSystem *mesgsys,
     return retval;
 }
 
-BOOL LLViewerObject::isActive() const
+bool LLViewerObject::isActive() const
 {
-    return TRUE;
+    return true;
 }
 
 //load flags from cache or from message
@@ -2603,15 +2555,17 @@ void LLViewerObject::idleUpdate(LLAgent &agent, const F64 &frame_time)
         {
             // calculate dt from last update
             F32 time_dilation = mRegionp ? mRegionp->getTimeDilation() : 1.0f;
-            F32 dt_raw = ((F64Seconds)frame_time - mLastInterpUpdateSecs).value();
+            F32 dt_raw = (F32)((F64Seconds)frame_time - mLastInterpUpdateSecs).value();
             F32 dt = time_dilation * dt_raw;
 
             applyAngularVelocity(dt);
 
             if (isAttachment())
-            {
+            {   // An attachment rides its joint, so there is no linear motion to predict -- but it
+                // still needs the drawable pass below. Returning here skipped clearChanged(SHIFTED),
+                // and a still attachment present at a region shift has no other route back into
+                // updateDrawable, so the flag latched and forced undamped motion from then on.
                 mLastInterpUpdateSecs = (F64Seconds)frame_time;
-                return;
             }
             else
             {   // Move object based on it's velocity and rotation
@@ -2619,7 +2573,7 @@ void LLViewerObject::idleUpdate(LLAgent &agent, const F64 &frame_time)
             }
         }
 
-        updateDrawable(FALSE);
+        updateDrawable(false);
     }
 }
 
@@ -2628,114 +2582,143 @@ void LLViewerObject::idleUpdate(LLAgent &agent, const F64 &frame_time)
 void LLViewerObject::interpolateLinearMotion(const F64SecondsImplicit& frame_time, const F32SecondsImplicit& dt_seconds)
 {
     // linear motion
-    // PHYSICS_TIMESTEP is used below to correct for the fact that the velocity in object
-    // updates represents the average velocity of the last timestep, rather than the final velocity.
-    // the time dilation above should guarantee that dt is never less than PHYSICS_TIMESTEP, theoretically
+    //
+    // The correction for update velocities being the average over the simulator's timestep rather
+    // than the velocity at its end is applied once, when the update lands -- see
+    // ALMotionPredictor::finalVelocity. It used to be folded into every frame here, on the stated
+    // assumption that time dilation keeps dt at or above the simulator timestep. Dilation only ever
+    // makes dt smaller, and any viewer running faster than the simulator's 45 Hz is already below
+    // it, so the correction term went negative and on the first frame of a fall -- where velocity
+    // is still near zero -- it was larger than the step it was correcting. Dropped objects moved
+    // upward before they moved down, at 60 fps and above and never at 45.
     //
     // *TODO: should also wrap linear accel/velocity in check
     // to see if object is selected, instead of explicitly
     // zeroing it out
 
-    F32 dt = dt_seconds;
+    // An update carrying a region handle the viewer does not know yet leaves mRegionp null without
+    // killing the object, and the clamps below read the region for every predicted position. The
+    // caller already guards this for the time dilation; do the same before predicting anything.
+    if (!mRegionp)
+    {
+        mLastInterpUpdateSecs = frame_time;
+        return;
+    }
+
+    const ALMotionPredictor::Tuning& tuning = sPredictionTuning;
+
+    // A frame that spans a stall -- a paused viewer, a snapshot floater holding FreezeTime, a long
+    // hitch -- would otherwise carry every moving object forward by the whole of it in one step.
+    F32 dt = ALMotionPredictor::clampFrameStep(dt_seconds, tuning);
     F64Seconds time_since_last_update = frame_time - mLastMessageUpdateSecs;
     if (time_since_last_update <= (F64Seconds)0.0 || dt <= 0.f)
     {
+        // Nothing to integrate this frame, but the clock still has to move: leaving it behind
+        // stores up the whole idle span as one huge dt the moment motion resumes.
+        mLastInterpUpdateSecs = frame_time;
         return;
     }
 
     LLVector3 accel = getAcceleration();
     LLVector3 vel   = getVelocity();
 
-    if (sMaxUpdateInterpolationTime <= (F64Seconds)0.0)
+    if (tuning.mMaxTime <= 0.f)
     {   // Old code path ... unbounded, simple interpolation
         if (!(accel.isExactlyZero() && vel.isExactlyZero()))
         {
-            LLVector3 pos   = (vel + (0.5f * (dt-PHYSICS_TIMESTEP)) * accel) * dt;
-
             // region local
-            setPositionRegion(pos + getPositionRegion());
+            setPositionRegion(ALMotionPredictor::positionDelta(vel, accel, dt) + getPositionRegion());
             setVelocity(vel + accel*dt);
 
             // for objects that are spinning but not translating, make sure to flag them as having moved
-            setChanged(MOVED | SILHOUETTE);
+            setChanged(MOVED);
         }
     }
     else if (!accel.isExactlyZero() || !vel.isExactlyZero())        // object is moving
     {   // Object is moving, and hasn't been too long since we got an update from the server
 
         // Calculate predicted position and velocity
-        LLVector3 new_pos = (vel + (0.5f * (dt-PHYSICS_TIMESTEP)) * accel) * dt;
+        LLVector3 new_pos = ALMotionPredictor::positionDelta(vel, accel, dt);
         LLVector3 new_v = accel * dt;
 
-        if (time_since_last_update > sPhaseOutUpdateInterpolationTime &&
-            sPhaseOutUpdateInterpolationTime > (F64Seconds)0.0)
-        {   // Haven't seen a viewer update in a while, check to see if the circuit is still active
-            if (mRegionp)
-            {   // The simulator will NOT send updates if the object continues normally on the path
-                // predicted by the velocity and the acceleration (often gravity) sent to the viewer
-                // So check to see if the circuit is blocked, which means the sim is likely in a long lag
-                LLCircuitData *cdp = gMessageSystem->mCircuitInfo.findCircuit( mRegionp->getHost() );
-                if (cdp)
+        // How much of that step to keep. No window can open before the configured phase-out time,
+        // so until then the answer is always "all of it" -- which also keeps the circuit lookup
+        // off the common path.
+        const F32 age = (F32)time_since_last_update.value();
+        if (tuning.mPhaseOutTime > 0.f && age > tuning.mPhaseOutTime)
+        {
+            // The simulator will NOT send updates if the object continues normally on the path
+            // predicted by the velocity and the acceleration (often gravity) sent to the viewer,
+            // so silence on its own is not a fault. What distinguishes the two is this object's
+            // own history: one that had been updating steadily and has now stopped is in trouble,
+            // one that has never established a rate is not evidence of anything.
+            ALMotionPredictor::Window window = mMotionPredictor.phaseOutWindow(tuning);
+
+            // The circuit is a second, independent signal -- if it is dead or blocked then nothing
+            // is arriving for any object on it, whatever this one's history says.
+            bool circuit_lost = true;
+            F64Seconds time_since_last_packet(0.0);
+            if (LLCircuitData* cdp = gMessageSystem->mCircuitInfo.findCircuit(mRegionp->getHost()))
+            {
+                time_since_last_packet = LLMessageSystem::getMessageTimeSeconds() - cdp->getLastPacketInTime();
+                circuit_lost = !cdp->isAlive() || cdp->isBlocked();
+            }
+
+            if (!tuning.mCadenceAware)
+            {   // The default: the taper engages only when the whole circuit looks broken. Any
+                // packet at all -- terrain, a ping, someone's chat -- refreshes that clock, so on
+                // a healthy connection prediction runs unbounded, which is what the simulator
+                // expects of an object it has stopped correcting. (ALInterpolationCadenceAware
+                // trades that for the object's own history, above.)
+                if (!circuit_lost && time_since_last_packet <= (F64Seconds)tuning.mPhaseOutTime)
                 {
-                    // Find out how many seconds since last packet arrived on the circuit
-                    F64Seconds time_since_last_packet = LLMessageSystem::getMessageTimeSeconds() - cdp->getLastPacketInTime();
-
-                    if (!cdp->isAlive() ||      // Circuit is dead or blocked
-                         cdp->isBlocked() ||    // or doesn't seem to be getting any packets
-                         (time_since_last_packet > sPhaseOutUpdateInterpolationTime))
-                    {
-                        // Start to reduce motion interpolation since we haven't seen a server update in a while
-                        F64Seconds time_since_last_interpolation = frame_time - mLastInterpUpdateSecs;
-                        F64 phase_out = 1.0;
-                        if (time_since_last_update > sMaxUpdateInterpolationTime)
-                        {   // Past the time limit, so stop the object
-                            phase_out = 0.0;
-                            //LL_INFOS() << "Motion phase out to zero" << LL_ENDL;
-
-                            // Kill angular motion as well.  Note - not adding this due to paranoia
-                            // about stopping rotation for llTargetOmega objects and not having it restart
-                            // setAngularVelocity(LLVector3::zero);
-                        }
-                        else if (mLastInterpUpdateSecs - mLastMessageUpdateSecs > sPhaseOutUpdateInterpolationTime)
-                        {   // Last update was already phased out a bit
-                            phase_out = (sMaxUpdateInterpolationTime - time_since_last_update) /
-                                        (sMaxUpdateInterpolationTime - time_since_last_interpolation);
-                            //LL_INFOS() << "Continuing motion phase out of " << (F32) phase_out << LL_ENDL;
-                        }
-                        else
-                        {   // Phase out from full value
-                            phase_out = (sMaxUpdateInterpolationTime - time_since_last_update) /
-                                        (sMaxUpdateInterpolationTime - sPhaseOutUpdateInterpolationTime);
-                            //LL_INFOS() << "Starting motion phase out of " << (F32) phase_out << LL_ENDL;
-                        }
-                        phase_out = llclamp(phase_out, 0.0, 1.0);
-
-                        new_pos = new_pos * ((F32) phase_out);
-                        new_v = new_v * ((F32) phase_out);
-                    }
+                    window = ALMotionPredictor::Window();
                 }
+            }
+            else if (circuit_lost && !window.isTapering())
+            {   // No rate established for this object, but its simulator has stopped talking
+                // altogether. Fall back to the configured window rather than coasting forever.
+                window.mStart = tuning.mPhaseOutTime;
+                window.mEnd   = llmax(tuning.mMaxTime, tuning.mPhaseOutTime);
+            }
+
+            // Note - not killing angular motion here, out of paranoia about stopping rotation for
+            // llTargetOmega objects and not having it restart.
+            const F32 phase_out = ALMotionPredictor::phaseOutFactor(age, window);
+            if (phase_out <= 0.f)
+            {
+                // Prediction has been given up on entirely, so hold where we are. Falling through
+                // would spend the terrain and region-edge clamps below on a zero-length step, and
+                // could still shift the object -- which is not what "stop predicting" should mean.
+                mLastInterpUpdateSecs = frame_time;
+                return;
+            }
+
+            if (phase_out < 1.f)
+            {
+                new_pos = new_pos * phase_out;
+                new_v = new_v * phase_out;
             }
         }
 
         new_pos = new_pos + getPositionRegion();
         new_v = new_v + vel;
 
-        auto& worldInst = LLWorld::instance();
 
         // Clamp interpolated position to minimum underground and maximum region height
         LLVector3d new_pos_global = mRegionp->getPosGlobalFromRegion(new_pos);
         F32 min_height;
         if (isAvatar())
         {   // Make a better guess about AVs not going underground
-            min_height = worldInst.resolveLandHeightGlobal(new_pos_global);
+            min_height = LLWorld::getInstance()->resolveLandHeightGlobal(new_pos_global, mRegionp);
             min_height += (0.5f * getScale().mV[VZ]);
         }
         else
         {   // This will put the object underground, but we can't tell if it will stop
             // at ground level or not
-            min_height = worldInst.getMinAllowedZ(this, new_pos_global);
+            min_height = LLWorld::getInstance()->getMinAllowedZ(this, new_pos_global);
             // Cap maximum height
-            new_pos.mV[VZ] = llmin(worldInst.getRegionMaxHeight(), new_pos.mV[VZ]);
+            new_pos.mV[VZ] = llmin(LLWorld::getInstance()->getRegionMaxHeight(), new_pos.mV[VZ]);
         }
 
         new_pos.mV[VZ] = llmax(min_height, new_pos.mV[VZ]);
@@ -2748,16 +2731,14 @@ void LLViewerObject::interpolateLinearMotion(const F64SecondsImplicit& frame_tim
             new_pos_global = mRegionp->getPosGlobalFromRegion(new_pos);     // Re-fetch in case it got clipped above
 
             // Clip the positions to known regions
-            LLVector3d clip_pos_global = worldInst.clipToVisibleRegions(old_pos_global, new_pos_global);
+            LLVector3d clip_pos_global = LLWorld::getInstance()->clipToVisibleRegions(old_pos_global, new_pos_global);
             if (clip_pos_global != new_pos_global)
             {
                 // Was clipped, so this means we hit a edge where there is no region to enter
                 LLVector3 clip_pos = mRegionp->getPosRegionFromGlobal(clip_pos_global);
-#ifdef SHOW_DEBUG
                 LL_DEBUGS("Interpolate") << "Hit empty region edge, clipped predicted position to "
                                          << clip_pos
                                          << " from " << new_pos << LL_ENDL;
-#endif
                 new_pos = clip_pos;
 
                 // Stop motion and get server update for bouncing on the edge
@@ -2774,19 +2755,15 @@ void LLViewerObject::interpolateLinearMotion(const F64SecondsImplicit& frame_tim
                 {
                     // Workaround: we can't accurately figure out time when we cross border
                     // so just write down time 'after the fact', it is far from optimal in
-                    // case of lags, but for lags sMaxUpdateInterpolationTime will kick in first
-#ifdef SHOW_DEBUG
+                    // case of lags, but for lags the prediction phase-out kicks in first
                     LL_DEBUGS("Interpolate") << "Predicted region crossing, new position " << new_pos << LL_ENDL;
-#endif
                     mRegionCrossExpire = frame_time + sMaxRegionCrossingInterpolationTime;
                 }
                 else if (frame_time > mRegionCrossExpire)
                 {
                     // Predicting crossing over 1s, stop motion
                     // Stop motion
-#ifdef SHOW_DEBUG
                     LL_DEBUGS("Interpolate") << "Predicting region crossing for too long, stopping at " << new_pos << LL_ENDL;
-#endif
                     new_v.clear();
                     setAcceleration(LLVector3::zero);
                     mRegionCrossExpire = 0;
@@ -2798,12 +2775,37 @@ void LLViewerObject::interpolateLinearMotion(const F64SecondsImplicit& frame_tim
             mRegionCrossExpire = 0;
         }
 
-        // Set new position and velocity
+        // Set new position and velocity. The message path already refuses a non-finite position;
+        // the predicted one can pick one up from the region clipping above, and a NaN here reaches
+        // the drawable and the octree, where it is far harder to trace back.
+        if (!new_pos.isFinite() || !new_v.isFinite())
+        {
+            LL_WARNS_ONCE("Interpolate") << "Non-finite predicted motion for " << getID()
+                                         << ", pos " << new_pos << " vel " << new_v
+                                         << " -- holding position" << LL_ENDL;
+            mLastInterpUpdateSecs = frame_time;
+            return;
+        }
+
         setPositionRegion(new_pos);
         setVelocity(new_v);
 
+        // Prediction can bring an object to rest on its own -- the region-edge clamps above clear
+        // velocity and acceleration outright. mStatic is otherwise only recomputed when a message
+        // arrives, and if the simulator believes this object already crossed, none ever does: it
+        // stays on the active list and in the more expensive active partition for the rest of the
+        // session, walked every frame to do nothing. Retire it here instead.
+        if (!mStatic
+            && new_v.isExactlyZero()
+            && getAcceleration().isExactlyZero()
+            && getAngularVelocity().isExactlyZero())
+        {
+            mStatic = true;
+            gObjectList.updateActive(this);
+        }
+
         // for objects that are spinning but not translating, make sure to flag them as having moved
-        setChanged(MOVED | SILHOUETTE);
+        setChanged(MOVED);
     }
 
     // Update the last time we did anything
@@ -2811,22 +2813,6 @@ void LLViewerObject::interpolateLinearMotion(const F64SecondsImplicit& frame_tim
 }
 
 
-
-BOOL LLViewerObject::setData(const U8 *datap, const U32 data_size)
-{
-    delete [] mData;
-
-    if (datap)
-    {
-        mData = new U8[data_size];
-        if (!mData)
-        {
-            return FALSE;
-        }
-        memcpy(mData, datap, data_size);        /* Flawfinder: ignore */
-    }
-    return TRUE;
-}
 
 // delete an item in the inventory, but don't tell the server. This is
 // used internally by remove, update, and savescript.
@@ -2867,7 +2853,7 @@ void LLViewerObject::doUpdateInventory(
     LLUUID item_id;
     LLUUID new_owner;
     LLUUID new_group;
-    BOOL group_owned = FALSE;
+    bool group_owned = false;
     if(old_item)
     {
         item_id = old_item->getUUID();
@@ -2889,7 +2875,7 @@ void LLViewerObject::doUpdateInventory(
         deleteInventoryItem(item_id);
         LLPermissions perm(item->getPermissions());
         LLPermissions* obj_perm = LLSelectMgr::getInstance()->findObjectPermissions(this);
-        bool is_atomic = ((S32)LLAssetType::AT_OBJECT == item->getType()) ? false : true;
+        bool is_atomic = (S32)LLAssetType::AT_OBJECT != item->getType();
         if(obj_perm)
         {
             perm.setOwnerAndGroup(LLUUID::null, obj_perm->getOwner(), obj_perm->getGroup(), is_atomic);
@@ -2937,15 +2923,22 @@ void LLViewerObject::doUpdateInventory(
 // save a script, which involves removing the old one, and rezzing
 // in the new one. This method should be called with the asset id
 // of the new and old script AFTER the bytecode has been saved.
-void LLViewerObject::saveScript(
-    const LLViewerInventoryItem* item,
-    BOOL active,
-    bool is_new)
+// When creating a new script, the asset should be null.  The server
+// will create the new script based on the script_language (LSL or Lua)
+// If a template_id is provided, the new script will be a copy of that item.
+//
+// *IMPORTANT* If template_id is provided, it must be the ITEM ID of a
+// copy/mod-able script in the user's inventory. The simulator will verify
+// permissions.
+void LLViewerObject::saveScript(const LLViewerInventoryItem* item,
+    bool active, bool is_new, const LLUUID& template_id)
 {
     /*
      * XXXPAM Investigate not making this copy.  Seems unecessary, but I'm unsure about the
      * interaction with doUpdateInventory() called below.
      */
+    if (isLocalOnly()) return; // client-only object: no task inventory on a sim
+
     LL_DEBUGS() << "LLViewerObject::saveScript() " << item->getUUID() << " " << item->getAssetUUID() << LL_ENDL;
 
     LLPointer<LLViewerInventoryItem> task_item =
@@ -2969,15 +2962,109 @@ void LLViewerObject::saveScript(
     msg->addBOOLFast(_PREHASH_Enabled, enabled);
     msg->nextBlockFast(_PREHASH_InventoryBlock);
     task_item->packMessage(msg);
+
+    // This is a completely new script (no asset id) and we've provided a template.
+    // Note that the script subtype on the template will override any subtype on the item.
+    if (task_item->getAssetUUID().isNull() && template_id.notNull())
+    {
+        msg->nextBlock("NewScriptInfo");
+        msg->addUUID("TemplateID", template_id);
+    }
+
     msg->sendReliable(mRegionp->getHost());
 
     // do the internal logic
     doUpdateInventory(task_item, TASK_INVENTORY_ITEM_KEY, is_new);
 }
 
+void LLViewerObject::createInventoryItem(
+    LLAssetType::EType asset_type,
+    LLInventoryType::EType inventory_type,
+    U8 sub_type,
+    const std::string& name,
+    const std::string& description,
+    const LLPermissions& permissions,
+    const LLSD& params,
+    std::function<void(bool, const LLSD&)> callback)
+{
+    if (!mRegionp)
+    {
+        if (callback) callback(false, LLSD().with("message", "No region"));
+        return;
+    }
+
+    std::string cap_url = mRegionp->getCapability("CreateTaskInventoryItem");
+    if (cap_url.empty())
+    {
+        if (callback) callback(false, LLSD().with("message", "Capability not available"));
+        return;
+    }
+
+    LLSD body;
+    body["object_id"]      = mID;
+    body["inventory_type"] = (S32)inventory_type;
+    body["asset_type"]     = (S32)asset_type;
+    body["sub_type"]       = (S32)sub_type;
+    body["name"]           = name;
+    body["description"]    = description;
+
+    LLSD perm_llsd;
+    perm_llsd["base"]       = (S32)permissions.getMaskBase();
+    perm_llsd["owner"]      = (S32)permissions.getMaskOwner();
+    perm_llsd["everyone"]   = (S32)permissions.getMaskEveryone();
+    perm_llsd["group"]      = (S32)permissions.getMaskGroup();
+    perm_llsd["next_owner"] = (S32)permissions.getMaskNextOwner();
+    body["permissions"]     = perm_llsd;
+
+    if (params.isDefined())
+    {
+        body["params"] = params;
+    }
+
+    LLCoros::instance().launch("LLViewerObject::createInventoryItemCoro",
+        boost::bind(&LLViewerObject::createInventoryItemCoro, cap_url, body, callback));
+}
+
+// static
+void LLViewerObject::createInventoryItemCoro(
+    const std::string cap_url, const LLSD body,
+    std::function<void(bool, const LLSD&)> callback)
+{
+    LLCore::HttpRequest::policy_t httpPolicy(LLCore::HttpRequest::DEFAULT_POLICY_ID);
+    LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t httpAdapter =
+        std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("CreateTaskInventoryItem", httpPolicy);
+    LLCore::HttpRequest::ptr_t httpRequest = std::make_shared<LLCore::HttpRequest>();
+
+    LLSD result = httpAdapter->postAndSuspend(httpRequest, cap_url, body);
+
+    LLSD httpResults = result[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS];
+    LLCore::HttpStatus status = LLCoreHttpUtil::HttpCoroutineAdapter::getStatusFromLLSD(httpResults);
+
+    bool success = static_cast<bool>(status) && result["success"].asBoolean();
+
+    if (success)
+    {
+        LLUUID object_id = body["object_id"].asUUID();
+        LLViewerObject* obj = gObjectList.findObject(object_id);
+        if (obj)
+        {
+            ++obj->mExpectedInventorySerialNum;
+            obj->dirtyInventory();
+            obj->requestInventory();
+        }
+    }
+
+    if (callback)
+    {
+        callback(success, result);
+    }
+}
+
 void LLViewerObject::moveInventory(const LLUUID& folder_id,
                                    const LLUUID& item_id)
 {
+    if (isLocalOnly()) return; // client-only object: no task inventory on a sim
+
     LL_DEBUGS() << "LLViewerObject::moveInventory " << item_id << LL_ENDL;
     LLMessageSystem* msg = gMessageSystem;
     msg->newMessageFast(_PREHASH_MoveTaskInventory);
@@ -3013,7 +3100,7 @@ void LLViewerObject::dirtyInventory()
         delete mInventory;
         mInventory = NULL;
     }
-    mInventoryDirty = TRUE;
+    mInventoryDirty = true;
 }
 
 void LLViewerObject::registerInventoryListener(LLVOInventoryListener* listener, void* user_data)
@@ -3042,7 +3129,7 @@ void LLViewerObject::removeInventoryListener(LLVOInventoryListener* listener)
     }
 }
 
-BOOL LLViewerObject::isInventoryPending()
+bool LLViewerObject::isInventoryPending()
 {
     return mInvRequestState != INVENTORY_REQUEST_STOPPED;
 }
@@ -3076,7 +3163,7 @@ void LLViewerObject::requestInventory()
     else
     {
         // since we are going to request it now
-        mInventoryDirty = FALSE;
+        mInventoryDirty = false;
 
         // Note: throws away duplicate requests
         fetchInventoryFromServer();
@@ -3085,6 +3172,20 @@ void LLViewerObject::requestInventory()
 
 void LLViewerObject::fetchInventoryFromServer()
 {
+    if (isLocalOnly())
+    {
+        // Client-only object (e.g. local mesh preview): no task inventory exists
+        // on any sim, and mLocalID is client-side -- a request could even hit an
+        // unrelated region object. Present an empty, loaded inventory instead.
+        if (!mInventory)
+        {
+            mInventory = new LLInventoryObject::object_list_t();
+        }
+        mInventoryDirty = false;
+        doInventoryCallback(); // resets mInvRequestState to STOPPED
+        return;
+    }
+
     if (!isInventoryPending())
     {
         delete mInventory;
@@ -3092,6 +3193,7 @@ void LLViewerObject::fetchInventoryFromServer()
 
         // This will get reset by doInventoryCallback or processTaskInv
         mInvRequestState = INVENTORY_REQUEST_PENDING;
+        mInvRequestFailed = false;
 
         if (mRegionp && !mRegionp->getCapability("RequestTaskInventory").empty())
         {
@@ -3101,15 +3203,15 @@ void LLViewerObject::fetchInventoryFromServer()
         else
         {
             LL_WARNS() << "Using old task inventory path!" << LL_ENDL;
-            // Results in processTaskInv
-            LLMessageSystem *msg = gMessageSystem;
-            msg->newMessageFast(_PREHASH_RequestTaskInventory);
-            msg->nextBlockFast(_PREHASH_AgentData);
-            msg->addUUIDFast(_PREHASH_AgentID, gAgent.getID());
-            msg->addUUIDFast(_PREHASH_SessionID, gAgent.getSessionID());
-            msg->nextBlockFast(_PREHASH_InventoryData);
-            msg->addU32Fast(_PREHASH_LocalID, mLocalID);
-            msg->sendReliable(mRegionp->getHost());
+        // Results in processTaskInv
+        LLMessageSystem* msg = gMessageSystem;
+        msg->newMessageFast(_PREHASH_RequestTaskInventory);
+        msg->nextBlockFast(_PREHASH_AgentData);
+        msg->addUUIDFast(_PREHASH_AgentID, gAgent.getID());
+        msg->addUUIDFast(_PREHASH_SessionID, gAgent.getSessionID());
+        msg->nextBlockFast(_PREHASH_InventoryData);
+        msg->addU32Fast(_PREHASH_LocalID, mLocalID);
+        msg->sendReliable(mRegionp->getHost());
         }
     }
 }
@@ -3134,7 +3236,7 @@ void LLViewerObject::fetchInventoryDelayed(const F64 &time_seconds)
 //static
 void LLViewerObject::fetchInventoryDelayedCoro(const LLUUID task_inv, const F64 time_seconds)
 {
-    llcoro::suspendUntilTimeout(time_seconds);
+    llcoro::suspendUntilTimeout((float)time_seconds);
     LLViewerObject *obj = gObjectList.findObject(task_inv);
     if (obj)
     {
@@ -3155,8 +3257,8 @@ void LLViewerObject::fetchInventoryFromCapCoro(const LLUUID task_inv)
     {
         LLCore::HttpRequest::policy_t httpPolicy(LLCore::HttpRequest::DEFAULT_POLICY_ID);
         LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t
-                                   httpAdapter(new LLCoreHttpUtil::HttpCoroutineAdapter("TaskInventoryRequest", httpPolicy));
-        LLCore::HttpRequest::ptr_t httpRequest(new LLCore::HttpRequest);
+                                   httpAdapter = std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("TaskInventoryRequest", httpPolicy);
+        LLCore::HttpRequest::ptr_t httpRequest = std::make_shared<LLCore::HttpRequest>();
         std::string url = obj->mRegionp->getCapability("RequestTaskInventory") + "?task_id=" + obj->mID.asString();
         // If we already have a copy of the inventory then add it so the server won't re-send something we already have.
         // We expect this case to crop up in the case of failed inventory mutations, but it might happen otherwise as well.
@@ -3198,18 +3300,26 @@ void LLViewerObject::fetchInventoryFromCapCoro(const LLUUID task_inv)
         else if (status.getType() == 304)
         {
             LL_INFOS() << "Inventory wasn't changed on server!" << LL_ENDL;
-            obj->mInvRequestState = INVENTORY_REQUEST_STOPPED;
             // Even though it wasn't necessary to send a response, we still may have mutated
             // the inventory since we kicked off the request, check for that case.
             potentially_stale = obj->mInventorySerialNum < obj->mExpectedInventorySerialNum;
             // Set this to what we already have so that we don't re-request a second time.
             obj->mExpectedInventorySerialNum = obj->mInventorySerialNum;
+            // What we already have is the answer, and whoever asked is
+            // waiting for one. Also stops the request.
+            obj->doInventoryCallback();
         }
         else
         {
             // Not sure that there's anything sensible we can do to recover here, retrying in a loop would be bad.
             LL_WARNS() << "Error status while requesting task inventory: " << status.toString() << LL_ENDL;
-            obj->mInvRequestState = INVENTORY_REQUEST_STOPPED;
+            // But whoever asked is told that nothing came, rather than
+            // nothing at all: a listener waiting on the answer -- the
+            // build floater's contents, a script's includes looked up in
+            // its object -- would otherwise wait for the rest of the
+            // session. Also stops the request.
+            obj->mInvRequestFailed = true;
+            obj->doInventoryCallback();
         }
 
         if (potentially_stale)
@@ -3258,33 +3368,26 @@ void LLViewerObject::updateControlAvatar()
     if (is_animated_object)
     {
         bool any_rigged_mesh = root->isRiggedMesh();
-        if (!any_rigged_mesh)
+        LLViewerObject::const_child_list_t& child_list = root->getChildren();
+        for (LLViewerObject::const_child_list_t::const_iterator iter = child_list.begin();
+             iter != child_list.end(); ++iter)
         {
-            LLViewerObject::const_child_list_t& child_list = root->getChildren();
-            for (const LLViewerObject* child : child_list)
-            {
-                any_rigged_mesh = child->isRiggedMesh();
-                if (any_rigged_mesh)
-                    break;
-            }
+            const LLViewerObject* child = *iter;
+            any_rigged_mesh = any_rigged_mesh || child->isRiggedMesh();
         }
         should_have_control_avatar = is_animated_object && any_rigged_mesh;
     }
 
     if (should_have_control_avatar && !has_control_avatar)
     {
-#ifdef SHOW_DEBUG
         std::string vobj_name = llformat("Vol%p", root);
         LL_DEBUGS("AnimatedObjects") << vobj_name << " calling linkControlAvatar()" << LL_ENDL;
-#endif
         root->linkControlAvatar();
     }
     if (!should_have_control_avatar && has_control_avatar)
     {
-#ifdef SHOW_DEBUG
         std::string vobj_name = llformat("Vol%p", root);
         LL_DEBUGS("AnimatedObjects") << vobj_name << " calling unlinkControlAvatar()" << LL_ENDL;
-#endif
         root->unlinkControlAvatar();
     }
     if (getControlAvatar())
@@ -3301,18 +3404,16 @@ void LLViewerObject::linkControlAvatar()
 {
     if (!getControlAvatar() && isRootEdit())
     {
-        LLVOVolume *volp = asVolume();
+        LLVOVolume *volp = dynamic_cast<LLVOVolume*>(this);
         if (!volp)
         {
             LL_WARNS() << "called with null or non-volume object" << LL_ENDL;
             return;
         }
         mControlAvatar = LLControlAvatar::createControlAvatar(volp);
-#ifdef SHOW_DEBUG
         LL_DEBUGS("AnimatedObjects") << volp->getID()
                                      << " created control av for "
                                      << (S32) (1+volp->numChildren()) << " prims" << LL_ENDL;
-#endif
     }
     LLControlAvatar *cav = getControlAvatar();
     if (cav)
@@ -3362,7 +3463,11 @@ bool LLViewerObject::isAnimatedObject() const
 struct LLFilenameAndTask
 {
     LLUUID mTaskID;
+    // The simulator's name for the file, used only to ask for it.
     std::string mFilename;
+    // The name of the copy in the cache folder, which the viewer makes, so a
+    // simulator cannot pick a file there to overwrite, read or delete.
+    std::string mLocalFilename;
 
     // for sequencing in case of multiple updates
     S16 mSerial;
@@ -3391,6 +3496,7 @@ S32 LLFilenameAndTask::sCount = 0;
 // static
 void LLViewerObject::processTaskInv(LLMessageSystem* msg, void** user_data)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK;
     LLUUID task_id;
     msg->getUUIDFast(_PREHASH_InventoryData, _PREHASH_TaskID, task_id);
     LLViewerObject* object = gObjectList.findObject(task_id);
@@ -3477,10 +3583,11 @@ void LLViewerObject::processTaskInv(LLMessageSystem* msg, void** user_data)
             delete ft;
             return;
         }
-        U64 new_id = gXferManager->requestFile(gDirUtilp->getExpandedFilename(LL_PATH_CACHE, ft->mFilename),
+        ft->mLocalFilename = "inventory_" + LLUUID::generateNewID().asString() + ".tmp";
+        U64 new_id = gXferManager->requestFile(gDirUtilp->getExpandedFilename(LL_PATH_CACHE, ft->mLocalFilename),
             ft->mFilename, LL_PATH_CACHE,
             object->mRegionp->getHost(),
-            TRUE,
+            true,
             &LLViewerObject::processTaskInvFile,
             (void**)ft, // This takes ownership of ft
             LLXferManager::HIGH_PRIORITY);
@@ -3519,19 +3626,19 @@ void LLViewerObject::processTaskInvFile(void** user_data, S32 error_code, LLExtS
             LL_DEBUGS() << "Processing file that is potentially out of date for task: " << ft->mTaskID << LL_ENDL;
         }
 
-        if (object->loadTaskInvFile(ft->mFilename))
+        if (object->loadTaskInvFile(ft->mLocalFilename))
         {
 
             LLInventoryObject::object_list_t::iterator it = object->mInventory->begin();
             LLInventoryObject::object_list_t::iterator end = object->mInventory->end();
-            auto& pending_lst = object->mPendingInventoryItemsIDs;
+            std::list<LLUUID>& pending_lst = object->mPendingInventoryItemsIDs;
 
             for (; it != end && pending_lst.size(); ++it)
             {
                 LLViewerInventoryItem* item = dynamic_cast<LLViewerInventoryItem*>(it->get());
                 if(item && item->getType() != LLAssetType::AT_CATEGORY)
                 {
-                    auto id_it = pending_lst.find(item->getAssetUUID());
+                    std::list<LLUUID>::iterator id_it = std::find(pending_lst.begin(), pending_lst.begin(), item->getAssetUUID());
                     if (id_it != pending_lst.end())
                     {
                         pending_lst.erase(id_it);
@@ -3553,11 +3660,19 @@ void LLViewerObject::processTaskInvFile(void** user_data, S32 error_code, LLExtS
         // has already handled it.
         LL_DEBUGS() << "Problem loading task inventory. Return code: "
                  << error_code << LL_ENDL;
+
+        // Its name is used for this request alone, so nothing else would
+        // remove a file that came for an object since gone or a serial since
+        // passed.
+        if (ft)
+        {
+            LLFile::remove(gDirUtilp->getExpandedFilename(LL_PATH_CACHE, ft->mLocalFilename), ENOENT);
+        }
     }
     delete ft;
 }
 
-BOOL LLViewerObject::loadTaskInvFile(const std::string& filename)
+bool LLViewerObject::loadTaskInvFile(const std::string& filename)
 {
     std::string filename_and_local_path = gDirUtilp->getExpandedFilename(LL_PATH_CACHE, filename);
     llifstream ifs(filename_and_local_path.c_str());
@@ -3619,11 +3734,11 @@ BOOL LLViewerObject::loadTaskInvFile(const std::string& filename)
     {
         LL_WARNS() << "unable to load task inventory: " << filename_and_local_path
                 << LL_ENDL;
-        return FALSE;
+        return false;
     }
     doInventoryCallback();
 
-    return TRUE;
+    return true;
 }
 
 void LLViewerObject::loadTaskInvLLSD(const LLSD& inv_result)
@@ -3696,6 +3811,8 @@ void LLViewerObject::doInventoryCallback()
 
 void LLViewerObject::removeInventory(const LLUUID& item_id)
 {
+    if (isLocalOnly()) return; // client-only object: no task inventory on a sim
+
     // close associated floater properties
     LLSD params;
     params["id"] = item_id;
@@ -3725,7 +3842,10 @@ bool LLViewerObject::isAssetInInventory(LLViewerInventoryItem* item, LLAssetType
         // but if it gets to store more types, it will need to verify type as well
         // since null can be a shared default id and it is fine to need a null
         // script and a null material simultaneously.
-        bool is_fetching = mPendingInventoryItemsIDs.contains(item->getAssetUUID());
+        std::list<LLUUID>::iterator begin = mPendingInventoryItemsIDs.begin();
+        std::list<LLUUID>::iterator end = mPendingInventoryItemsIDs.end();
+
+        bool is_fetching = std::find(begin, end, item->getAssetUUID()) != end;
 
         // null is the default asset for materials and default for scripts
         // so need to check type as well
@@ -3743,6 +3863,13 @@ void LLViewerObject::updateMaterialInventory(LLViewerInventoryItem* item, U8 key
     {
         return;
     }
+    if (isLocalOnly())
+    {
+        // Client-only object: no server-side task inventory, so don't queue the
+        // asset as pending -- updateInventory() would early-out and never clear
+        // it, wedging later isAssetInInventory() short-circuits for that asset.
+        return;
+    }
     if (LLAssetType::AT_TEXTURE != item->getType()
         && LLAssetType::AT_MATERIAL != item->getType())
     {
@@ -3756,7 +3883,7 @@ void LLViewerObject::updateMaterialInventory(LLViewerInventoryItem* item, U8 key
         return;
     }
 
-    mPendingInventoryItemsIDs.insert(item->getAssetUUID());
+    mPendingInventoryItemsIDs.push_back(item->getAssetUUID());
     updateInventory(item, key, is_new);
 }
 
@@ -3765,6 +3892,8 @@ void LLViewerObject::updateInventory(
     U8 key,
     bool is_new)
 {
+    if (isLocalOnly()) return; // client-only object: no task inventory on a sim
+
     // This slices the object into what we're concerned about on the
     // viewer. The simulator will take the permissions and transfer
     // ownership.
@@ -3988,14 +4117,16 @@ void LLViewerObject::setPixelAreaAndAngle(LLAgent &agent)
     }
 }
 
-BOOL LLViewerObject::updateLOD()
+bool LLViewerObject::updateLOD()
 {
-    return FALSE;
+    return false;
 }
 
-BOOL LLViewerObject::updateGeometry(LLDrawable *drawable)
+bool LLViewerObject::updateGeometry(LLDrawable *drawable)
 {
-    return TRUE;
+    // return true means "update complete", return false means "try again next frame"
+    // default should be return true
+    return true;
 }
 
 void LLViewerObject::updateGL()
@@ -4013,7 +4144,7 @@ LLDrawable* LLViewerObject::createDrawable(LLPipeline *pipeline)
     return NULL;
 }
 
-void LLViewerObject::setScale(const LLVector3 &scale, BOOL damped)
+void LLViewerObject::setScale(const LLVector3 &scale, bool damped)
 {
     LLPrimitive::setScale(scale);
     if (mDrawable.notNull())
@@ -4033,7 +4164,7 @@ void LLViewerObject::setScale(const LLVector3 &scale, BOOL damped)
                 llassert_always(LLWorld::getInstance()->getRegionFromHandle(getRegion()->getHandle()));
 
                 gObjectList.addToMap(this);
-                mOnMap = TRUE;
+                mOnMap = true;
             }
         }
         else
@@ -4041,7 +4172,7 @@ void LLViewerObject::setScale(const LLVector3 &scale, BOOL damped)
             if (mOnMap)
             {
                 gObjectList.removeFromMap(this);
-                mOnMap = FALSE;
+                mOnMap = false;
             }
         }
     }
@@ -4057,6 +4188,21 @@ void LLViewerObject::setObjectCostStale()
     getRootEdit()->mCostStale = true;
 }
 
+// The async GetObjectCost replies land here; the Inspect floater's opt-in
+// cost columns (and the build floater) read them off the selection, so both
+// need a refresh poke when a cost arrives for a selected object.
+static void dirty_cost_floaters()
+{
+    if (gFloaterTools)
+    {
+        gFloaterTools->dirty();
+    }
+    if (LLFloaterInspect* inspect = LLFloaterReg::findTypedInstance<LLFloaterInspect>("inspect"))
+    {
+        inspect->dirty();
+    }
+}
+
 void LLViewerObject::setObjectCost(F32 cost)
 {
     mObjectCost = cost;
@@ -4064,7 +4210,7 @@ void LLViewerObject::setObjectCost(F32 cost)
 
     if (isSelected())
     {
-        gFloaterTools->dirty();
+        dirty_cost_floaters();
     }
 }
 
@@ -4073,7 +4219,7 @@ void LLViewerObject::setLinksetCost(F32 cost)
     mLinksetCost = cost;
     mCostStale = false;
 
-    BOOL needs_refresh = isSelected();
+    bool needs_refresh = isSelected();
     child_list_t::iterator iter = mChildList.begin();
     while(iter != mChildList.end() && !needs_refresh)
     {
@@ -4084,7 +4230,7 @@ void LLViewerObject::setLinksetCost(F32 cost)
 
     if (needs_refresh)
     {
-        gFloaterTools->dirty();
+        dirty_cost_floaters();
     }
 }
 
@@ -4095,7 +4241,7 @@ void LLViewerObject::setPhysicsCost(F32 cost)
 
     if (isSelected())
     {
-        gFloaterTools->dirty();
+        dirty_cost_floaters();
     }
 }
 
@@ -4106,7 +4252,7 @@ void LLViewerObject::setLinksetPhysicsCost(F32 cost)
 
     if (isSelected())
     {
-        gFloaterTools->dirty();
+        dirty_cost_floaters();
     }
 }
 
@@ -4154,8 +4300,10 @@ F32 LLViewerObject::getLinksetPhysicsCost()
 F32 LLViewerObject::recursiveGetEstTrianglesMax() const
 {
     F32 est_tris = getEstTrianglesMax();
-    for (const LLViewerObject* child : mChildList)
+    for (child_list_t::const_iterator iter = mChildList.begin();
+         iter != mChildList.end(); iter++)
     {
+        const LLViewerObject* child = *iter;
         if (!child->isAvatar())
         {
             est_tris += child->recursiveGetEstTrianglesMax();
@@ -4207,6 +4355,11 @@ U32 LLViewerObject::getTriangleCount(S32* vcount) const
     return 0;
 }
 
+U32 LLViewerObject::getLODTriangleCount(S32 lod)
+{
+    return 0;
+}
+
 U32 LLViewerObject::getHighLODTriangleCount()
 {
     return 0;
@@ -4216,16 +4369,35 @@ U32 LLViewerObject::recursiveGetTriangleCount(S32* vcount) const
 {
     S32 total_tris = getTriangleCount(vcount);
     LLViewerObject::const_child_list_t& child_list = getChildren();
-    for (LLViewerObject::const_child_list_t::const_iterator iter = child_list.begin();
-         iter != child_list.end(); ++iter)
+    for (LLViewerObject* childp : child_list)
     {
-        LLViewerObject* childp = *iter;
         if (childp)
         {
             total_tris += childp->getTriangleCount(vcount);
         }
     }
     return total_tris;
+}
+
+void LLViewerObject::recursiveGetLODTriangleCount(S32& high_lod, S32& medium_lod, S32& low_lod, S32& lowest_lod)
+{
+    high_lod = (S32)getLODTriangleCount(LLModel::LOD_HIGH);
+    medium_lod = (S32)getLODTriangleCount(LLModel::LOD_MEDIUM);
+    low_lod = (S32)getLODTriangleCount(LLModel::LOD_LOW);
+    lowest_lod = (S32)getLODTriangleCount(LLModel::LOD_IMPOSTOR);
+    LLViewerObject::const_child_list_t& child_list = getChildren();
+    for (LLViewerObject::const_child_list_t::const_iterator iter = child_list.begin();
+        iter != child_list.end(); ++iter)
+    {
+        LLViewerObject* childp = *iter;
+        if (childp)
+        {
+            high_lod += (S32)childp->getLODTriangleCount(LLModel::LOD_HIGH);
+            medium_lod += (S32)childp->getLODTriangleCount(LLModel::LOD_MEDIUM);
+            low_lod += (S32)childp->getLODTriangleCount(LLModel::LOD_LOW);
+            lowest_lod += (S32)childp->getLODTriangleCount(LLModel::LOD_IMPOSTOR);
+        }
+    }
 }
 
 // This is using the stored surface area for each volume (which
@@ -4247,16 +4419,17 @@ F32 LLViewerObject::recursiveGetScaledSurfaceArea() const
                 const LLVector3& scale = volume->getScale();
                 area += volume->getVolume()->getSurfaceArea() * llmax(llmax(scale.mV[0], scale.mV[1]), scale.mV[2]);
             }
-            const LLViewerObject::const_child_list_t& children = volume->getChildren();
-            for (LLViewerObject* child_obj : children)
-            {
-                if(!child_obj) continue;
 
-                LLVOVolume *child = child_obj->asVolume();
-                if (child && child->getVolume())
+            for (LLViewerObject* child_obj : volume->getChildren())
+            {
+                if (child_obj && child_obj->getPCode() == LL_PCODE_VOLUME)
                 {
-                    const LLVector3& scale = child->getScale();
-                    area += child->getVolume()->getSurfaceArea() * llmax(llmax(scale.mV[0], scale.mV[1]), scale.mV[2]);
+                    LLVOVolume *child = static_cast<LLVOVolume*>( child_obj );
+                    if (child->getVolume())
+                    {
+                        const LLVector3& scale = child->getScale();
+                        area += child->getVolume()->getSurfaceArea() * llmax(llmax(scale.mV[0], scale.mV[1]), scale.mV[2]);
+                    }
                 }
             }
         }
@@ -4335,7 +4508,7 @@ void LLViewerObject::updateTextures()
 {
 }
 
-void LLViewerObject::boostTexturePriority(BOOL boost_children /* = TRUE */)
+void LLViewerObject::boostTexturePriority(bool boost_children /* = true */)
 {
     if (isDead() || !getVolume())
     {
@@ -4346,20 +4519,25 @@ void LLViewerObject::boostTexturePriority(BOOL boost_children /* = TRUE */)
     S32 tex_count = getNumTEs();
     for (i = 0; i < tex_count; i++)
     {
-        getTEImage(i)->setBoostLevel(LLGLTexture::BOOST_SELECTED);
+        getTEImage(i)->boostThisFrame(LLGLTexture::BOOST_SELECTED);
     }
 
     if (isSculpted() && !isMesh())
     {
-        const LLSculptParams *sculpt_params = getSculptParams();
-        LLUUID sculpt_id = sculpt_params->getSculptTexture();
-        LLViewerTextureManager::getFetchedTexture(sculpt_id, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE)->setBoostLevel(LLGLTexture::BOOST_SELECTED);
+        LLSculptParams *sculpt_params = getSculptParams();
+        if (sculpt_params)
+        {
+            LLUUID sculpt_id = sculpt_params->getSculptTexture();
+            LLViewerTextureManager::getFetchedTexture(sculpt_id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE)->boostThisFrame(LLGLTexture::BOOST_SELECTED);
+        }
     }
 
     if (boost_children)
     {
-        for (LLViewerObject* child : mChildList)
+        for (child_list_t::iterator iter = mChildList.begin();
+             iter != mChildList.end(); iter++)
         {
+            LLViewerObject* child = *iter;
             child->boostTexturePriority();
         }
     }
@@ -4420,6 +4598,12 @@ void LLViewerObject::addNVPair(const std::string& data)
 {
     // cout << "LLViewerObject::addNVPair() with ---" << data << "---" << endl;
     LLNameValue *nv = new LLNameValue(data.c_str());
+    if (!nv->mName)
+    {
+        // The line has no name or no type.
+        delete nv;
+        return;
+    }
 
 //  char splat[MAX_STRING];
 //  temp->printNameValue(splat);
@@ -4444,7 +4628,7 @@ void LLViewerObject::addNVPair(const std::string& data)
     mNameValuePairs[nv->mName] = nv;
 }
 
-BOOL LLViewerObject::removeNVPair(const std::string& name)
+bool LLViewerObject::removeNVPair(const std::string& name)
 {
     char* canonical_name = gNVNameTable.addString(name);
 
@@ -4470,14 +4654,14 @@ BOOL LLViewerObject::removeNVPair(const std::string& name)
             // Remove the NV pair from the local list.
             delete nv;
             mNameValuePairs.erase(iter);
-            return TRUE;
+            return true;
         }
         else
         {
             LL_DEBUGS() << "removeNVPair - No region for object" << LL_ENDL;
         }
     }
-    return FALSE;
+    return false;
 }
 
 
@@ -4486,11 +4670,6 @@ LLNameValue *LLViewerObject::getNVPair(const std::string& name) const
     char        *canonical_name;
 
     canonical_name = gNVNameTable.addString(name);
-    // It's possible for addString to return NULL.
-    if (canonical_name == NULL)
-    {
-        return NULL;
-    }
 
     // If you access a map with a name that isn't in it, it will add the name and a null pointer.
     // So first check if the data is in the map.
@@ -4563,168 +4742,6 @@ const LLVector3 &LLViewerObject::getPositionAgent() const
     return mPositionAgent;
 }
 
-LLMatrix4a LLViewerObject::getGLTFAssetToAgentTransform() const
-{
-    LLMatrix4 root;
-    root.initScale(getScale());
-    root.rotate(getRenderRotation());
-    root.translate(getPositionAgent());
-
-    LLMatrix4a mat;
-    mat.loadu((F32*)root.mMatrix);
-
-    return mat;
-}
-
-LLVector3 LLViewerObject::getGLTFNodePositionAgent(S32 node_index) const
-{
-    LLVector3 ret;
-    getGLTFNodeTransformAgent(node_index, &ret, nullptr, nullptr);
-    return ret;
-
-}
-
-LLMatrix4a LLViewerObject::getAgentToGLTFAssetTransform() const
-{
-    LLMatrix4 root;
-    LLVector3 scale = getScale();
-    scale.mV[0] = 1.f / scale.mV[0];
-    scale.mV[1] = 1.f / scale.mV[1];
-    scale.mV[2] = 1.f / scale.mV[2];
-
-    root.translate(-getPositionAgent());
-    root.rotate(~getRenderRotation());
-
-    LLMatrix4 scale_mat;
-    scale_mat.initScale(scale);
-
-    root *= scale_mat;
-    LLMatrix4a mat;
-    mat.loadu((F32*)root.mMatrix);
-
-    return mat;
-}
-
-LLMatrix4a LLViewerObject::getGLTFNodeTransformAgent(S32 node_index) const
-{
-    LLMatrix4a mat;
-
-    if (mGLTFAsset.notNull() && node_index >= 0 && node_index < mGLTFAsset->mNodes.size())
-    {
-        auto& node = mGLTFAsset->mNodes[node_index];
-
-        LLMatrix4a asset_to_agent = getGLTFAssetToAgentTransform();
-        LLMatrix4a node_to_agent;
-        matMul(node.mAssetMatrix, asset_to_agent, node_to_agent);
-
-        mat = node_to_agent;
-    }
-    else
-    {
-        mat.setIdentity();
-    }
-
-    return mat;
-}
-void LLViewerObject::getGLTFNodeTransformAgent(S32 node_index, LLVector3* position, LLQuaternion* rotation, LLVector3* scale) const
-{
-    LLMatrix4a node_to_agent = getGLTFNodeTransformAgent(node_index);
-
-    if (position)
-    {
-        LLVector4a p = node_to_agent.getTranslation();
-        position->set(p.getF32ptr());
-    }
-
-    if (rotation)
-    {
-        rotation->set(node_to_agent.asMatrix4());
-    }
-
-    if (scale)
-    {
-        scale->mV[0] = node_to_agent.mMatrix[0].getLength3().getF32();
-        scale->mV[1] = node_to_agent.mMatrix[1].getLength3().getF32();
-        scale->mV[2] = node_to_agent.mMatrix[2].getLength3().getF32();
-    }
-}
-
-void decomposeMatrix(const LLMatrix4a& mat, LLVector3& position, LLQuaternion& rotation, LLVector3& scale)
-{
-    LLVector4a p = mat.getTranslation();
-    position.set(p.getF32ptr());
-
-    rotation.set(mat.asMatrix4());
-
-    scale.mV[0] = mat.mMatrix[0].getLength3().getF32();
-    scale.mV[1] = mat.mMatrix[1].getLength3().getF32();
-    scale.mV[2] = mat.mMatrix[2].getLength3().getF32();
-}
-
-void LLViewerObject::setGLTFNodeRotationAgent(S32 node_index, const LLQuaternion& rotation)
-{
-    if (mGLTFAsset.notNull() && node_index >= 0 && node_index < mGLTFAsset->mNodes.size())
-    {
-        auto& node = mGLTFAsset->mNodes[node_index];
-
-        LLMatrix4a agent_to_asset = getAgentToGLTFAssetTransform();
-        LLMatrix4a agent_to_node = agent_to_asset;
-
-        if (node.mParent != -1)
-        {
-            auto& parent = mGLTFAsset->mNodes[node.mParent];
-            matMul(agent_to_asset, parent.mAssetMatrixInv, agent_to_node);
-        }
-
-        LLQuaternion agent_to_node_rot(agent_to_node.asMatrix4());
-        LLQuaternion new_rot;
-
-        new_rot = rotation * agent_to_node_rot;
-        new_rot.normalize();
-
-        LLVector3 pos;
-        LLQuaternion rot;
-        LLVector3 scale;
-        decomposeMatrix(node.mMatrix, pos, rot, scale);
-
-        node.mMatrix.asMatrix4().initAll(scale, new_rot, pos);
-
-        mGLTFAsset->updateTransforms();
-    }
-}
-
-void LLViewerObject::moveGLTFNode(S32 node_index, const LLVector3& offset)
-{
-    if (mGLTFAsset.notNull() && node_index >= 0 && node_index < mGLTFAsset->mNodes.size())
-    {
-        auto& node = mGLTFAsset->mNodes[node_index];
-
-        LLMatrix4a agent_to_asset = getAgentToGLTFAssetTransform();
-        LLMatrix4a agent_to_node;
-        matMul(agent_to_asset, node.mAssetMatrixInv, agent_to_node);
-
-        LLVector4a origin = LLVector4a::getZero();
-        LLVector4a offset_v;
-        offset_v.load3(offset.mV);
-
-
-        agent_to_node.affineTransform(offset_v, offset_v);
-        agent_to_node.affineTransform(origin, origin);
-
-        offset_v.sub(origin);
-        offset_v.getF32ptr()[3] = 1.f;
-
-        LLMatrix4a trans;
-        trans.setIdentity();
-        trans.mMatrix[3] = offset_v;
-
-        matMul(trans, node.mMatrix, node.mMatrix);
-
-        // TODO -- only update transforms for this node and its children (or use a dirty flag)
-        mGLTFAsset->updateTransforms();
-    }
-}
-
 const LLVector3 &LLViewerObject::getPositionRegion() const
 {
     if (!isRoot())
@@ -4771,13 +4788,13 @@ const LLVector3 LLViewerObject::getRenderPosition() const
             }
         }
         LLVOAvatar* avatar = getAvatar();
-        if ((avatar) && !cav)
+        if ((avatar) && !getControlAvatar())
         {
             return avatar->getPositionAgent();
         }
     }
 
-    if (mDrawable.isNull() || mDrawable->getGeneration() < 0)
+    if (mDrawable.isNull())
     {
         return getPositionAgent();
     }
@@ -4806,13 +4823,14 @@ const LLQuaternion LLViewerObject::getRenderRotation() const
     }
     else
     {
-        if (!mDrawable->isRoot())
+        LLDrawable* parent = mDrawable->getParent();
+        if (!mDrawable->isRoot() && parent)
         {
-            ret = getRotation() * LLQuaternion(LLMatrix4(mDrawable->getParent()->getWorldMatrix().getF32ptr()));
+            ret = getRotation() * LLQuaternion(parent->getWorldMatrix().toMatrix4());
         }
         else
         {
-            ret = LLQuaternion(LLMatrix4(mDrawable->getWorldMatrix().getF32ptr()));
+            ret = LLQuaternion(mDrawable->getWorldMatrix().toMatrix4());
         }
     }
 
@@ -4844,7 +4862,7 @@ const LLQuaternion LLViewerObject::getRotationEdit() const
     return global_rotation;
 }
 
-void LLViewerObject::setPositionAbsoluteGlobal( const LLVector3d &pos_global, BOOL damped )
+void LLViewerObject::setPositionAbsoluteGlobal( const LLVector3d &pos_global, bool damped )
 {
     if (isAttachment())
     {
@@ -4893,11 +4911,11 @@ void LLViewerObject::setPositionAbsoluteGlobal( const LLVector3d &pos_global, BO
     gPipeline.updateMoveNormalAsync(mDrawable);
 }
 
-void LLViewerObject::setPosition(const LLVector3 &pos, BOOL damped)
+void LLViewerObject::setPosition(const LLVector3 &pos, bool damped)
 {
     if (getPosition() != pos)
     {
-        setChanged(TRANSLATED | SILHOUETTE);
+        setChanged(TRANSLATED);
     }
 
     LLXform::setPosition(pos);
@@ -4909,7 +4927,7 @@ void LLViewerObject::setPosition(const LLVector3 &pos, BOOL damped)
     }
 }
 
-void LLViewerObject::setPositionGlobal(const LLVector3d &pos_global, BOOL damped)
+void LLViewerObject::setPositionGlobal(const LLVector3d &pos_global, bool damped)
 {
     if (isAttachment())
     {
@@ -4940,7 +4958,7 @@ void LLViewerObject::setPositionGlobal(const LLVector3d &pos_global, BOOL damped
             // LLViewerObject version of setPosition?
             LLVector3 old_pos = mDrawable->mXform.getParent()->getPosition();
             mDrawable->mXform.getParent()->setPosition(old_pos + delta_pos);
-            setChanged(TRANSLATED | SILHOUETTE);
+            setChanged(TRANSLATED);
         }
         if (mParent && ((LLViewerObject*)mParent)->isAvatar())
         {
@@ -4969,7 +4987,7 @@ void LLViewerObject::setPositionGlobal(const LLVector3d &pos_global, BOOL damped
 }
 
 
-void LLViewerObject::setPositionParent(const LLVector3 &pos_parent, BOOL damped)
+void LLViewerObject::setPositionParent(const LLVector3 &pos_parent, bool damped)
 {
     // Set position relative to parent, if no parent, relative to region
     if (!isRoot())
@@ -4980,10 +4998,22 @@ void LLViewerObject::setPositionParent(const LLVector3 &pos_parent, BOOL damped)
     else
     {
         setPositionRegion(pos_parent, damped);
+
+        // #1964 mark reflection probe in the linkset to update position after moving via script
+        for (LLViewerObject* child : mChildList)
+        {
+            if (child && child->isReflectionProbe())
+            {
+                if (LLDrawable* drawablep = child->mDrawable)
+                {
+                    gPipeline.markMoved(drawablep);
+                }
+            }
+        }
     }
 }
 
-void LLViewerObject::setPositionRegion(const LLVector3 &pos_region, BOOL damped)
+void LLViewerObject::setPositionRegion(const LLVector3 &pos_region, bool damped)
 {
     if (!isRootEdit())
     {
@@ -4998,7 +5028,7 @@ void LLViewerObject::setPositionRegion(const LLVector3 &pos_region, BOOL damped)
     }
 }
 
-void LLViewerObject::setPositionAgent(const LLVector3 &pos_agent, BOOL damped)
+void LLViewerObject::setPositionAgent(const LLVector3 &pos_agent, bool damped)
 {
     LLVector3 pos_region = getRegion()->getPosRegionFromAgent(pos_agent);
     setPositionRegion(pos_region, damped);
@@ -5008,7 +5038,7 @@ void LLViewerObject::setPositionAgent(const LLVector3 &pos_agent, BOOL damped)
 // and doesn't also move the joint-parent
 // TODO -- implement similar intelligence for joint-parents toward
 // their joint-children
-void LLViewerObject::setPositionEdit(const LLVector3 &pos_edit, BOOL damped)
+void LLViewerObject::setPositionEdit(const LLVector3 &pos_edit, bool damped)
 {
     if (!isRootEdit())
     {
@@ -5039,11 +5069,11 @@ LLViewerObject* LLViewerObject::getRootEdit() const
 }
 
 
-BOOL LLViewerObject::lineSegmentIntersect(const LLVector4a& start, const LLVector4a& end,
+bool LLViewerObject::lineSegmentIntersect(const LLVector4a& start, const LLVector4a& end,
                                           S32 face,
-                                          BOOL pick_transparent,
-                                          BOOL pick_rigged,
-                                          BOOL pick_unselectable,
+                                          bool pick_transparent,
+                                          bool pick_rigged,
+                                          bool pick_unselectable,
                                           S32* face_hit,
                                           LLVector4a* intersection,
                                           LLVector2* tex_coord,
@@ -5053,11 +5083,11 @@ BOOL LLViewerObject::lineSegmentIntersect(const LLVector4a& start, const LLVecto
     return false;
 }
 
-BOOL LLViewerObject::lineSegmentBoundingBox(const LLVector4a& start, const LLVector4a& end)
+bool LLViewerObject::lineSegmentBoundingBox(const LLVector4a& start, const LLVector4a& end)
 {
     if (mDrawable.isNull() || mDrawable->isDead())
     {
-        return FALSE;
+        return false;
     }
 
     const LLVector4a* ext = mDrawable->getSpatialExtents();
@@ -5117,20 +5147,20 @@ void LLViewerObject::setMediaURL(const std::string& media_url)
     {
         mMedia = new LLViewerObjectMedia;
         mMedia->mMediaURL = media_url;
-        mMedia->mPassedWhitelist = FALSE;
+        mMedia->mPassedWhitelist = false;
 
         // TODO: update materials with new image
     }
     else if (mMedia->mMediaURL != media_url)
     {
         mMedia->mMediaURL = media_url;
-        mMedia->mPassedWhitelist = FALSE;
+        mMedia->mPassedWhitelist = false;
 
         // TODO: update materials with new image
     }
 }
 
-BOOL LLViewerObject::getMediaPassedWhitelist() const
+bool LLViewerObject::getMediaPassedWhitelist() const
 {
     if (mMedia)
     {
@@ -5138,11 +5168,11 @@ BOOL LLViewerObject::getMediaPassedWhitelist() const
     }
     else
     {
-        return FALSE;
+        return false;
     }
 }
 
-void LLViewerObject::setMediaPassedWhitelist(BOOL passed)
+void LLViewerObject::setMediaPassedWhitelist(bool passed)
 {
     if (mMedia)
     {
@@ -5150,9 +5180,9 @@ void LLViewerObject::setMediaPassedWhitelist(BOOL passed)
     }
 }
 
-BOOL LLViewerObject::setMaterial(const U8 material)
+bool LLViewerObject::setMaterial(const U8 material)
 {
-    BOOL res = LLPrimitive::setMaterial(material);
+    bool res = LLPrimitive::setMaterial(material);
     if (res)
     {
         setChanged(TEXTURE);
@@ -5213,8 +5243,30 @@ void LLViewerObject::setNumTEs(const U8 num_tes)
         LLPrimitive::setNumTEs(num_tes);
         setChanged(TEXTURE);
 
+        if (hasTEEntry())
+        {
+            // The faces gained took their values from the texture entry last
+            // unpacked. Each takes the render material the parameter block
+            // gives it and the override the region's record gives it: the
+            // face's own, or, past the faces the region counts, the last
+            // counted face's (getRegionFaceCount).
+            if (original_tes < getNumTEs())
+            {
+                for (int i = original_tes; i < getNumTEs(); ++i)
+                {
+                    LLTextureEntry* tep = getTE(i);
+                    const LLUUID id = getRenderMaterialID(i);
+                    tep->setGLTFMaterialOverride(nullptr);
+                    if (id.notNull() || tep->getGLTFMaterial())
+                    {
+                        setRenderMaterialID(i, id, false, false);
+                    }
+                }
+                gGLTFMaterialList.applyQueuedOverrides(this);
+            }
+        }
         // touch up GLTF materials
-        if (original_tes > 0)
+        else if (original_tes > 0)
         {
             for (int i = original_tes; i < getNumTEs(); ++i)
             {
@@ -5229,11 +5281,10 @@ void LLViewerObject::setNumTEs(const U8 num_tes)
                     if (base_material && override_material)
                     {
                         tep->setGLTFMaterialOverride(new LLGLTFMaterial(*override_material));
-
-                        LLGLTFMaterial* render_material = new LLFetchedGLTFMaterial();
-                        *render_material = *base_material;
-                        render_material->applyOverride(*override_material);
-                        tep->setGLTFRenderMaterial(render_material);
+                    }
+                    if (base_material)
+                    {
+                        initRenderMaterial(i);
                     }
                 }
             }
@@ -5248,6 +5299,7 @@ void LLViewerObject::setNumTEs(const U8 num_tes)
 
 void LLViewerObject::sendMaterialUpdate() const
 {
+    if (isLocalOnly()) return; // client-only object: no sim counterpart
     LLViewerRegion* regionp = getRegion();
     if(!regionp) return;
     gMessageSystem->newMessageFast(_PREHASH_ObjectMaterial);
@@ -5264,9 +5316,7 @@ void LLViewerObject::sendMaterialUpdate() const
 //formerly send_object_shape(LLViewerObject *object)
 void LLViewerObject::sendShapeUpdate()
 {
-    LLViewerRegion* regionp = getRegion();
-    if(!regionp) return;
-
+    if (isLocalOnly()) return; // client-only object: no sim counterpart
     gMessageSystem->newMessageFast(_PREHASH_ObjectShape);
     gMessageSystem->nextBlockFast(_PREHASH_AgentData);
     gMessageSystem->addUUIDFast(_PREHASH_AgentID, gAgent.getID() );
@@ -5276,15 +5326,14 @@ void LLViewerObject::sendShapeUpdate()
 
     LLVolumeMessage::packVolumeParams(&getVolume()->getParams(), gMessageSystem);
 
+    LLViewerRegion *regionp = getRegion();
     gMessageSystem->sendReliable( regionp->getHost() );
 }
 
 
 void LLViewerObject::sendTEUpdate() const
 {
-    LLViewerRegion* regionp = getRegion();
-    if(!regionp) return;
-
+    if (isLocalOnly()) return; // client-only object: no sim counterpart
     LLMessageSystem* msg = gMessageSystem;
     msg->newMessageFast(_PREHASH_ObjectImage);
 
@@ -5300,13 +5349,14 @@ void LLViewerObject::sendTEUpdate() const
     }
     else
     {
-        msg->addStringFast(_PREHASH_MediaURL, NULL);
+        msg->addStringFast(_PREHASH_MediaURL, nullptr);
     }
 
     // TODO send media type
 
     packTEMessage(msg);
 
+    LLViewerRegion *regionp = getRegion();
     msg->sendReliable( regionp->getHost() );
 }
 
@@ -5320,7 +5370,7 @@ LLViewerTexture* LLViewerObject::getBakedTextureForMagicId(const LLUUID& id)
     LLViewerObject *root = getRootEdit();
     if (root && root->isAnimatedObject())
     {
-        return LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+        return LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
     }
 
     LLVOAvatar* avatar = getAvatar();
@@ -5330,7 +5380,7 @@ LLViewerTexture* LLViewerObject::getBakedTextureForMagicId(const LLUUID& id)
         LLViewerTexture* bakedTexture = avatar->getBakedTexture(texIndex);
         if (bakedTexture == NULL || bakedTexture->isMissingAsset())
         {
-            return LLViewerTextureManager::getFetchedTexture(IMG_DEFAULT, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+            return LLViewerTextureManager::getFetchedTexture(IMG_DEFAULT, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
         }
         else
         {
@@ -5339,7 +5389,7 @@ LLViewerTexture* LLViewerObject::getBakedTextureForMagicId(const LLUUID& id)
     }
     else
     {
-        return LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+        return LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
     }
 
 }
@@ -5359,7 +5409,24 @@ void LLViewerObject::updateAvatarMeshVisibility(const LLUUID& id, const LLUUID& 
     LLVOAvatar* avatar = getAvatar();
     if (avatar)
     {
-        avatar->updateMeshVisibility();
+        avatar->dirtyMeshVisibility();
+    }
+}
+
+void LLViewerObject::updateAvatarMeshVisibility(U8 te, const LLGLTFMaterial* old_material)
+{
+    const LLTextureEntry* tep = getTE(te);
+    const LLGLTFMaterial* material = tep ? tep->getGLTFRenderMaterial() : nullptr;
+    // a HUD's material draws no bake (ALBakeProxies::drawnBy)
+    if (material == old_material || isHUDAttachment())
+    {
+        return;
+    }
+
+    LLVOAvatar* avatar = getAvatar();
+    if (avatar && ALBakeProxies::drawnBy(material) != ALBakeProxies::drawnBy(old_material))
+    {
+        avatar->dirtyMeshVisibility();
     }
 }
 
@@ -5376,7 +5443,7 @@ void LLViewerObject::setTE(const U8 te, const LLTextureEntry& texture_entry)
 
     const LLUUID& image_id = getTE(te)->getID();
     LLViewerTexture* bakedTexture = getBakedTextureForMagicId(image_id);
-    mTEImages[te] = bakedTexture ? bakedTexture : LLViewerTextureManager::getFetchedTexture(image_id, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+    mTEImages[te] = bakedTexture ? bakedTexture : LLViewerTextureManager::getFetchedTexture(image_id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
 
     updateAvatarMeshVisibility(image_id, old_image_id);
 
@@ -5388,10 +5455,10 @@ void LLViewerObject::updateTEMaterialTextures(U8 te)
     if (getTE(te)->getMaterialParams().notNull())
     {
         const LLUUID& norm_id = getTE(te)->getMaterialParams()->getNormalID();
-        mTENormalMaps[te] = LLViewerTextureManager::getFetchedTexture(norm_id, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+        mTENormalMaps[te] = LLViewerTextureManager::getFetchedTexture(norm_id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
 
         const LLUUID& spec_id = getTE(te)->getMaterialParams()->getSpecularID();
-        mTESpecularMaps[te] = LLViewerTextureManager::getFetchedTexture(spec_id, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+        mTESpecularMaps[te] = LLViewerTextureManager::getFetchedTexture(spec_id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
     }
 
     LLFetchedGLTFMaterial* mat = (LLFetchedGLTFMaterial*) getTE(te)->getGLTFRenderMaterial();
@@ -5403,16 +5470,23 @@ void LLViewerObject::updateTEMaterialTextures(U8 te)
         llassert(mat == nullptr || dynamic_cast<LLFetchedGLTFMaterial*>(gGLTFMaterialList.getMaterial(mat_id)) != nullptr);
         if (mat->isFetching())
         { // material is not loaded yet, rebuild draw info when the object finishes loading
-            mat->onMaterialComplete([id=getID()]
+            mat->onMaterialComplete([id=getID(), te]
                 {
                     LLViewerObject* obj = gObjectList.findObject(id);
                     if (obj)
                     {
+                        obj->onRenderMaterialFetched(te);
                         obj->markForUpdate();
                     }
                 });
         }
         getTE(te)->setGLTFMaterial(mat);
+        initRenderMaterial(te);
+        // initRenderMaterial compared the face's copy with the material just set on it, which names the
+        // same bakes: the face had no material before
+        updateAvatarMeshVisibility(te, nullptr);
+        mat = (LLFetchedGLTFMaterial*) getTE(te)->getGLTFRenderMaterial();
+        llassert(mat == nullptr || dynamic_cast<LLFetchedGLTFMaterial*>(getTE(te)->getGLTFRenderMaterial()) != nullptr);
     }
     else if (mat_id.isNull() && mat != nullptr)
     {
@@ -5420,22 +5494,28 @@ void LLViewerObject::updateTEMaterialTextures(U8 te)
         getTE(te)->setGLTFMaterial(nullptr);
     }
 
-    auto fetch_texture = [this](const LLUUID& id)
+    // The bakes a material names are resolved for this object's avatar, into the face's own copy of the
+    // material (initRenderMaterial): resolved into the material itself, they would be drawn on every face it
+    // is on, whoever wears it. A face still drawing the material itself, as one whose texture entry was
+    // copied (a copied LLTextureEntry keeps no render material), gets its copy here
+    if (mat != nullptr && mat == getTE(te)->getGLTFMaterial() && ALBakeProxies::anyNamedBy(*mat))
     {
+        initRenderMaterial(te);
+        mat = (LLFetchedGLTFMaterial*) getTE(te)->getGLTFRenderMaterial();
+    }
+
+    // A slot naming a bake proxy draws what it resolves to on this object's avatar
+    // (LLFetchedGLTFMaterial::mBakedTextures), and fetches nothing; any other fetches its asset
+    auto fetch_texture = [this, mat](LLGLTFMaterial::TextureInfo slot)
+    {
+        const LLUUID& id = mat->mTextureId[slot];
+        mat->mBakedTextures[slot] = getBakedTextureForMagicId(id);
+
         LLViewerFetchedTexture* img = nullptr;
-        if (id.notNull())
+        if (id.notNull() && mat->mBakedTextures[slot].isNull())
         {
-            if (LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(id))
-            {
-                 // TODO -- fall back to LLTextureEntry::mGLTFRenderMaterial when overriding with baked texture
-                LLViewerTexture* viewerTexture = getBakedTextureForMagicId(id);
-                img = viewerTexture ? dynamic_cast<LLViewerFetchedTexture*>(viewerTexture) : nullptr;
-            }
-            else
-            {
-                img = LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
-                img->addTextureStats(64.f * 64.f, TRUE);
-            }
+            img = LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+            img->addTextureStats(64.f * 64.f, true);
         }
 
         return img;
@@ -5443,10 +5523,10 @@ void LLViewerObject::updateTEMaterialTextures(U8 te)
 
     if (mat != nullptr)
     {
-        mat->mBaseColorTexture = fetch_texture(mat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]);
-        mat->mNormalTexture = fetch_texture(mat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_NORMAL]);
-        mat->mMetallicRoughnessTexture = fetch_texture(mat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS]);
-        mat->mEmissiveTexture= fetch_texture(mat->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE]);
+        mat->mBaseColorTexture = fetch_texture(LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR);
+        mat->mNormalTexture = fetch_texture(LLGLTFMaterial::GLTF_TEXTURE_INFO_NORMAL);
+        mat->mMetallicRoughnessTexture = fetch_texture(LLGLTFMaterial::GLTF_TEXTURE_INFO_METALLIC_ROUGHNESS);
+        mat->mEmissiveTexture = fetch_texture(LLGLTFMaterial::GLTF_TEXTURE_INFO_EMISSIVE);
     }
 }
 
@@ -5455,11 +5535,32 @@ void LLViewerObject::refreshBakeTexture()
     for (int face_index = 0; face_index < getNumTEs(); face_index++)
     {
         LLTextureEntry* tex_entry = getTE(face_index);
-        if (tex_entry && LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(tex_entry->getID()))
+        if (!tex_entry)
+        {
+            continue;
+        }
+
+        if (LLAvatarAppearanceDefines::LLAvatarAppearanceDictionary::isBakedImageId(tex_entry->getID()))
         {
             const LLUUID& image_id = tex_entry->getID();
             LLViewerTexture* bakedTexture = getBakedTextureForMagicId(image_id);
             changeTEImage(face_index, bakedTexture);
+        }
+
+        // A PBR face draws the bake proxies its render material names from what the material holds
+        // for them, resolved when the face was last built: resolve them again where one now resolves
+        // to another texture, whatever the face's own image names
+        const LLFetchedGLTFMaterial* mat = static_cast<const LLFetchedGLTFMaterial*>(tex_entry->getGLTFRenderMaterial());
+        if (mat != nullptr)
+        {
+            for (U32 slot = 0; slot < LLGLTFMaterial::GLTF_TEXTURE_INFO_COUNT; ++slot)
+            {
+                if (getBakedTextureForMagicId(mat->mTextureId[slot]) != mat->mBakedTextures[slot].get())
+                {
+                    changeTEMaterialTextures(face_index);
+                    break;
+                }
+            }
         }
     }
 }
@@ -5494,7 +5595,7 @@ S32 LLViewerObject::setTETextureCore(const U8 te, LLViewerTexture *image)
         retval = LLPrimitive::setTETexture(te, uuid);
         LLViewerTexture* baked_texture = getBakedTextureForMagicId(uuid);
         mTEImages[te] = baked_texture ? baked_texture : image;
-        updateAvatarMeshVisibility(uuid, old_image_id);
+        updateAvatarMeshVisibility(uuid,old_image_id);
         setChanged(TEXTURE);
         if (mDrawable.notNull())
         {
@@ -5560,6 +5661,16 @@ void LLViewerObject::changeTEImage(S32 index, LLViewerTexture* new_image)
     mTEImages[index] = new_image ;
 }
 
+//virtual
+void LLViewerObject::changeTEMaterialTextures(S32 index)
+{
+    if (index < 0 || index >= getNumTEs())
+    {
+        return;
+    }
+    updateTEMaterialTextures((U8)index);
+}
+
 void LLViewerObject::changeTENormalMap(S32 index, LLViewerTexture* new_image)
 {
     if(index < 0 || index >= getNumTEs())
@@ -5584,21 +5695,21 @@ S32 LLViewerObject::setTETexture(const U8 te, const LLUUID& uuid)
 {
     // Invalid host == get from the agent's sim
     LLViewerFetchedTexture *image = LLViewerTextureManager::getFetchedTexture(
-        uuid, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE, 0, 0, LLHost());
+        uuid, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE, 0, 0, LLHost());
         return setTETextureCore(te, image);
 }
 
 S32 LLViewerObject::setTENormalMap(const U8 te, const LLUUID& uuid)
 {
-    LLViewerFetchedTexture *image = (uuid.isNull()) ? NULL : LLViewerTextureManager::getFetchedTexture(
-        uuid, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE, 0, 0, LLHost());
+    LLViewerFetchedTexture *image = (uuid == LLUUID::null) ? NULL : LLViewerTextureManager::getFetchedTexture(
+        uuid, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE, 0, 0, LLHost());
     return setTENormalMapCore(te, image);
 }
 
 S32 LLViewerObject::setTESpecularMap(const U8 te, const LLUUID& uuid)
 {
-    LLViewerFetchedTexture *image = (uuid.isNull()) ? NULL : LLViewerTextureManager::getFetchedTexture(
-        uuid, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE, 0, 0, LLHost());
+    LLViewerFetchedTexture *image = (uuid == LLUUID::null) ? NULL : LLViewerTextureManager::getFetchedTexture(
+        uuid, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE, 0, 0, LLHost());
     return setTESpecularMapCore(te, image);
 }
 
@@ -5771,12 +5882,10 @@ S32 LLViewerObject::setTEMaterialID(const U8 te, const LLMaterialID& pMaterialID
     }
     //else if (pMaterialID != tep->getMaterialID())
     {
-#ifdef SHOW_DEBUG
         LL_DEBUGS("Material") << "Changing texture entry for te " << (S32)te
                              << ", object " << mID
                              << ", material " << pMaterialID
                              << LL_ENDL;
-#endif
         retval = LLPrimitive::setTEMaterialID(te, pMaterialID);
         refreshMaterials();
     }
@@ -5794,16 +5903,61 @@ S32 LLViewerObject::setTEMaterialParams(const U8 te, const LLMaterialPtr pMateri
     }
 
     retval = LLPrimitive::setTEMaterialParams(te, pMaterialParams);
-#ifdef SHOW_DEBUG
     LL_DEBUGS("Material") << "Changing material params for te " << (S32)te
                             << ", object " << mID
                            << " (" << retval << ")"
                             << LL_ENDL;
-#endif
     setTENormalMap(te, (pMaterialParams) ? pMaterialParams->getNormalID() : LLUUID::null);
     setTESpecularMap(te, (pMaterialParams) ? pMaterialParams->getSpecularID() : LLUUID::null);
 
     return retval;
+}
+
+// Set render material if there are overrides or if the base material is has a
+// baked texture. Otherwise, set it to null.
+// If you are setting the material override and not sending an update message,
+// you should probably call this function.
+S32 LLViewerObject::initRenderMaterial(U8 te)
+{
+    LL_PROFILE_ZONE_SCOPED;
+
+    LLTextureEntry* tep = getTE(te);
+    if (!tep) { return 0; }
+    const LLFetchedGLTFMaterial* base_material = static_cast<LLFetchedGLTFMaterial*>(tep->getGLTFMaterial());
+    llassert(base_material);
+    if (!base_material) { return 0; }
+    const LLGLTFMaterial* override_material = tep->getGLTFMaterialOverride();
+    LLFetchedGLTFMaterial* render_material = nullptr;
+    const bool need_render_material = override_material || ALBakeProxies::anyNamedBy(*base_material);
+    if (need_render_material)
+    {
+        render_material = new LLFetchedGLTFMaterial(*base_material);
+        if (override_material) { render_material->applyOverride(*override_material); }
+        render_material->clearFetchedTextures();
+    }
+
+    // held, as setting the new one may release it
+    const LLPointer<LLGLTFMaterial> old_material = tep->getGLTFRenderMaterial();
+    const S32 changed = tep->setGLTFRenderMaterial(render_material);
+    updateAvatarMeshVisibility(te, old_material);
+    return changed;
+}
+
+void LLViewerObject::onRenderMaterialFetched(U8 te)
+{
+    const LLTextureEntry* tep = getTE(te);
+    if (!tep || !tep->getGLTFMaterial())
+    { // the face lost its material while it fetched
+        return;
+    }
+
+    // The face could take no override while its material fetched: it takes the region's now, or lets go of one the
+    // region has since removed, before its render material is built from it.
+    gGLTFMaterialList.applyQueuedOverrides(this, te);
+    initRenderMaterial(te);
+    // The material named no bake when the face took it and has filled in its textures since, so
+    // initRenderMaterial saw none of them change: look from nothing
+    updateAvatarMeshVisibility(te, nullptr);
 }
 
 S32 LLViewerObject::setTEGLTFMaterialOverride(U8 te, LLGLTFMaterial* override_mat)
@@ -5839,22 +5993,13 @@ S32 LLViewerObject::setTEGLTFMaterialOverride(U8 te, LLGLTFMaterial* override_ma
 
     if (retval)
     {
+        retval = initRenderMaterial(te) | retval;
         if (override_mat)
         {
-            LLFetchedGLTFMaterial* render_mat = new LLFetchedGLTFMaterial(*src_mat);
-            render_mat->applyOverride(*override_mat);
-            tep->setGLTFRenderMaterial(render_mat);
-            retval = TEM_CHANGE_TEXTURE;
-
             for (LLGLTFMaterial::local_tex_map_t::value_type &val : override_mat->mTrackingIdToLocalTexture)
             {
                 LLLocalBitmapMgr::getInstance()->associateGLTFMaterial(val.first, override_mat);
             }
-
-        }
-        else if (tep->setGLTFRenderMaterial(nullptr))
-        {
-            retval = TEM_CHANGE_TEXTURE;
         }
     }
 
@@ -5965,7 +6110,7 @@ LLViewerTexture *LLViewerObject::getTEImage(const U8 face) const
         }
     }
 
-    LL_ERRS() << "Requested Image from invalid face: " << face <<"/" << getNumTEs() << LL_ENDL;
+    LL_ERRS() << llformat("Requested Image from invalid face: %d/%d",face,getNumTEs()) << LL_ENDL;
 
     return NULL;
 }
@@ -5974,17 +6119,22 @@ LLViewerTexture *LLViewerObject::getTEImage(const U8 face) const
 bool LLViewerObject::isImageAlphaBlended(const U8 te) const
 {
     LLViewerTexture* image = getTEImage(te);
+    if (image && image->isAlphaOnly())
+    {
+        return true;
+    }
     LLGLenum format = image ? image->getPrimaryFormat() : GL_RGB;
     switch (format)
     {
         case GL_RGBA:
-        case GL_ALPHA:
         {
             return true;
         }
         break;
 
-        case GL_RGB: break;
+        // a luminance source is R8 too, and has no alpha
+        case GL_RGB:
+        case GL_RED: break;
         default:
         {
             LL_WARNS() << "Unexpected tex format in LLViewerObject::isImageAlphaBlended...returning no alpha." << LL_ENDL;
@@ -6056,7 +6206,8 @@ LLBBox LLViewerObject::getBoundingBoxAgent() const
     }
 
     if (avatar_parent && avatar_parent->isAvatar() &&
-        root_edit && root_edit->mDrawable.notNull() && root_edit->mDrawable->getXform()->getParent())
+        root_edit && root_edit->mDrawable.notNull() && !root_edit->mDrawable->isDead() &&
+        root_edit->mDrawable->getXform()->getParent())
     {
         LLXform* parent_xform = root_edit->mDrawable->getXform()->getParent();
         position_agent = (getPositionEdit() * parent_xform->getWorldRotation()) + parent_xform->getWorldPosition();
@@ -6141,8 +6292,8 @@ void LLViewerObject::setDebugText(const std::string &utf8text, const LLColor4& c
     }
     mText->setColor(color);
     mText->setString(utf8text);
-    mText->setZCompare(FALSE);
-    mText->setDoFade(FALSE);
+    mText->setZCompare(false);
+    mText->setDoFade(false);
     updateText();
 }
 
@@ -6158,8 +6309,8 @@ void LLViewerObject::appendDebugText(const std::string &utf8text)
         initHudText();
     }
     mText->addLine(utf8text, LLColor4::white);
-    mText->setZCompare(FALSE);
-    mText->setDoFade(FALSE);
+    mText->setZCompare(false);
+    mText->setDoFade(false);
     updateText();
 }
 
@@ -6192,8 +6343,8 @@ void LLViewerObject::restoreHudText()
         else
         {
             // Restore default values
-            mText->setZCompare(TRUE);
-            mText->setDoFade(TRUE);
+            mText->setZCompare(true);
+            mText->setDoFade(true);
         }
         mText->setColor(mHudTextColor);
         mText->setString(mHudText);
@@ -6234,7 +6385,7 @@ const LLViewerObject* LLViewerObject::getSubParent() const
     return (const LLViewerObject*) getParent();
 }
 
-BOOL LLViewerObject::isOnMap()
+bool LLViewerObject::isOnMap()
 {
     return mOnMap;
 }
@@ -6291,16 +6442,9 @@ bool LLViewerObject::isOwnerInMuteList(LLUUID id)
     return muted;
 }
 
-// virtual
 LLVOAvatar* LLViewerObject::asAvatar()
 {
     return NULL;
-}
-
-// virtual
-LLVOVolume* LLViewerObject::asVolume()
-{
-    return nullptr;
 }
 
 // If this object is directly or indirectly parented by an avatar,
@@ -6325,13 +6469,14 @@ LLVOAvatar* LLViewerObject::getAvatarAncestor()
     return NULL;
 }
 
-BOOL LLViewerObject::isParticleSource() const
+bool LLViewerObject::isParticleSource() const
 {
     return !mPartSourcep.isNull() && !mPartSourcep->isDead();
 }
 
 void LLViewerObject::setParticleSource(const LLPartSysData& particle_parameters, const LLUUID& owner_id)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VIEWER;
     if (mPartSourcep)
     {
         deleteParticleSource();
@@ -6347,9 +6492,9 @@ void LLViewerObject::setParticleSource(const LLPartSysData& particle_parameters,
         if (mPartSourcep->getImage()->getID() != mPartSourcep->mPartSysData.mPartImageID)
         {
             LLViewerTexture* image;
-            if (mPartSourcep->mPartSysData.mPartImageID.isNull())
+            if (mPartSourcep->mPartSysData.mPartImageID == LLUUID::null)
             {
-                image = LLViewerFetchedTexture::sPixieSmallImagep;
+                image = LLViewerTextureManager::getFetchedTextureFromFile("pixiesmall.tga");
             }
             else
             {
@@ -6363,6 +6508,7 @@ void LLViewerObject::setParticleSource(const LLPartSysData& particle_parameters,
 
 void LLViewerObject::unpackParticleSource(const S32 block_num, const LLUUID& owner_id)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VIEWER;
     if (!mPartSourcep.isNull() && mPartSourcep->isDead())
     {
         mPartSourcep = NULL;
@@ -6396,9 +6542,9 @@ void LLViewerObject::unpackParticleSource(const S32 block_num, const LLUUID& own
         if (mPartSourcep->getImage()->getID() != mPartSourcep->mPartSysData.mPartImageID)
         {
             LLViewerTexture* image;
-            if (mPartSourcep->mPartSysData.mPartImageID.isNull())
+            if (mPartSourcep->mPartSysData.mPartImageID == LLUUID::null)
             {
-                image = LLViewerFetchedTexture::sPixieSmallImagep;
+                image = LLViewerFetchedTexture::sDefaultParticleImagep;
             }
             else
             {
@@ -6411,6 +6557,7 @@ void LLViewerObject::unpackParticleSource(const S32 block_num, const LLUUID& own
 
 void LLViewerObject::unpackParticleSource(LLDataPacker &dp, const LLUUID& owner_id, bool legacy)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VIEWER;
     if (!mPartSourcep.isNull() && mPartSourcep->isDead())
     {
         mPartSourcep = NULL;
@@ -6443,9 +6590,9 @@ void LLViewerObject::unpackParticleSource(LLDataPacker &dp, const LLUUID& owner_
         if (mPartSourcep->getImage()->getID() != mPartSourcep->mPartSysData.mPartImageID)
         {
             LLViewerTexture* image;
-            if (mPartSourcep->mPartSysData.mPartImageID.isNull())
+            if (mPartSourcep->mPartSysData.mPartImageID == LLUUID::null)
             {
-                image = LLViewerFetchedTexture::sPixieSmallImagep;
+                image = LLViewerFetchedTexture::sDefaultParticleImagep;
             }
             else
             {
@@ -6466,15 +6613,14 @@ void LLViewerObject::deleteParticleSource()
 }
 
 // virtual
-void LLViewerObject::updateDrawable(BOOL force_damped)
+void LLViewerObject::updateDrawable(bool force_damped)
 {
     if (!isChanged(MOVED))
     { //most common case, having an empty if case here makes for better branch prediction
     }
-    else if (mDrawable.notNull() &&
-        !mDrawable->isState(LLDrawable::ON_MOVE_LIST))
+    else if (mDrawable.notNull())
     {
-        BOOL damped_motion =
+        bool damped_motion =
             !isChanged(SHIFTED) &&                                      // not shifted between regions this frame and...
             (   force_damped ||                                     // ...forced into damped motion by application logic or...
                 (   !isSelected() &&                                    // ...not selected and...
@@ -6486,7 +6632,27 @@ void LLViewerObject::updateDrawable(BOOL force_damped)
                     mDrawable->getGeneration() != -1                    // ...was not created this frame.
                 )
             );
-        gPipeline.markMoved(mDrawable, damped_motion);
+
+        if (!mDrawable->isState(LLDrawable::ON_MOVE_LIST))
+        {
+            gPipeline.markMoved(mDrawable, damped_motion);
+        }
+        else if (!damped_motion && !isSelected() && !getVelocity().isExactlyZero())
+        {
+            // Already queued, but the object is now moving under physics, which is never damped.
+            // A drawable that was mid-lerp when that motion began used to keep easing, because a
+            // queued drawable was never re-marked: extrapolated forward, then lagged back behind
+            // that by the damping, for as long as it moved. Upgrade it to a snap, never the
+            // reverse -- a snap asked for earlier this frame (a parent change, a region cross) must
+            // not be turned back into a lerp by a later, ordinary update.
+            //
+            // Only for that case. Any other move that comes out undamped here still leaves a
+            // queued lerp alone, as it always has: a selected object is undamped by the formula
+            // above, and while a joystick edit is easing it (LLSelectMgr::selectionMove) the
+            // simulator's echo of the edit arrives through here -- snapping to each echo would
+            // put back the jitter the damping is there to hide.
+            gPipeline.markMoved(mDrawable, false);
+        }
     }
     clearChanged(SHIFTED);
 }
@@ -6557,7 +6723,7 @@ void LLViewerObject::setAttachedSound(const LLUUID &audio_uuid, const LLUUID& ow
 
     if (mAudioSourcep)
     {
-        BOOL queue = flags & LL_SOUND_FLAG_QUEUE;
+        bool queue = flags & LL_SOUND_FLAG_QUEUE;
         mAudioGain = gain;
         mAudioSourcep->setGain(gain);
         mAudioSourcep->setLoop(flags & LL_SOUND_FLAG_LOOP);
@@ -6609,18 +6775,26 @@ void LLViewerObject::adjustAudioGain(const F32 gain)
 
 //----------------------------------------------------------------------------
 
-bool LLViewerObject::unpackParameterEntry(U16 param_type, LLDataPacker *dp)
+bool LLViewerObject::unpackParameterEntry(U16 param_type, U8* data, S32 size)
 {
     if (LLNetworkData::PARAMS_MESH == param_type)
     {
         param_type = LLNetworkData::PARAMS_SCULPT;
     }
+    if (!LLNetworkData::isValid(param_type, data, size))
+    {
+        // Once for each type and size, rather than for each object.
+        LL_WARNS_ONCE("UpdateFail") << "Extra parameter " << param_type << " of " << size
+                                    << " bytes is not the size of its type" << LL_ENDL;
+        return false;
+    }
     ExtraParameter* param = getExtraParameterEntryCreate(param_type);
     if (param)
     {
-        param->data->unpack(*dp);
-        *param->in_use = TRUE;
-        parameterChanged(param_type, param->data, TRUE, false);
+        LLDataPackerBinaryBuffer dp(data, size);
+        param->data->unpack(dp);
+        *param->in_use = true;
+        parameterChanged(param_type, param->data, true, false);
         return true;
     }
     else
@@ -6691,7 +6865,7 @@ LLViewerObject::ExtraParameter* LLViewerObject::createNewParameterEntry(U16 para
       }
     };
 
-    ExtraParameter& entry = mExtraParameterList[U32(param_type >> 4) - 1];
+    ExtraParameter& entry = getExtraParameterEntry(param_type);
     if (new_block)
     {
         entry.in_use = in_use;
@@ -6717,7 +6891,7 @@ bool LLViewerObject::setParameterEntry(U16 param_type, const LLNetworkData& new_
         }
         *param->in_use = true;
         param->data->copy(new_value);
-        parameterChanged(param_type, param->data, TRUE, local_origin);
+        parameterChanged(param_type, param->data, true, local_origin);
         return true;
     }
     else
@@ -6727,14 +6901,14 @@ bool LLViewerObject::setParameterEntry(U16 param_type, const LLNetworkData& new_
 }
 
 // Assumed to be called locally
-// If in_use is TRUE, will crate a new extra parameter if none exists.
+// If in_use is true, will crate a new extra parameter if none exists.
 // Should always return true.
-bool LLViewerObject::setParameterEntryInUse(U16 param_type, BOOL in_use, bool local_origin)
+bool LLViewerObject::setParameterEntryInUse(U16 param_type, bool in_use, bool local_origin)
 {
-    if (param_type <= LLNetworkData::PARAMS_MAX)
+    if (LLNetworkData::slotOf(param_type) >= 0)
     {
         ExtraParameter* param = (in_use ? getExtraParameterEntryCreate(param_type) : &getExtraParameterEntry(param_type));
-        if (param && param->data && *param->in_use != (bool)in_use)
+        if (param && param->data && *param->in_use != in_use)
         {
             *param->in_use = in_use;
             parameterChanged(param_type, param->data, in_use, local_origin);
@@ -6746,7 +6920,7 @@ bool LLViewerObject::setParameterEntryInUse(U16 param_type, BOOL in_use, bool lo
 
 void LLViewerObject::parameterChanged(U16 param_type, bool local_origin)
 {
-    if (param_type <= LLNetworkData::PARAMS_MAX)
+    if (LLNetworkData::slotOf(param_type) >= 0)
     {
         const ExtraParameter& param = getExtraParameterEntry(param_type);
         if (param.data)
@@ -6756,9 +6930,10 @@ void LLViewerObject::parameterChanged(U16 param_type, bool local_origin)
     }
 }
 
-void LLViewerObject::parameterChanged(U16 param_type, LLNetworkData* data, BOOL in_use, bool local_origin)
+void LLViewerObject::parameterChanged(U16 param_type, LLNetworkData* data, bool in_use, bool local_origin)
 {
-    if (local_origin)
+    // Client-only objects have no sim counterpart -- never send param changes up.
+    if (local_origin && !isLocalOnly())
     {
         // *NOTE: Do not send the render material ID in this way as it will get
         // out-of-sync with other sent client data.
@@ -6806,7 +6981,7 @@ void LLViewerObject::parameterChanged(U16 param_type, LLNetworkData* data, BOOL 
     }
 }
 
-void LLViewerObject::setDrawableState(U32 state, BOOL recursive)
+void LLViewerObject::setDrawableState(U32 state, bool recursive)
 {
     if (mDrawable)
     {
@@ -6814,14 +6989,16 @@ void LLViewerObject::setDrawableState(U32 state, BOOL recursive)
     }
     if (recursive)
     {
-        for (LLViewerObject* child : mChildList)
+        for (child_list_t::iterator iter = mChildList.begin();
+             iter != mChildList.end(); iter++)
         {
+            LLViewerObject* child = *iter;
             child->setDrawableState(state, recursive);
         }
     }
 }
 
-void LLViewerObject::clearDrawableState(U32 state, BOOL recursive)
+void LLViewerObject::clearDrawableState(U32 state, bool recursive)
 {
     if (mDrawable)
     {
@@ -6829,24 +7006,28 @@ void LLViewerObject::clearDrawableState(U32 state, BOOL recursive)
     }
     if (recursive)
     {
-        for (LLViewerObject* child : mChildList)
+        for (child_list_t::iterator iter = mChildList.begin();
+             iter != mChildList.end(); iter++)
         {
+            LLViewerObject* child = *iter;
             child->clearDrawableState(state, recursive);
         }
     }
 }
 
-BOOL LLViewerObject::isDrawableState(U32 state, BOOL recursive) const
+bool LLViewerObject::isDrawableState(U32 state, bool recursive) const
 {
-    BOOL matches = FALSE;
+    bool matches = false;
     if (mDrawable)
     {
         matches = mDrawable->isState(state);
     }
     if (recursive)
     {
-        for (LLViewerObject* child : mChildList)
+        for (child_list_t::const_iterator iter = mChildList.begin();
+             (iter != mChildList.end()) && matches; iter++)
         {
+            LLViewerObject* child = *iter;
             matches &= child->isDrawableState(state, recursive);
         }
     }
@@ -6861,7 +7042,7 @@ BOOL LLViewerObject::isDrawableState(U32 state, BOOL recursive) const
 //!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 // Owned by anyone?
-BOOL LLViewerObject::permAnyOwner() const
+bool LLViewerObject::permAnyOwner() const
 {
     if (isRootEdit())
     {
@@ -6873,18 +7054,18 @@ BOOL LLViewerObject::permAnyOwner() const
     }
 }
 // Owned by this viewer?
-BOOL LLViewerObject::permYouOwner() const
+bool LLViewerObject::permYouOwner() const
 {
     if (isRootEdit())
     {
 #ifdef HACKED_GODLIKE_VIEWER
-        return TRUE;
+        return true;
 #else
 # ifdef TOGGLE_HACKED_GODLIKE_VIEWER
-        if (LLGridManager::getInstance()->isInSLBeta()
+        if (!LLGridManager::getInstance()->isInProductionGrid()
             && (gAgent.getGodLevel() >= GOD_MAINTENANCE))
         {
-            return TRUE;
+            return true;
         }
 # endif
         return flagObjectYouOwner();
@@ -6897,7 +7078,7 @@ BOOL LLViewerObject::permYouOwner() const
 }
 
 // Owned by a group?
-BOOL LLViewerObject::permGroupOwner() const
+bool LLViewerObject::permGroupOwner() const
 {
     if (isRootEdit())
     {
@@ -6910,18 +7091,18 @@ BOOL LLViewerObject::permGroupOwner() const
 }
 
 // Can the owner edit
-BOOL LLViewerObject::permOwnerModify() const
+bool LLViewerObject::permOwnerModify() const
 {
     if (isRootEdit())
     {
 #ifdef HACKED_GODLIKE_VIEWER
-        return TRUE;
+        return true;
 #else
 # ifdef TOGGLE_HACKED_GODLIKE_VIEWER
-        if (LLGridManager::getInstance()->isInSLBeta()
+        if (!LLGridManager::getInstance()->isInProductionGrid()
             && (gAgent.getGodLevel() >= GOD_MAINTENANCE))
     {
-            return TRUE;
+            return true;
     }
 # endif
         return flagObjectOwnerModify();
@@ -6934,18 +7115,18 @@ BOOL LLViewerObject::permOwnerModify() const
 }
 
 // Can edit
-BOOL LLViewerObject::permModify() const
+bool LLViewerObject::permModify() const
 {
     if (isRootEdit())
     {
 #ifdef HACKED_GODLIKE_VIEWER
-        return TRUE;
+        return true;
 #else
 # ifdef TOGGLE_HACKED_GODLIKE_VIEWER
-        if (LLGridManager::getInstance()->isInSLBeta()
+        if (!LLGridManager::getInstance()->isInProductionGrid()
             && (gAgent.getGodLevel() >= GOD_MAINTENANCE))
     {
-            return TRUE;
+            return true;
     }
 # endif
         return flagObjectModify();
@@ -6958,18 +7139,18 @@ BOOL LLViewerObject::permModify() const
 }
 
 // Can copy
-BOOL LLViewerObject::permCopy() const
+bool LLViewerObject::permCopy() const
 {
     if (isRootEdit())
     {
 #ifdef HACKED_GODLIKE_VIEWER
-        return TRUE;
+        return true;
 #else
 # ifdef TOGGLE_HACKED_GODLIKE_VIEWER
-        if (LLGridManager::getInstance()->isInSLBeta()
+        if (!LLGridManager::getInstance()->isInProductionGrid()
             && (gAgent.getGodLevel() >= GOD_MAINTENANCE))
         {
-            return TRUE;
+            return true;
         }
 # endif
         return flagObjectCopy();
@@ -6982,18 +7163,18 @@ BOOL LLViewerObject::permCopy() const
 }
 
 // Can move
-BOOL LLViewerObject::permMove() const
+bool LLViewerObject::permMove() const
 {
     if (isRootEdit())
     {
 #ifdef HACKED_GODLIKE_VIEWER
-        return TRUE;
+        return true;
 #else
 # ifdef TOGGLE_HACKED_GODLIKE_VIEWER
-        if (LLGridManager::getInstance()->isInSLBeta()
+        if (!LLGridManager::getInstance()->isInProductionGrid()
             && (gAgent.getGodLevel() >= GOD_MAINTENANCE))
         {
-            return TRUE;
+            return true;
         }
 # endif
         return flagObjectMove();
@@ -7006,18 +7187,18 @@ BOOL LLViewerObject::permMove() const
 }
 
 // Can be transferred
-BOOL LLViewerObject::permTransfer() const
+bool LLViewerObject::permTransfer() const
 {
     if (isRootEdit())
     {
 #ifdef HACKED_GODLIKE_VIEWER
-        return TRUE;
+        return true;
 #else
 # ifdef TOGGLE_HACKED_GODLIKE_VIEWER
-        if (LLGridManager::getInstance()->isInSLBeta()
+        if (!LLGridManager::getInstance()->isInProductionGrid()
             && (gAgent.getGodLevel() >= GOD_MAINTENANCE))
         {
-            return TRUE;
+            return true;
         }
 # endif
         return flagObjectTransfer();
@@ -7031,7 +7212,7 @@ BOOL LLViewerObject::permTransfer() const
 
 // Can only open objects that you own, or that someone has
 // given you modify rights to.  JC
-BOOL LLViewerObject::allowOpen() const
+bool LLViewerObject::allowOpen() const
 {
 // [RLVa:KB] - Checked: 2010-11-29 (RLVa-1.3.0c) | Modified: RLVa-1.3.0c
     return !flagInventoryEmpty() && (permYouOwner() || permModify()) && ((!RlvActions::isRlvEnabled()) || (RlvActions::canEdit(this)));
@@ -7059,8 +7240,10 @@ void LLViewerObject::updateVolume(const LLVolumeParams& volume_params)
 
 void LLViewerObject::recursiveMarkForUpdate()
 {
-    for (LLViewerObject* child : mChildList)
+    for (LLViewerObject::child_list_t::iterator iter = mChildList.begin();
+         iter != mChildList.end(); iter++)
     {
+        LLViewerObject* child = *iter;
         child->markForUpdate();
     }
     markForUpdate();
@@ -7111,8 +7294,13 @@ void LLViewerObject::setRegion(LLViewerRegion *regionp)
     mLatestRecvPacketID = 0;
     mRegionp = regionp;
 
-    for (LLViewerObject* child : mChildList)
+    // A different simulator is sending this object now, at whatever rate it chooses. The rate the
+    // old one used says nothing about when the new one is late.
+    mMotionPredictor.forgetCadence();
+
+    for (child_list_t::iterator i = mChildList.begin(); i != mChildList.end(); ++i)
     {
+        LLViewerObject* child = *i;
         child->setRegion(regionp);
     }
 
@@ -7121,8 +7309,8 @@ void LLViewerObject::setRegion(LLViewerRegion *regionp)
         mControlAvatar->setRegion(regionp);
     }
 
-    setChanged(MOVED | SILHOUETTE);
-    updateDrawable(FALSE);
+    setChanged(MOVED);
+    updateDrawable(false);
 }
 
 // virtual
@@ -7130,7 +7318,7 @@ void    LLViewerObject::updateRegion(LLViewerRegion *regionp)
 {
 //  if (regionp)
 //  {
-//      F64 now = LLFrameTimer::getElapsedSeconds();
+//      F64 now = LLFrameTimer::getUptimeSeconds();
 //      LL_INFOS() << "Updating to region " << regionp->getName()
 //          << ", ms since last update message: " << (F32)((now - mLastMessageUpdateSecs) * 1000.0)
 //          << ", ms since last interpolation: " << (F32)((now - mLastInterpUpdateSecs) * 1000.0)
@@ -7146,8 +7334,9 @@ bool LLViewerObject::specialHoverCursor() const
             || (mClickAction != 0);
 }
 
-void LLViewerObject::updateFlags(BOOL physics_changed)
+void LLViewerObject::updateFlags(bool physics_changed)
 {
+    if (isLocalOnly()) return; // client-only object: no sim counterpart
     LLViewerRegion* regionp = getRegion();
     if(!regionp) return;
     gMessageSystem->newMessageFast(_PREHASH_ObjectFlagUpdate);
@@ -7159,10 +7348,10 @@ void LLViewerObject::updateFlags(BOOL physics_changed)
     gMessageSystem->addBOOLFast(_PREHASH_IsTemporary, flagTemporaryOnRez() );
     gMessageSystem->addBOOLFast(_PREHASH_IsPhantom, flagPhantom() );
 
-    // stinson 02/28/2012 : This CastsShadows BOOL is no longer used in either the viewer or the simulator
+    // stinson 02/28/2012 : This CastsShadows bool is no longer used in either the viewer or the simulator
     // The simulator code does not even unpack this value when the message is received.
     // This could be potentially hijacked in the future for another use should the urgent need arise.
-    gMessageSystem->addBOOLFast(_PREHASH_CastsShadows, FALSE );
+    gMessageSystem->addBOOLFast(_PREHASH_CastsShadows, false );
 
     if (physics_changed)
     {
@@ -7176,9 +7365,9 @@ void LLViewerObject::updateFlags(BOOL physics_changed)
     gMessageSystem->sendReliable( regionp->getHost() );
 }
 
-BOOL LLViewerObject::setFlags(U32 flags, BOOL state)
+bool LLViewerObject::setFlags(U32 flags, bool state)
 {
-    BOOL setit = setFlagsWithoutUpdate(flags, state);
+    bool setit = setFlagsWithoutUpdate(flags, state);
 
     // BUG: Sometimes viewer physics and simulator physics get
     // out of sync.  To fix this, always send update to simulator.
@@ -7189,15 +7378,15 @@ BOOL LLViewerObject::setFlags(U32 flags, BOOL state)
     return setit;
 }
 
-BOOL LLViewerObject::setFlagsWithoutUpdate(U32 flags, BOOL state)
+bool LLViewerObject::setFlagsWithoutUpdate(U32 flags, bool state)
 {
-    BOOL setit = FALSE;
+    bool setit = false;
     if (state)
     {
         if ((mFlags & flags) != flags)
         {
             mFlags |= flags;
-            setit = TRUE;
+            setit = true;
         }
     }
     else
@@ -7205,7 +7394,7 @@ BOOL LLViewerObject::setFlagsWithoutUpdate(U32 flags, BOOL state)
         if ((mFlags & flags) != 0)
         {
             mFlags &= ~flags;
-            setit = TRUE;
+            setit = true;
         }
     }
     return setit;
@@ -7216,9 +7405,9 @@ void LLViewerObject::setPhysicsShapeType(U8 type)
     mPhysicsShapeUnknown = false;
     if (type != mPhysicsShapeType)
     {
-        mPhysicsShapeType = type;
-        setObjectCostStale();
-    }
+    mPhysicsShapeType = type;
+    setObjectCostStale();
+}
 }
 
 void LLViewerObject::setPhysicsGravity(F32 gravity)
@@ -7269,12 +7458,22 @@ void LLViewerObject::applyAngularVelocity(F32 dt)
         // calculate the delta increment based on the object's angular velocity
         dQ.setQuat(angle, ang_vel);
 
+        // Quaternion multiplication does not renormalise, and both of these accumulate one product
+        // per frame for as long as the object spins. An llTargetOmega object that never receives a
+        // rotation update -- the common case, since the simulator has nothing to correct -- drifts
+        // off the unit sphere, and a rotation built from a quaternion of magnitude m scales the
+        // object by m*m. Measured at 8 h and 300 fps that is a fifth of the object's size.
+
         // accumulate the angular velocity rotations to re-apply in the case of an object update
         mAngularVelocityRot *= dQ;
+        mAngularVelocityRot.normalize();
 
         // Just apply the delta increment to the current rotation
-        setRotation(getRotation()*dQ);
-        setChanged(MOVED | SILHOUETTE);
+        LLQuaternion new_rot = getRotation() * dQ;
+        new_rot.normalize();
+        setRotation(new_rot);
+
+        setChanged(MOVED);
     }
 }
 
@@ -7328,12 +7527,12 @@ void LLAlphaObject::getBlendFunc(S32 face, LLRender::eBlendFactor& src, LLRender
 }
 
 // virtual
-void LLStaticViewerObject::updateDrawable(BOOL force_damped)
+void LLStaticViewerObject::updateDrawable(bool force_damped)
 {
     // Force an immediate rebuild on any update
-    if (mDrawable.notNull())
+    if (mDrawable.notNull() && mDrawable->getVObj())
     {
-        mDrawable->updateXform(TRUE);
+        mDrawable->updateXform(true);
         gPipeline.markRebuild(mDrawable, LLDrawable::REBUILD_ALL);
     }
     clearChanged(SHIFTED);
@@ -7346,8 +7545,10 @@ void LLViewerObject::saveUnselectedChildrenPosition(std::vector<LLVector3>& posi
         return ;
     }
 
-    for (const LLViewerObject* childp : mChildList)
+    for (LLViewerObject::child_list_t::const_iterator iter = mChildList.begin();
+            iter != mChildList.end(); iter++)
     {
+        LLViewerObject* childp = *iter;
         if (!childp->isSelected() && childp->mDrawable.notNull())
         {
             positions.push_back(childp->getPositionEdit());
@@ -7364,8 +7565,10 @@ void LLViewerObject::saveUnselectedChildrenRotation(std::vector<LLQuaternion>& r
         return ;
     }
 
-    for (const LLViewerObject* childp : mChildList)
+    for (LLViewerObject::child_list_t::const_iterator iter = mChildList.begin();
+            iter != mChildList.end(); iter++)
     {
+        LLViewerObject* childp = *iter;
         if (!childp->isSelected() && childp->mDrawable.notNull())
         {
             rotations.push_back(childp->getRotationEdit());
@@ -7387,8 +7590,10 @@ void LLViewerObject::resetChildrenRotationAndPosition(const std::vector<LLQuater
     S32 index = 0 ;
     LLQuaternion inv_rotation = ~getRotationEdit() ;
     LLVector3 offset = getPositionEdit() ;
-    for (LLViewerObject* childp : mChildList)
+    for (LLViewerObject::child_list_t::const_iterator iter = mChildList.begin();
+            iter != mChildList.end(); iter++)
     {
+        LLViewerObject* childp = *iter;
         if (!childp->isSelected() && childp->mDrawable.notNull())
         {
             if (childp->getPCode() != LL_PCODE_LEGACY_AVATAR)
@@ -7405,8 +7610,8 @@ void LLViewerObject::resetChildrenRotationAndPosition(const std::vector<LLQuater
                 ((LLVOAvatar*)childp)->mDrawable->mXform.setPosition(reset_pos);
                 ((LLVOAvatar*)childp)->mDrawable->mXform.setRotation(reset_rot) ;
 
-                ((LLVOAvatar*)childp)->mDrawable->getVObj()->setPosition(reset_pos, TRUE);
-                ((LLVOAvatar*)childp)->mDrawable->getVObj()->setRotation(reset_rot, TRUE) ;
+                ((LLVOAvatar*)childp)->mDrawable->getVObj()->setPosition(reset_pos, true);
+                ((LLVOAvatar*)childp)->mDrawable->getVObj()->setRotation(reset_rot, true) ;
 
                 LLManip::rebuild(childp);
             }
@@ -7418,7 +7623,7 @@ void LLViewerObject::resetChildrenRotationAndPosition(const std::vector<LLQuater
 }
 
 //counter-translation
-void LLViewerObject::resetChildrenPosition(const LLVector3& offset, BOOL simplified, BOOL skip_avatar_child)
+void LLViewerObject::resetChildrenPosition(const LLVector3& offset, bool simplified, bool skip_avatar_child)
 {
     if(mChildList.empty())
     {
@@ -7444,8 +7649,10 @@ void LLViewerObject::resetChildrenPosition(const LLVector3& offset, BOOL simplif
         }
     }
 
-    for (LLViewerObject* childp : mChildList)
+    for (LLViewerObject::child_list_t::const_iterator iter = mChildList.begin();
+            iter != mChildList.end(); iter++)
     {
+        LLViewerObject* childp = *iter;
 
         if (!childp->isSelected() && childp->mDrawable.notNull())
         {
@@ -7472,18 +7679,18 @@ void LLViewerObject::resetChildrenPosition(const LLVector3& offset, BOOL simplif
 }
 
 // virtual
-BOOL    LLViewerObject::isTempAttachment() const
+bool    LLViewerObject::isTempAttachment() const
 {
     return (mID.notNull() && (mID == mAttachmentItemID));
 }
 
-BOOL LLViewerObject::isHiglightedOrBeacon() const
+bool LLViewerObject::isHiglightedOrBeacon() const
 {
     if (LLFloaterReg::instanceVisible("beacons") && (gPipeline.getRenderBeacons() || gPipeline.getRenderHighlights()))
     {
-        BOOL has_media = (getMediaType() == LLViewerObject::MEDIA_SET);
-        BOOL is_scripted = !isAvatar() && !getParent() && flagScripted();
-        BOOL is_physical = !isAvatar() && flagUsePhysics();
+        bool has_media = (getMediaType() == LLViewerObject::MEDIA_SET);
+        bool is_scripted = !isAvatar() && !getParent() && flagScripted();
+        bool is_physical = !isAvatar() && flagUsePhysics();
 
         return (isParticleSource() && gPipeline.getRenderParticleBeacons())
                 || (isAudioSource() && gPipeline.getRenderSoundBeacons())
@@ -7492,7 +7699,7 @@ BOOL LLViewerObject::isHiglightedOrBeacon() const
                 || (is_scripted && flagHandleTouch() && gPipeline.getRenderScriptedTouchBeacons())
                 || (is_physical && gPipeline.getRenderPhysicalBeacons());
     }
-    return FALSE;
+    return false;
 }
 
 
@@ -7516,12 +7723,12 @@ void LLViewerObject::setLastUpdateType(EObjectUpdateType last_update_type)
     mLastUpdateType = last_update_type;
 }
 
-BOOL LLViewerObject::getLastUpdateCached() const
+bool LLViewerObject::getLastUpdateCached() const
 {
     return mLastUpdateCached;
 }
 
-void LLViewerObject::setLastUpdateCached(BOOL last_update_cached)
+void LLViewerObject::setLastUpdateCached(bool last_update_cached)
 {
     mLastUpdateCached = last_update_cached;
 }
@@ -7556,9 +7763,11 @@ const std::string& LLViewerObject::getAttachmentItemName() const
 //virtual
 LLVOAvatar* LLViewerObject::getAvatar() const
 {
-    if (getControlAvatar())
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
+    LLControlAvatar* ca = getControlAvatar();
+    if (ca)
     {
-        return getControlAvatar();
+        return ca;
     }
     if (isAttachment())
     {
@@ -7577,7 +7786,7 @@ LLVOAvatar* LLViewerObject::getAvatar() const
 
 bool LLViewerObject::hasRenderMaterialParams() const
 {
-    return mRenderMaterialParamsInUse; // getParameterEntryInUse(LLNetworkData::PARAMS_RENDER_MATERIAL);
+    return mRenderMaterialParamsInUse;
 }
 
 void LLViewerObject::setHasRenderMaterialParams(bool has_materials)
@@ -7588,12 +7797,38 @@ void LLViewerObject::setHasRenderMaterialParams(bool has_materials)
     {
         if (has_materials)
         {
-            setParameterEntryInUse(LLNetworkData::PARAMS_RENDER_MATERIAL, TRUE, true);
+            setParameterEntryInUse(LLNetworkData::PARAMS_RENDER_MATERIAL, true, true);
         }
         else
         {
-            setParameterEntryInUse(LLNetworkData::PARAMS_RENDER_MATERIAL, FALSE, true);
+            setParameterEntryInUse(LLNetworkData::PARAMS_RENDER_MATERIAL, false, true);
         }
+    }
+}
+
+U8 LLViewerObject::getRegionFaceCount() const
+{
+    // The shape stands in for a mesh until its asset loads, and its faces are the ones the region counts. The asset
+    // can have more: the uploader splits a material too large for 16-bit indices into faces of its own.
+    const LLVolume* volume = getVolume();
+    if (volume && volume->getParams().isMeshSculpt())
+    {
+        return (U8)llmin(volume->getProfile().mFaces.size(), (size_t)U8_MAX);
+    }
+    return getNumTEs();
+}
+
+std::pair<S32, S32> LLViewerObject::getFaceGroup(S32 te) const
+{
+    return LLPrimitive::faceGroup(te, getNumTEs(), getRegionFaceCount());
+}
+
+void LLViewerObject::setTESelected(const U8 te, bool sel)
+{
+    const auto [first, last] = getFaceGroup(te);
+    for (S32 face = first; face < last; ++face)
+    {
+        LLPrimitive::setTESelected((U8)face, sel);
     }
 }
 
@@ -7602,7 +7837,7 @@ const LLUUID& LLViewerObject::getRenderMaterialID(U8 te) const
     const LLRenderMaterialParams* param_block = getRenderMaterialParams();
     if (param_block)
     {
-        return param_block->getMaterial(te);
+        return param_block->getMaterialFor(te, getRegionFaceCount());
     }
 
     return LLUUID::null;
@@ -7640,12 +7875,19 @@ void LLViewerObject::setRenderMaterialID(S32 te_in, const LLUUID& id, bool updat
     start_idx = llmax(start_idx, 0);
     end_idx = llmin(end_idx, (S32) getNumTEs());
 
-    LLRenderMaterialParams* param_block = const_cast<LLRenderMaterialParams*>(getRenderMaterialParams());
+    LLRenderMaterialParams* param_block = getRenderMaterialParams();
     if (!param_block && id.notNull())
     { // block doesn't exist, but it will need to
         param_block = (LLRenderMaterialParams*)createNewParameterEntry(LLNetworkData::PARAMS_RENDER_MATERIAL)->data;
-    }
 
+        // A block out of use names no material for any face (getRenderMaterialParams), so the next rebuild takes the
+        // material off the face again (updateTEMaterialTextures). A region's echo of the change puts the block in use;
+        // a client-only object has no region to echo it, so it is put in use here, before any face's id is written.
+        if (isLocalOnly())
+        {
+            setHasRenderMaterialParams(true);
+        }
+    }
 
     LLFetchedGLTFMaterial* new_material = nullptr;
     if (id.notNull())
@@ -7653,17 +7895,21 @@ void LLViewerObject::setRenderMaterialID(S32 te_in, const LLUUID& id, bool updat
         new_material = gGLTFMaterialList.getMaterial(id);
     }
 
+    const U8 region_faces = getRegionFaceCount();
+
     // update local state
     for (S32 te = start_idx; te < end_idx; ++te)
     {
         LLTextureEntry* tep = getTE(te);
+        // held, as clearing the render material may release it
+        const LLPointer<LLGLTFMaterial> old_material = tep->getGLTFRenderMaterial();
 
         // If local_origin=false (i.e. it's from the server), we know the
         // material has updated or been created, because extra params are
         // checked for equality on unpacking. In that case, checking the
         // material ID for inequality won't work, because the material ID has
         // already been set.
-        bool material_changed = !local_origin || !param_block || id != param_block->getMaterial(te);
+        bool material_changed = !local_origin || !param_block || id != param_block->getMaterialFor(te, region_faces);
 
         if (update_server)
         {
@@ -7686,6 +7932,8 @@ void LLViewerObject::setRenderMaterialID(S32 te_in, const LLUUID& id, bool updat
             tep->setGLTFMaterial(new_material, !update_server);
         }
 
+        updateAvatarMeshVisibility((U8)te, old_material);
+
         if (material_changed && new_material)
         {
             // Sometimes, the material may change out from underneath the overrides.
@@ -7693,25 +7941,28 @@ void LLViewerObject::setRenderMaterialID(S32 te_in, const LLUUID& id, bool updat
             // the overrides have not changed due to being only texture
             // transforms. Re-apply the overrides to the render material here,
             // if present.
-            const LLGLTFMaterial* override_material = tep->getGLTFMaterialOverride();
-            if (override_material)
+            // Also, sometimes, the material has baked textures, which requires
+            // a copy unique to this object.
+            // Currently, we do not deduplicate render materials.
+            new_material->onMaterialComplete([obj_id = getID(), te, fetching = new_material->isFetching(), local_origin]()
             {
-                new_material->onMaterialComplete([obj_id = getID(), te]()
+                LLViewerObject* obj = gObjectList.findObject(obj_id);
+                if (!obj) { return; }
+                if (fetching)
+                {
+                    obj->onRenderMaterialFetched((U8)te);
+                }
+                else
+                {
+                    // A material the region gave the face takes the override the region gave it, which may have come
+                    // before the material and found the face with none to take it on.
+                    if (!local_origin)
                     {
-                        LLViewerObject* obj = gObjectList.findObject(obj_id);
-                        if (!obj) { return; }
-                        LLTextureEntry* tep = obj->getTE(te);
-                        if (!tep) { return; }
-                        const LLGLTFMaterial* new_material = tep->getGLTFMaterial();
-                        if (!new_material) { return; }
-                        const LLGLTFMaterial* override_material = tep->getGLTFMaterialOverride();
-                        if (!override_material) { return; }
-                        LLGLTFMaterial* render_material = new LLFetchedGLTFMaterial();
-                        *render_material = *new_material;
-                        render_material->applyOverride(*override_material);
-                        tep->setGLTFRenderMaterial(render_material);
-                    });
-            }
+                        gGLTFMaterialList.applyQueuedOverrides(obj, te);
+                    }
+                    obj->initRenderMaterial(te);
+                }
+            });
         }
     }
 
@@ -7737,13 +7988,54 @@ void LLViewerObject::setRenderMaterialID(S32 te_in, const LLUUID& id, bool updat
     { // update existing parameter block
         for (S32 te = start_idx; te < end_idx; ++te)
         {
-            param_block->setMaterial(te, id);
+            // Only where the block gives the face another material: a face
+            // given no material where it names none takes no entry for it,
+            // nor one past the faces the region counts given the last
+            // counted face's.
+            if (param_block->getMaterialFor(te, region_faces) != id)
+            {
+                param_block->setMaterial(te, id);
+            }
+        }
+
+        // A face past the faces the region counts, which the block names no
+        // material for, takes the last counted face's: it follows that face
+        // here, since the region's echo of the change is the block as it now
+        // stands and applies nothing. An edit of the viewer's own clears the
+        // override it takes from that face but the transforms, as the edited
+        // face's, and holds the region's override for it until the answer, as
+        // queueApply holds the edited face's, so that the reconcile the follow
+        // brings does not put back what the edit cleared. One the region sent
+        // an override for itself keeps it.
+        if (region_faces > 0 && start_idx < region_faces && region_faces <= end_idx)
+        {
+            LLViewerRegion* regionp = update_server && !isLocalOnly() ? getRegion() : nullptr;
+            for (S32 te = llmax(end_idx, (S32)region_faces); te < (S32)getNumTEs(); ++te)
+            {
+                if (param_block->getMaterial(te).notNull())
+                {
+                    continue;
+                }
+                LLTextureEntry* follower = getTE(te);
+                const bool inherits = update_server && !(regionp && regionp->namesGLTFOverride(getLocalID(), te));
+                if (inherits && regionp)
+                {
+                    regionp->holdGLTFOverride(getLocalID(), te);
+                }
+                const bool reset = inherits && follower->setBaseMaterial();
+                if (reset || follower->getGLTFMaterial() != new_material)
+                {
+                    setRenderMaterialID(te, id, false, false);
+                }
+            }
         }
     }
 
-    if (update_server)
+    if (update_server && !isLocalOnly())
     {
-        // update via ModifyMaterialParams cap (server will echo back changes)
+        // update via ModifyMaterialParams cap (server will echo back changes).
+        // Client-only objects have no sim counterpart, so the local render
+        // material above is the end of it.
         for (S32 te = start_idx; te < end_idx; ++te)
         {
             // This sends a cleared version of this object's current material
@@ -7769,9 +8061,10 @@ void LLViewerObject::setRenderMaterialIDs(const LLRenderMaterialParams* material
 {
     if (!local_origin)
     {
+        const U8 region_faces = getRegionFaceCount();
         for (S32 te = 0; te < getNumTEs(); ++te)
         {
-            const LLUUID& id = material_params ? material_params->getMaterial(te) : LLUUID::null;
+            const LLUUID& id = material_params ? material_params->getMaterialFor((U8)te, region_faces) : LLUUID::null;
             // We know material_params has updated or been created, because
             // extra params are checked for equality on unpacking.
             setRenderMaterialID(te, id, false, false);
@@ -7791,6 +8084,133 @@ void LLViewerObject::shrinkWrap()
     }
 }
 
+void LLViewerObject::clearTEWaterExclusion(const U8 te)
+{
+    if (permModify())
+    {
+        LLViewerTexture* image = getTEImage(te);
+        if (image && (IMG_ALPHA_GRAD == image->getID()))
+        {
+            // reset texture to default plywood
+            setTEImage(te, LLViewerTextureManager::getFetchedTexture(DEFAULT_OBJECT_TEXTURE, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE));
+
+            // reset texture repeats, that might be altered by invisiprim script from wiki
+            U32 s_axis, t_axis;
+            if (!LLPrimitive::getTESTAxes(te, &s_axis, &t_axis))
+            {
+                return;
+            }
+            F32 DEFAULT_REPEATS = 2.f;
+            F32 new_s = getScale().mV[s_axis] * DEFAULT_REPEATS;
+            F32 new_t = getScale().mV[t_axis] * DEFAULT_REPEATS;
+
+            setTEScale(te, new_s, new_t);
+            sendTEUpdate();
+        }
+    }
+}
+
+bool LLViewerObject::isReachable()
+{
+    LLViewerRegion* agent_region = gAgent.getRegion();
+    LLViewerRegion* object_region = getRegion();
+
+    if (!agent_region || !object_region)
+    {
+        return false;
+    }
+    if (agent_region == object_region)
+    {
+        return true;
+    }
+
+    boost::unordered_set<LLViewerRegion*> visited;
+    std::queue<LLViewerRegion*> pending;
+    visited.insert(agent_region);
+    pending.push(agent_region);
+
+    while (!pending.empty())
+    {
+        LLViewerRegion* current = pending.front();
+        pending.pop();
+
+        std::vector<LLViewerRegion*> neighbors;
+        current->getNeighboringRegions(neighbors);
+
+        for (LLViewerRegion* neighbor : neighbors)
+        {
+            if (!neighbor) continue;
+
+            if (neighbor == object_region)
+            {
+                return true;
+            }
+            // region's neighbors were not checked
+            if (visited.insert(neighbor).second)
+            {
+                pending.push(neighbor);
+            }
+        }
+    }
+    return false;
+}
+
+void LLViewerObject::markObjectsForUpdate(const LLUUID& owner_id)
+{
+    sPendingUpdatesByOwner.erase(owner_id);
+    for (S32 i = 0; i < gObjectList.getNumObjects(); ++i)
+    {
+        LLViewerObject* obj = gObjectList.getObject(i);
+        if (!obj || obj->isDead() || obj->isAvatar() || obj->permYouOwner())
+        {
+            continue;
+        }
+        sPendingUpdatesByOwner[owner_id].push_back(obj);
+    }
+}
+
+void LLViewerObject::removeObjectFromPendingUpdate(LLViewerObject* obj)
+{
+    for (auto& [owner_id, objects] : sPendingUpdatesByOwner)
+    {
+        objects.erase(std::remove(objects.begin(), objects.end(), obj), objects.end());
+    }
+}
+
+bool LLViewerObject::isObjectInPendingUpdate(const LLUUID& owner_id, LLViewerObject* obj)
+{
+    if (!obj)
+    {
+        return false;
+    }
+    auto it = sPendingUpdatesByOwner.find(owner_id);
+    if (it != sPendingUpdatesByOwner.end())
+    {
+        const auto& objects = it->second;
+        return std::find(objects.begin(), objects.end(), obj) != objects.end();
+    }
+    return false;
+}
+
+void LLViewerObject::requestObjectUpdate()
+{
+    if (isLocalOnly()) return; // client-only object: nothing to request from a sim
+    if (LLViewerRegion* regionp = getRegion())
+    {
+        LLMessageSystem* msg = gMessageSystem;
+        msg->newMessageFast(_PREHASH_RequestMultipleObjects);
+        msg->nextBlockFast(_PREHASH_AgentData);
+        msg->addUUIDFast(_PREHASH_AgentID, gAgent.getID());
+        msg->addUUIDFast(_PREHASH_SessionID, gAgent.getSessionID());
+        msg->nextBlockFast(_PREHASH_ObjectData);
+        msg->addU8Fast(_PREHASH_CacheMissType, 0);
+        msg->addU32Fast(_PREHASH_ID, getLocalID());
+        msg->sendReliable(regionp->getHost());
+
+        removeObjectFromPendingUpdate(this);
+    }
+}
+
 class ObjectPhysicsProperties : public LLHTTPNode
 {
 public:
@@ -7800,7 +8220,7 @@ public:
         const LLSD& input) const
     {
         LLSD object_data = input["body"]["ObjectData"];
-        S32 num_entries = object_data.size();
+        S32 num_entries = static_cast<S32>(object_data.size());
 
         for ( S32 i = 0; i < num_entries; i++ )
         {
@@ -7843,4 +8263,3 @@ public:
 
 LLHTTPRegistration<ObjectPhysicsProperties>
     gHTTPRegistrationObjectPhysicsProperties("/message/ObjectPhysicsProperties");
-

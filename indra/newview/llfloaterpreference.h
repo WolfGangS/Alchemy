@@ -36,9 +36,17 @@
 #include "llfloater.h"
 #include "llavatarpropertiesprocessor.h"
 #include "llconversationlog.h"
+#include "llgamecontrol.h"
+#include "llkeyconflict.h"
+#include "llscrolllistcell.h"
+#include "llscrolllistctrl.h"
 #include "llsearcheditor.h"
 #include "llsetkeybinddialog.h"
-#include "llkeyconflict.h"
+#include "llspinctrl.h"
+
+#include <boost/signals2/connection.hpp>
+
+#include <optional>
 
 class LLConversationLogObserver;
 class LLPanelPreference;
@@ -51,6 +59,7 @@ class LLScrollListCell;
 class LLSliderCtrl;
 class LLSD;
 class LLTextBox;
+class LLTextEditor;
 struct skin_t;
 
 namespace ll
@@ -76,31 +85,38 @@ typedef enum
 class LLFloaterPreference final : public LLFloater, public LLAvatarPropertiesObserver, public LLConversationLogObserver
 {
 public:
+    AL_VIEW_TYPE(LLFloaterPreference, LLFloater);
+
     LLFloaterPreference(const LLSD& key);
     ~LLFloaterPreference();
 
     void apply();
-    void cancel();
-    /*virtual*/ void draw();
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& key);
-    /*virtual*/ void onClose(bool app_quitting);
-    /*virtual*/ void changed();
-    /*virtual*/ void changed(const LLUUID& session_id, U32 mask) {};
+    void cancel(const std::vector<std::string> settings_to_skip = {});
+    /*virtual*/ void draw() override;
+    /*virtual*/ bool postBuild() override;
+    /*virtual*/ void onOpen(const LLSD& key) override;
+    /*virtual*/ void onClose(bool app_quitting) override;
+    /*virtual*/ void changed() override;
+    /*virtual*/ void changed(const LLUUID& session_id, U32 mask) override {};
+
+    static void refreshInstance();
 
     // static data update, called from message handler
-    static void updateUserInfo(const std::string& visibility, bool im_via_email, bool is_verified_email, const std::string& email);
+    static void updateUserInfo(const std::string& visibility);
 
     // refresh all the graphics preferences menus
     static void refreshEnabledGraphics();
 
     // translate user's do not disturb response message according to current locale if message is default, otherwise do nothing
-    static void initDoNotDisturbResponse();
+    // static void initDoNotDisturbResponse();
+    // NOTE Commenting the above in favour of a more streamlined function that's more of a "catchall"
+    // -- Fallen
+    static void initAutoResponses();
 
     // update Show Favorites checkbox
     static void updateShowFavoritesCheckbox(bool val);
 
-    void processProperties( void* pData, EAvatarProcessorType type );
+    void processProperties( void* pData, EAvatarProcessorType type ) override;
     void saveAvatarProperties( void );
     static void saveAvatarPropertiesCoro(const std::string url, bool allow_publish);
     void selectPrivacyPanel();
@@ -118,6 +134,7 @@ protected:
     void        onClickClearCache();            // Clear viewer texture cache, file cache on next startup
     void        onClickBrowserClearCache();     // Clear web history and caches as well as viewer caches above
     void        onLanguageChange();
+    void        onTimeFormatChange();
     void        onNotificationsChange(const std::string& OptionName);
     void        onNameTagOpacityChange(const LLSD& newvalue);
 
@@ -125,6 +142,8 @@ protected:
     // string differs from default after user changes.
     void onDoNotDisturbResponseChanged();
     void onRejectTeleportOffersResponseChanged();
+    void onRejectFriendshipRequestResponseChanged();
+    void onAdHocSelectionChanged(const LLSD& newValue);
     void onAutoRespondResponseChanged();
     void onAutoRespondNonFriendsResponseChanged();
 
@@ -143,6 +162,8 @@ protected:
     void onClickActionChange();
     // updates click/double-click action keybindngs depending on view values
     void updateClickActionControls();
+
+    void onAtmosShaderChange();
 
 public:
     // This function squirrels away the current values of the controls so that
@@ -165,20 +186,17 @@ public:
     void onClickLogPath();
     void changeLogPath(const std::vector<std::string>& filenames, std::string proposed_name);
     bool moveTranscriptsAndLog();
-    void enableHistory();
-    void setPersonalInfo(const std::string& visibility, bool im_via_email, bool is_verified_email, const std::string& email);
+    void setPersonalInfo(const std::string& visibility);
     void refreshEnabledState();
     void onCommitWindowedMode();
-    void refresh(); // Refresh enable/disable
+    void refresh() override; // Refresh enable/disable
     // if the quality radio buttons are changed
     void onChangeQuality(const LLSD& data);
 
     void refreshUI();
 
-    void onCommitMediaEnabled();
-    void onCommitMusicEnabled();
-    void applyResolution();
     void onChangeMaturity();
+    void onChangeComplexityMode(const LLSD& newvalue);
     void onChangeModelFolder();
     void onChangePBRFolder();
     void onChangeTextureFolder();
@@ -194,13 +212,14 @@ public:
     void onClickRenderExceptions();
     void onClickAutoAdjustments();
     void onClickAdvanced();
+    void onClickScriptingPerfs();
     void applyUIColor(LLUICtrl* ctrl, const LLSD& param);
     void getUIColor(LLUICtrl* ctrl, const LLSD& param);
     void onLogChatHistorySaved();
     void buildPopupLists();
     static void refreshSkin(void* data);
     void selectPanel(const LLSD& name);
-    void saveCameraPreset(std::string& preset);
+    void setPanelVisibility(const LLSD& name, bool visible);
     void saveGraphicsPreset(std::string& preset);
 
     void setRecommendedSettings();
@@ -211,20 +230,12 @@ private:
     void onDeleteTranscripts();
     void onDeleteTranscriptsResponse(const LLSD& notification, const LLSD& response);
     void updateDeleteTranscriptsButton();
+    void updateMaxNonImpostors();
+    void updateIndirectMaxNonImpostors(const LLSD& newvalue);
+    void setMaxNonImpostorsText(U32 value, LLTextBox* text_box);
     void updateMaxComplexity();
     void updateComplexityText();
     static bool loadFromFilename(const std::string& filename, std::map<std::string, std::string> &label_map);
-
-#ifndef LL_HAVOK
-    void refreshGridList();
-    void onClickAddGrid();
-    void onClickActivateGrid();
-    void onClickRemoveGrid();
-    void onClickRefreshGrid();
-    void onClickDebugGrid();
-    void onSelectGrid(const LLSD& data);
-    bool handleRemoveGridCB(const LLSD& notification, const LLSD& response);
-#endif
 
     void loadUserSkins();
     void reloadSkinList();
@@ -237,12 +248,25 @@ private:
     void onSelectSkin(const LLSD& data);
     void refreshSkinInfo(const skin_t& skin);
 
+    // Themes panel: populate the UI Font / Mono Font dropdowns from the
+    // family list parsed from fonts.xml, and pre-select / pre-fill from
+    // the current AlchemyUIFontOverrides setting.
+    void populateUIFontDropdowns();
+    // Commit handler for the family dropdown. userdata = family being
+    // overridden ("SansSerif" or "Monospace"). Selecting "(default)"
+    // erases the override; selecting another value writes it.
+    void onUIFontSelected(LLUICtrl* ctrl, const LLSD& userdata);
+    // Commit handler for the "Or filename" line editor. userdata = family
+    // being overridden. Empty input erases the override; otherwise writes
+    // the raw filename.
+    void onUIFontFileEntered(LLUICtrl* ctrl, const LLSD& userdata);
+
     static std::string sSkin;
     notifications_map mNotificationOptions;
     bool mGotPersonalInfo;
-    bool mOriginalIMViaEmail;
     bool mLanguageChanged;
     bool mAvatarDataInitialized;
+    U32 mLastQualityLevel = 0;
     std::string mPriorInstantMessageLogPath;
 
     bool mOriginalHideOnlineStatus;
@@ -255,27 +279,31 @@ private:
     typedef std::map<std::string, skin_t> skinmap_t;
     skinmap_t mUserSkins;
 
-#if !LL_HAVOK
-    boost::signals2::connection mGridListChangedConnection;
-#endif
-
     LOG_CLASS(LLFloaterPreference);
 
-    LLSearchEditor *mFilterEdit;
+    LLSearchEditor* mFilterEdit = nullptr;
+    LLScrollListCtrl* mEnabledPopups = nullptr;
+    LLScrollListCtrl* mDisabledPopups = nullptr;
+    LLButton*       mDeleteTranscriptsBtn = nullptr;
+
+    // Prevent duplicate account-wide deletion requests while the durable sweep runs.
+    bool            mDeleteTranscriptsPending = false;
+    LLButton*       mEnablePopupBtn = nullptr;
+    LLButton*       mDisablePopupBtn = nullptr;
+    LLComboBox*     mTimeFormatCombobox = nullptr;
+    LLComboBox*     mLanguageCombobox = nullptr;
     std::unique_ptr< ll::prefs::SearchData > mSearchData;
     bool mSearchDataDirty;
 
+    boost::signals2::connection mImpostorsChangedSignal;
     boost::signals2::connection mComplexityChangedSignal;
-    boost::signals2::connection mDnDModeConnection;
     boost::signals2::connection mRejectTeleportConnection;
-    boost::signals2::connection mChatBubbleOpacityConnection;
-    boost::signals2::connection mPreferredMaturityConnection;
+    boost::signals2::connection mRejectFriendshipRequestsConnection;
     boost::signals2::connection mAutoResponseConnection;
     boost::signals2::connection mAutoResponseNonFriendsConnection;
 
-    bool mDnDInit = false;
-
     void onUpdateFilterTerm( bool force = false );
+    void onCopySearch();
     void collectSearchableItems();
     void filterIgnorableNotifications();
 
@@ -285,13 +313,15 @@ private:
 class LLPanelPreference : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelPreference, LLPanel);
+
     LLPanelPreference();
-    /*virtual*/ BOOL postBuild();
+    /*virtual*/ bool postBuild() override;
 
     virtual ~LLPanelPreference();
 
     virtual void apply();
-    virtual void cancel();
+    virtual void cancel(const std::vector<std::string> settings_to_skip = {});
     void setControlFalse(const LLSD& user_data);
     virtual void setHardwareDefaults();
 
@@ -326,22 +356,21 @@ private:
     string_color_map_t mSavedColors;
 
     Updater* mBandWidthUpdater;
-    boost::signals2::connection mBandwithConnection;
     LOG_CLASS(LLPanelPreference);
 };
 
 class LLPanelPreferenceGraphics final : public LLPanelPreference
 {
 public:
-    BOOL postBuild();
-    void draw();
-    void cancel();
-    void saveSettings();
-    void resetDirtyChilds();
-    void setHardwareDefaults();
-    void setPresetText();
+    AL_VIEW_TYPE(LLPanelPreferenceGraphics, LLPanelPreference);
 
-    static const std::string getPresetsPath();
+    bool postBuild() override;
+    void draw() override;
+    void cancel(const std::vector<std::string> settings_to_skip = {}) override;
+    void saveSettings() override;
+    void resetDirtyChilds();
+    void setHardwareDefaults() override;
+    void setPresetText();
 
 protected:
     bool hasDirtyChilds();
@@ -351,18 +380,85 @@ private:
     LOG_CLASS(LLPanelPreferenceGraphics);
 };
 
+// Specialised audio-preferences panel. Adds an output-device combo box
+// populated at panel-open time from the active FAudio engine's device
+// enumeration. The control_name binding writes the user's pick to
+// AudioFAudioOutputDevice; the engine reads it at next launch.
+class LLPanelPreferenceSound final : public LLPanelPreference
+{
+    LOG_CLASS(LLPanelPreferenceSound);
+public:
+    AL_VIEW_TYPE(LLPanelPreferenceSound, LLPanelPreference);
+
+    bool postBuild() override;
+
+private:
+    void populateOutputDeviceCombo();
+    // Refreshes the items in the audio_output_device_combo against the
+    // current engine enumeration. Invoked from postBuild() for the
+    // initial fill, from the combo's prearrange callback (covers
+    // hot-plug while the panel is open), and from the engine's
+    // devices-changed signal (covers active-device shifts driven by
+    // setOutputDevice).
+    void refreshOutputDeviceItems(const std::string& setting_key);
+
+    // Subscription to LLAudioEngine::getDevicesChangedSignal(). The
+    // scoped_connection disconnects automatically when the panel is
+    // destroyed; boost::signals2 makes that safe even if the engine
+    // outlives the panel.
+    boost::signals2::scoped_connection mDevicesChangedConn;
+};
+
+// Colors > Chat preferences panel. Renders a live mock-chat preview that
+// re-colors whenever a chat-color swatch or any AlchemyChatIRC* setting
+// changes, using the real chat-color path so it matches in-world local chat.
+class LLPanelPreferenceColors final : public LLPanelPreference
+{
+    LOG_CLASS(LLPanelPreferenceColors);
+public:
+    AL_VIEW_TYPE(LLPanelPreferenceColors, LLPanelPreference);
+
+    bool postBuild() override;
+    void draw() override;
+
+private:
+    // what the preview was last laid out from
+    struct PreviewInputs
+    {
+        U32  mColorGeneration;
+        bool mIRCColors;
+        F32  mSaturation;
+        F32  mLightness;
+        F32  mNameLightness;
+        bool mShowTime;
+        bool mShowSeconds;
+        bool mUse24Hour;
+
+        bool operator==(const PreviewInputs&) const = default;
+    };
+
+    void updatePreview(const PreviewInputs& inputs);
+
+    LLTextEditor* mPreviewEditor = nullptr;
+    std::optional<PreviewInputs> mPreviewInputs;
+};
+
 class LLPanelPreferenceControls final : public LLPanelPreference, public LLKeyBindResponderInterface
 {
     LOG_CLASS(LLPanelPreferenceControls);
 public:
+    AL_VIEW_TYPE(LLPanelPreferenceControls, LLPanelPreference);
+
     LLPanelPreferenceControls();
     virtual ~LLPanelPreferenceControls();
 
-    BOOL postBuild();
+    bool postBuild() override;
 
-    void apply();
-    void cancel();
-    void saveSettings();
+    void refresh() override;
+
+    void apply() override;
+    void cancel(const std::vector<std::string> settings_to_skip = {}) override;
+    void saveSettings() override;
     void resetDirtyChilds();
 
     void onListCommit();
@@ -378,9 +474,12 @@ public:
     void updateAndApply();
 
     // from interface
-    /*virtual*/ bool onSetKeyBind(EMouseClickType click, KEY key, MASK mask, bool all_modes);
-    /*virtual*/ void onDefaultKeyBind(bool all_modes);
-    /*virtual*/ void onCancelKeyBind();
+    /*virtual*/ bool onSetKeyBind(EMouseClickType click, KEY key, MASK mask, bool all_modes) override;
+    /*virtual*/ void onDefaultKeyBind(bool all_modes) override;
+    /*virtual*/ void onCancelKeyBind() override;
+
+    // Cleans content and then adds content from xml files according to current mEditingMode
+    void populateControlTable();
 
 private:
     // reloads settings, discards current changes, updates table
@@ -390,9 +489,6 @@ private:
     bool addControlTableColumns(const std::string &filename);
     bool addControlTableRows(const std::string &filename);
     void addControlTableSeparator();
-
-    // Cleans content and then adds content from xml files according to current mEditingMode
-    void populateControlTable();
 
     // Updates keybindings from storage to table
     void updateTable();
@@ -421,6 +517,8 @@ class LLAvatarComplexityControls
 class LLFloaterPreferenceProxy final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterPreferenceProxy, LLFloater);
+
     LLFloaterPreferenceProxy(const LLSD& key);
     ~LLFloaterPreferenceProxy();
 
@@ -429,13 +527,13 @@ public:
     void cancel();
 
 protected:
-    BOOL postBuild();
-    void onOpen(const LLSD& key);
-    void onClose(bool app_quitting);
+    bool postBuild() override;
+    void onOpen(const LLSD& key) override;
+    void onClose(bool app_quitting) override;
     void saveSettings();
     void onBtnOk();
     void onBtnCancel();
-    void onClickCloseBtn(bool app_quitting = false);
+    void onClickCloseBtn(bool app_quitting = false) override;
 
     void onChangeSocksSettings();
 

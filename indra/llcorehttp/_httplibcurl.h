@@ -32,7 +32,12 @@
 #include <curl/curl.h>
 #include <curl/multi.h>
 
+#if ! LL_WINDOWS
+#include <poll.h>
+#endif
+
 #include <set>
+#include <vector>
 
 #include "httprequest.h"
 #include "_httpservice.h"
@@ -60,9 +65,11 @@ public:
     HttpLibcurl(HttpService * service);
     virtual ~HttpLibcurl();
 
-    HttpLibcurl(const HttpLibcurl&) = delete;               // Not defined
-    void operator=(const HttpLibcurl&) = delete;  // Not defined
+private:
+    HttpLibcurl(const HttpLibcurl&) = delete;
+    void operator=(const HttpLibcurl&) = delete;
 
+public:
     typedef std::shared_ptr<HttpOpRequest> opReqPtr_t;
 
     /// Give cycles to libcurl to run active requests.  Completed
@@ -74,6 +81,13 @@ public:
     ///
     /// Threading:  called by worker thread.
     HttpService::ELoopSpeed processTransport();
+
+    /// Wait until a transfer's socket is ready, libcurl wants
+    /// calling for a timeout of its own, @wake is signalled, or
+    /// @timeout_ms passes.
+    ///
+    /// Threading:  called by worker thread.
+    void wait(long timeout_ms, ALHttpWake & wake);
 
     /// Add request to the active list.  Caller is expected to have
     /// provided us with a reference count on the op to hold the
@@ -105,7 +119,7 @@ public:
     ///
     /// Threading:  called by worker thread.
     int getActiveCount() const;
-    int getActiveCountInClass(int policy_class) const;
+    int getActiveCountInClass(unsigned int policy_class) const;
 
     /// Attempt to cancel a request identified by handle.
     ///
@@ -122,7 +136,7 @@ public:
     /// initialization and dynamic option setting.
     ///
     /// Threading:  called by worker thread.
-    void policyUpdated(int policy_class);
+    void policyUpdated(unsigned int policy_class);
 
     /// Allocate a curl handle for caller.  May be freed using
     /// either the freeHandle() method or calling curl_easy_cleanup()
@@ -149,6 +163,10 @@ protected:
     /// Invoked to cancel an active request, mainly during shutdown
     /// and destroy.
     void cancelRequest(const opReqPtr_t &op);
+
+    /// Adds a socket to the next wait's poll, or its events to
+    /// the entry it already has.
+    void addPollFd(curl_socket_t sock, short events);
 
 protected:
     typedef std::set<opReqPtr_t> active_set_t;
@@ -177,8 +195,8 @@ protected:
         ~HandleCache();
 
     private:
-        HandleCache(const HandleCache &);               // Not defined
-        void operator=(const HandleCache &);            // Not defined
+        HandleCache(const HandleCache&)    = delete;
+        void operator=(const HandleCache&) = delete;
 
     public:
         /// Allocate a curl handle for caller.  May be freed using
@@ -209,10 +227,12 @@ protected:
     HttpService *       mService;           // Simple reference, not owner
     HandleCache         mHandleCache;       // Handle allocator, owner
     active_set_t        mActiveOps;
-    int                 mPolicyCount;
+    unsigned int        mPolicyCount;
     CURLM **            mMultiHandles;      // One handle per policy class
     int *               mActiveHandles;     // Active count per policy class
     bool *              mDirtyPolicy;       // Dirty policy update waiting for stall (per pc)
+    std::vector<pollfd> mPollFds;           // The wait's sockets, kept to reuse their storage
+    int                 mZeroWaits;         // Waits in a row asked not to wait at all
 
 }; // end class HttpLibcurl
 

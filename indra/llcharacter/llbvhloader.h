@@ -30,31 +30,11 @@
 #include "v3math.h"
 #include "m3math.h"
 #include "llmath.h"
-#include "llapr.h"
+#include "llfile.h"
 #include "llbvhconsts.h"
 
 const S32 BVH_PARSER_LINE_SIZE = 2048;
 class LLDataPacker;
-
-//------------------------------------------------------------------------
-// FileCloser
-//------------------------------------------------------------------------
-class FileCloser
-{
-public:
-    FileCloser( apr_file_t *file )
-    {
-        mFile = file;
-    }
-
-    ~FileCloser()
-    {
-        apr_file_close(mFile);
-    }
-protected:
-    apr_file_t* mFile;
-};
-
 
 //------------------------------------------------------------------------
 // Key
@@ -71,8 +51,8 @@ struct Key
 
     F32 mPos[3];
     F32 mRot[3];
-    BOOL    mIgnorePos;
-    BOOL    mIgnoreRot;
+    bool    mIgnorePos;
+    bool    mIgnoreRot;
 };
 
 
@@ -89,10 +69,10 @@ struct Joint
     Joint(const char *name)
     {
         mName = name;
-        mIgnore = FALSE;
-        mIgnorePositions = FALSE;
-        mRelativePositionKey = FALSE;
-        mRelativeRotationKey = FALSE;
+        mIgnore = false;
+        mIgnorePositions = false;
+        mRelativePositionKey = false;
+        mRelativeRotationKey = false;
         mOutName = name;
         mOrder[0] = 'X';
         mOrder[1] = 'Y';
@@ -111,10 +91,10 @@ struct Joint
     LLVector3       mRelativePosition;
     //
     std::string     mName;
-    BOOL            mIgnore;
-    BOOL            mIgnorePositions;
-    BOOL            mRelativePositionKey;
-    BOOL            mRelativeRotationKey;
+    bool            mIgnore;
+    bool            mIgnorePositions;
+    bool            mRelativePositionKey;
+    bool            mRelativeRotationKey;
     std::string     mOutName;
     std::string     mMergeParentName;
     std::string     mMergeChildName;
@@ -128,19 +108,22 @@ struct Joint
 };
 
 
+// The joint names and the target direction are written into the uploaded
+// asset whole, and not every line of a translation table fills all of them,
+// so they start empty rather than holding whatever was on the stack.
 struct Constraint
 {
-    char            mSourceJointName[16];       /* Flawfinder: ignore */
-    char            mTargetJointName[16];       /* Flawfinder: ignore */
-    S32             mChainLength;
+    char            mSourceJointName[16] {};    /* Flawfinder: ignore */
+    char            mTargetJointName[16] {};    /* Flawfinder: ignore */
+    S32             mChainLength = 0;
     LLVector3       mSourceOffset;
     LLVector3       mTargetOffset;
     LLVector3       mTargetDir;
-    F32             mEaseInStart;
-    F32             mEaseInStop;
-    F32             mEaseOutStart;
-    F32             mEaseOutStop;
-    EConstraintType mConstraintType;
+    F32             mEaseInStart = 0.f;
+    F32             mEaseInStop = 0.f;
+    F32             mEaseOutStart = 0.f;
+    F32             mEaseOutStop = 0.f;
+    EConstraintType mConstraintType = CONSTRAINT_TYPE_POINT;
 };
 
 //------------------------------------------------------------------------
@@ -161,18 +144,18 @@ class Translation
 public:
     Translation()
     {
-        mIgnore = FALSE;
-        mIgnorePositions = FALSE;
-        mRelativePositionKey = FALSE;
-        mRelativeRotationKey = FALSE;
+        mIgnore = false;
+        mIgnorePositions = false;
+        mRelativePositionKey = false;
+        mRelativeRotationKey = false;
         mPriorityModifier = 0;
     }
 
     std::string mOutName;
-    BOOL        mIgnore;
-    BOOL        mIgnorePositions;
-    BOOL        mRelativePositionKey;
-    BOOL        mRelativeRotationKey;
+    bool        mIgnore;
+    bool        mIgnorePositions;
+    bool        mRelativePositionKey;
+    bool        mRelativeRotationKey;
     LLMatrix3   mFrameMatrix;
     LLMatrix3   mOffsetMatrix;
     LLVector3   mRelativePosition;
@@ -227,7 +210,7 @@ class LLBVHLoader
     friend class LLKeyframeMotion;
 public:
     // Constructor
-    LLBVHLoader(const char* buffer, ELoadStatus &loadStatus, S32 &errorLine, std::map<std::string, std::string>& joint_alias_map );
+    LLBVHLoader(const char* buffer, ELoadStatus &loadStatus, S32 &errorLine, std::map<std::string, std::string, std::less<>>& joint_alias_map );
     ~LLBVHLoader();
 
 /*
@@ -270,11 +253,11 @@ public:
     // Loads the specified translation table.
     ELoadStatus loadTranslationTable(const char *fileName);
 
+    // Reads a translation table that is already open.
+    ELoadStatus loadTranslationTable(std::istream& stream);
+
     //Create a new joint alias
     void makeTranslation(std::string key, std::string value);
-
-    // Loads joint aliases from XML file.
-    ELoadStatus loadAliases(const char * filename);
 
     // Load the specified BVH file.
     // Returns status code.
@@ -293,7 +276,7 @@ public:
     U32 getOutputSize();
 
     // writes contents to datapacker
-    BOOL serialize(LLDataPacker& dp);
+    bool serialize(LLDataPacker& dp);
 
     // flags redundant keyframe data
     void optimize();
@@ -302,13 +285,13 @@ public:
 
     F32 getDuration() { return mDuration; }
 
-    BOOL isInitialized() { return mInitialized; }
+    bool isInitialized() { return mInitialized; }
 
     ELoadStatus getStatus() { return mStatus; }
 
 protected:
     // Consumes one line of input from file.
-    BOOL getLine(apr_file_t *fp);
+    bool getLine(std::istream& fp);
 
     // parser state
     char        mLine[BVH_PARSER_LINE_SIZE];        /* Flawfinder: ignore */
@@ -322,7 +305,12 @@ protected:
     TranslationMap      mTranslations;
 
     S32                 mPriority;
-    BOOL                mLoop;
+    bool                mLoop;
+    // The translation table gives the loop points as fractions of the
+    // animation, and is read before there is an animation to take a fraction
+    // of, so they are kept as fractions until the duration is known.
+    F32                 mLoopInFraction;
+    F32                 mLoopOutFraction;
     F32                 mLoopInPoint;
     F32                 mLoopOutPoint;
     F32                 mEaseIn;
@@ -330,7 +318,7 @@ protected:
     S32                 mHand;
     std::string         mEmoteName;
 
-    BOOL                mInitialized;
+    bool                mInitialized;
     ELoadStatus         mStatus;
 
     // computed values

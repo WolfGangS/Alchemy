@@ -41,7 +41,6 @@
 #include "rlvhelper.h"
 // [/RLVa:KB]
 
-class LLPanelChatControlPanel;
 class LLChatEntry;
 class LLChatHistory;
 class LLPanelEmojiComplete;
@@ -50,13 +49,15 @@ class LLFloaterIMSessionTab
     : public LLTransientDockableFloater
     , public LLIMSessionObserver
 {
+    using super = LLTransientDockableFloater;
 // [RLVa:KB] - @shownames
     friend struct RlvCommandHandler<RLV_TYPE_ADDREM, RLV_BHVR_SHOWNAMES>;
     friend struct RlvCommandHandler<RLV_TYPE_ADDREM, RLV_BHVR_SHOWNEARBY>;
 // [/RLVa:KB]
-    using super = LLTransientDockableFloater;
 
 public:
+    AL_VIEW_TYPE(LLFloaterIMSessionTab, LLTransientDockableFloater);
+
     LOG_CLASS(LLFloaterIMSessionTab);
 
     LLFloaterIMSessionTab(const LLSD& session_id);
@@ -85,12 +86,14 @@ public:
 
     // LLFloater overrides
     void onOpen(const LLSD& key) override;
-    BOOL postBuild() override;
+    bool postBuild() override;
     void draw() override;
-    void setVisible(BOOL visible) override;
-    void setFocus(BOOL focus) override;
+    void setVisible(bool visible) override;
+    void setFocus(bool focus) override;
     void closeFloater(bool app_quitting = false) override;
     void deleteAllChildren() override;
+
+    virtual void onClickCloseBtn(bool app_quitting = false) override;
 
     // Handle the left hand participant list widgets
     void addConversationViewParticipant(LLConversationItem* item, bool update_view = true);
@@ -106,7 +109,7 @@ public:
     virtual void updateMessages() {}
     LLConversationItem* getCurSelectedViewModelItem();
     void forceReshape();
-    virtual BOOL handleKeyHere( KEY key, MASK mask );
+    virtual bool handleKeyHere( KEY key, MASK mask ) override;
     bool isMessagePaneExpanded() const {return mMessagePaneExpanded;}
     void setMessagePaneExpanded(bool expanded){mMessagePaneExpanded = expanded;}
     void restoreFloater();
@@ -117,11 +120,13 @@ public:
     LLView* getChatHistory();
 
     // LLIMSessionObserver triggers
-    virtual void sessionAdded(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id, BOOL has_offline_msg) override {}; // Stub
+    virtual void sessionAdded(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id, bool has_offline_msg) override {}; // Stub
     virtual void sessionActivated(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id) override {}; // Stub
     virtual void sessionRemoved(const LLUUID& session_id) override;
     virtual void sessionVoiceOrIMStarted(const LLUUID& session_id) override {};                              // Stub
     virtual void sessionIDUpdated(const LLUUID& old_session_id, const LLUUID& new_session_id) override {};   // Stub
+
+    bool isP2PSessionType() { return mIsP2PChat; }
 
 protected:
 
@@ -163,11 +168,13 @@ protected:
     std::string appendTime();
     void assignResizeLimits();
 
+public:
     static void applyMUPose(std::string& text);
     static void applyOOCClose(std::string& text);
 
-    void updateUsedEmojis(const LLWString& text);
+    void updateUsedEmojis(std::string_view text);
 
+protected:
     S32  mFloaterExtraWidth;
 
     bool mIsNearbyChat;
@@ -248,6 +255,8 @@ private:
 
     void onEmojiRecentPanelToggleBtnClicked();
     void onEmojiPickerShowBtnClicked();
+    void onEmojiPickerShowBtnDown();
+    void onEmojiPickerClosed();
     void initEmojiRecentPanel();
     void onEmojiRecentPanelFocusReceived();
     void onEmojiRecentPanelFocusLost();
@@ -262,6 +271,9 @@ private:
     S32 mInputEditorPad;
     S32 mChatLayoutPanelHeight;
     S32 mFloaterHeight;
+
+    boost::signals2::connection mEmojiCloseConn;
+    U32 mEmojiHelperLastCallbackFrame = { 0 };
 };
 
 

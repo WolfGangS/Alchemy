@@ -28,7 +28,22 @@
 
 #include "llfloatersnapshot.h"
 
+#include "alcolorpopover.h"
+#include "alobjectproperties.h"
+#include "alrenderisolation.h"
+#include "alsnapshotcutout.h"
+#include "llagentcamera.h"
+#include "llavatarnamecache.h"
+#include "llbutton.h"
+#include "llcolorswatch.h"
 #include "llfloaterreg.h"
+#include "llfocusmgr.h"
+#include "llselectmgr.h"
+#include "lltoolobjpicker.h"
+#include "llviewerobjectlist.h"
+#include "llvoavatar.h"
+#include "rlvactions.h"
+#include "rlvcommon.h"
 #include "llimagefiltersmanager.h"
 #include "llcheckboxctrl.h"
 #include "llcombobox.h"
@@ -42,17 +57,16 @@
 #include "lltoolfocus.h"
 #include "lltoolmgr.h"
 #include "llwebprofile.h"
-#include "pipeline.h"
 
 ///----------------------------------------------------------------------------
 /// Local function declarations, constants, enums, and typedefs
 ///----------------------------------------------------------------------------
-LLSnapshotFloaterView* gSnapshotFloaterView = NULL;
+LLSnapshotFloaterView* gSnapshotFloaterView = nullptr;
 
-const F32 AUTO_SNAPSHOT_TIME_DELAY = 1.f;
+constexpr F32 AUTO_SNAPSHOT_TIME_DELAY = 1.f;
 
-const S32 MAX_POSTCARD_DATASIZE = 1572864; // 1.5 megabyte, similar to simulator limit
-const S32 MAX_TEXTURE_SIZE = 1024 ; //max upload texture size 1024 * 1024
+constexpr S32 MAX_POSTCARD_DATASIZE = 1572864; // 1.5 megabyte, similar to simulator limit
+constexpr S32 MAX_TEXTURE_SIZE = 2048 ; //max upload texture size 2048 * 2048
 
 static LLDefaultChildRegistry::Register<LLSnapshotFloaterView> r("snapshot_floater_view");
 
@@ -60,9 +74,14 @@ static LLDefaultChildRegistry::Register<LLSnapshotFloaterView> r("snapshot_float
 LLPanelSnapshot* LLFloaterSnapshot::Impl::getActivePanel(LLFloaterSnapshotBase* floater, bool ok_if_not_found)
 {
     LLSideTrayPanelContainer* panel_container = floater->getChild<LLSideTrayPanelContainer>("panel_container");
-    LLPanelSnapshot* active_panel = dynamic_cast<LLPanelSnapshot*>(panel_container->getCurrentPanel());
+    LLPanelSnapshot* active_panel = ALViewType::as<LLPanelSnapshot>(panel_container->getCurrentPanel());
+
     if (!ok_if_not_found)
     {
+        if (!active_panel)
+        {
+            LL_WARNS() << "No snapshot active panel, current panel index: " << panel_container->getCurrentPanelIndex() << LL_ENDL;
+        }
         llassert_always(active_panel != NULL);
     }
     return active_panel;
@@ -92,16 +111,16 @@ LLSnapshotModel::ESnapshotFormat LLFloaterSnapshot::Impl::getImageFormat(LLFloat
 LLSpinCtrl* LLFloaterSnapshot::Impl::getWidthSpinner(LLFloaterSnapshotBase* floater)
 {
     LLPanelSnapshot* active_panel = getActivePanel(floater);
-    return active_panel ? active_panel->getWidthSpinner() : floater->getChild<LLSpinCtrl>("snapshot_width");
+    return active_panel ? active_panel->getWidthSpinner() : floater->findChild<LLSpinCtrl>("snapshot_width");
 }
 
 LLSpinCtrl* LLFloaterSnapshot::Impl::getHeightSpinner(LLFloaterSnapshotBase* floater)
 {
     LLPanelSnapshot* active_panel = getActivePanel(floater);
-    return active_panel ? active_panel->getHeightSpinner() : floater->getChild<LLSpinCtrl>("snapshot_height");
+    return active_panel ? active_panel->getHeightSpinner() : floater->findChild<LLSpinCtrl>("snapshot_height");
 }
 
-void LLFloaterSnapshot::Impl::enableAspectRatioCheckbox(LLFloaterSnapshotBase* floater, BOOL enable)
+void LLFloaterSnapshot::Impl::enableAspectRatioCheckbox(LLFloaterSnapshotBase* floater, bool enable)
 {
     LLPanelSnapshot* active_panel = getActivePanel(floater);
     if (active_panel)
@@ -110,7 +129,7 @@ void LLFloaterSnapshot::Impl::enableAspectRatioCheckbox(LLFloaterSnapshotBase* f
     }
 }
 
-void LLFloaterSnapshot::Impl::setAspectRatioCheckboxValue(LLFloaterSnapshotBase* floater, BOOL checked)
+void LLFloaterSnapshot::Impl::setAspectRatioCheckboxValue(LLFloaterSnapshotBase* floater, bool checked)
 {
     LLPanelSnapshot* active_panel = getActivePanel(floater);
     if (active_panel)
@@ -148,8 +167,8 @@ LLSnapshotModel::ESnapshotLayerType LLFloaterSnapshot::Impl::getLayerType(LLFloa
 void LLFloaterSnapshot::Impl::setResolution(LLFloaterSnapshotBase* floater, const std::string& comboname)
 {
     LLComboBox* combo = floater->getChild<LLComboBox>(comboname);
-        combo->setVisible(TRUE);
-    updateResolution(combo, floater, FALSE); // to sync spinners with combo
+        combo->setVisible(true);
+    updateResolution(combo, floater, false); // to sync spinners with combo
 }
 
 //virtual
@@ -171,10 +190,10 @@ void LLFloaterSnapshotBase::ImplBase::updateLayout(LLFloaterSnapshotBase* floate
         panel_width = 700.f;
     }
 
-    S32 floater_width = 224.f;
+    S32 floater_width{ 224 };
     if(mAdvanced)
     {
-        floater_width = floater_width + panel_width;
+        floater_width = floater_width + (S32)panel_width;
     }
 
     LLUICtrl* thumbnail_placeholder = floaterp->getChild<LLUICtrl>("thumbnail_placeholder");
@@ -182,13 +201,13 @@ void LLFloaterSnapshotBase::ImplBase::updateLayout(LLFloaterSnapshotBase* floate
 
     floaterp->getChild<LLUICtrl>("image_res_text")->setVisible(mAdvanced);
     floaterp->getChild<LLUICtrl>("file_size_label")->setVisible(mAdvanced);
-    if (floaterp->hasChild("360_label", TRUE))
+    if (floaterp->hasChild("360_label", true))
     {
         floaterp->getChild<LLUICtrl>("360_label")->setVisible(mAdvanced);
     }
     if (!mSkipReshaping)
     {
-        thumbnail_placeholder->reshape(panel_width, thumbnail_placeholder->getRect().getHeight());
+        thumbnail_placeholder->reshape((S32)panel_width, thumbnail_placeholder->getRect().getHeight());
         if (!floaterp->isMinimized())
         {
             floaterp->reshape(floater_width, floaterp->getRect().getHeight());
@@ -200,7 +219,7 @@ void LLFloaterSnapshotBase::ImplBase::updateLayout(LLFloaterSnapshotBase* floate
     if (use_freeze_frame)
     {
         // stop all mouse events at fullscreen preview layer
-        floaterp->getParent()->setMouseOpaque(TRUE);
+        floaterp->getParent()->setMouseOpaque(true);
 
         // shrink to smaller layout
         // *TODO: unneeded?
@@ -209,21 +228,24 @@ void LLFloaterSnapshotBase::ImplBase::updateLayout(LLFloaterSnapshotBase* floate
         // can see and interact with fullscreen preview now
         if (previewp)
         {
-            previewp->setVisible(TRUE);
-            previewp->setEnabled(TRUE);
+            previewp->setVisible(true);
+            previewp->setEnabled(true);
         }
 
-        //RN: freeze all avatars
-        LLCharacter* avatarp;
-        for (std::vector<LLCharacter*>::iterator iter = LLCharacter::sInstances.begin();
-            iter != LLCharacter::sInstances.end(); ++iter)
+        // RN: freeze all avatars, including any that arrived since the last
+        // frame. The new requests are taken before the old ones are dropped, so
+        // no avatar is ever unpaused in between, and the list stays one handle
+        // per avatar instead of growing by that much every frame.
+        std::vector<LLAnimPauseRequest> pause_handles;
+        pause_handles.reserve(LLCharacter::sInstances.size());
+        for (LLCharacter* character : LLCharacter::sInstances)
         {
-            avatarp = *iter;
-            floaterp->impl->mAvatarPauseHandles.push_back(avatarp->requestPause());
+            pause_handles.push_back(character->requestPause());
         }
+        floaterp->impl->mAvatarPauseHandles.swap(pause_handles);
 
         // freeze everything else
-        gSavedSettings.setBOOL("FreezeTime", TRUE);
+        gSavedSettings.setBOOL("FreezeTime", true);
 
         if (LLToolMgr::getInstance()->getCurrentToolset() != gCameraToolset)
         {
@@ -233,26 +255,33 @@ void LLFloaterSnapshotBase::ImplBase::updateLayout(LLFloaterSnapshotBase* floate
     }
     else // turning off freeze frame mode
     {
-        floaterp->getParent()->setMouseOpaque(FALSE);
+        floaterp->getParent()->setMouseOpaque(false);
         // *TODO: unneeded?
         floaterp->reshape(floaterp->getRect().getWidth(), floaterp->getRect().getHeight());
         if (previewp)
         {
-            previewp->setVisible(FALSE);
-            previewp->setEnabled(FALSE);
+            previewp->setVisible(false);
+            previewp->setEnabled(false);
         }
 
         //RN: thaw all avatars
         floaterp->impl->mAvatarPauseHandles.clear();
 
         // thaw everything else
-        gSavedSettings.setBOOL("FreezeTime", FALSE);
+        gSavedSettings.setBOOL("FreezeTime", false);
 
         // restore last tool (e.g. pie menu, etc)
-        if (floaterp->impl->mLastToolset)
-        {
-            LLToolMgr::getInstance()->setCurrentToolset(floaterp->impl->mLastToolset);
-        }
+        floaterp->impl->restoreToolset();
+    }
+}
+
+void LLFloaterSnapshotBase::ImplBase::restoreToolset()
+{
+    if (mLastToolset)
+    {
+        LLToolset* toolset = mLastToolset;
+        mLastToolset = nullptr;
+        LLToolMgr::getInstance()->setCurrentToolset(toolset);
     }
 }
 
@@ -268,6 +297,7 @@ void LLFloaterSnapshot::Impl::updateControls(LLFloaterSnapshotBase* floater)
     LLSnapshotModel::ESnapshotType shot_type = getActiveSnapshotType(floater);
     LLSnapshotModel::ESnapshotFormat shot_format = (LLSnapshotModel::ESnapshotFormat)gSavedSettings.getS32("SnapshotFormat");
     LLSnapshotModel::ESnapshotLayerType layer_type = getLayerType(floater);
+    const std::optional<ALSnapshotCutout> cutout = ALSnapshotCutout::fromSettings(shot_type, shot_format);
 
     floater->getChild<LLComboBox>("local_format_combo")->selectNthItem(gSavedSettings.getS32("SnapshotFormat"));
     floater->getChildView("layer_types")->setEnabled(shot_type == LLSnapshotModel::SNAPSHOT_LOCAL);
@@ -279,36 +309,37 @@ void LLFloaterSnapshot::Impl::updateControls(LLFloaterSnapshotBase* floater)
         LLSpinCtrl* height_ctrl = getHeightSpinner(floater);
 
         // Initialize spinners.
-        if (width_ctrl->getValue().asInteger() == 0)
+        if (width_ctrl && width_ctrl->getValue().asInteger() == 0)
         {
             S32 w = gViewerWindow->getWindowWidthRaw();
             LL_DEBUGS() << "Initializing width spinner (" << width_ctrl->getName() << "): " << w << LL_ENDL;
             width_ctrl->setValue(w);
             if (getActiveSnapshotType(floater) == LLSnapshotModel::SNAPSHOT_TEXTURE)
             {
-                width_ctrl->setIncrement(w >> 1);
+                width_ctrl->setIncrement((F32)(w >> 1));
             }
         }
-        if (height_ctrl->getValue().asInteger() == 0)
+        if (height_ctrl && height_ctrl->getValue().asInteger() == 0)
         {
             S32 h = gViewerWindow->getWindowHeightRaw();
             LL_DEBUGS() << "Initializing height spinner (" << height_ctrl->getName() << "): " << h << LL_ENDL;
             height_ctrl->setValue(h);
             if (getActiveSnapshotType(floater) == LLSnapshotModel::SNAPSHOT_TEXTURE)
             {
-                height_ctrl->setIncrement(h >> 1);
+                height_ctrl->setIncrement((F32)(h >> 1));
             }
         }
 
         // Clamp snapshot resolution to window size when showing UI or HUD in snapshot.
-        if (gSavedSettings.getBOOL("RenderUIInSnapshot") || gSavedSettings.getBOOL("RenderHUDInSnapshot"))
+        // A cutout shows neither, whatever the boxes it greys out still say.
+        if (!cutout && (gSavedSettings.getBOOL("RenderUIInSnapshot") || gSavedSettings.getBOOL("RenderHUDInSnapshot")))
         {
             S32 width = gViewerWindow->getWindowWidthRaw();
             S32 height = gViewerWindow->getWindowHeightRaw();
 
-            width_ctrl->setMaxValue(width);
+            width_ctrl->setMaxValue((F32)width);
 
-            height_ctrl->setMaxValue(height);
+            height_ctrl->setMaxValue((F32)height);
 
             if (width_ctrl->getValue().asInteger() > width)
             {
@@ -327,17 +358,16 @@ void LLFloaterSnapshot::Impl::updateControls(LLFloaterSnapshotBase* floater)
     }
 
     LLSnapshotLivePreview* previewp = getPreviewView();
-    BOOL got_bytes = previewp && previewp->getDataSize() > 0;
-    BOOL got_snap = previewp && previewp->getSnapshotUpToDate();
+    bool got_bytes = previewp && previewp->getDataSize() > 0;
+    bool got_snap = previewp && previewp->getSnapshotUpToDate();
 
-    // *TODO: Separate maximum size for Web images from postcards
     LL_DEBUGS() << "Is snapshot up-to-date? " << got_snap << LL_ENDL;
 
     LLLocale locale(LLLocale::USER_LOCALE);
     std::string bytes_string;
     if (got_snap)
     {
-        LLResMgr::getIntegerString(bytes_string, (previewp->getDataSize()) >> 10 );
+        LLResMgr::getInstance()->getIntegerString(bytes_string, (previewp->getDataSize()) >> 10 );
     }
 
     // Update displayed image resolution.
@@ -349,11 +379,25 @@ void LLFloaterSnapshot::Impl::updateControls(LLFloaterSnapshotBase* floater)
         image_res_tb->setTextArg("[HEIGHT]", llformat("%d", previewp->getEncodedImageHeight()));
     }
 
-    floater->getChild<LLUICtrl>("file_size_label")->setTextArg("[SIZE]", got_snap ? bytes_string : floater->getString("unknown"));
-    floater->getChild<LLUICtrl>("file_size_label")->setColor(
-            shot_type == LLSnapshotModel::SNAPSHOT_POSTCARD
-            && got_bytes
-            && previewp->getDataSize() > MAX_POSTCARD_DATASIZE ? LLUIColor(LLColor4::red) : LLUIColorTable::instance().getColor( "LabelTextColor" ));
+    LLTextBox* file_size_label = floater->getChild<LLTextBox>("file_size_label");
+    file_size_label->setTextArg("[SIZE]", got_snap ? bytes_string : floater->getString("unknown"));
+
+    LLUIColor color = LLUIColorTable::instance().getColor( "LabelTextColor" );
+    if (shot_type == LLSnapshotModel::SNAPSHOT_POSTCARD
+        && got_bytes
+        && previewp->getDataSize() > MAX_POSTCARD_DATASIZE)
+    {
+        color = LLUIColor(LLColor4::red);
+    }
+    if (shot_type == LLSnapshotModel::SNAPSHOT_WEB
+        && got_bytes
+        && previewp->getDataSize() > LLWebProfile::MAX_WEB_DATASIZE)
+    {
+        color = LLUIColor(LLColor4::red);
+    }
+
+    file_size_label->setColor(color);
+    file_size_label->setReadOnlyColor(color); // field gets disabled during upload
 
     // Update the width and height spinners based on the corresponding resolution combos. (?)
     switch(shot_type)
@@ -386,7 +430,10 @@ void LLFloaterSnapshot::Impl::updateControls(LLFloaterSnapshotBase* floater)
         previewp->setSnapshotType(shot_type);
         previewp->setSnapshotFormat(shot_format);
         previewp->setSnapshotBufferType(layer_type);
+        previewp->setCutout(cutout);
     }
+
+    updateCutoutControls(floater);
 
     LLPanelSnapshot* current_panel = Impl::getActivePanel(floater);
     if (current_panel)
@@ -426,7 +473,7 @@ void LLFloaterSnapshotBase::ImplBase::setNeedRefresh(bool need)
     if (!mFloater) return;
 
     // Don't display the "Refresh to save" message if we're in auto-refresh mode.
-    if (ALControlCache::AutoSnapshot)
+    if (gSavedSettings.getBOOL("AutoSnapshot"))
     {
         need = false;
     }
@@ -436,11 +483,11 @@ void LLFloaterSnapshotBase::ImplBase::setNeedRefresh(bool need)
 }
 
 // virtual
-void LLFloaterSnapshotBase::ImplBase::checkAutoSnapshot(LLSnapshotLivePreview* previewp, BOOL update_thumbnail)
+void LLFloaterSnapshotBase::ImplBase::checkAutoSnapshot(LLSnapshotLivePreview* previewp, bool update_thumbnail)
 {
     if (previewp)
     {
-        BOOL autosnap = ALControlCache::AutoSnapshot;
+        bool autosnap = gSavedSettings.getBOOL("AutoSnapshot");
         LL_DEBUGS() << "updating " << (autosnap ? "snapshot" : "thumbnail") << LL_ENDL;
         previewp->updateSnapshot(autosnap, update_thumbnail, autosnap ? AUTO_SNAPSHOT_TIME_DELAY : 0.f);
     }
@@ -455,7 +502,7 @@ void LLFloaterSnapshotBase::ImplBase::onClickNewSnapshot(void* data)
     {
         floater->impl->setStatus(ImplBase::STATUS_READY);
         LL_DEBUGS() << "updating snapshot" << LL_ENDL;
-        previewp->mForceUpdateSnapshot = TRUE;
+        previewp->mForceUpdateSnapshot = true;
     }
 }
 
@@ -476,11 +523,11 @@ void LLFloaterSnapshotBase::ImplBase::onClickAutoSnap(LLUICtrl *ctrl, void* data
 // static
 void LLFloaterSnapshotBase::ImplBase::onClickNoPost(LLUICtrl *ctrl, void* data)
 {
-    BOOL no_post = ((LLCheckBoxCtrl*)ctrl)->get();
+    bool no_post = ((LLCheckBoxCtrl*)ctrl)->get();
     gSavedSettings.setBOOL("RenderSnapshotNoPost", no_post);
 
     LLFloaterSnapshotBase* view = (LLFloaterSnapshotBase*)data;
-    view->getPreviewView()->updateSnapshot(TRUE, TRUE);
+    view->getPreviewView()->updateSnapshot(true, true);
     view->impl->updateControls(view);
 }
 
@@ -499,48 +546,27 @@ void LLFloaterSnapshotBase::ImplBase::onClickFilter(LLUICtrl *ctrl, void* data)
             LLComboBox* filterbox = static_cast<LLComboBox *>(view->getChild<LLComboBox>("filters_combobox"));
             std::string filter_name = (filterbox->getCurrentIndex() ? filterbox->getSimple() : "");
             previewp->setFilter(filter_name);
-            previewp->updateSnapshot(TRUE);
+            previewp->updateSnapshot(true);
         }
     }
 }
 
 // static
-void LLFloaterSnapshotBase::ImplBase::onClickUICheck(LLUICtrl *ctrl, void* data)
+void LLFloaterSnapshotBase::ImplBase::onClickDisplaySetting(LLUICtrl* ctrl, void* data)
 {
-    LLCheckBoxCtrl *check = (LLCheckBoxCtrl *)ctrl;
-    gSavedSettings.setBOOL( "RenderUIInSnapshot", check->get() );
-
-    LLFloaterSnapshot *view = (LLFloaterSnapshot *)data;
+    LLFloaterSnapshot* view = (LLFloaterSnapshot*)data;
     if (view)
     {
         LLSnapshotLivePreview* previewp = view->getPreviewView();
-        if(previewp)
+        if (previewp)
         {
-            previewp->updateSnapshot(TRUE, TRUE);
+            previewp->updateSnapshot(true, true);
         }
         view->impl->updateControls(view);
     }
 }
 
-// static
-void LLFloaterSnapshotBase::ImplBase::onClickHUDCheck(LLUICtrl *ctrl, void* data)
-{
-    LLCheckBoxCtrl *check = (LLCheckBoxCtrl *)ctrl;
-    gSavedSettings.setBOOL( "RenderHUDInSnapshot", check->get() );
-
-    LLFloaterSnapshot *view = (LLFloaterSnapshot *)data;
-    if (view)
-    {
-        LLSnapshotLivePreview* previewp = view->getPreviewView();
-        if(previewp)
-        {
-            previewp->updateSnapshot(TRUE, TRUE);
-        }
-        view->impl->updateControls(view);
-    }
-}
-
-void LLFloaterSnapshot::Impl::applyKeepAspectCheck(LLFloaterSnapshotBase* view, BOOL checked)
+void LLFloaterSnapshot::Impl::applyKeepAspectCheck(LLFloaterSnapshotBase* view, bool checked)
 {
     gSavedSettings.setBOOL("KeepAspectForSnapshot", checked);
 
@@ -560,12 +586,12 @@ void LLFloaterSnapshot::Impl::applyKeepAspectCheck(LLFloaterSnapshotBase* view, 
 
             S32 w, h ;
             previewp->getSize(w, h) ;
-            updateSpinners(view, previewp, w, h, TRUE); // may change w and h
+            updateSpinners(view, previewp, w, h, true); // may change w and h
 
             LL_DEBUGS() << "updating thumbnail" << LL_ENDL;
             previewp->setSize(w, h) ;
-            previewp->updateSnapshot(TRUE);
-            checkAutoSnapshot(previewp, TRUE);
+            previewp->updateSnapshot(true);
+            checkAutoSnapshot(previewp, true);
         }
     }
 }
@@ -592,6 +618,354 @@ void LLFloaterSnapshotBase::ImplBase::onCommitFreezeFrame(LLUICtrl* ctrl, void* 
     view->impl->updateLayout(view);
 }
 
+LLFloaterSnapshot::Impl::~Impl()
+{
+    cancelCutoutPick();
+    mCutoutAvatarName.disconnect();
+    mCutoutObjectName.disconnect();
+}
+
+void LLFloaterSnapshot::Impl::setupCutout(LLFloaterSnapshot* floater)
+{
+    floater->getChild<LLUICtrl>("cutout_check")->setValue(gSavedSettings.getBOOL("ALSnapshotCutout"));
+    floater->childSetCommitCallback("cutout_check", Impl::onCommitCutout, floater);
+    floater->childSetCommitCallback("cutout_pick_btn", Impl::onClickCutoutPick, floater);
+
+    if (LLColorSwatchCtrl* swatch = floater->getChild<LLColorSwatchCtrl>("cutout_fill_swatch"))
+    {
+        // The fill's alpha is the whole point of it, and the viewer's own
+        // picker has no way to change alpha.
+        swatch->setPickerOverride([](LLColorSwatchCtrl* from)
+        {
+            LLFloaterSnapshot* floater = LLFloaterSnapshot::findInstance();
+            return floater && ((Impl*)floater->impl)->openCutoutFillPopover(floater, from);
+        });
+    }
+
+    // However these change -- the swatch, its popover, the box, Debug
+    // Settings -- the preview is told again.
+    for (const char* key : { "ALSnapshotCutout", "ALSnapshotCutoutFill", "ALSnapshotCutoutIncludeSeated", "ALSnapshotCutoutSupersample" })
+    {
+        if (LLControlVariable* control = gSavedSettings.getControl(key))
+        {
+            mCutoutSettings.emplace_back(control->getSignal()->connect([](LLControlVariable*, const LLSD&, const LLSD&)
+            {
+                if (LLFloaterSnapshot* floater = LLFloaterSnapshot::findInstance())
+                {
+                    floater->impl->updateControls(floater);
+                }
+            }));
+        }
+    }
+
+    // The eyedropper has no use over a frozen frame, where a click lands on
+    // the preview: freezing puts down a pick under way, and either way the
+    // row is told.
+    if (LLControlVariable* control = gSavedSettings.getControl("UseFreezeFrame"))
+    {
+        mCutoutSettings.emplace_back(control->getSignal()->connect([](LLControlVariable*, const LLSD& value, const LLSD&)
+        {
+            if (LLFloaterSnapshot* floater = LLFloaterSnapshot::findInstance())
+            {
+                Impl* impl = (Impl*)floater->impl;
+                if (value.asBoolean())
+                {
+                    impl->cancelCutoutPick();
+                }
+                impl->updateCutoutControls(floater);
+            }
+        }));
+    }
+
+    // An object's name comes with its properties, whenever they arrive.
+    mCutoutObjectName = ALObjectPropertiesCache::instance().setChangeCallback([](const LLUUID& id)
+    {
+        LLFloaterSnapshot* floater = LLFloaterSnapshot::findInstance();
+        if (floater && id == ALRenderIsolation::armedTarget())
+        {
+            ((Impl*)floater->impl)->updateCutoutControls(floater);
+        }
+    });
+}
+
+// static
+void LLFloaterSnapshot::Impl::onCommitCutout(LLUICtrl* ctrl, void* data)
+{
+    LLFloaterSnapshot* floater = (LLFloaterSnapshot*)data;
+    Impl* impl = (Impl*)floater->impl;
+
+    const bool on = ctrl->getValue().asBoolean();
+    if (!on)
+    {
+        impl->cancelCutoutPick();
+        ALRenderIsolation::disarm();
+    }
+    else if (ALRenderIsolation::armedTarget().isNull() && !impl->mCutoutPicking)
+    {
+        // Nothing to cut out yet: straight on to picking it.
+        impl->startCutoutPick(floater);
+    }
+    gSavedSettings.setBOOL("ALSnapshotCutout", on);
+    impl->updateControls(floater);
+}
+
+// static
+void LLFloaterSnapshot::Impl::onClickCutoutPick(LLUICtrl* ctrl, void* data)
+{
+    LLFloaterSnapshot* floater = (LLFloaterSnapshot*)data;
+    Impl* impl = (Impl*)floater->impl;
+
+    // A press on the eyedropper while it was armed took the mouse from it,
+    // which cancelled it; this is the same press, finishing.
+    constexpr F64 PRESS_SECONDS = 2.0;
+    if (impl->mCutoutPickCancelledAt > 0.0 && LLFrameTimer::getTotalSeconds() - impl->mCutoutPickCancelledAt < PRESS_SECONDS)
+    {
+        impl->mCutoutPickCancelledAt = 0.0;
+        return;
+    }
+    impl->mCutoutPickCancelledAt = 0.0;
+
+    if (impl->mCutoutPicking)
+    {
+        impl->cancelCutoutPick();
+        impl->updateCutoutControls(floater);
+    }
+    else
+    {
+        impl->startCutoutPick(floater);
+    }
+}
+
+void LLFloaterSnapshot::Impl::startCutoutPick(LLFloaterSnapshotBase* floater)
+{
+    // The tool outlives any floater, so it is handed nothing to call back into:
+    // the floater is looked up when it answers.
+    LLToolObjPicker::getInstance()->setExitCallback(Impl::onCutoutPickExit, nullptr);
+    LLToolMgr::getInstance()->setTransientTool(LLToolObjPicker::getInstance());
+    mCutoutPicking = true;
+    updateCutoutControls(floater);
+}
+
+void LLFloaterSnapshot::Impl::cancelCutoutPick()
+{
+    if (!mCutoutPicking)
+    {
+        return;
+    }
+    mCutoutPicking = false;
+
+    if (LLToolObjPicker::instanceExists())
+    {
+        LLToolObjPicker* picker = LLToolObjPicker::getInstance();
+        picker->setExitCallback(nullptr, nullptr);
+        if (LLToolMgr::instanceExists() && LLToolMgr::getInstance()->getCurrentTool() == picker)
+        {
+            LLToolMgr::getInstance()->clearTransientTool();
+        }
+    }
+}
+
+// static
+void LLFloaterSnapshot::Impl::onCutoutPickExit(void*)
+{
+    const LLUUID picked = LLToolObjPicker::getInstance()->getObjectID();
+    LLToolMgr::getInstance()->clearTransientTool();
+
+    LLFloaterSnapshot* floater = LLFloaterSnapshot::findInstance();
+    if (!floater)
+    {
+        return;
+    }
+    Impl* impl = (Impl*)floater->impl;
+    impl->mCutoutPicking = false;
+
+    if (picked.isNull())
+    {
+        // Cancelled -- by Escape, by a click on the interface, or by a press on
+        // the eyedropper itself, which has the mouse by now.
+        LLView* pick_btn = floater->getChild<LLView>("cutout_pick_btn");
+        if (gFocusMgr.getMouseCapture() == pick_btn)
+        {
+            impl->mCutoutPickCancelledAt = LLFrameTimer::getTotalSeconds();
+        }
+        impl->updateCutoutControls(floater);
+        return;
+    }
+
+    const LLUUID target = ALRenderIsolation::targetFromPick(picked);
+    if (target.isNull())
+    {
+        // A HUD, land, water: nothing a cutout can lift out.
+        make_ui_sound("UISndBadKeystroke");
+        impl->updateCutoutControls(floater);
+        return;
+    }
+
+    ALRenderIsolation::arm(target);
+    floater->getChild<LLUICtrl>("cutout_check")->setValue(true);
+    // Through the setting's signal, the preview hears of it.
+    gSavedSettings.setBOOL("ALSnapshotCutout", true);
+    impl->updateControls(floater);
+}
+
+bool LLFloaterSnapshot::Impl::openCutoutFillPopover(LLFloaterSnapshotBase* floater, LLColorSwatchCtrl* swatch)
+{
+    LLControlVariable* control = gSavedSettings.getControl("ALSnapshotCutoutFill");
+    if (!swatch || !control)
+    {
+        return false;
+    }
+    mCutoutFillPopover.close(false);
+
+    const LLSD original = control->getValue();
+    ALColorPopover* popover = new ALColorPopover(
+        ALColorPopover::params(floater->getString("cutout_fill_title")),
+        LLColor4(original),
+        true,
+        [](const LLColor4& color)
+        {
+            gSavedSettings.setColor4("ALSnapshotCutoutFill", color);
+        },
+        swatch,
+        floater->getString("cutout_full_picker"), floater->getString("cutout_full_picker_tooltip"));
+
+    // Escape puts the colour back.
+    mCutoutFillPopover.hold(popover, [original](bool escaped)
+    {
+        if (escaped)
+        {
+            gSavedSettings.setUntypedValue("ALSnapshotCutoutFill", original);
+        }
+    });
+    popover->openBeside(swatch);
+    return true;
+}
+
+std::string LLFloaterSnapshot::Impl::cutoutSubjectName(LLFloaterSnapshotBase* floater, LLViewerObject* subject)
+{
+    const LLUUID& id = subject->getID();
+
+    if (subject->asAvatar())
+    {
+        LLAvatarName av_name;
+        if (LLAvatarNameCache::get(id, &av_name))
+        {
+// [RLVa:KB] - Checked: RLVa-2.0.1
+            return RlvActions::canShowName(RlvActions::SNC_DEFAULT, id) ? av_name.getCompleteName() : RlvStrings::getAnonym(av_name);
+// [/RLVa:KB]
+        }
+        if (mCutoutNameAsked != id)
+        {
+            mCutoutNameAsked = id;
+            mCutoutAvatarName.disconnect();
+            mCutoutAvatarName = LLAvatarNameCache::get(id, [](const LLUUID&, const LLAvatarName&)
+            {
+                if (LLFloaterSnapshot* floater = LLFloaterSnapshot::findInstance())
+                {
+                    ((Impl*)floater->impl)->updateCutoutControls(floater);
+                }
+            });
+        }
+        return floater->getString("cutout_retrieving");
+    }
+
+    if (const ALObjectPropertiesCache::ServerProps* props = ALObjectPropertiesCache::instance().get(id))
+    {
+        return props->mName;
+    }
+    if (mCutoutNameAsked != id && subject->getRegion())
+    {
+        mCutoutNameAsked = id;
+        LLSelectMgr::getInstance()->requestObjectPropertiesFamily(subject);
+    }
+    return floater->getString("cutout_retrieving");
+}
+
+void LLFloaterSnapshot::Impl::updateCutoutControls(LLFloaterSnapshotBase* floater)
+{
+    const bool rlv_blocked = ALSnapshotCutout::blockedByRlv();
+    const bool freeze_frame = gSavedSettings.getBOOL("UseFreezeFrame");
+    const bool cutout_on = gSavedSettings.getBOOL("ALSnapshotCutout") && !rlv_blocked;
+    LLViewerObject* subject = ALRenderIsolation::findArmedObject();
+
+    floater->getChild<LLUICtrl>("cutout_check")->setEnabled(!rlv_blocked);
+    floater->getChild<LLUICtrl>("cutout_check")->setValue(cutout_on);
+
+    // With the preview frozen over the world, a click in it lands on the
+    // preview; the eyedropper would only ever cancel.
+    LLButton* pick_btn = floater->getChild<LLButton>("cutout_pick_btn");
+    pick_btn->setEnabled(!rlv_blocked && !freeze_frame);
+    pick_btn->setToggleState(mCutoutPicking);
+
+    floater->getChildView("cutout_fill_swatch")->setEnabled(!rlv_blocked);
+    // Only an object has anyone sitting on it to take along.
+    floater->getChildView("cutout_seated_check")->setEnabled(cutout_on && subject && !subject->asAvatar());
+
+    // A cutout is colour, without the interface or the HUD.
+    if (cutout_on && ALRenderIsolation::armedTarget().notNull())
+    {
+        floater->getChildView("ui_check")->setEnabled(false);
+        floater->getChildView("balance_check")->setEnabled(false);
+        floater->getChildView("hud_check")->setEnabled(false);
+        floater->getChildView("layer_types")->setEnabled(false);
+    }
+    else
+    {
+        floater->getChildView("ui_check")->setEnabled(true);
+        floater->getChildView("balance_check")->setEnabled(gSavedSettings.getBOOL("RenderUIInSnapshot"));
+        floater->getChildView("hud_check")->setEnabled(true);
+    }
+
+    std::string text;
+    if (rlv_blocked)
+    {
+        text = floater->getString("cutout_rlv");
+    }
+    else if (mCutoutPicking)
+    {
+        text = floater->getString("cutout_picking");
+    }
+    else if (ALRenderIsolation::armedTarget().isNull())
+    {
+        text = floater->getString("cutout_nothing");
+    }
+    else if (!subject)
+    {
+        text = floater->getString("cutout_not_found");
+    }
+    else
+    {
+        text = cutoutSubjectName(floater, subject);
+        LLVOAvatar* avatar = subject->asAvatar();
+        if (avatar && avatar->isVisuallyMuted())
+        {
+            // Muted, a jelly doll or too complex to draw: the cutout shows it
+            // the way the world does.
+            LLStringUtil::format_map_t args;
+            args["[NAME]"] = text;
+            text = floater->getString("cutout_muted", args);
+        }
+        else if (avatar && avatar->isSelf() && gAgentCamera.cameraMouselook())
+        {
+            LLStringUtil::format_map_t args;
+            args["[NAME]"] = text;
+            text = floater->getString("cutout_mouselook", args);
+        }
+        else if (LLSnapshotLivePreview* previewp = getPreviewView(); previewp && previewp->cutoutDrewNothing())
+        {
+            // There, but out of the frame or past the draw distance: the
+            // preview is the fill alone.
+            LLStringUtil::format_map_t args;
+            args["[NAME]"] = text;
+            text = floater->getString("cutout_not_drawn", args);
+        }
+    }
+
+    LLUICtrl* target_text = floater->getChild<LLUICtrl>("cutout_target_text");
+    target_text->setValue(text);
+    target_text->setToolTip(text);
+}
+
 void LLFloaterSnapshot::Impl::checkAspectRatio(LLFloaterSnapshotBase *view, S32 index)
 {
     LLSnapshotLivePreview *previewp = getPreviewView() ;
@@ -599,26 +973,26 @@ void LLFloaterSnapshot::Impl::checkAspectRatio(LLFloaterSnapshotBase *view, S32 
     // Don't round texture sizes; textures are commonly stretched in world, profiles, etc and need to be "squashed" during upload, not cropped here
     if (LLSnapshotModel::SNAPSHOT_TEXTURE == getActiveSnapshotType(view))
     {
-        previewp->mKeepAspectRatio = FALSE ;
+        previewp->mKeepAspectRatio = false ;
         return ;
     }
 
-    BOOL keep_aspect = FALSE, enable_cb = FALSE;
+    bool keep_aspect = false, enable_cb = false;
 
     if (0 == index) // current window size
     {
-        enable_cb = FALSE;
-        keep_aspect = TRUE;
+        enable_cb = false;
+        keep_aspect = true;
     }
     else if (-1 == index) // custom
     {
-        enable_cb = TRUE;
+        enable_cb = true;
         keep_aspect = gSavedSettings.getBOOL("KeepAspectForSnapshot");
     }
     else // predefined resolution
     {
-        enable_cb = FALSE;
-        keep_aspect = FALSE;
+        enable_cb = false;
+        keep_aspect = false;
     }
 
     view->impl->mAspectRatioCheckOff = !enable_cb;
@@ -636,20 +1010,18 @@ void LLFloaterSnapshotBase::ImplBase::setWorking(bool working)
     working_lbl->setVisible(working);
     mFloater->getChild<LLUICtrl>("working_indicator")->setVisible(working);
 
-    if (working)
-    {
-        const std::string panel_name = getActivePanel(mFloater, false)->getName();
-        const std::string prefix = panel_name.substr(getSnapshotPanelPrefix().size());
-        std::string progress_text = mFloater->getString(prefix + "_" + "progress_str");
-        working_lbl->setValue(progress_text);
-    }
-
     // All controls should be disabled while posting.
     mFloater->setCtrlsEnabled(!working);
-    LLPanelSnapshot* active_panel = getActivePanel(mFloater);
-    if (active_panel)
+    if (LLPanelSnapshot* active_panel = getActivePanel(mFloater))
     {
         active_panel->enableControls(!working);
+        if (working)
+        {
+            const std::string panel_name = active_panel->getName();
+            const std::string prefix = panel_name.substr(getSnapshotPanelPrefix().size());
+            std::string progress_text = mFloater->getString(prefix + "_" + "progress_str");
+            working_lbl->setValue(progress_text);
+        }
     }
 }
 
@@ -675,7 +1047,7 @@ void LLFloaterSnapshot::Impl::setFinished(bool finished, bool ok, const std::str
 }
 
 // Apply a new resolution selected from the given combobox.
-void LLFloaterSnapshot::Impl::updateResolution(LLUICtrl* ctrl, void* data, BOOL do_update)
+void LLFloaterSnapshot::Impl::updateResolution(LLUICtrl* ctrl, void* data, bool do_update)
 {
     LLComboBox* combobox = (LLComboBox*)ctrl;
     LLFloaterSnapshot *view = (LLFloaterSnapshot *)data;
@@ -697,10 +1069,14 @@ void LLFloaterSnapshot::Impl::updateResolution(LLUICtrl* ctrl, void* data, BOOL 
     LLSnapshotLivePreview* previewp = getPreviewView();
     if (previewp && combobox->getCurrentIndex() >= 0)
     {
-        S32 original_width = 0 , original_height = 0 ;
-        previewp->getSize(original_width, original_height) ;
+        S32 original_width = 0, original_height = 0;
+        previewp->getSize(original_width, original_height);
 
-        if (gSavedSettings.getBOOL("RenderUIInSnapshot") || gSavedSettings.getBOOL("RenderHUDInSnapshot"))
+        // A cutout shows neither the UI nor the HUD, whatever the boxes it
+        // greys out still say (as in updateControls).
+        const std::optional<ALSnapshotCutout> cutout = ALSnapshotCutout::fromSettings(
+            getActiveSnapshotType(view), (LLSnapshotModel::ESnapshotFormat)gSavedSettings.getS32("SnapshotFormat"));
+        if (!cutout && (gSavedSettings.getBOOL("RenderUIInSnapshot") || gSavedSettings.getBOOL("RenderHUDInSnapshot")))
         { //clamp snapshot resolution to window size when showing UI or HUD in snapshot
             width = llmin(width, gViewerWindow->getWindowWidthRaw());
             height = llmin(height, gViewerWindow->getWindowHeightRaw());
@@ -723,7 +1099,7 @@ void LLFloaterSnapshot::Impl::updateResolution(LLUICtrl* ctrl, void* data, BOOL 
                 new_width = spanel->getTypedPreviewWidth();
                 new_height = spanel->getTypedPreviewHeight();
 
-                // Limit custom size for inventory snapshots to 1024x1024 px.
+                // Limit custom size for inventory snapshots to 2048x2048 px.
                 if (getActiveSnapshotType(view) == LLSnapshotModel::SNAPSHOT_TEXTURE)
                 {
                     new_width = llmin(new_width, MAX_TEXTURE_SIZE);
@@ -748,24 +1124,31 @@ void LLFloaterSnapshot::Impl::updateResolution(LLUICtrl* ctrl, void* data, BOOL 
             previewp->setSize(width, height);
         }
 
-        checkAspectRatio(view, width) ;
+        checkAspectRatio(view, width);
 
         previewp->getSize(width, height);
 
-        // We use the height spinner here because we come here via the aspect ratio
-        // checkbox as well and we want height always changing to width by default.
-        // If we use the width spinner we would change width according to height by
-        // default, that is not what we want.
-        updateSpinners(view, previewp, width, height, !getHeightSpinner(view)->isDirty()); // may change width and height
-
-        if(getWidthSpinner(view)->getValue().asInteger() != width || getHeightSpinner(view)->getValue().asInteger() != height)
+        LLSpinCtrl* height_ctrl = getHeightSpinner(view);
+        if (height_ctrl)
         {
-            getWidthSpinner(view)->setValue(width);
-            getHeightSpinner(view)->setValue(height);
+            // We use the height spinner here because we come here via the aspect ratio
+            // checkbox as well and we want height always changing to width by default.
+            // If we use the width spinner we would change width according to height by
+            // default, that is not what we want.
+            updateSpinners(view, previewp, width, height, !height_ctrl->isDirty()); // may change width and height
+        }
+
+        LLSpinCtrl* width_ctrl = getWidthSpinner(view);
+        if (width_ctrl
+            && height_ctrl
+            && (width_ctrl->getValue().asInteger() != width || height_ctrl->getValue().asInteger() != height))
+        {
+            width_ctrl->setValue(width);
+            height_ctrl->setValue(height);
             if (getActiveSnapshotType(view) == LLSnapshotModel::SNAPSHOT_TEXTURE)
             {
-                getWidthSpinner(view)->setIncrement(width >> 1);
-                getHeightSpinner(view)->setIncrement(height >> 1);
+                width_ctrl->setIncrement((F32)(width >> 1));
+                height_ctrl->setIncrement((F32)(height >> 1));
             }
         }
 
@@ -774,10 +1157,10 @@ void LLFloaterSnapshot::Impl::updateResolution(LLUICtrl* ctrl, void* data, BOOL 
             previewp->setSize(width, height);
 
             // hide old preview as the aspect ratio could be wrong
-            checkAutoSnapshot(previewp, FALSE);
+            checkAutoSnapshot(previewp, false);
             LL_DEBUGS() << "updating thumbnail" << LL_ENDL;
             // Don't update immediately, give window chance to redraw
-            getPreviewView()->updateSnapshot(TRUE, FALSE, 1.f);
+            getPreviewView()->updateSnapshot(true, false, 1.f);
             if(do_update)
             {
                 LL_DEBUGS() << "Will update controls" << LL_ENDL;
@@ -801,8 +1184,8 @@ void LLFloaterSnapshot::Impl::onCommitLayerTypes(LLUICtrl* ctrl, void*data)
         {
             previewp->setSnapshotBufferType((LLSnapshotModel::ESnapshotLayerType)combobox->getCurrentIndex());
         }
-        view->impl->checkAutoSnapshot(previewp, TRUE);
-        previewp->updateSnapshot(TRUE, TRUE);
+        view->impl->checkAutoSnapshot(previewp, true);
+        previewp->updateSnapshot(true, true);
     }
 }
 
@@ -821,7 +1204,7 @@ void LLFloaterSnapshot::Impl::onImageFormatChange(LLFloaterSnapshotBase* view)
     {
         gSavedSettings.setS32("SnapshotFormat", getImageFormat(view));
         LL_DEBUGS() << "image format changed, updating snapshot" << LL_ENDL;
-        getPreviewView()->updateSnapshot(TRUE);
+        getPreviewView()->updateSnapshot(true);
         updateControls(view);
     }
 }
@@ -835,7 +1218,7 @@ void LLFloaterSnapshot::Impl::comboSetCustom(LLFloaterSnapshotBase* floater, con
 }
 
 // Update supplied width and height according to the constrain proportions flag; limit them by max_val.
-BOOL LLFloaterSnapshot::Impl::checkImageSize(LLSnapshotLivePreview* previewp, S32& width, S32& height, BOOL isWidthChanged, S32 max_value)
+bool LLFloaterSnapshot::Impl::checkImageSize(LLSnapshotLivePreview* previewp, S32& width, S32& height, bool isWidthChanged, S32 max_value) const
 {
     S32 w = width ;
     S32 h = height ;
@@ -844,7 +1227,7 @@ BOOL LLFloaterSnapshot::Impl::checkImageSize(LLSnapshotLivePreview* previewp, S3
     {
         if(gViewerWindow->getWindowWidthRaw() < 1 || gViewerWindow->getWindowHeightRaw() < 1)
         {
-            return FALSE ;
+            return false ;
         }
 
         //aspect ratio of the current window
@@ -881,19 +1264,31 @@ BOOL LLFloaterSnapshot::Impl::checkImageSize(LLSnapshotLivePreview* previewp, S3
 
 void LLFloaterSnapshot::Impl::setImageSizeSpinnersValues(LLFloaterSnapshotBase* view, S32 width, S32 height)
 {
-    getWidthSpinner(view)->forceSetValue(width);
-    getHeightSpinner(view)->forceSetValue(height);
+    LLSpinCtrl* width_ctrl = getWidthSpinner(view);
+    LLSpinCtrl* height_ctrl = getHeightSpinner(view);
+    if (!height_ctrl || !width_ctrl)
+    {
+        return;
+    }
+    width_ctrl->forceSetValue(width);
+    height_ctrl->forceSetValue(height);
     if (getActiveSnapshotType(view) == LLSnapshotModel::SNAPSHOT_TEXTURE)
     {
-        getWidthSpinner(view)->setIncrement(width >> 1);
-        getHeightSpinner(view)->setIncrement(height >> 1);
+        width_ctrl->setIncrement((F32)(width >> 1));
+        height_ctrl->setIncrement((F32)(height >> 1));
     }
 }
 
-void LLFloaterSnapshot::Impl::updateSpinners(LLFloaterSnapshotBase* view, LLSnapshotLivePreview* previewp, S32& width, S32& height, BOOL is_width_changed)
+void LLFloaterSnapshot::Impl::updateSpinners(LLFloaterSnapshotBase* view, LLSnapshotLivePreview* previewp, S32& width, S32& height, bool is_width_changed)
 {
-    getWidthSpinner(view)->resetDirty();
-    getHeightSpinner(view)->resetDirty();
+    LLSpinCtrl* width_ctrl = getWidthSpinner(view);
+    LLSpinCtrl* height_ctrl = getHeightSpinner(view);
+    if (!height_ctrl || !width_ctrl)
+    {
+        return;
+    }
+    width_ctrl->resetDirty();
+    height_ctrl->resetDirty();
     if (checkImageSize(previewp, width, height, is_width_changed, previewp->getMaxImageSize()))
     {
         setImageSizeSpinnersValues(view, width, height);
@@ -914,16 +1309,24 @@ void LLFloaterSnapshot::Impl::applyCustomResolution(LLFloaterSnapshotBase* view,
         if (w != curw || h != curh)
         {
             //if to upload a snapshot, process spinner input in a special way.
-            previewp->setMaxImageSize((S32) getWidthSpinner(view)->getMaxValue()) ;
+            LLSpinCtrl* width_ctrl = getWidthSpinner(view);
+            if (width_ctrl)
+            {
+                previewp->setMaxImageSize((S32)width_ctrl->getMaxValue());
+            }
+            else
+            {
+                previewp->setMaxImageSize((S32)2048);
+            }
 
             previewp->setSize(w,h);
-            checkAutoSnapshot(previewp, FALSE);
+            checkAutoSnapshot(previewp, false);
             comboSetCustom(view, "profile_size_combo");
             comboSetCustom(view, "postcard_size_combo");
             comboSetCustom(view, "texture_size_combo");
             comboSetCustom(view, "local_size_combo");
             LL_DEBUGS() << "applied custom resolution, updating thumbnail" << LL_ENDL;
-            previewp->updateSnapshot(TRUE);
+            previewp->updateSnapshot(true);
         }
     }
 }
@@ -959,12 +1362,9 @@ LLFloaterSnapshotBase::~LLFloaterSnapshotBase()
     if (impl->mPreviewHandle.get()) impl->mPreviewHandle.get()->die();
 
     //unfreeze everything else
-    gSavedSettings.setBOOL("FreezeTime", FALSE);
+    gSavedSettings.setBOOL("FreezeTime", false);
 
-    if (impl->mLastToolset)
-    {
-        LLToolMgr::getInstance()->setCurrentToolset(impl->mLastToolset);
-    }
+    impl->restoreToolset();
 
     delete impl;
 }
@@ -985,7 +1385,7 @@ LLFloaterSnapshot::~LLFloaterSnapshot()
 }
 
 // virtual
-BOOL LLFloaterSnapshot::postBuild()
+bool LLFloaterSnapshot::postBuild()
 {
     mRefreshBtn = getChild<LLUICtrl>("new_snapshot_btn");
     childSetAction("new_snapshot_btn", ImplBase::onClickNewSnapshot, this);
@@ -993,17 +1393,15 @@ BOOL LLFloaterSnapshot::postBuild()
     mSucceessLblPanel = getChild<LLUICtrl>("succeeded_panel");
     mFailureLblPanel = getChild<LLUICtrl>("failed_panel");
 
-    childSetCommitCallback("ui_check", ImplBase::onClickUICheck, this);
-    getChild<LLUICtrl>("ui_check")->setValue(gSavedSettings.getBOOL("RenderUIInSnapshot"));
-
-    childSetCommitCallback("hud_check", ImplBase::onClickHUDCheck, this);
-    getChild<LLUICtrl>("hud_check")->setValue(gSavedSettings.getBOOL("RenderHUDInSnapshot"));
+    childSetCommitCallback("ui_check", ImplBase::onClickDisplaySetting, this);
+    childSetCommitCallback("balance_check", ImplBase::onClickDisplaySetting, this);
+    childSetCommitCallback("hud_check", ImplBase::onClickDisplaySetting, this);
 
     ((Impl*)impl)->setAspectRatioCheckboxValue(this, gSavedSettings.getBOOL("KeepAspectForSnapshot"));
 
     childSetCommitCallback("layer_types", Impl::onCommitLayerTypes, this);
     getChild<LLUICtrl>("layer_types")->setValue("colors");
-    getChildView("layer_types")->setEnabled(FALSE);
+    getChildView("layer_types")->setEnabled(false);
 
     mFreezeFrameCheck = getChild<LLUICtrl>("freeze_frame_check");
     mFreezeFrameCheck->setValue(gSavedSettings.getBOOL("UseFreezeFrame"));
@@ -1014,6 +1412,8 @@ BOOL LLFloaterSnapshot::postBuild()
 
     getChild<LLUICtrl>("no_post_check")->setValue(gSavedSettings.getBOOL("RenderSnapshotNoPost"));
     childSetCommitCallback("no_post_check", ImplBase::onClickNoPost, this);
+
+    ((Impl*)impl)->setupCutout(this);
 
     getChild<LLButton>("retract_btn")->setCommitCallback(boost::bind(&LLFloaterSnapshot::onExtendFloater, this));
     getChild<LLButton>("extend_btn")->setCommitCallback(boost::bind(&LLFloaterSnapshot::onExtendFloater, this));
@@ -1068,7 +1468,7 @@ BOOL LLFloaterSnapshot::postBuild()
 
     previewp->setThumbnailPlaceholderRect(getThumbnailPlaceholderRect());
 
-    return TRUE;
+    return true;
 }
 
 // virtual
@@ -1105,6 +1505,12 @@ void LLFloaterSnapshotBase::draw()
             // Apply floater transparency to the texture unless the floater is focused.
             F32 alpha = getTransparencyType() == TT_ACTIVE ? 1.0f : getCurrentTransparency();
             LLColor4 color = working ? LLColor4::grey4 : LLColor4::white;
+            if (previewp->hasCutout())
+            {
+                // What a cutout leaves empty reads as empty, as a swatch's
+                // transparency does.
+                gl_rect_2d_checkerboard(LLRect(offset_x, offset_y + thumbnail_h, offset_x + thumbnail_w, offset_y), alpha);
+            }
             gl_draw_scaled_image(offset_x, offset_y,
                     thumbnail_w, thumbnail_h,
                     previewp->getThumbnailImage(), color % alpha);
@@ -1127,13 +1533,13 @@ void LLFloaterSnapshot::onOpen(const LLSD& key)
     if(preview)
     {
         LL_DEBUGS() << "opened, updating snapshot" << LL_ENDL;
-        preview->setAllowFullScreenPreview(TRUE);
-        preview->updateSnapshot(TRUE);
+        preview->setAllowFullScreenPreview(true);
+        preview->updateSnapshot(true);
     }
-    focusFirstItem(FALSE);
-    gSnapshotFloaterView->setEnabled(TRUE);
-    gSnapshotFloaterView->setVisible(TRUE);
-    gSnapshotFloaterView->adjustToFitScreen(this, FALSE);
+    focusFirstItem(false);
+    gSnapshotFloaterView->setEnabled(true);
+    gSnapshotFloaterView->setVisible(true);
+    gSnapshotFloaterView->adjustToFitScreen(this, false);
 
     impl->updateControls(this);
     impl->setAdvanced(gSavedSettings.getBOOL("AdvanceSnapshot"));
@@ -1141,6 +1547,17 @@ void LLFloaterSnapshot::onOpen(const LLSD& key)
 
     // Initialize default tab.
     getChild<LLSideTrayPanelContainer>("panel_container")->getCurrentPanel()->onOpen(LLSD());
+}
+
+void LLFloaterSnapshot::onClose(bool app_quitting)
+{
+    // The subject stays armed for Take Snapshot to Disk; the eyedropper and the
+    // fill's popover go with the window.
+    Impl* snapshot_impl = (Impl*)impl;
+    snapshot_impl->cancelCutoutPick();
+    snapshot_impl->mCutoutFillPopover.close(false);
+
+    LLFloaterSnapshotBase::onClose(app_quitting);
 }
 
 void LLFloaterSnapshot::onExtendFloater()
@@ -1157,24 +1574,21 @@ void LLFloaterSnapshot::on360Snapshot()
 //virtual
 void LLFloaterSnapshotBase::onClose(bool app_quitting)
 {
-    getParent()->setMouseOpaque(FALSE);
+    getParent()->setMouseOpaque(false);
 
     //unfreeze everything, hide fullscreen preview
     LLSnapshotLivePreview* previewp = getPreviewView();
     if (previewp)
     {
-        previewp->setAllowFullScreenPreview(FALSE);
-        previewp->setVisible(FALSE);
-        previewp->setEnabled(FALSE);
+        previewp->setAllowFullScreenPreview(false);
+        previewp->setVisible(false);
+        previewp->setEnabled(false);
     }
 
-    gSavedSettings.setBOOL("FreezeTime", FALSE);
+    gSavedSettings.setBOOL("FreezeTime", false);
     impl->mAvatarPauseHandles.clear();
 
-    if (impl->mLastToolset)
-    {
-        LLToolMgr::getInstance()->setCurrentToolset(impl->mLastToolset);
-    }
+    impl->restoreToolset();
 }
 
 // virtual
@@ -1267,17 +1681,17 @@ S32 LLFloaterSnapshot::notify(const LLSD& info)
     return 0;
 }
 
-BOOL LLFloaterSnapshot::isWaitingState()
+bool LLFloaterSnapshot::isWaitingState()
 {
     return (impl->getStatus() == ImplBase::STATUS_WORKING);
 }
 
-BOOL LLFloaterSnapshotBase::ImplBase::updatePreviewList(bool initialized)
+bool LLFloaterSnapshotBase::ImplBase::updatePreviewList(bool initialized)
 {
     if (!initialized)
-        return FALSE;
+        return false;
 
-    BOOL changed = FALSE;
+    bool changed = false;
     LL_DEBUGS() << "npreviews: " << LLSnapshotLivePreview::sList.size() << LL_ENDL;
     for (std::set<LLSnapshotLivePreview*>::iterator iter = LLSnapshotLivePreview::sList.begin();
         iter != LLSnapshotLivePreview::sList.end(); ++iter)
@@ -1290,7 +1704,8 @@ BOOL LLFloaterSnapshotBase::ImplBase::updatePreviewList(bool initialized)
 
 void LLFloaterSnapshotBase::ImplBase::updateLivePreview()
 {
-    if (ImplBase::updatePreviewList(true) && mFloater)
+    // don't update preview for hidden floater
+    if (mFloater && mFloater->isInVisibleChain() && ImplBase::updatePreviewList(true))
     {
         LL_DEBUGS() << "changed" << LL_ENDL;
         updateControls(mFloater);
@@ -1428,10 +1843,10 @@ LLSnapshotFloaterView::~LLSnapshotFloaterView()
 }
 
 // virtual
-BOOL LLSnapshotFloaterView::handleKey(KEY key, MASK mask, BOOL called_from_parent)
+bool LLSnapshotFloaterView::handleKey(KEY key, MASK mask, bool called_from_parent)
 {
     // use default handler when not in freeze-frame mode
-    if(!LLPipeline::FreezeTime)
+    if(!gSavedSettings.getBOOL("FreezeTime"))
     {
         return LLFloaterView::handleKey(key, mask, called_from_parent);
     }
@@ -1444,16 +1859,16 @@ BOOL LLSnapshotFloaterView::handleKey(KEY key, MASK mask, BOOL called_from_paren
     else
     {
         // bounce keystrokes back down
-        LLFloaterView::handleKey(key, mask, TRUE);
+        LLFloaterView::handleKey(key, mask, true);
     }
-    return TRUE;
+    return true;
 }
 
 // virtual
-BOOL LLSnapshotFloaterView::handleMouseDown(S32 x, S32 y, MASK mask)
+bool LLSnapshotFloaterView::handleMouseDown(S32 x, S32 y, MASK mask)
 {
     // use default handler when not in freeze-frame mode
-    if(!LLPipeline::FreezeTime)
+    if(!gSavedSettings.getBOOL("FreezeTime"))
     {
         return LLFloaterView::handleMouseDown(x, y, mask);
     }
@@ -1462,14 +1877,14 @@ BOOL LLSnapshotFloaterView::handleMouseDown(S32 x, S32 y, MASK mask)
     {
         LLToolMgr::getInstance()->getCurrentTool()->handleMouseDown( x, y, mask );
     }
-    return TRUE;
+    return true;
 }
 
 // virtual
-BOOL LLSnapshotFloaterView::handleMouseUp(S32 x, S32 y, MASK mask)
+bool LLSnapshotFloaterView::handleMouseUp(S32 x, S32 y, MASK mask)
 {
     // use default handler when not in freeze-frame mode
-    if(!LLPipeline::FreezeTime)
+    if(!gSavedSettings.getBOOL("FreezeTime"))
     {
         return LLFloaterView::handleMouseUp(x, y, mask);
     }
@@ -1478,14 +1893,14 @@ BOOL LLSnapshotFloaterView::handleMouseUp(S32 x, S32 y, MASK mask)
     {
         LLToolMgr::getInstance()->getCurrentTool()->handleMouseUp( x, y, mask );
     }
-    return TRUE;
+    return true;
 }
 
 // virtual
-BOOL LLSnapshotFloaterView::handleHover(S32 x, S32 y, MASK mask)
+bool LLSnapshotFloaterView::handleHover(S32 x, S32 y, MASK mask)
 {
     // use default handler when not in freeze-frame mode
-    if(!LLPipeline::FreezeTime)
+    if(!gSavedSettings.getBOOL("FreezeTime"))
     {
         return LLFloaterView::handleHover(x, y, mask);
     }
@@ -1494,5 +1909,5 @@ BOOL LLSnapshotFloaterView::handleHover(S32 x, S32 y, MASK mask)
     {
         LLToolMgr::getInstance()->getCurrentTool()->handleHover( x, y, mask );
     }
-    return TRUE;
+    return true;
 }

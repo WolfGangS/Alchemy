@@ -2,7 +2,7 @@
 <floater
  legacy_header_height="18"
  positioning="centered"
- default_tab_group="2"
+ default_tab_group="1"
  height="530"
  layout="topleft"
  name="Preferences"
@@ -11,12 +11,6 @@
  single_instance="true"
  title="PREFERENCES"
  width="658">
-    <floater.string
-     name="email_unverified_tooltip">
-        Please verify your email to enable IM to Email by visiting
-https://accounts.secondlife.com/change_email/
-    </floater.string>
- 
    <button
      follows="right|bottom"
      height="23"
@@ -62,7 +56,7 @@ https://accounts.secondlife.com/change_email/
          left="0"
          max_length_bytes="255"
          name="search_prefs_edit"
-         right="-1"
+         right="-28"
          text_pad_left="6"
          tool_tip="Type the search term you are interested in here. Results will be displayed for partial fulltext matches within the setting's name or comment."
          top="0">
@@ -77,6 +71,21 @@ https://accounts.secondlife.com/change_email/
           rect.width="12"
           rect.bottom="-1" />
         </search_editor>
+        <button
+         height="18"
+         width="24"
+         follows="right|top"
+         image_overlay="Icon_Copy"
+         image_unselected="Toolbar_Middle_Off"
+         image_selected="Toolbar_Middle_Selected"
+         layout="topleft"
+         left_pad="4"
+         top_delta="0"
+         name="copy_search_slurl_btn"
+         tool_tip="Copy search query as SLURL">
+          <button.commit_callback
+           function="Pref.CopySearchAsSLURL" />
+        </button>
     </panel>
 
     <tab_container
@@ -88,26 +97,26 @@ https://accounts.secondlife.com/change_email/
      name="pref core"
      tab_group="1"
      tab_position="left"
-     tab_width="140"
-     tab_padding_right="0"
+     tab_width="136"
+     tab_padding_right="4"
      top="40"
      width="658">
         <panel
-	 class="panel_preference"
+     class="panel_preference"
          filename="panel_preferences_general.xml"
          label="General"
          layout="topleft"
          help_topic="preferences_general_tab"
          name="general" />
         <panel
-	 class="panel_preference_graphics"
+     class="panel_preference_graphics"
          filename="panel_preferences_graphics1.xml"
          label="Graphics"
          layout="topleft"
          help_topic="preferences_display_tab"
          name="display" />
         <panel
-		 class="panel_preference"
+		 class="panel_preference_sound"
          filename="panel_preferences_sound.xml"
          label="Sound &amp; Media"
          layout="topleft"
@@ -121,21 +130,21 @@ https://accounts.secondlife.com/change_email/
          help_topic="preferences_chat_tab"
          name="chat" />
         <panel
-		 class="panel_preference"
+         class="panel_preference"
          filename="panel_preferences_move.xml"
          label="Move &amp; View"
          layout="topleft"
          help_topic="preferences_move_tab"
          name="move" />
         <panel
-		 class="panel_preference"
+         class="panel_preference"
          filename="panel_preferences_alerts.xml"
          label="Notifications"
          layout="topleft"
          help_topic="preferences_msgs_tab"
          name="msgs" />
         <panel
-		 class="panel_preference"
+		 class="panel_preference_colors"
          filename="panel_preferences_colors.xml"
          label="Colors"
          layout="topleft"
@@ -149,14 +158,14 @@ https://accounts.secondlife.com/change_email/
          help_topic="preferences_im_tab"
          name="im" />
         <panel
-		 class="panel_preference"
+         class="panel_preference"
          filename="panel_preferences_setup.xml"
          label="Setup"
          layout="topleft"
          help_topic="preferences_input_tab"
          name="input" />
         <panel
-		 class="panel_preference"
+         class="panel_preference"
          filename="panel_preferences_advanced.xml"
          label="Advanced"
          layout="topleft"
@@ -178,7 +187,7 @@ https://accounts.secondlife.com/change_email/
          name="controls" />
         <panel
          filename="panel_preferences_skins.xml"
-         label="Skinning"
+         label="Themes"
          layout="topleft"
          name="skins" />
         <panel
@@ -186,11 +195,13 @@ https://accounts.secondlife.com/change_email/
          label="Interface"
          layout="topleft"
          name="interface" />
-        <!--<panel
-         filename="panel_preferences_grids.xml"
-         label="Grids"
+        <panel
+         class="panel_preference_game_control"
+         filename="panel_preferences_game_control.xml"
+         label="Game Controls"
          layout="topleft"
-         name="grids" />-->
+         help_topic="preferences_game_control_tab"
+         name="game_control" />
     </tab_container>
 
 </floater>

@@ -32,7 +32,6 @@
 #ifndef LL_LLWORLD_H
 #define LL_LLWORLD_H
 
-#include "llpatchvertexarray.h"
 
 #include "llmath.h"
 #include "v3math.h"
@@ -40,7 +39,9 @@
 #include "llstring.h"
 #include "llviewerpartsim.h"
 #include "llviewertexture.h"
-#include "llvowater.h"
+#include "alregionretirement.h"
+
+#include <vector>
 
 class LLViewerRegion;
 class LLVector3d;
@@ -77,6 +78,7 @@ class LLWorld final : public LLSimpleton<LLWorld>
 {
 public:
     LLWorld();
+    ~LLWorld() = default;
 
     // Clear any objects, regions
     // Prepares class to be reused or destroyed
@@ -94,7 +96,7 @@ public:
     LLViewerRegion*         getRegionFromPosAgent(const LLVector3 &pos);
     LLViewerRegion*         getRegionFromHandle(const U64 &handle);
     LLViewerRegion*         getRegionFromID(const LLUUID& region_id);
-    BOOL                    positionRegionValidGlobal(const LLVector3d& pos);           // true if position is in valid region
+    bool                    positionRegionValidGlobal(const LLVector3d& pos);           // true if position is in valid region
     LLVector3d              clipToVisibleRegions(const LLVector3d &start_pos, const LLVector3d &end_pos);
 
     void                    updateAgentOffset(const LLVector3d &offset);
@@ -102,7 +104,10 @@ public:
     // All of these should be in the agent coordinate frame
     LLViewerRegion*         resolveRegionGlobal(LLVector3 &localpos, const LLVector3d &position);
     LLViewerRegion*         resolveRegionAgent(LLVector3 &localpos, const LLVector3 &position);
-    F32                     resolveLandHeightGlobal(const LLVector3d &position);
+    // regionp, when given, is where the caller expects the position to be -- usually the region of
+    // the object asking. It is checked first, so the region list is only searched when it misses;
+    // the answer is the same either way.
+    F32                     resolveLandHeightGlobal(const LLVector3d &position, LLViewerRegion* regionp = nullptr);
     F32                     resolveLandHeightAgent(const LLVector3 &position);
 
     // Return the lowest allowed Z point to prevent objects from being moved
@@ -125,20 +130,13 @@ public:
     LLSurfacePatch *        resolveLandPatchGlobal(const LLVector3d &position);
     LLVector3               resolveLandNormalGlobal(const LLVector3d &position);        // absolute frame
 
-    void                    setRegionSize(const U32& width = 0, const U32& length = 0);
     U32                     getRegionWidthInPoints() const  { return mWidth; }
     F32                     getRegionScale() const          { return mScale; }
 
     // region X and Y size in meters
     F32                     getRegionWidthInMeters() const  { return mWidthInMeters; }
     F32                     getRegionMinHeight() const      { return -mWidthInMeters; }
-    F32                     getRegionMaxHeight() const      { return mRegionMaxHeight; }
-    F32                     getRegionMinPrimScale() const   { return mRegionMinPrimScale; }
-    F32                     getRegionMaxPrimScale() const   { return mRegionMaxPrimScale; }
-    F32                     getRegionMaxPrimScaleNoMesh() const { return mRegionMaxPrimScaleNoMesh; }
-    F32                     getRegionMaxHollowSize() const  { return mRegionMaxHollowSize; }
-    F32                     getRegionMinHoleSize() const    { return mRegionMinHoleSize; }
-    S32                     getRegionMaxLinkObjects() const { return mRegionMaxLinkObjects; }
+    F32                     getRegionMaxHeight() const      { return MAX_OBJECT_Z; }
 
     void                    updateRegions(F32 max_update_time);
     void                    updateVisibilities();
@@ -157,9 +155,6 @@ public:
     F32 getLandFarClip() const;
     void setLandFarClip(const F32 far_clip);
 
-    LLViewerTexture *getDefaultWaterTexture();
-    void updateWaterObjects();
-
     void waterHeightRegionInfo(std::string const& sim_name, F32 water_height);
     void shiftRegions(const LLVector3& offset);
 
@@ -168,12 +163,10 @@ public:
 
     void getInfo(LLSD& info);
     U32  getNumOfActiveCachedObjects() const {return mNumOfActiveCachedObjects;}
+    void logObjectCacheInfo() const;
 
-    void clearAllVisibleObjects();
-    void refreshLimits();
-
-    virtual CapUrlMatches getCapURLMatches(const std::string& cap_url);
-    virtual bool isCapURLMapped(const std::string& cap_url);
+    CapUrlMatches getCapURLMatches(const std::string& cap_url);
+    bool isCapURLMapped(const std::string& cap_url);
 
 public:
     typedef std::list<LLViewerRegion*> region_list_t;
@@ -213,12 +206,9 @@ public:
 
     // profile nearby avatars using gPipeline.profileAvatar and update their render times
     // return max GPU time
-    F32 getNearbyAvatarsAndMaxGPUTime(std::vector<LLCharacter*> &valid_nearby_avs);
+    F32 getNearbyAvatarsAndMaxGPUTime(std::vector<LLVOAvatar*> &valid_nearby_avs);
 
 private:
-    void clearHoleWaterObjects();
-    void clearEdgeWaterObjects();
-
     region_list_t   mActiveRegionList;
     region_list_t   mRegionList;
     region_list_t   mVisibleRegionList;
@@ -226,41 +216,25 @@ private:
 
     region_remove_signal_t mRegionRemovedSignal;
 
+    ALRegionRetirement mRegionRetirement;
+
     // Number of points on edge
-    U32 mWidth = 256;
-    U32 mLength = 256;
+    static const U32 mWidth;
 
     // meters/point, therefore mWidth * mScale = meters per edge
-    F32 mScale = 1.f;
+    static const F32 mScale;
 
-    F32 mWidthInMeters;
-    F32 mRegionMaxHeight;
-    F32 mRegionMinPrimScale;
-    F32 mRegionMaxPrimScale;
-    F32 mRegionMaxPrimScaleNoMesh;
-    F32 mRegionMaxHollowSize;
-    F32 mRegionMinHoleSize;
-    S32 mRegionMaxLinkObjects;
-    bool mRefreshLimits;
+    static const F32 mWidthInMeters;
 
     F32 mLandFarClip;                   // Far clip distance for land.
-    LLPatchVertexArray      mLandPatch;
     S32 mLastPacketsIn;
     S32 mLastPacketsOut;
     S32 mLastPacketsLost;
     U32 mNumOfActiveCachedObjects;
+
+    // Authoritative time source from the simulator
+    // Not currently used by viewer but might be in use by 3p branches
     U64MicrosecondsImplicit mSpaceTimeUSec;
-
-    ////////////////////////////
-    //
-    // Data for "Fake" objects
-    //
-
-    std::list<LLPointer<LLVOWater> > mHoleWaterObjects;
-    static constexpr S32 EDGE_WATER_OBJECTS_COUNT = 8;
-    LLPointer<LLVOWater> mEdgeWaterObjects[EDGE_WATER_OBJECTS_COUNT];
-
-    LLPointer<LLViewerTexture> mDefaultWaterTexturep;
 };
 
 

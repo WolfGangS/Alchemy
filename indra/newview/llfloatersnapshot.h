@@ -27,28 +27,31 @@
 #ifndef LL_LLFLOATERSNAPSHOT_H
 #define LL_LLFLOATERSNAPSHOT_H
 
+#include "alpopover.h"
 #include "llagent.h"
 #include "llfloater.h"
 #include "llpanelsnapshot.h"
 #include "llsnapshotmodel.h"
 
+class LLColorSwatchCtrl;
 class LLSpinCtrl;
+class LLViewerObject;
 class LLSnapshotLivePreview;
 class LLToolset;
-class LLTextBox;
 
 class LLFloaterSnapshotBase : public LLFloater
 {
     LOG_CLASS(LLFloaterSnapshotBase);
 
 public:
+    AL_VIEW_TYPE(LLFloaterSnapshotBase, LLFloater);
 
     LLFloaterSnapshotBase(const LLSD& key);
     virtual ~LLFloaterSnapshotBase();
 
-    /*virtual*/ void draw();
-    /*virtual*/ void onClose(bool app_quitting);
-    virtual S32 notify(const LLSD& info);
+    /*virtual*/ void draw() override;
+    /*virtual*/ void onClose(bool app_quitting) override;
+    virtual S32 notify(const LLSD& info) override;
 
     // TODO: create a snapshot model instead
     virtual void saveTexture() = 0;
@@ -74,7 +77,6 @@ protected:
     LLUICtrl *mRefreshBtn, *mRefreshLabel;
     LLUICtrl *mSucceessLblPanel, *mFailureLblPanel;
     LLUICtrl* mFreezeFrameCheck = nullptr;
-    LLTextBox* m360Label = nullptr;
 };
 
 class LLFloaterSnapshotBase::ImplBase
@@ -105,8 +107,7 @@ public:
     static void onClickAutoSnap(LLUICtrl *ctrl, void* data);
     static void onClickNoPost(LLUICtrl *ctrl, void* data);
     static void onClickFilter(LLUICtrl *ctrl, void* data);
-    static void onClickUICheck(LLUICtrl *ctrl, void* data);
-    static void onClickHUDCheck(LLUICtrl *ctrl, void* data);
+    static void onClickDisplaySetting(LLUICtrl *ctrl, void* data);
     static void onCommitFreezeFrame(LLUICtrl* ctrl, void* data);
 
     virtual LLPanelSnapshot* getActivePanel(LLFloaterSnapshotBase* floater, bool ok_if_not_found = true) = 0;
@@ -117,18 +118,22 @@ public:
     LLSnapshotLivePreview* getPreviewView();
     virtual void updateControls(LLFloaterSnapshotBase* floater) = 0;
     virtual void updateLayout(LLFloaterSnapshotBase* floater);
+    // Puts back the toolset freeze frame replaced, once. updateLayout runs every
+    // draw, and LLToolMgr::setCurrentTool drops any transient tool, so restoring
+    // on every frame would cancel a picker the moment it was armed.
+    void restoreToolset();
     virtual void updateLivePreview();
     virtual void setStatus(EStatus status, bool ok = true, const std::string& msg = LLStringUtil::null);
     virtual EStatus getStatus() const { return mStatus; }
     virtual void setNeedRefresh(bool need);
 
-    static BOOL updatePreviewList(bool initialized);
+    static bool updatePreviewList(bool initialized);
 
     void setAdvanced(bool advanced) { mAdvanced = advanced; }
     void setSkipReshaping(bool skip) { mSkipReshaping = skip; }
 
     virtual LLSnapshotModel::ESnapshotLayerType getLayerType(LLFloaterSnapshotBase* floater) = 0;
-    virtual void checkAutoSnapshot(LLSnapshotLivePreview* floater, BOOL update_thumbnail = FALSE);
+    virtual void checkAutoSnapshot(LLSnapshotLivePreview* floater, bool update_thumbnail = false);
     void setWorking(bool working);
     virtual void setFinished(bool finished, bool ok = true, const std::string& msg = LLStringUtil::null) = 0;
 
@@ -150,12 +155,15 @@ class LLFloaterSnapshot final : public LLFloaterSnapshotBase
     LOG_CLASS(LLFloaterSnapshot);
 
 public:
+    AL_VIEW_TYPE(LLFloaterSnapshot, LLFloaterSnapshotBase);
+
     LLFloaterSnapshot(const LLSD& key);
     /*virtual*/ ~LLFloaterSnapshot();
 
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& key);
-    /*virtual*/ S32 notify(const LLSD& info);
+    /*virtual*/ bool postBuild() override;
+    /*virtual*/ void onOpen(const LLSD& key) override;
+    /*virtual*/ void onClose(bool app_quitting) override;
+    /*virtual*/ S32 notify(const LLSD& info) override;
 
     static void update();
 
@@ -164,13 +172,13 @@ public:
 
     static LLFloaterSnapshot* getInstance();
     static LLFloaterSnapshot* findInstance();
-    /*virtual*/ void saveTexture();
+    /*virtual*/ void saveTexture() override;
 
     typedef boost::signals2::signal<void(void)> snapshot_saved_signal_t;
     void saveLocal(const snapshot_saved_signal_t::slot_type& success_cb, const snapshot_saved_signal_t::slot_type& failure_cb);
     static void setAgentEmail(const std::string& email);
 
-    BOOL isWaitingState();
+    bool isWaitingState();
 
     class Impl;
     friend class Impl;
@@ -180,49 +188,74 @@ public:
 /// Class LLFloaterSnapshot::Impl
 ///----------------------------------------------------------------------------
 
-class LLFloaterSnapshot::Impl final : public LLFloaterSnapshotBase::ImplBase
+class LLFloaterSnapshot::Impl : public LLFloaterSnapshotBase::ImplBase
 {
     LOG_CLASS(LLFloaterSnapshot::Impl);
 public:
     Impl(LLFloaterSnapshotBase* floater)
         : LLFloaterSnapshotBase::ImplBase(floater)
     {}
-    ~Impl()
-    {}
+    ~Impl();
 
-    void applyKeepAspectCheck(LLFloaterSnapshotBase* view, BOOL checked);
-    void updateResolution(LLUICtrl* ctrl, void* data, BOOL do_update = TRUE);
+    void applyKeepAspectCheck(LLFloaterSnapshotBase* view, bool checked);
+    void updateResolution(LLUICtrl* ctrl, void* data, bool do_update = true);
     static void onCommitLayerTypes(LLUICtrl* ctrl, void*data);
     void onImageQualityChange(LLFloaterSnapshotBase* view, S32 quality_val);
     void onImageFormatChange(LLFloaterSnapshotBase* view);
     void applyCustomResolution(LLFloaterSnapshotBase* view, S32 w, S32 h);
     static void onSendingPostcardFinished(LLFloaterSnapshotBase* floater, bool status);
-    BOOL checkImageSize(LLSnapshotLivePreview* previewp, S32& width, S32& height, BOOL isWidthChanged, S32 max_value);
+    bool checkImageSize(LLSnapshotLivePreview* previewp, S32& width, S32& height, bool isWidthChanged, S32 max_value) const;
     void setImageSizeSpinnersValues(LLFloaterSnapshotBase *view, S32 width, S32 height);
-    void updateSpinners(LLFloaterSnapshotBase* view, LLSnapshotLivePreview* previewp, S32& width, S32& height, BOOL is_width_changed);
+    void updateSpinners(LLFloaterSnapshotBase* view, LLSnapshotLivePreview* previewp, S32& width, S32& height, bool is_width_changed);
     static void onSnapshotUploadFinished(LLFloaterSnapshotBase* floater, bool status);
 
     /*virtual*/ LLPanelSnapshot* getActivePanel(LLFloaterSnapshotBase* floater, bool ok_if_not_found = true);
     /*virtual*/ LLSnapshotModel::ESnapshotFormat getImageFormat(LLFloaterSnapshotBase* floater);
     LLSpinCtrl* getWidthSpinner(LLFloaterSnapshotBase* floater);
     LLSpinCtrl* getHeightSpinner(LLFloaterSnapshotBase* floater);
-    void enableAspectRatioCheckbox(LLFloaterSnapshotBase* floater, BOOL enable);
-    void setAspectRatioCheckboxValue(LLFloaterSnapshotBase* floater, BOOL checked);
+    void enableAspectRatioCheckbox(LLFloaterSnapshotBase* floater, bool enable);
+    void setAspectRatioCheckboxValue(LLFloaterSnapshotBase* floater, bool checked);
     /*virtual*/ std::string getSnapshotPanelPrefix();
 
     void setResolution(LLFloaterSnapshotBase* floater, const std::string& comboname);
     /*virtual*/ void updateControls(LLFloaterSnapshotBase* floater);
+
+    // Cutout. The subject is session state (ALRenderIsolation), kept when the
+    // floater closes so Take Snapshot to Disk can cut it out; this is the
+    // floater's view of it and the eyedropper that picks it.
+    void setupCutout(LLFloaterSnapshot* floater);
+    static void onCommitCutout(LLUICtrl* ctrl, void* data);
+    static void onClickCutoutPick(LLUICtrl* ctrl, void* data);
+    static void onCutoutPickExit(void* data);
+    void startCutoutPick(LLFloaterSnapshotBase* floater);
+    void cancelCutoutPick();
+    bool openCutoutFillPopover(LLFloaterSnapshotBase* floater, LLColorSwatchCtrl* swatch);
+    void updateCutoutControls(LLFloaterSnapshotBase* floater);
+    std::string cutoutSubjectName(LLFloaterSnapshotBase* floater, LLViewerObject* subject);
 
 private:
     /*virtual*/ LLSnapshotModel::ESnapshotLayerType getLayerType(LLFloaterSnapshotBase* floater);
     void comboSetCustom(LLFloaterSnapshotBase *floater, const std::string& comboname);
     void checkAspectRatio(LLFloaterSnapshotBase *view, S32 index);
     void setFinished(bool finished, bool ok = true, const std::string& msg = LLStringUtil::null);
+
+public:
+    bool        mCutoutPicking = false;
+    // When a press on the eyedropper cancelled it: that press's commit is on
+    // its way, and must not arm the eyedropper again.
+    F64         mCutoutPickCancelledAt = 0.0;
+    LLUUID      mCutoutNameAsked;       // whose name has been asked for
+    boost::signals2::connection mCutoutAvatarName;
+    boost::signals2::connection mCutoutObjectName;
+    std::vector<boost::signals2::scoped_connection> mCutoutSettings;
+    ALPopoverSlot mCutoutFillPopover;
 };
 
 class LLSnapshotFloaterView final : public LLFloaterView
 {
 public:
+    AL_VIEW_TYPE(LLSnapshotFloaterView, LLFloaterView);
+
     struct Params
     :   public LLInitParam::Block<Params, LLFloaterView::Params>
     {
@@ -235,10 +268,10 @@ protected:
 public:
     virtual ~LLSnapshotFloaterView();
 
-    /*virtual*/ BOOL handleKey(KEY key, MASK mask, BOOL called_from_parent);
-    /*virtual*/ BOOL handleMouseDown(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL handleMouseUp(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL handleHover(S32 x, S32 y, MASK mask);
+    /*virtual*/ bool handleKey(KEY key, MASK mask, bool called_from_parent) override;
+    /*virtual*/ bool handleMouseDown(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ bool handleMouseUp(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ bool handleHover(S32 x, S32 y, MASK mask) override;
 };
 
 extern LLSnapshotFloaterView* gSnapshotFloaterView;

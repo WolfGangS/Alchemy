@@ -47,6 +47,8 @@ class LLFloaterEditEnvironmentBase : public LLFloater
     friend class LLFixedSettingCopiedCallback;
 
 public:
+    AL_VIEW_TYPE(LLFloaterEditEnvironmentBase, LLFloater);
+
     static const std::string    KEY_INVENTORY_ID;
 
                             LLFloaterEditEnvironmentBase(const LLSD &key);
@@ -57,7 +59,7 @@ public:
 
     virtual LLSettingsBase::ptr_t   getEditSettings()   const = 0;
 
-    virtual BOOL            isDirty() const override            { return getIsDirty(); }
+    virtual bool            isDirty() const override            { return getIsDirty(); }
 
 protected:
     typedef std::function<void()> on_confirm_fn;
@@ -114,6 +116,8 @@ protected:
 class LLSettingsEditPanel : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLSettingsEditPanel, LLPanel);
+
     virtual void setSettings(const LLSettingsBase::ptr_t &) = 0;
 
     typedef boost::signals2::signal<void(LLPanel *, bool)> on_dirty_charged_sg;
@@ -133,7 +137,8 @@ protected:
     LLSettingsEditPanel() :
         LLPanel(),
         mIsDirty(false),
-        mOnDirtyChanged()
+        mOnDirtyChanged(),
+        mCanEdit(false)
     {}
 
 private:

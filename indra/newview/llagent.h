@@ -28,22 +28,25 @@
 #define LL_LLAGENT_H
 
 #include "indra_constants.h"
+#include "almaturitypreference.h"
 #include "llevent.h"                // LLObservable base class
 #include "llagentdata.h"            // gAgentID, gAgentSessionID
 #include "llcharacter.h"
 #include "llcoordframe.h"           // for mFrameAgent
 #include "llavatarappearancedefines.h"
+#include "llgamecontrol.h"
+#include "llkeyboard.h"
 #include "llpermissionsflags.h"
 #include "llevents.h"
 #include "v3dmath.h"
 #include "httprequest.h"
 #include "llcorehttputil.h"
 
-#include <boost/function.hpp>
-#include <boost/shared_ptr.hpp>
 #include <boost/signals2.hpp>
 
-extern const BOOL   ANIMATE;
+#include <functional>
+
+extern const bool   ANIMATE;
 extern const U8     AGENT_STATE_TYPING;  // Typing indication
 extern const U8     AGENT_STATE_EDITING; // Set when agent has objects selected
 
@@ -73,14 +76,15 @@ enum EAnimRequest
     ANIM_REQUEST_STOP
 };
 
+// A field a message about the group leaves out reads as nothing: AgentGroupDataUpdate has no ListInProfile.
 struct LLGroupData
 {
     LLUUID mID;
     LLUUID mInsigniaID;
-    U64 mPowers;
-    BOOL mAcceptNotices;
-    BOOL mListInProfile;
-    S32 mContribution;
+    U64 mPowers = 0;
+    bool mAcceptNotices = false;
+    bool mListInProfile = false;
+    S32 mContribution = 0;
     std::string mName;
 };
 
@@ -89,7 +93,7 @@ class LLAgentListener;
 //------------------------------------------------------------------------
 // LLAgent
 //------------------------------------------------------------------------
-class LLAgent final : public LLOldEvents::LLObservable
+class LLAgent : public LLOldEvents::LLObservable
 {
     LOG_CLASS(LLAgent);
 
@@ -118,7 +122,7 @@ private:
 public:
     void            onAppFocusGained();
     void            setFirstLogin(bool b);
-    // Return TRUE if the database reported this login as the first for this particular user.
+    // Return true if the database reported this login as the first for this particular user.
     bool            isFirstLogin() const    { return mFirstLogin; }
     bool            isInitialized() const   { return mInitialized; }
 
@@ -169,10 +173,10 @@ public:
     // On the very first login, outfit needs to be chosen by some
     // mechanism, usually by loading the requested initial outfit.  We
     // don't render the avatar until the choice is made.
-    BOOL            isOutfitChosen() const  { return mOutfitChosen; }
-    void            setOutfitChosen(BOOL b) { mOutfitChosen = b; }
+    bool            isOutfitChosen() const  { return mOutfitChosen; }
+    void            setOutfitChosen(bool b) { mOutfitChosen = b; }
 private:
-    BOOL            mOutfitChosen;
+    bool            mOutfitChosen;
 
 /**                    Identity
  **                                                                            **
@@ -215,6 +219,22 @@ public:
     F32             getVelocityZ() const    { return getVelocity().mV[VZ]; } // ! HACK !
 
     //--------------------------------------------------------------------
+    // Health
+    //--------------------------------------------------------------------
+public:
+    typedef boost::signals2::signal<void(S32)> health_changed_signal_t;
+
+    S32             getHealth() const { return mHealth; }
+    // Arrives in HealthMessage as a percentage. Plays the damage sound and
+    // notifies below, both only when the value actually moves.
+    void            setHealth(S32 health);
+    boost::signals2::connection addHealthChangedCallback(const health_changed_signal_t::slot_type& cb);
+
+private:
+    S32                         mHealth { 100 };
+    health_changed_signal_t     mHealthChangedSignal;
+
+    //--------------------------------------------------------------------
     // Coordinate System
     //--------------------------------------------------------------------
 public:
@@ -238,13 +258,13 @@ private:
 public:
     void            setStartPosition(U32 location_id); // Marks current location as start, sends information to servers
     void            setHomePosRegion(const U64& region_handle, const LLVector3& pos_region);
-    BOOL            getHomePosGlobal(LLVector3d* pos_global);
+    bool            getHomePosGlobal(LLVector3d* pos_global);
     bool            isInHomeRegion();
 
 private:
     void            setStartPositionSuccess(const LLSD &result);
 
-    BOOL            mHaveHomePosition;
+    bool            mHaveHomePosition;
     U64             mHomeRegionHandle;
     LLVector3       mHomePosRegion;
 
@@ -255,7 +275,7 @@ public:
     void changeParcels(); // called by LLViewerParcelMgr when we cross a parcel boundary
 
     // Register a boost callback to be called when the agent changes parcels
-    typedef boost::function<void()> parcel_changed_callback_t;
+    typedef std::function<void()> parcel_changed_callback_t;
     boost::signals2::connection     addParcelChangedCallback(parcel_changed_callback_t);
 
 private:
@@ -271,10 +291,10 @@ public:
     void            setRegion(LLViewerRegion *regionp);
     LLViewerRegion  *getRegion() const;
     LLHost          getRegionHost() const;
-    BOOL            inPrelude();
+    bool            inPrelude();
 
     // Capability
-    const std::string&     getRegionCapability(std::string_view name) const; // short hand for if (getRegion()) { getRegion()->getCapability(name) }
+    std::string     getRegionCapability(std::string_view name); // short hand for if (getRegion()) { getRegion()->getCapability(name) }
 
     /**
      * Register a boost callback to be called when the agent changes regions
@@ -345,7 +365,7 @@ private:
     LLFrameTimer    mFidgetTimer;
     LLFrameTimer    mFocusObjectFadeTimer;
     LLFrameTimer    mMoveTimer;
-    F32             mNextFidgetTime;
+    F64             mNextFidgetTime;    // on mFidgetTimer, which runs all session
     S32             mCurrentFidget;
 
     //--------------------------------------------------------------------
@@ -361,11 +381,11 @@ private:
     // Fly
     //--------------------------------------------------------------------
 public:
-    BOOL            getFlying() const;
-    void            setFlying(BOOL fly, BOOL fail_sound = FALSE);
+    bool            getFlying() const;
+    void            setFlying(bool fly, bool fail_sound = false);
     static void     toggleFlying();
     static bool     enableFlying();
-    BOOL            canFly();           // Does this parcel allow you to fly?
+    bool            canFly();           // Does this parcel allow you to fly?
     static bool     isSitting();
 
     //--------------------------------------------------------------------
@@ -396,6 +416,7 @@ protected:
     void            ageChat();              // Helper function to prematurely age chat when agent is moving
 private:
     LLFrameTimer    mChatTimer;
+    U32             mChatAgedFrame = 0;     // LLFrameTimer::getFrameCount() of the last ageChat(), which ages a frame once
     LLUUID          mLastChatterID;
     F32             mNearChatRadius;
 
@@ -413,22 +434,12 @@ private:
     LLFrameTimer    mTypingTimer;
 
     //--------------------------------------------------------------------
-    //BD - Custom Posing
-    //--------------------------------------------------------------------
-public:
-    void            setPosing()             { mIsPosing = true; }
-    void            clearPosing()           { mIsPosing = false; }
-    bool            getPosing() const       { return mIsPosing; }
-
-    bool            mIsPosing;
-
-    //--------------------------------------------------------------------
     // AFK
     //--------------------------------------------------------------------
 public:
     void            setAFK();
     void            clearAFK();
-    BOOL            getAFK() const;
+    bool            getAFK() const;
     static const F32 MIN_AFK_TIME;
 
     //--------------------------------------------------------------------
@@ -478,6 +489,8 @@ public:
     void            standUp();
     /// @brief ground-sit at agent's current position
     void            sitDown();
+    // game-control ground-sit
+    void            sitDownNearby();
 
     //--------------------------------------------------------------------
     // Do Not Disturb
@@ -485,44 +498,19 @@ public:
 public:
     void            setDoNotDisturb(bool pIsDoNotDisturb);
     bool            isDoNotDisturb() const;
-
-public:
-    void            setRejectTeleportOffers(bool pIsRejectTeleportOffers);
-    bool            isRejectTeleportOffers() const;
 private:
     bool            mIsDoNotDisturb;
-    bool            mIsRejectTeleportOffers;
-
-public:
-    void            setRejectFriendshipRequests();
-    void            clearRejectFriendshipRequests();
-    void            selectRejectFriendshipRequests(BOOL);
-    BOOL            getRejectFriendshipRequests() const;
-private:
-    BOOL            mIsRejectFriendshipRequests;
-
-public:
-    void            setAutoRespond(bool pIsAutoRespond);
-    bool            getAutoRespond() const;
-private:
-    BOOL            mIsAutoRespond;
-
-public:
-    void            setAutoRespondNonFriends(bool pIsAutoRespondNonFriends);
-    bool            getAutoRespondNonFriends() const;
-private:
-    BOOL            mIsAutoRespondNonFriends;
 
     //--------------------------------------------------------------------
     // Grab
     //--------------------------------------------------------------------
 public:
-    BOOL            leftButtonGrabbed() const;
-    BOOL            rotateGrabbed() const;
-    BOOL            forwardGrabbed() const;
-    BOOL            backwardGrabbed() const;
-    BOOL            upGrabbed() const;
-    BOOL            downGrabbed() const;
+    bool            leftButtonGrabbed() const;
+    bool            rotateGrabbed() const;
+    bool            forwardGrabbed() const;
+    bool            backwardGrabbed() const;
+    bool            upGrabbed() const;
+    bool            downGrabbed() const;
 
     //--------------------------------------------------------------------
     // Controls
@@ -531,24 +519,88 @@ public:
     U32             getControlFlags();
     void            setControlFlags(U32 mask);      // Performs bitwise mControlFlags |= mask
     void            clearControlFlags(U32 mask);    // Performs bitwise mControlFlags &= ~mask
-    BOOL            controlFlagsDirty() const;
-    void            enableControlFlagReset();
+    bool            controlFlagsDirty() const;
     void            resetControlFlags();
-    BOOL            anyControlGrabbed() const;      // True iff a script has taken over a control
-    BOOL            isControlGrabbed(S32 control_index) const;
+    bool            anyControlGrabbed() const;      // True iff a script has taken over a control
+    bool            isControlGrabbed(S32 control_index) const;
+    // Flycam's state now lives on LLAgentCamera (shared with LLViewerJoystick,
+    // which also drives it); these forward there so existing callers don't
+    // need to change.
+    bool            isUsingFlycam() const;
+    void            toggleFlycam();
+    // True while any flycam-like system (this one, or the legacy NDOF
+    // joystick's own) is driving LLViewerCamera directly, for code that
+    // needs to know the camera isn't under its usual control (e.g. tool
+    // selection, teleport look-at, camera-follow rendering).
+    bool            isCameraExternallyDriven() const;
+    bool            isUsingMouseCursor() const { return mUsingMouseCursor; }
+    void            toggleMouseCursorMode();
+
+    // Drops straight back to plain Avatar mode, unwinding whichever of
+    // Mouselook/FlyCam/Cursor mode is currently active (any combination --
+    // see updateGameControlMode()). Bound to the game-control "ESC" action
+    // in those modes (see AVATAR_ACTION_ESCAPE/FLYCAM_ACTION_ESCAPE).
+    void            resetToAvatarMode();
+
     // Send message to simulator to force grabbed controls to be
     // released, in case of a poorly written script.
     void            forceReleaseControls();
-    void            setFlagsDirty() { mbFlagsDirty = TRUE; }
 
 private:
     S32             mControlsTakenCount[TOTAL_CONTROLS];
     S32             mControlsTakenPassedOnCount[TOTAL_CONTROLS];
-    U32             mControlFlags;                  // Replacement for the mFooKey's
-    BOOL            mbFlagsDirty;
-    BOOL            mbFlagsNeedReset;               // ! HACK ! For preventing incorrect flags sent when crossing region boundaries
+    // mControlFlags is a bitmask of behavior instructions for compact
+    // transmission to the server.  It does NOT represent "input", rather
+    // the consequences of it, which will sometimes depend on "state".
+    U32             mControlFlags;
+    F64             mLastJumpInputTime;             // Time of last jump input (key-down) in seconds from LLTimer::getTotalSeconds()
 
-    BOOL            mIgnorePrejump;
+    bool            mIgnorePrejump;
+    //--------------------------------------------------------------------
+    // GameControls
+    //--------------------------------------------------------------------
+public:
+    // ActionFlags are similar to, but not the same as, ControlFlags!
+    // An 'ActionFlags' bitmask stores 'simplified input' from key/button
+    // presses that correspond to avatar/camera movement actions
+    // whereas 'mControlFlags' are a more complicated set of behavior bits
+    // computed as a function of input and state, and are sent to the server
+    // to steer its character controller for the avatar.
+    //
+    void applyExternalActions(const LLGameControl::AgentActions& actions);
+    void updateFlycam();
+
+    // Auto-derive the active game-control AgentControlMode from current avatar
+    // state (flycam active -> FlyCam, else mouse-cursor mode active -> Mouse, else
+    // mouselook camera -> Mouselook, else sitting -> Captive, else Avatar) and push
+    // it to LLGameControl.  Called once per frame before game-control input is
+    // processed so the runtime mapping/gating tracks avatar state automatically.
+    void updateGameControlMode();
+
+    void pressGameControlButton(U8 button);
+    void releaseGameControlButton(U8 button);
+    U32 getGameControlButtonsFromKeys() const { return mGameControlButtonsFromKeys; }
+
+    void setFlycamKeyInput(U8 channel, F32 value);
+    void setFlycamKeyUnroll(bool unroll);
+
+private:
+
+    U32 mExternalActionFlags { 0 };
+    U32 mGameControlButtonsFromKeys { 0 };
+    // Previous frame's LLGameControl::AgentActions::mMouseButtonBits, used by
+    // applyExternalActions() to find the press/release edges of the
+    // level-triggered simulated mouse buttons.
+    U32 mPrevMouseButtonBits { 0 };
+    bool mToggleRun { true };
+
+    // CONTROL_MODE_CURSOR: toggled by AVATAR_ACTION_TOGGLE_MOUSE_CURSOR, same pattern
+    // as LLAgentCamera's flycam toggle. mLastMouseCursorUpdate is the previous frame's
+    // timestamp used to compute the cursor's per-frame movement delta; reset to 0
+    // whenever the mode isn't active so re-entering doesn't jump the cursor.
+    bool mUsingMouseCursor { false };
+    U64 mLastMouseCursorUpdate { 0 };
+
     //--------------------------------------------------------------------
     // Animations
     //--------------------------------------------------------------------
@@ -563,8 +615,8 @@ public:
 
     void            endAnimationUpdateUI();
     void            unpauseAnimation() { mPauseRequest = NULL; }
-    BOOL            getCustomAnim() const { return mCustomAnim; }
-    void            setCustomAnim(BOOL anim) { mCustomAnim = anim; }
+    bool            getCustomAnim() const { return mCustomAnim; }
+    void            setCustomAnim(bool anim) { mCustomAnim = anim; }
 
     typedef boost::signals2::signal<void ()> camera_signal_t;
     boost::signals2::connection setMouselookModeInCallback( const camera_signal_t::slot_type& cb );
@@ -573,9 +625,9 @@ public:
 private:
     camera_signal_t* mMouselookModeInSignal;
     camera_signal_t* mMouselookModeOutSignal;
-    BOOL            mCustomAnim;        // Current animation is ANIM_AGENT_CUSTOMIZE ?
+    bool            mCustomAnim;        // Current animation is ANIM_AGENT_CUSTOMIZE ?
     LLPointer<LLPauseRequestHandle> mPauseRequest;
-    BOOL            mViewsPushed;       // Keep track of whether or not we have pushed views
+    bool            mViewsPushed;       // Keep track of whether or not we have pushed views
 
 /**                    Animation
  **                                                                            **
@@ -601,8 +653,8 @@ public:
     void            moveYaw(F32 mag, bool reset_view = true);
     void            movePitch(F32 mag);
 
-    BOOL            isMovementLocked() const                { return mMovementKeysLocked; }
-    void            setMovementLocked(BOOL set_locked)  { mMovementKeysLocked = set_locked; }
+    bool            isMovementLocked() const                { return mMovementKeysLocked; }
+    void            setMovementLocked(bool set_locked)  { mMovementKeysLocked = set_locked; }
 
     //--------------------------------------------------------------------
     // Move the avatar's frame
@@ -621,12 +673,12 @@ public:
     // Autopilot
     //--------------------------------------------------------------------
 public:
-    BOOL            getAutoPilot() const                { return mAutoPilot; }
+    bool            getAutoPilot() const                { return mAutoPilot; }
     LLVector3d      getAutoPilotTargetGlobal() const    { return mAutoPilotTargetGlobal; }
     LLUUID          getAutoPilotLeaderID() const        { return mLeaderID; }
     F32             getAutoPilotStopDistance() const    { return mAutoPilotStopDistance; }
     F32             getAutoPilotTargetDist() const      { return mAutoPilotTargetDist; }
-    BOOL            getAutoPilotUseRotation() const     { return mAutoPilotUseRotation; }
+    bool            getAutoPilotUseRotation() const     { return mAutoPilotUseRotation; }
     LLVector3       getAutoPilotTargetFacing() const    { return mAutoPilotTargetFacing; }
     F32             getAutoPilotRotationThreshold() const   { return mAutoPilotRotationThreshold; }
     std::string     getAutoPilotBehaviorName() const    { return mAutoPilotBehaviorName; }
@@ -634,30 +686,30 @@ public:
     void            startAutoPilotGlobal(const LLVector3d &pos_global,
                                          const std::string& behavior_name = std::string(),
                                          const LLQuaternion *target_rotation = NULL,
-                                         void (*finish_callback)(BOOL, void *) = NULL, void *callback_data = NULL,
+                                         void (*finish_callback)(bool, void *) = NULL, void *callback_data = NULL,
                                          F32 stop_distance = 0.f, F32 rotation_threshold = 0.03f,
-                                         BOOL allow_flying = TRUE);
-    void            startFollowPilot(const LLUUID &leader_id, BOOL allow_flying = TRUE, F32 stop_distance = 0.5f);
-    void            stopAutoPilot(BOOL user_cancel = FALSE);
+                                         bool allow_flying = true);
+    void            startFollowPilot(const LLUUID &leader_id, bool allow_flying = true, F32 stop_distance = 0.5f);
+    void            stopAutoPilot(bool user_cancel = false);
     void            setAutoPilotTargetGlobal(const LLVector3d &target_global);
     void            autoPilot(F32 *delta_yaw);          // Autopilot walking action, angles in radians
     void            renderAutoPilotTarget();
 private:
-    BOOL            mAutoPilot;
-    BOOL            mAutoPilotFlyOnStop;
-    BOOL            mAutoPilotAllowFlying;
+    bool            mAutoPilot;
+    bool            mAutoPilotFlyOnStop;
+    bool            mAutoPilotAllowFlying;
     LLVector3d      mAutoPilotTargetGlobal;
     F32             mAutoPilotStopDistance;
-    BOOL            mAutoPilotUseRotation;
+    bool            mAutoPilotUseRotation;
     LLVector3       mAutoPilotTargetFacing;
     F32             mAutoPilotTargetDist;
-    S32             mAutoPilotNoProgressFrameCount;
+    F32             mAutoPilotNoProgressTime;   // seconds without getting closer
     F32             mAutoPilotRotationThreshold;
     std::string     mAutoPilotBehaviorName;
-    void            (*mAutoPilotFinishedCallback)(BOOL, void *);
+    void            (*mAutoPilotFinishedCallback)(bool, void *);
     void*           mAutoPilotCallbackData;
     LLUUID          mLeaderID;
-    BOOL            mMovementKeysLocked;
+    bool            mMovementKeysLocked;
     bool            mMovementResetCamera;
 
 /**                    Movement
@@ -702,7 +754,7 @@ private:
 public:
     void            teleportViaLandmark(const LLUUID& landmark_id);         // Teleport to a landmark
     void            teleportHome()  { teleportViaLandmark(LLUUID::null); }  // Go home
-    void            teleportViaLure(const LLUUID& lure_id, BOOL godlike);   // To an invited location
+    void            teleportViaLure(const LLUUID& lure_id, bool godlike);   // To an invited location
     void            teleportViaLocation(const LLVector3d& pos_global);      // To a global location - this will probably need to be deprecated
 // [RLVa:KB] - Checked: RLVa-2.0.0
     void            teleportViaLocationLookAt(const LLVector3d& pos_global, const LLVector3& look_at = LLVector3::zero);// To a global location, preserving camera rotation
@@ -748,13 +800,13 @@ private:
     void            startTeleportRequest();
 
 // [RLVa:KB] - Checked: RLVa-2.0.0
-    void            teleportRequest(const LLVector3d& pos_global, const LLVector3& look_at = LLVector3(0, 1, 0));
+    void            teleportRequest(const U64& region_handle, const LLVector3& pos_local, const LLVector3& look_at = LLVector3(0, 1, 0));
 // [/RLVa:KB]
 //  void            teleportRequest(const U64& region_handle,
 //                                  const LLVector3& pos_local,             // Go to a named location home
 //                                  bool look_at_from_camera = false);
     void            doTeleportViaLandmark(const LLUUID& landmark_id);           // Teleport to a landmark
-    void            doTeleportViaLure(const LLUUID& lure_id, BOOL godlike); // To an invited location
+    void            doTeleportViaLure(const LLUUID& lure_id, bool godlike); // To an invited location
     void            doTeleportViaLocation(const LLVector3d& pos_global);        // To a global location - this will probably need to be deprecated
 // [RLVa:KB] - Checked: RLVa-2.0.0
     void            doTeleportViaLocationLookAt(const LLVector3d& pos_global, const LLVector3& look_at);// To a global location, preserving camera rotation
@@ -805,14 +857,14 @@ private:
 
 public:
     // Checks if agent can modify an object based on the permissions and the agent's proxy status.
-    BOOL            isGrantedProxy(const LLPermissions& perm);
-    BOOL            allowOperation(PermissionBit op,
+    bool            isGrantedProxy(const LLPermissions& perm);
+    bool            allowOperation(PermissionBit op,
                                    const LLPermissions& perm,
                                    U64 group_proxy_power = 0,
                                    U8 god_minimum = GOD_MAINTENANCE);
     const LLAgentAccess& getAgentAccess();
-    BOOL            canManageEstate() const;
-    BOOL            getAdminOverride() const;
+    bool            canManageEstate() const;
+    bool            getAdminOverride() const;
 private:
     LLAgentAccess * mAgentAccess;
 
@@ -823,12 +875,12 @@ public:
     bool            isGodlike() const;
     bool            isGodlikeWithoutAdminMenuFakery() const;
     U8              getGodLevel() const;
-    void            setAdminOverride(BOOL b);
+    void            setAdminOverride(bool b);
     void            setGodLevel(U8 god_level);
     void            requestEnterGodMode();
     void            requestLeaveGodMode();
 
-    typedef boost::function<void (U8)>         god_level_change_callback_t;
+    typedef std::function<void(U8)>            god_level_change_callback_t;
     typedef boost::signals2::signal<void (U8)> god_level_change_signal_t;
     typedef boost::signals2::connection        god_level_change_slot_t;
 
@@ -862,11 +914,8 @@ public:
 
 private:
     bool                            mIsDoSendMaturityPreferenceToServer;
-    unsigned int                    mMaturityPreferenceRequestId;
-    unsigned int                    mMaturityPreferenceResponseId;
-    unsigned int                    mMaturityPreferenceNumRetries;
-    U8                              mLastKnownRequestMaturity;
-    U8                              mLastKnownResponseMaturity;
+    // the preference as asked of the server and as it answered
+    ALMaturityPreference            mMaturityPreference;
     LLCore::HttpRequest::policy_t   mHttpPolicy;
 
     bool            isMaturityPreferenceSyncedWithServer() const;
@@ -875,6 +924,7 @@ private:
 
     void            handlePreferredMaturityResult(U8 pServerMaturity);
     void            handlePreferredMaturityError();
+    void            handleMaturityPreferenceOutcome(ALMaturityPreference::Outcome outcome);
     void            reportPreferredMaturitySuccess();
     void            reportPreferredMaturityError();
 
@@ -894,13 +944,13 @@ private:
 
 public:
     LLQuaternion    getHeadRotation();
-    BOOL            needsRenderAvatar(); // TRUE when camera mode is such that your own avatar should draw
-    BOOL            needsRenderHead();
-    void            setShowAvatar(BOOL show) { mShowAvatar = show; }
-    BOOL            getShowAvatar() const { return mShowAvatar; }
+    bool            needsRenderAvatar(); // true when camera mode is such that your own avatar should draw
+    bool            needsRenderHead();
+    void            setShowAvatar(bool show) { mShowAvatar = show; }
+    bool            getShowAvatar() const { return mShowAvatar; }
 
 private:
-    BOOL            mShowAvatar;        // Should we render the avatar?
+    bool            mShowAvatar;        // Should we render the avatar?
 
     //--------------------------------------------------------------------
     // Rendering state bitmap helpers
@@ -916,7 +966,7 @@ private:
     // HUD
     //--------------------------------------------------------------------
 public:
-    const LLColor4  getEffectColor();
+    LLColor4        getEffectColor();
     void            setEffectColor(const LLColor4 &color);
 private:
     LLUIColor * mEffectColor;
@@ -932,15 +982,15 @@ private:
 
 public:
     const LLUUID    &getGroupID() const         { return mGroupID; }
-    // Get group information by group_id, or FALSE if not in group.
-    BOOL            getGroupData(const LLUUID& group_id, LLGroupData& data) const;
+    // Get group information by group_id, or false if not in group.
+    bool            getGroupData(const LLUUID& group_id, LLGroupData& data) const;
     // Get just the agent's contribution to the given group.
     S32             getGroupContribution(const LLUUID& group_id) const;
     // Update internal datastructures and update the server.
-    BOOL            setGroupContribution(const LLUUID& group_id, S32 contribution);
-    BOOL            setUserGroupFlags(const LLUUID& group_id, BOOL accept_notices, BOOL list_in_profile);
+    bool            setGroupContribution(const LLUUID& group_id, S32 contribution);
+    bool            setUserGroupFlags(const LLUUID& group_id, bool accept_notices, bool list_in_profile);
     const std::string &getGroupName() const     { return mGroupName; }
-    BOOL            canJoinGroups() const;
+    bool            canJoinGroups() const;
 private:
     std::string     mGroupName;
     LLUUID          mGroupID;
@@ -950,10 +1000,10 @@ private:
     //--------------------------------------------------------------------
 public:
     // Checks against all groups in the entire agent group list.
-    BOOL            isInGroup(const LLUUID& group_id, BOOL ingnore_God_mod = FALSE) const;
+    bool            isInGroup(const LLUUID& group_id, bool ingnore_God_mod = false) const;
 protected:
     // Only used for building titles.
-    BOOL            isGroupMember() const       { return !mGroupID.isNull(); }
+    bool            isGroupMember() const       { return !mGroupID.isNull(); }
 public:
     std::vector<LLGroupData> mGroups;
 
@@ -961,19 +1011,19 @@ public:
     // Group Title
     //--------------------------------------------------------------------
 public:
-    void            setHideGroupTitle(BOOL hide)    { mHideGroupTitle = hide; }
-    BOOL            isGroupTitleHidden() const      { return mHideGroupTitle; }
+    void            setHideGroupTitle(bool hide)    { mHideGroupTitle = hide; }
+    bool            isGroupTitleHidden() const      { return mHideGroupTitle; }
     LLUUID          getGroupForRezzing();
 private:
     std::string     mGroupTitle;                    // Honorific, like "Sir"
-    BOOL            mHideGroupTitle;
+    bool            mHideGroupTitle;
 
     //--------------------------------------------------------------------
     // Group Powers
     //--------------------------------------------------------------------
 public:
-    BOOL            hasPowerInGroup(const LLUUID& group_id, U64 power) const;
-    BOOL            hasPowerInActiveGroup(const U64 power) const;
+    bool            hasPowerInGroup(const LLUUID& group_id, U64 power) const;
+    bool            hasPowerInActiveGroup(const U64 power) const;
     U64             getPowerInGroup(const LLUUID& group_id) const;
     U64             mGroupPowers;
 
@@ -1006,14 +1056,14 @@ public:
     void            sendAgentUserInfoRequest();
 
 // IM to Email and Online visibility
-    void            sendAgentUpdateUserInfo(bool im_to_email, const std::string& directory_visibility);
+    void            sendAgentUpdateUserInfo(const std::string& directory_visibility);
 
 private:
     void            requestAgentUserInfoCoro(std::string capurl);
-    void            updateAgentUserInfoCoro(std::string capurl, bool im_via_email, std::string directory_visibility);
+    void            updateAgentUserInfoCoro(std::string capurl, std::string directory_visibility);
     // DEPRECATED: may be removed when User Info cap propagates
     void            sendAgentUserInfoRequestMessage();
-    void            sendAgentUpdateUserInfoMessage(bool im_via_email, const std::string& directory_visibility);
+    void            sendAgentUpdateUserInfoMessage(const std::string& directory_visibility);
 
     //--------------------------------------------------------------------
     // Receive
@@ -1037,8 +1087,8 @@ public:
 
     /// Utilities for allowing the the agent sub managers to post and get via
     /// HTTP using the agent's policy settings and headers.
-    bool requestPostCapability(const std::string &capName, LLSD &postData, httpCallback_t cbSuccess = NULL, httpCallback_t cbFailure = NULL);
-    bool requestGetCapability(const std::string &capName, httpCallback_t cbSuccess = NULL, httpCallback_t cbFailure = NULL);
+    bool requestPostCapability(const std::string &capName, LLSD &postData, httpCallback_t cbSuccess = nullptr, httpCallback_t cbFailure = nullptr);
+    bool requestGetCapability(const std::string& capName, httpCallback_t cbSuccess = nullptr, httpCallback_t cbFailure = nullptr);
 
     LLCore::HttpRequest::policy_t getAgentPolicy() const { return mHttpPolicy; }
 

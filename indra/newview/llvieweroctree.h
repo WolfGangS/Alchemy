@@ -38,6 +38,7 @@
 #include "llquaternion.h"
 #include "lloctree.h"
 #include "llviewercamera.h"
+#include "alquerypool.h"
 
 class LLViewerRegion;
 class LLViewerOctreeEntryData;
@@ -70,10 +71,8 @@ S32 AABBSphereIntersect(const LLVector3& min, const LLVector3& max, const LLVect
 S32 AABBSphereIntersectR2(const LLVector3& min, const LLVector3& max, const LLVector3 &origin, const F32 &radius_squared);
 
 //defines data needed for octree of an entry
-//LL_ALIGN_PREFIX(16)
-class LLViewerOctreeEntry : public LLRefCount
+class alignas(16) LLViewerOctreeEntry : public LLRefCount
 {
-    LL_ALIGN_NEW
     friend class LLViewerOctreeEntryData;
 
 public:
@@ -115,16 +114,15 @@ private:
     LLViewerOctreeGroup*        mGroup;
 
     //aligned members
-    LL_ALIGN_16(LLVector4a      mExtents[2]);
-    LL_ALIGN_16(LLVector4a      mPositionGroup);
+    LLVector4a      mExtents[2];
+    LLVector4a      mPositionGroup;
     F32                         mBinRadius;
     mutable S32                 mBinIndex;
     mutable U32                 mVisible;
 
-} ;//LL_ALIGN_POSTFIX(16);
+};
 
 //defines an abstract class for entry data
-//LL_ALIGN_PREFIX(16)
 class LLViewerOctreeEntryData : public LLRefCount
 {
 protected:
@@ -173,15 +171,13 @@ protected:
     LLPointer<LLViewerOctreeEntry>        mEntry;
     LLViewerOctreeEntry::eEntryDataType_t mDataType;
     static  U32                           sCurVisible; // Counter for what value of mVisible means currently visible
-};//LL_ALIGN_POSTFIX(16);
+};
 
 
 //defines an octree group for an octree node, which contains multiple entries.
-//LL_ALIGN_PREFIX(16)
 class LLViewerOctreeGroup
 :   public OctreeListener
 {
-    LL_ALIGN_NEW
     friend class LLViewerOctreeCull;
 protected:
     virtual ~LLViewerOctreeGroup();
@@ -213,11 +209,11 @@ public:
     virtual void unbound();
     virtual void rebound();
 
-    BOOL isDead()                           { return hasState(DEAD); }
+    bool isDead()                           { return hasState(DEAD); }
 
     void setVisible();
-    BOOL isVisible() const;
-    virtual BOOL isRecentlyVisible() const;
+    bool isVisible() const;
+    virtual bool isRecentlyVisible() const;
     S32  getVisible(LLViewerCamera::eCameraID id) const {return mVisible[id];}
     S32  getAnyVisible() const {return mAnyVisible;}
     bool isEmpty() const { return mOctreeNode->isEmpty(); }
@@ -253,33 +249,31 @@ public:
 protected:
     void checkStates();
 private:
-    virtual bool boundObjects(BOOL empty, LLVector4a& minOut, LLVector4a& maxOut);
+    virtual bool boundObjects(bool empty, LLVector4a& minOut, LLVector4a& maxOut);
 
 protected:
     U32         mState;
     OctreeNode* mOctreeNode;
 
-    LL_ALIGN_16(LLVector4a mBounds[2]);        // bounding box (center, size) of this node and all its children (tight fit to objects)
-    LL_ALIGN_16(LLVector4a mObjectBounds[2]);  // bounding box (center, size) of objects in this node
-    LL_ALIGN_16(LLVector4a mExtents[2]);       // extents (min, max) of this node and all its children
-    LL_ALIGN_16(LLVector4a mObjectExtents[2]); // extents (min, max) of objects in this node
+    LLVector4a mBounds[2];        // bounding box (center, size) of this node and all its children (tight fit to objects)
+    LLVector4a mObjectBounds[2];  // bounding box (center, size) of objects in this node
+    LLVector4a mExtents[2];       // extents (min, max) of this node and all its children
+    LLVector4a mObjectExtents[2]; // extents (min, max) of objects in this node
 
     S32         mAnyVisible; //latest visible to any camera
     S32         mVisible[LLViewerCamera::NUM_CAMERAS];
 
-};//LL_ALIGN_POSTFIX(16);
+};
 
 //octree group which has capability to support occlusion culling
-//LL_ALIGN_PREFIX(16)
 class LLOcclusionCullingGroup : public LLViewerOctreeGroup
 {
 public:
     typedef enum
     {
         OCCLUDED                = 0x00010000,
-        QUERY_PENDING           = 0x00020000,
+        QUERY_PENDING           = 0x00020000, ///< a query is out: set exactly while mOcclusionQuery holds its ticket
         ACTIVE_OCCLUSION        = 0x00040000,
-        DISCARD_QUERY           = 0x00080000,
         EARLY_FAIL              = 0x00100000,
     } eOcclusionState;
 
@@ -303,30 +297,51 @@ public:
 
     void setOcclusionState(U32 state, S32 mode = STATE_MODE_SINGLE);
     void clearOcclusionState(U32 state, S32 mode = STATE_MODE_SINGLE);
-    void checkOcclusion(); //read back last occlusion query (if any)
+    /// Lets the current camera's query of the group go unread: none is out after it, so nothing waits for its answer,
+    /// and the next doOcclusion() asks afresh.
+    void discardQuery() { endQuery(LLViewerCamera::sCurCameraID); }
+    /// discardQuery() for every camera.
+    void discardAllQueries();
+    /// Reads back the last occlusion query, if any has come back. True where one has and found the group in view.
+    bool checkOcclusion();
+    /// Whether the camera stands in the group's box, widened as a query's is, `shift` taking the box to the camera's
+    /// space: such a group is asked nothing, and taken as seen (doOcclusion).
+    bool holdsCamera(LLCamera* camera, const LLVector4a* shift = NULL);
+    /// Takes the group for seen with the groups below it, as doOcclusion takes a box it asks nothing of: drops its query
+    /// and the stale ones below, and clears OCCLUDED here and below, which the walks below stop doing at a group no
+    /// longer hidden.
+    void takeForSeen();
     void doOcclusion(LLCamera* camera, const LLVector4a* shift = NULL); //issue occlusion query
-    BOOL isOcclusionState(U32 state) const  { return mOcclusionState[LLViewerCamera::sCurCameraID] & state ? TRUE : FALSE; }
-    U32  getOcclusionState() const  { return mOcclusionState[LLViewerCamera::sCurCameraID];}
+    bool isOcclusionState(U32 state) const { return mOcclusionState[LLViewerCamera::sCurCameraID] & state; }
+    U32  getOcclusionState() const { return mOcclusionState[LLViewerCamera::sCurCameraID];}
 
-    BOOL needsUpdate();
+    bool needsUpdate();
     U32  getLastOcclusionIssuedTime();
+    /// Whether the current camera has no query of the group out, and asked its last a partition's update period ago or
+    /// more: for a cull that runs too seldom to meet needsUpdate().
+    bool isOcclusionRetestDue();
+
+    /// Lets go of what `camera`'s queries have found so far, as when the view they were asked of has turned: a group
+    /// asked before now is taken as seen, its query out forgotten, when the camera next checks it.
+    static void forgetOcclusion(U32 camera);
 
     //virtual
     void handleChildAddition(const OctreeNode* parent, OctreeNode* child);
 
     //virtual
-    BOOL isRecentlyVisible() const;
-    LLViewerOctreePartition* getSpatialPartition()const {return mSpatialPartition;}
-    BOOL isAnyRecentlyVisible() const;
-
-    static U32 getNewOcclusionQueryObjectName();
-    static void releaseOcclusionQueryObjectName(U32 name);
-
-protected:
-    void releaseOcclusionQueryObjectNames();
+    bool isRecentlyVisible() const;
+    bool isAnyRecentlyVisible() const;
 
 private:
-    BOOL earlyFail(LLCamera* camera, const LLVector4a* bounds);
+    bool earlyFail(LLCamera* camera, const LLVector4a* bounds);
+    /// What this group's queries count, for its partition.
+    ALQueryKind queryKind() const;
+    /// Discards the pending queries of the groups below this one that its occlusion hid, as it is found visible.
+    void discardStaleQueriesBelow();
+    /// Drops `camera`'s ticket, read or not, and QUERY_PENDING with it.
+    void endQuery(U32 camera);
+    /// Whether QUERY_PENDING and the ticket agree for the current camera, as they must.
+    bool queryStateAgrees() const;
 
 protected:
     U32         mOcclusionState[LLViewerCamera::NUM_CAMERAS];
@@ -335,12 +350,11 @@ protected:
     S32         mLODHash;
 
     LLViewerOctreePartition* mSpatialPartition;
-    U32                      mOcclusionQuery[LLViewerCamera::NUM_CAMERAS];
-    U32                      mOcclusionCheckCount[LLViewerCamera::NUM_CAMERAS];
+    ALQueryTicket            mOcclusionQuery[LLViewerCamera::NUM_CAMERAS]; ///< from gGL's pool, valid while QUERY_PENDING
 
-public:
-    static std::set<U32> sPendingQueries;
-};//LL_ALIGN_POSTFIX(16);
+private:
+    static U32 sOcclusionForgotten[LLViewerCamera::NUM_CAMERAS]; ///< the frame of each camera's forgetOcclusion()
+};
 
 class LLViewerOctreePartition
 {
@@ -350,7 +364,7 @@ public:
 
     // Cull on arbitrary frustum
     virtual S32 cull(LLCamera &camera, bool do_occlusion) = 0;
-    BOOL isOcclusionEnabled();
+    bool isOcclusionEnabled();
 
 protected:
     // MUST call from destructor of any derived classes (SL-17276)
@@ -361,7 +375,7 @@ public:
     U32              mDrawableType;
     OctreeNode*      mOctree;
     LLViewerRegion*  mRegionp; // the region this partition belongs to.
-    BOOL             mOcclusionEnabled; // if TRUE, occlusion culling is performed
+    bool             mOcclusionEnabled; // if true, occlusion culling is performed
     U32              mLODSeed;
     U32              mLODPeriod;    //number of frames between LOD updates for a given spatial group (staggered by mLODSeed)
 };
@@ -370,7 +384,10 @@ class LLViewerOctreeCull : public OctreeTraveler
 {
 public:
     LLViewerOctreeCull(LLCamera* camera)
-        : mCamera(camera), mRes(0) { }
+        : mCamera(camera), mRes(0), mNearFirst(!camera->getOrigin().isExactlyZero())
+    {
+        mEye.load3(camera->getOrigin().mV);
+    }
 
     virtual void traverse(const OctreeNode* n);
 
@@ -408,7 +425,13 @@ protected:
 
 protected:
     LLCamera *mCamera;
+    // The camera in the octree's own space, which traverse() visits children nearest to first while mNearFirst holds:
+    // the groups it hands on then come roughly front to back, and the depth test rejects what nearer ones hide. Off for
+    // a camera at the origin, which the sun's shadow cameras are placed at, and for culls whose results are not drawn
+    // in the order they are found; those keep the children's own order.
+    LLVector4a mEye;
     S32 mRes;
+    bool mNearFirst;
 };
 
 //scan the octree, output the info of each node for debug use.
@@ -419,7 +442,7 @@ public:
     virtual void visit(const OctreeNode* branch);
 
 public:
-    static BOOL sInDebug;
+    static bool sInDebug;
 };
 
 #endif

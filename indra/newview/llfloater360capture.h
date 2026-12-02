@@ -36,17 +36,20 @@ class LLImageRaw;
 class LLTextBox;
 class LLRadioGroup;
 
-class LLFloater360Capture:
+class LLFloater360Capture final:
     public LLFloater,
     public LLViewerMediaObserver
 {
+public:
+    AL_VIEW_TYPE(LLFloater360Capture, LLFloater);
+private:
         friend class LLFloaterReg;
 
     private:
         LLFloater360Capture(const LLSD& key);
 
         ~LLFloater360Capture();
-        BOOL postBuild() override;
+        bool postBuild() override;
         void onOpen(const LLSD& key) override;
         void handleMediaEvent(LLPluginClassMedia* self, EMediaEvent event) override;
 
@@ -89,6 +92,7 @@ class LLFloater360Capture:
         int mOutputImageWidth;
         int mOutputImageHeight;
         std::string mImageSaveDir;
+        bool mWaitingForDownloadCompletion = false;
 
         LLPointer<LLImageRaw> mRawImages[6];
 

@@ -27,6 +27,7 @@
 #include "llviewerprecompiledheaders.h"
 #include "lltoastimpanel.h"
 
+#include "alchattimestamp.h"
 #include "llagent.h"
 #include "llavatarnamecache.h"
 #include "llfloaterreg.h"
@@ -36,11 +37,12 @@
 #include "llnotifications.h"
 #include "llinstantmessage.h"
 #include "lltooltip.h"
+
+#include "llviewerchat.h"
 // [SL:KB] - Patch: Chat-Alerts | Checked: 2012-08-29 (Catznip-3.3)
 #include "lltextparser.h"
 #include "llviewercontrol.h"
 // [/SL:KB]
-#include "llviewerchat.h"
 
 const S32 LLToastIMPanel::DEFAULT_MESSAGE_MAX_LINE_COUNT    = 6;
 
@@ -79,10 +81,10 @@ LLToastIMPanel::LLToastIMPanel(LLToastIMPanel::Params &p) : LLToastPanel(p.notif
     std::string message;
     if (prefix == "/me " || prefix == "/me'")
     {
+        // Append the name first without chat-alert parsing so the actor's name can't
+        // satisfy a keyword. The body that follows runs through chat-alert parsing.
         style_params.font.style = "ITALIC";
-        mMessage->appendText(p.from, FALSE, style_params);
-
-        style_params.font.style = "ITALIC";
+        mMessage->appendText(p.from, false, style_params);
         message = p.message.substr(3);
     }
     else
@@ -94,62 +96,39 @@ LLToastIMPanel::LLToastIMPanel(LLToastIMPanel::Params &p) : LLToastPanel(p.notif
         {
             LLAvatarName avatar_name;
             LLAvatarNameCache::get(p.avatar_id, &avatar_name);
-            mMessage->appendText("[From " + avatar_name.getDisplayName() + "]\n", FALSE, style_params);
+            mMessage->appendText("[From " + avatar_name.getDisplayName() + "]\n", false, style_params);
         }
     }
 
     static LLCachedControl<bool> sEnableChatAlerts(gSavedSettings, "ChatAlerts", false);
-    if ( (sEnableChatAlerts) && (im_session) )
+    if (sEnableChatAlerts && im_session)
     {
-        S32 nHighlightMask = mMessage->getHighlightsMask();
-
+        const S32 nHighlightMask = mMessage->getHighlightsMask();
+        S32 nMask = nHighlightMask;
         switch (im_session->mSessionType)
         {
             case LLIMModel::LLIMSession::P2P_SESSION:
-                mMessage->setHighlightsMask(nHighlightMask | LLHighlightEntry::CAT_IM);
+                nMask = nHighlightMask | LLHighlightEntry::CAT_IM;
                 break;
             case LLIMModel::LLIMSession::GROUP_SESSION:
             case LLIMModel::LLIMSession::ADHOC_SESSION:
-                mMessage->setHighlightsMask(nHighlightMask | LLHighlightEntry::CAT_GROUP);
+                nMask = nHighlightMask | LLHighlightEntry::CAT_GROUP;
                 break;
             default:
                 break;
         }
 
-        mMessage->appendText(message, FALSE, style_params);
-        mMessage->setHighlightsMask(nHighlightMask & ~(LLHighlightEntry::CAT_IM | LLHighlightEntry::CAT_GROUP));
+        mMessage->setHighlightsMask(nMask);
+        mMessage->appendText(message, false, style_params);
+        mMessage->setHighlightsMask(nHighlightMask);
     }
     else
     {
-        mMessage->appendText(message, FALSE, style_params);
+        mMessage->appendText(message, false, style_params);
     }
 // [/SL:KB]
-//  //Handle IRC styled /me messages.
-//  std::string prefix = p.message.substr(0, 4);
-//  if (prefix == "/me " || prefix == "/me'")
-//  {
-//      //style_params.font.style = "UNDERLINE";
-//      mMessage->clear();
-//
-//      style_params.font.style ="ITALIC";
-//      mMessage->appendText(p.from, FALSE, style_params);
-//
-//      style_params.font.style = "ITALIC";
-//      mMessage->appendText(p.message.substr(3), FALSE, style_params);
-//  }
-//  else
-//  {
-//      if (mIsGroupMsg)
-//      {
-//          LLAvatarName avatar_name;
-//          LLAvatarNameCache::get(p.avatar_id, &avatar_name);
-//          p.message = "[From " + avatar_name.getDisplayName() + "]\n" + p.message;
-//      }
-//      style_params.font.style =  "NORMAL";
-//      mMessage->setText(p.message, style_params);
-//  }
 
-    mTime->setValue(p.time);
+    mTime->setValue(ALChatTimestamp::format(p.time, gSavedSettings.getBOOL("AlchemyIMShowSeconds")));
     mSessionID = p.session_id;
     mAvatarID = p.avatar_id;
     mNotification = p.notification;
@@ -173,18 +152,18 @@ LLToastIMPanel::~LLToastIMPanel()
 }
 
 //virtual
-BOOL LLToastIMPanel::handleMouseUp(S32 x, S32 y, MASK mask)
+bool LLToastIMPanel::handleMouseUp(S32 x, S32 y, MASK mask)
 {
-    if (LLPanel::handleMouseUp(x,y,mask) == FALSE)
+    if (!LLPanel::handleMouseUp(x, y, mask))
     {
         mNotification->respond(mNotification->getResponseTemplate());
     }
 
-    return TRUE;
+    return true;
 }
 
 //virtual
-BOOL LLToastIMPanel::handleToolTip(S32 x, S32 y, MASK mask)
+bool LLToastIMPanel::handleToolTip(S32 x, S32 y, MASK mask)
 {
     // It's not our direct child, so parentPointInView() doesn't work.
     LLRect ctrl_rect;
@@ -193,14 +172,14 @@ BOOL LLToastIMPanel::handleToolTip(S32 x, S32 y, MASK mask)
     if (ctrl_rect.pointInRect(x, y))
     {
         spawnNameToolTip();
-        return TRUE;
+        return true;
     }
 
     mGroupIcon->localRectToOtherView(mGroupIcon->getLocalRect(), &ctrl_rect, this);
     if(mGroupIcon->getVisible() && ctrl_rect.pointInRect(x, y))
     {
         spawnGroupIconToolTip();
-        return TRUE;
+        return true;
     }
 
     return LLToastPanel::handleToolTip(x, y, mask);
@@ -218,11 +197,11 @@ void LLToastIMPanel::spawnNameToolTip()
     params.background_visible(false);
     if(!mIsGroupMsg)
     {
-    params.click_callback(boost::bind(&LLFloaterReg::showInstance, "inspect_avatar", LLSD().with("avatar_id", mAvatarID), FALSE));
+    params.click_callback(boost::bind(&LLFloaterReg::showInstance, "inspect_avatar", LLSD().with("avatar_id", mAvatarID), false));
     }
     else
     {
-        params.click_callback(boost::bind(&LLFloaterReg::showInstance, "inspect_group", LLSD().with("group_id", mSessionID), FALSE));
+        params.click_callback(boost::bind(&LLFloaterReg::showInstance, "inspect_group", LLSD().with("group_id", mSessionID), false));
     }
     params.delay_time(0.0f);        // spawn instantly on hover
     params.image(LLUI::getUIImage("Info_Small"));
@@ -247,8 +226,8 @@ void LLToastIMPanel::spawnGroupIconToolTip()
     }
 
     LLInspector::Params params;
-    params.fillFrom(LLUICtrlFactory::getDefaultParams<LLInspector>());
-    params.click_callback(boost::bind(&LLFloaterReg::showInstance, "inspect_group", LLSD().with("group_id", mSessionID), FALSE));
+    params.fillFrom(LLUICtrlFactory::instance().getDefaultParams<LLInspector>());
+    params.click_callback(boost::bind(&LLFloaterReg::showInstance, "inspect_group", LLSD().with("group_id", mSessionID), false));
     params.delay_time(0.100f);
     params.image(LLUI::getUIImage("Info_Small"));
     params.message(g_data.mName);
@@ -261,9 +240,9 @@ void LLToastIMPanel::spawnGroupIconToolTip()
 
 void LLToastIMPanel::initIcon()
 {
-    mAvatarIcon->setVisible(FALSE);
-    mGroupIcon->setVisible(FALSE);
-    mAdhocIcon->setVisible(FALSE);
+    mAvatarIcon->setVisible(false);
+    mGroupIcon->setVisible(false);
+    mAdhocIcon->setVisible(false);
 
     if(mAvatarName->getValue().asString() == SYSTEM_FROM)
     {
@@ -283,15 +262,15 @@ void LLToastIMPanel::initIcon()
         switch(im_session->mSessionType)
         {
         case LLIMModel::LLIMSession::P2P_SESSION:
-            mAvatarIcon->setVisible(TRUE);
+            mAvatarIcon->setVisible(true);
             mAvatarIcon->setValue(mAvatarID);
             break;
         case LLIMModel::LLIMSession::GROUP_SESSION:
-            mGroupIcon->setVisible(TRUE);
+            mGroupIcon->setVisible(true);
             mGroupIcon->setValue(mSessionID);
             break;
         case LLIMModel::LLIMSession::ADHOC_SESSION:
-            mAdhocIcon->setVisible(TRUE);
+            mAdhocIcon->setVisible(true);
             mAdhocIcon->setValue(im_session->mOtherParticipantID);
             mAdhocIcon->setToolTip(im_session->mName);
             break;

@@ -43,6 +43,8 @@
 #include "llpanelpresetscamerapulldown.h"
 #include "llpanelpresetspulldown.h"
 #include "llpanelvolumepulldown.h"
+#include "llpanelpulldown.h"
+#include "llfloatermarketplace.h"
 #include "llfloaterregioninfo.h"
 #include "llfloaterscriptdebug.h"
 #include "llhints.h"
@@ -87,6 +89,8 @@
 #include "llsearchableui.h"
 #include "llsearcheditor.h"
 
+#include <fmt/format.h>
+
 // system includes
 #include <iomanip>
 
@@ -98,24 +102,16 @@ S32 STATUS_BAR_HEIGHT = 26;
 extern S32 MENU_BAR_HEIGHT;
 
 
-// TODO: these values ought to be in the XML too
-const S32 SIM_STAT_WIDTH = 8;
-const LLColor4 SIM_OK_COLOR(0.f, 1.f, 0.f, 1.f);
-const LLColor4 SIM_WARN_COLOR(1.f, 1.f, 0.f, 1.f);
-const LLColor4 SIM_FULL_COLOR(1.f, 0.f, 0.f, 1.f);
-const F32 ICON_TIMER_EXPIRY     = 3.f; // How long the balance and health icons should flash after a change.
+static void onClickVolume(void*);
 
 LLStatusBar::LLStatusBar(const LLRect& rect)
 :   LLPanel(),
     mTextTime(NULL),
-    mTextFPS(nullptr),
-    mPanelPopupHolder(nullptr),
-    mBtnQuickSettings(nullptr),
-    mBtnAO(nullptr),
     mBtnVolume(NULL),
     mBoxBalance(NULL),
     mBalance(0),
-    mHealth(100),
+    mBalanceClicked(false),
+    mObscureBalance(false),
     mSquareMetersCredit(0),
     mSquareMetersCommitted(0),
     mFilterEdit(NULL),          // Edit for filtering
@@ -124,23 +120,13 @@ LLStatusBar::LLStatusBar(const LLRect& rect)
     setRect(rect);
 
     // status bar can possible overlay menus?
-    setMouseOpaque(FALSE);
-
-    mBalanceTimer = new LLFrameTimer();
-    mHealthTimer = new LLFrameTimer();
-    mFPSUpdateTimer = new LLFrameTimer();
+    setMouseOpaque(false);
 
     buildFromFile("panel_status_bar.xml");
 }
 
 LLStatusBar::~LLStatusBar()
 {
-    delete mBalanceTimer;
-    mBalanceTimer = NULL;
-
-    delete mHealthTimer;
-    mHealthTimer = NULL;
-
     // LLView destructor cleans up children
 }
 
@@ -151,30 +137,35 @@ LLStatusBar::~LLStatusBar()
 // virtual
 void LLStatusBar::draw()
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
     refresh();
     LLPanel::draw();
 }
 
-BOOL LLStatusBar::handleRightMouseDown(S32 x, S32 y, MASK mask)
+bool LLStatusBar::handleRightMouseDown(S32 x, S32 y, MASK mask)
 {
     show_navbar_context_menu(this,x,y);
-    return TRUE;
+    return true;
 }
 
-BOOL LLStatusBar::postBuild()
+bool LLStatusBar::postBuild()
 {
     gMenuBarView->setRightMouseDownCallback(boost::bind(&show_navbar_context_menu, _1, _2, _3));
 
     mPanelPopupHolder = gViewerWindow->getRootView()->getChildView("popup_holder");
 
-    mTextTime = getChild<LLTextBox>("TimeText");
-    mTextTime->setVisible(gSavedSettings.getBool("ShowStatusBarTime"));
+    mTextTime = getChild<LLTextBox>("TimeText" );
+    mTextTime->setClickedCallback(boost::bind(&LLStatusBar::onClickToggleClockStyle, this));
 
-    mBtnBuyL = getChild<LLButton>("buyL");
-    mBtnBuyL->setCommitCallback(boost::bind(&LLStatusBar::onClickBuyCurrency, this));
+    getChild<LLUICtrl>("buyL")->setCommitCallback(
+        boost::bind(&LLStatusBar::onClickBuyCurrency, this));
+
+    getChild<LLUICtrl>("goShop")->setCommitCallback(
+        boost::bind(&LLStatusBar::onClickShop, this));
 
     mBoxBalance = getChild<LLTextBox>("balance");
-    mBoxBalance->setClickedCallback( &LLStatusBar::onClickBalance, this );
+    mBoxBalance->setClickedCallback(&LLStatusBar::onClickRefreshBalance, this);
+    mBoxBalance->setDoubleClickCallback([this](LLUICtrl*, S32 x, S32 y, MASK mask) { onClickToggleBalance(); });
 
     mIconPresetsCamera = getChild<LLButton>( "presets_icon_camera" );
     mIconPresetsCamera->setMouseEnterCallback(boost::bind(&LLStatusBar::onMouseEnterPresetsCamera, this));
@@ -191,62 +182,46 @@ BOOL LLStatusBar::postBuild()
     mBtnAO->setToggleState(gSavedPerAccountSettings.getBOOL("AlchemyAOEnable")); // shunt it into correct state - ALCH-368
 
     mBtnVolume = getChild<LLButton>( "volume_btn" );
-    mBtnVolume->setClickedCallback(&LLStatusBar::onClickVolume, this );
+    mBtnVolume->setClickedCallback( onClickVolume, this );
     mBtnVolume->setMouseEnterCallback(boost::bind(&LLStatusBar::onMouseEnterVolume, this));
+    // The per-frame poll that used to write this is gone, so the button starts
+    // out of step with a setting restored from the last session unless it is
+    // shunted into state once here.
+    mBtnVolume->setToggleState(LLAppViewer::instance()->getMasterSystemAudioMute());
 
     mMediaToggle = getChild<LLButton>("media_toggle_btn");
     mMediaToggle->setClickedCallback( &LLStatusBar::onClickMediaToggle, this );
     mMediaToggle->setMouseEnterCallback(boost::bind(&LLStatusBar::onMouseEnterNearbyMedia, this));
 
+    // Built here rather than on first hover, unlike the other five. Its
+    // constructor is the only thing in the viewer listening for
+    // ParcelMediaAutoPlayEnable, and that listener initialises
+    // LLViewerParcelAskPlay and cancels a pending ask-to-play notification
+    // when the setting moves -- neither of which is the media panel's own
+    // business, and neither of which can wait for the user to hover a button.
+    ensurePulldown(mPanelNearByMedia);
+
     mBalanceBG = getChild<LLView>("balance_bg");
     LLHints::getInstance()->registerHintTarget("linden_balance", mBalanceBG->getHandle());
-    mBoxBalance->setVisible(gSavedSettings.getBool("ShowStatusBarBalance"));
 
     gSavedSettings.getControl("MuteAudio")->getSignal()->connect(boost::bind(&LLStatusBar::onVolumeChanged, this, _2));
-// [ALCHEMY]
-//    gSavedSettings.getControl("EnableVoiceChat")->getSignal()->connect(boost::bind(&LLStatusBar::onVoiceChanged, this, _2));
-//
-//    if (!gSavedSettings.getBOOL("EnableVoiceChat") && LLAppViewer::instance()->isSecondInstance())
-//    {
-//        // Indicate that second instance started without sound
-//        mBtnVolume->setImageUnselected(LLUI::getUIImage("VoiceMute_Off"));
-//    }
-    gSavedPerAccountSettings.getControl("AlchemyAOEnable")->getCommitSignal()->connect(boost::bind(&LLStatusBar::onAOStateChanged, this));
+    gSavedSettings.getControl("EnableVoiceChat")->getSignal()->connect(boost::bind(&LLStatusBar::onVoiceChanged, this, _2));
+    gSavedSettings.getControl("ObscureBalanceInStatusBar")->getSignal()->connect(boost::bind(&LLStatusBar::onObscureBalanceChanged, this, _2));
+    gSavedSettings.getControl("Use24HourClockInStatusBar")->getSignal()->connect(boost::bind(&LLStatusBar::updateClock, this));
+    gSavedSettings.getControl("ShowStatusBarSeconds")->getCommitSignal()->connect(boost::bind(&LLStatusBar::updateClock, this));
+    gSavedSettings.getControl("ShowStatusBarTime")->getCommitSignal()->connect(boost::bind(&LLStatusBar::updateClock, this));
+
+    if (!gSavedSettings.getBOOL("EnableVoiceChat") && LLAppViewer::instance()->isSecondInstance())
+    {
+        // Indicate that second instance started without sound
+        mBtnVolume->setImageUnselected(LLUI::getUIImage("VoiceMute_Off"));
+    }
+    mObscureBalance = gSavedSettings.getBOOL("ObscureBalanceInStatusBar");
 
     mTextFPS = getChild<LLTextBox>("FPSText");
     mTextFPS->setClickedCallback([](void*) { LLFloaterReg::showInstance("stats"); });
 
-    mTextFPS->setVisible(gSavedSettings.getBool("ShowStatusBarFPS"));
-
-    mPanelPresetsCameraPulldown = new LLPanelPresetsCameraPulldown();
-    addChild(mPanelPresetsCameraPulldown);
-    mPanelPresetsCameraPulldown->setFollows(FOLLOWS_TOP|FOLLOWS_RIGHT);
-    mPanelPresetsCameraPulldown->setVisible(FALSE);
-
-    mPanelPresetsPulldown = new LLPanelPresetsPulldown();
-    addChild(mPanelPresetsPulldown);
-    mPanelPresetsPulldown->setFollows(FOLLOWS_TOP|FOLLOWS_RIGHT);
-    mPanelPresetsPulldown->setVisible(FALSE);
-
-    mPanelVolumePulldown = new LLPanelVolumePulldown();
-    addChild(mPanelVolumePulldown);
-    mPanelVolumePulldown->setFollows(FOLLOWS_TOP|FOLLOWS_RIGHT);
-    mPanelVolumePulldown->setVisible(FALSE);
-
-    mPanelAOPulldown = new ALPanelAOPulldown();
-    addChild(mPanelAOPulldown);
-    mPanelAOPulldown->setFollows(FOLLOWS_TOP | FOLLOWS_RIGHT);
-    mPanelAOPulldown->setVisible(FALSE);
-
-    mPanelQuickSettingsPulldown = new ALPanelQuickSettingsPulldown();
-    addChild(mPanelQuickSettingsPulldown);
-    mPanelQuickSettingsPulldown->setFollows(FOLLOWS_TOP | FOLLOWS_RIGHT);
-    mPanelQuickSettingsPulldown->setVisible(FALSE);
-
-    mPanelNearByMedia = new LLPanelNearByMedia();
-    addChild(mPanelNearByMedia);
-    mPanelNearByMedia->setFollows(FOLLOWS_TOP|FOLLOWS_RIGHT);
-    mPanelNearByMedia->setVisible(FALSE);
+    mTextFPS->setVisible(gSavedSettings.getBOOL("ShowStatusBarFPS"));
 
     updateBalancePanelPosition();
 
@@ -254,82 +229,97 @@ BOOL LLStatusBar::postBuild()
     mFilterEdit = getChild<LLSearchEditor>( "search_menu_edit" );
     mSearchPanel = getChild<LLPanel>( "menu_search_panel" );
 
-    BOOL search_panel_visible = gSavedSettings.getBOOL("MenuSearch");
+    bool search_panel_visible = gSavedSettings.getBOOL("MenuSearch");
     mSearchPanel->setVisible(search_panel_visible);
     mFilterEdit->setKeystrokeCallback(boost::bind(&LLStatusBar::onUpdateFilterTerm, this));
     mFilterEdit->setCommitCallback(boost::bind(&LLStatusBar::onUpdateFilterTerm, this));
     collectSearchableItems();
     gSavedSettings.getControl("MenuSearch")->getCommitSignal()->connect(boost::bind(&LLStatusBar::updateMenuSearchVisibility, this, _2));
-    gSavedSettings.getControl("ShowStatusBarTime")->getCommitSignal()->connect(boost::bind(&LLStatusBar::updateClock, this));
-    gSavedSettings.getControl("ShowStatusBarSeconds")->getCommitSignal()->connect(boost::bind(&LLStatusBar::updateClock, this));
 
     if (search_panel_visible)
     {
         updateMenuSearchPosition();
     }
 
-    return TRUE;
+    updateClock();
+
+    return true;
 }
 
 // Per-frame updates of visibility
 void LLStatusBar::refresh()
 {
-    static LLCachedControl<bool> show_fps(gSavedSettings, "ShowStatusBarFPS", false);
-    static LLCachedControl<bool> show_clock(gSavedSettings, "ShowStatusBarTime", false);
-    static LLCachedControl<bool> show_clock_seconds(gSavedSettings, "ShowStatusBarSeconds", false);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
     // update clock every 10 seconds
-    if(show_clock && (mClockUpdateTimer.getElapsedTimeF32() > 10.f || (show_clock_seconds && mClockUpdateTimer.getElapsedTimeF32() > 1.f)))
+    static LLCachedControl<bool> show_clock(gSavedSettings, "ShowStatusBarTime", false);
+    static LLCachedControl<bool> show_clock_seconds(gSavedSettings, "ShowStatusBarSeconds", false);
+    if (show_clock && (mClockUpdateTimer.getElapsedTimeF32() > 10.f || (show_clock_seconds && mClockUpdateTimer.getElapsedTimeF32() > 1.f)))
     {
         mClockUpdateTimer.reset();
 
         updateClock();
     }
 
-    LLRect r;
-    const S32 MENU_RIGHT = gMenuBarView->getRightmostMenuEdge();
+    if (mBalanceClicked && mBalanceClickTimer.getElapsedTimeF32() > 1.f)
+    {
+        mBalanceClicked = false;
+        sendMoneyBalanceRequest();
+    }
 
-    // reshape menu bar to its content's width
+    // Reshape the menu bar to its content's width. Kept as a poll: the bar
+    // does arrange itself when it is told its items moved, but the only thing
+    // that tells it is the menu search filter, and this catches whatever else
+    // hides a top-level menu without saying so. The walk stops at the first
+    // visible item from the right, so it costs an int compare.
+    const S32 MENU_RIGHT = gMenuBarView->getRightmostMenuEdge();
     if (MENU_RIGHT != gMenuBarView->getRect().getWidth())
     {
         gMenuBarView->reshape(MENU_RIGHT, gMenuBarView->getRect().getHeight());
     }
 
-    // update the master volume button state
-    bool mute_audio = LLAppViewer::instance()->getMasterSystemAudioMute();
-    mBtnVolume->setToggleState(mute_audio);
-
-    LLViewerMedia* media_inst = LLViewerMedia::getInstance();
-
-    // Disable media toggle if there's no media, parcel media, and no parcel audio
-    // (or if media is disabled)
-    static const LLCachedControl<bool> audio_streaming_enabled(gSavedSettings, "AudioStreamingMusic");
-    static const LLCachedControl<bool> media_streaming_enabled(gSavedSettings, "AudioStreamingMedia");
-    bool button_enabled = (audio_streaming_enabled || media_streaming_enabled) &&
-                          (media_inst->hasInWorldMedia() || media_inst->hasParcelMedia() || media_inst->hasParcelAudio());
-    mMediaToggle->setEnabled(button_enabled);
-    // Note the "sense" of the toggle is opposite whether media is playing or not
-    bool any_media_playing = (media_inst->isAnyMediaPlaying() ||
-                              media_inst->isParcelMediaPlaying() ||
-                              media_inst->isParcelAudioPlaying());
-    mMediaToggle->setValue(!any_media_playing);
-
-    if (show_fps && mFPSUpdateTimer->getElapsedTimeF32() > 0.125f)
+    // What the media button says is worth asking about several times a second,
+    // not several times a frame. Answering it walks every media impl in the
+    // scene and asks the parcel for two URLs, one of which is assembled from a
+    // MIME type comparison -- and the answer decides whether a button is
+    // enabled and which of two images it shows. The clock above and the frame
+    // counter below are metered for the same reason.
+    if (mMediaUpdateTimer.getElapsedTimeF32() > 0.2f)
     {
-        mFPSUpdateTimer->reset();
+        mMediaUpdateTimer.reset();
+
+        LLViewerMedia* media_inst = LLViewerMedia::getInstance();
+
+        // Disable media toggle if there's no media, parcel media, and no parcel audio
+        // (or if media is disabled)
+        static const LLCachedControl<bool> audio_streaming_enabled(gSavedSettings, "AudioStreamingMusic");
+        static const LLCachedControl<bool> media_streaming_enabled(gSavedSettings, "AudioStreamingMedia");
+        bool button_enabled = (audio_streaming_enabled || media_streaming_enabled) &&
+                              (media_inst->hasInWorldMedia() || media_inst->hasParcelMedia() || media_inst->hasParcelAudio());
+        mMediaToggle->setEnabled(button_enabled);
+        // Note the "sense" of the toggle is opposite whether media is playing or not
+        bool any_media_playing = (media_inst->isAnyMediaPlaying() ||
+                                  media_inst->isParcelMediaPlaying() ||
+                                  media_inst->isParcelAudioPlaying());
+        mMediaToggle->setValue(!any_media_playing);
+    }
+
+    static LLCachedControl<bool> show_fps(gSavedSettings, "ShowStatusBarFPS", false);
+    if (show_fps && mFPSUpdateTimer.getElapsedTimeF32() > 0.1f)
+    {
+        mFPSUpdateTimer.reset();
         F32 fps = (F32)LLTrace::get_frame_recording().getLastRecording().getMean(LLStatViewer::FPS_SAMPLE);
-        mTextFPS->setText(fmt::format(FMT_STRING("{:d}"), llfloor(fps)));
+        mTextFPS->setText(fmt::format("{:d}", ll_round(fps)));
     }
 }
 
 void LLStatusBar::setVisibleForMouselook(bool visible)
 {
-    static LLCachedControl<bool> show_balance(gSavedSettings, "ShowStatusBarBalance", false);
-    static LLCachedControl<bool> show_clock(gSavedSettings, "ShowStatusBarTime", false);
     static LLCachedControl<bool> show_fps(gSavedSettings, "ShowStatusBarFPS", false);
     static LLCachedControl<bool> show_menu_search(gSavedSettings, "MenuSearch", false);
-    mTextTime->setVisible(visible && show_clock);
-    mBalanceBG->setVisible(visible && show_balance);
+    mTextTime->setVisible(visible);
+    mBalanceBG->setVisible(visible);
+    mBoxBalance->setVisible(visible);
     mBtnQuickSettings->setVisible(visible);
     mBtnAO->setVisible(visible);
     mBtnVolume->setVisible(visible);
@@ -358,12 +348,20 @@ void LLStatusBar::setBalance(S32 balance)
         LLFirstUse::receiveLindens();
     }
 
-    std::string money_str = LLResMgr::getMonetaryString( balance );
+    std::string money_str = LLResMgr::getInstance()->getMonetaryString( balance );
 
     LLStringUtil::format_map_t string_args;
-    string_args["[AMT]"] = llformat("%s", money_str.c_str());
+    if (mObscureBalance)
+    {
+        string_args["[AMT]"] = "****";
+    }
+    else
+    {
+        string_args["[AMT]"] = money_str;
+    }
     std::string label_str = getString("buycurrencylabel", string_args);
     mBoxBalance->setValue(label_str);
+    mBoxBalance->setToolTipArg(LLStringExplicit("[AMT]"), money_str);
 
     updateBalancePanelPosition();
 
@@ -383,8 +381,6 @@ void LLStatusBar::setBalance(S32 balance)
 
     if( balance != mBalance )
     {
-        mBalanceTimer->reset();
-        mBalanceTimer->setTimerExpirySec( ICON_TIMER_EXPIRY );
         mBalance = balance;
     }
 }
@@ -413,47 +409,15 @@ void LLStatusBar::sendMoneyBalanceRequest()
     }
     // Double amount of retries due to this request initially happening during busy stage
     // Ideally this should be turned into a capability
-    gMessageSystem->sendReliable(gAgent.getRegionHost(), LL_DEFAULT_RELIABLE_RETRIES * 2, TRUE, LL_PING_BASED_TIMEOUT_DUMMY, NULL, NULL);
+    gMessageSystem->sendReliable(gAgent.getRegionHost(), LL_DEFAULT_RELIABLE_RETRIES * 2, true, LL_PING_BASED_TIMEOUT_DUMMY, NULL, NULL);
 }
 
-
-void LLStatusBar::setHealth(S32 health)
-{
-    //LL_INFOS() << "Setting health to: " << buffer << LL_ENDL;
-    if( mHealth > health )
-    {
-        if (mHealth > (health + gSavedSettings.getF32("UISndHealthReductionThreshold")))
-        {
-            if (isAgentAvatarValid())
-            {
-                if (gAgentAvatarp->getSex() == SEX_FEMALE)
-                {
-                    make_ui_sound("UISndHealthReductionF");
-                }
-                else
-                {
-                    make_ui_sound("UISndHealthReductionM");
-                }
-            }
-        }
-
-        mHealthTimer->reset();
-        mHealthTimer->setTimerExpirySec( ICON_TIMER_EXPIRY );
-    }
-
-    mHealth = health;
-}
 
 S32 LLStatusBar::getBalance() const
 {
     return mBalance;
 }
 
-
-S32 LLStatusBar::getHealth() const
-{
-    return mHealth;
-}
 
 void LLStatusBar::setLandCredit(S32 credit)
 {
@@ -464,7 +428,7 @@ void LLStatusBar::setLandCommitted(S32 committed)
     mSquareMetersCommitted = committed;
 }
 
-BOOL LLStatusBar::isUserTiered() const
+bool LLStatusBar::isUserTiered() const
 {
     return (mSquareMetersCredit > 0);
 }
@@ -492,160 +456,92 @@ void LLStatusBar::onClickBuyCurrency()
     LLFirstUse::receiveLindens(false);
 }
 
+void LLStatusBar::onClickShop()
+{
+    LLFloaterReg::showInstanceOrBringToFront("marketplace");
+    if (LLFloaterMarketplace* marketplace = LLFloaterReg::getTypedInstance<LLFloaterMarketplace>("marketplace"))
+    {
+        marketplace->openMarketplace();
+    }
+}
+
+template <typename T>
+T* LLStatusBar::ensurePulldown(T*& slot)
+{
+    if (!slot)
+    {
+        slot = new T();
+        addChild(slot);
+        slot->setFollows(FOLLOWS_TOP | FOLLOWS_RIGHT);
+        slot->setVisible(false);
+    }
+    return slot;
+}
+
+void LLStatusBar::showPulldown(LLPanelPulldown* shown, const LLView* anchor, bool centered)
+{
+    const LLRect anchor_rect = anchor->getRect();
+    LLRect rect = shown->getRect();
+
+    // How much wider the panel is than the button it hangs off: shared with
+    // the button's left edge, or split either side of it.
+    const S32 overhang = rect.getWidth() - anchor_rect.getWidth();
+    rect.setLeftTopAndSize(anchor_rect.mLeft - (centered ? overhang / 2 : overhang),
+                           anchor_rect.mBottom,
+                           rect.getWidth(),
+                           rect.getHeight());
+    // force onscreen
+    rect.translate(mPanelPopupHolder->getRect().getWidth() - rect.mRight, 0);
+    shown->setShape(rect);
+
+    LLUI::getInstance()->clearPopups();
+    LLUI::getInstance()->addPopup(shown);
+
+    // Only the ones that exist: a pull-down nobody has hovered has not been
+    // built, and one that was never built is not showing.
+    for (LLPanelPulldown* other : { static_cast<LLPanelPulldown*>(mPanelPresetsCameraPulldown),
+                                    static_cast<LLPanelPulldown*>(mPanelPresetsPulldown),
+                                    static_cast<LLPanelPulldown*>(mPanelQuickSettingsPulldown),
+                                    static_cast<LLPanelPulldown*>(mPanelAOPulldown),
+                                    static_cast<LLPanelPulldown*>(mPanelVolumePulldown),
+                                    static_cast<LLPanelPulldown*>(mPanelNearByMedia) })
+    {
+        if (other && other != shown)
+        {
+            other->setVisible(false);
+        }
+    }
+    shown->setVisible(true);
+}
+
 void LLStatusBar::onMouseEnterPresetsCamera()
 {
-    LLIconCtrl* icon =  getChild<LLIconCtrl>( "presets_icon_camera" );
-    LLRect icon_rect = icon->getRect();
-    LLRect pulldown_rect = mPanelPresetsCameraPulldown->getRect();
-    pulldown_rect.setLeftTopAndSize(icon_rect.mLeft -
-         (pulldown_rect.getWidth() - icon_rect.getWidth()),
-                   icon_rect.mBottom,
-                   pulldown_rect.getWidth(),
-                   pulldown_rect.getHeight());
-
-    pulldown_rect.translate(mPanelPopupHolder->getRect().getWidth() - pulldown_rect.mRight, 0);
-    mPanelPresetsCameraPulldown->setShape(pulldown_rect);
-
-    // show the master presets pull-down
-    LLUI::getInstance()->clearPopups();
-    LLUI::getInstance()->addPopup(mPanelPresetsCameraPulldown);
-    mPanelNearByMedia->setVisible(FALSE);
-    mPanelVolumePulldown->setVisible(FALSE);
-    mPanelPresetsPulldown->setVisible(FALSE);
-    mPanelAOPulldown->setVisible(FALSE);
-    // mPanelAvatarComplexityPulldown->setVisible(FALSE);
-    mPanelQuickSettingsPulldown->setVisible(FALSE);
-    mPanelPresetsCameraPulldown->setVisible(TRUE);
+    showPulldown(ensurePulldown(mPanelPresetsCameraPulldown), mIconPresetsCamera, false);
 }
 
 void LLStatusBar::onMouseEnterPresets()
 {
-    LLIconCtrl* icon =  getChild<LLIconCtrl>( "presets_icon_graphic" );
-    LLRect icon_rect = icon->getRect();
-    LLRect pulldown_rect = mPanelPresetsPulldown->getRect();
-    pulldown_rect.setLeftTopAndSize(icon_rect.mLeft -
-         (pulldown_rect.getWidth() - icon_rect.getWidth()),
-                   icon_rect.mBottom,
-                   pulldown_rect.getWidth(),
-                   pulldown_rect.getHeight());
-
-    pulldown_rect.translate(mPanelPopupHolder->getRect().getWidth() - pulldown_rect.mRight, 0);
-    mPanelPresetsPulldown->setShape(pulldown_rect);
-
-    // show the master presets pull-down
-    LLUI::getInstance()->clearPopups();
-    LLUI::getInstance()->addPopup(mPanelPresetsPulldown);
-
-    mPanelPresetsCameraPulldown->setVisible(FALSE);
-    mPanelNearByMedia->setVisible(FALSE);
-    mPanelVolumePulldown->setVisible(FALSE);
-    mPanelAOPulldown->setVisible(FALSE);
-    // mPanelAvatarComplexityPulldown->setVisible(FALSE);
-    mPanelQuickSettingsPulldown->setVisible(FALSE);
-    mPanelPresetsPulldown->setVisible(TRUE);
+    showPulldown(ensurePulldown(mPanelPresetsPulldown), mIconPresetsGraphic, false);
 }
 
 void LLStatusBar::onMouseEnterQuickSettings()
 {
-    LLRect qs_rect = mPanelQuickSettingsPulldown->getRect();
-    LLRect qs_btn_rect = mBtnQuickSettings->getRect();
-    qs_rect.setLeftTopAndSize(qs_btn_rect.mLeft -
-        (qs_rect.getWidth() - qs_btn_rect.getWidth()) / 2,
-        qs_btn_rect.mBottom,
-        qs_rect.getWidth(),
-        qs_rect.getHeight());
-    // force onscreen
-    qs_rect.translate(mPanelPopupHolder->getRect().getWidth() - qs_rect.mRight, 0);
-
-    // show the master volume pull-down
-    mPanelQuickSettingsPulldown->setShape(qs_rect);
-    LLUI::getInstance()->clearPopups();
-    LLUI::getInstance()->addPopup(mPanelQuickSettingsPulldown);
-
-    mPanelPresetsCameraPulldown->setVisible(FALSE);
-    mPanelPresetsPulldown->setVisible(FALSE);
-    mPanelNearByMedia->setVisible(FALSE);
-    mPanelVolumePulldown->setVisible(FALSE);
-    mPanelAOPulldown->setVisible(FALSE);
-    //mPanelAvatarComplexityPulldown->setVisible(FALSE);
-    mPanelQuickSettingsPulldown->setVisible(TRUE);
+    showPulldown(ensurePulldown(mPanelQuickSettingsPulldown), mBtnQuickSettings, true);
 }
 
 void LLStatusBar::onMouseEnterAO()
 {
-    LLRect qs_rect = mPanelAOPulldown->getRect();
-    LLRect qs_btn_rect = mBtnAO->getRect();
-    qs_rect.setLeftTopAndSize(qs_btn_rect.mLeft -
-                              (qs_rect.getWidth() - qs_btn_rect.getWidth()) / 2,
-                              qs_btn_rect.mBottom,
-                              qs_rect.getWidth(),
-                              qs_rect.getHeight());
-    // force onscreen
-    qs_rect.translate(mPanelPopupHolder->getRect().getWidth() - qs_rect.mRight, 0);
-
-    mPanelAOPulldown->setShape(qs_rect);
-    LLUI::getInstance()->clearPopups();
-    LLUI::getInstance()->addPopup(mPanelAOPulldown);
-
-    mPanelPresetsCameraPulldown->setVisible(FALSE);
-    mPanelPresetsPulldown->setVisible(FALSE);
-    mPanelNearByMedia->setVisible(FALSE);
-    mPanelVolumePulldown->setVisible(FALSE);
-    mPanelQuickSettingsPulldown->setVisible(FALSE);
-    mPanelAOPulldown->setVisible(TRUE);
-    //mPanelAvatarComplexityPulldown->setVisible(FALSE);
+    showPulldown(ensurePulldown(mPanelAOPulldown), mBtnAO, true);
 }
 
 void LLStatusBar::onMouseEnterVolume()
 {
-    LLButton* volbtn =  getChild<LLButton>( "volume_btn" );
-    LLRect vol_btn_rect = volbtn->getRect();
-    LLRect volume_pulldown_rect = mPanelVolumePulldown->getRect();
-    volume_pulldown_rect.setLeftTopAndSize(vol_btn_rect.mLeft -
-         (volume_pulldown_rect.getWidth() - vol_btn_rect.getWidth()),
-                   vol_btn_rect.mBottom,
-                   volume_pulldown_rect.getWidth(),
-                   volume_pulldown_rect.getHeight());
-
-    volume_pulldown_rect.translate(mPanelPopupHolder->getRect().getWidth() - volume_pulldown_rect.mRight, 0);
-    mPanelVolumePulldown->setShape(volume_pulldown_rect);
-
-
-    // show the master volume pull-down
-    LLUI::getInstance()->clearPopups();
-    LLUI::getInstance()->addPopup(mPanelVolumePulldown);
-    mPanelPresetsCameraPulldown->setVisible(FALSE);
-    mPanelPresetsPulldown->setVisible(FALSE);
-    mPanelNearByMedia->setVisible(FALSE);
-    mPanelQuickSettingsPulldown->setVisible(FALSE);
-    mPanelAOPulldown->setVisible(FALSE);
-    mPanelVolumePulldown->setVisible(TRUE);
+    showPulldown(ensurePulldown(mPanelVolumePulldown), mBtnVolume, false);
 }
 
 void LLStatusBar::onMouseEnterNearbyMedia()
 {
-    LLRect nearby_media_rect = mPanelNearByMedia->getRect();
-    LLButton* nearby_media_btn =  getChild<LLButton>( "media_toggle_btn" );
-    LLRect nearby_media_btn_rect = nearby_media_btn->getRect();
-    nearby_media_rect.setLeftTopAndSize(nearby_media_btn_rect.mLeft -
-                                        (nearby_media_rect.getWidth() - nearby_media_btn_rect.getWidth())/2,
-                                        nearby_media_btn_rect.mBottom,
-                                        nearby_media_rect.getWidth(),
-                                        nearby_media_rect.getHeight());
-    // force onscreen
-    nearby_media_rect.translate(mPanelPopupHolder->getRect().getWidth() - nearby_media_rect.mRight, 0);
-
-    // show the master volume pull-down
-    mPanelNearByMedia->setShape(nearby_media_rect);
-    LLUI::getInstance()->clearPopups();
-    LLUI::getInstance()->addPopup(mPanelNearByMedia);
-
-    mPanelPresetsCameraPulldown->setVisible(FALSE);
-    mPanelPresetsPulldown->setVisible(FALSE);
-    mPanelQuickSettingsPulldown->setVisible(FALSE);
-    mPanelVolumePulldown->setVisible(FALSE);
-    mPanelAOPulldown->setVisible(FALSE);
-    mPanelNearByMedia->setVisible(TRUE);
+    showPulldown(ensurePulldown(mPanelNearByMedia), mMediaToggle, true);
 }
 
 
@@ -655,8 +551,7 @@ void LLStatusBar::onClickAOBtn(void* data)
     gSavedPerAccountSettings.set("AlchemyAOEnable", !gSavedPerAccountSettings.getBOOL("AlchemyAOEnable"));
 }
 
-// static
-void LLStatusBar::onClickVolume(void* data)
+static void onClickVolume(void* data)
 {
     // toggle the master mute setting
     bool mute_audio = LLAppViewer::instance()->getMasterSystemAudioMute();
@@ -664,11 +559,25 @@ void LLStatusBar::onClickVolume(void* data)
 }
 
 //static
-void LLStatusBar::onClickBalance(void* )
+void LLStatusBar::onClickRefreshBalance(void* data)
 {
-    // Force a balance request message:
-    LLStatusBar::sendMoneyBalanceRequest();
+    LLStatusBar* status_bar = (LLStatusBar*)data;
+
+    if (!status_bar->mBalanceClicked)
+    {
+        // Schedule a balance request message:
+        status_bar->mBalanceClicked = true;
+        status_bar->mBalanceClickTimer.reset();
+    }
     // The refresh of the display (call to setBalance()) will be done by process_money_balance_reply()
+}
+
+void LLStatusBar::onClickToggleBalance()
+{
+    mObscureBalance = !mObscureBalance;
+    gSavedSettings.setBOOL("ObscureBalanceInStatusBar", mObscureBalance);
+    setBalance(mBalance);
+    mBalanceClicked = false; // supress click
 }
 
 //static
@@ -685,31 +594,38 @@ void LLStatusBar::onAOStateChanged()
     mBtnAO->setToggleState(gSavedPerAccountSettings.getBOOL("AlchemyAOEnable"));
 }
 
-BOOL can_afford_transaction(S32 cost)
+bool can_afford_transaction(S32 cost)
 {
     return((cost <= 0)||((gStatusBar) && (gStatusBar->getBalance() >=cost)));
 }
 
 void LLStatusBar::onVolumeChanged(const LLSD& newvalue)
 {
-    refresh();
+    // The setting this rides on is the one the button reports, so the button
+    // is written here rather than read back out of the settings store on every
+    // frame. Both ways the value moves -- the button itself, and a script or
+    // the menu -- end up at this control, so both end up here.
+    mBtnVolume->setToggleState(newvalue.asBoolean());
 }
 
-// [ALCHEMY]
-//void LLStatusBar::onVoiceChanged(const LLSD& newvalue)
-//{
-//    if (newvalue.asBoolean())
-//    {
-//        // Second instance starts with "VoiceMute_Off" icon, fix it
-//        mBtnVolume->setImageUnselected(LLUI::getUIImage("Audio_Off"));
-//    }
-//    refresh();
-//}
+void LLStatusBar::onVoiceChanged(const LLSD& newvalue)
+{
+    if (newvalue.asBoolean())
+    {
+        // Second instance starts with "VoiceMute_Off" icon, fix it
+        mBtnVolume->setImageUnselected(LLUI::getUIImage("Audio_Off"));
+    }
+}
+
+void LLStatusBar::onObscureBalanceChanged(const LLSD& newvalue)
+{
+    mObscureBalance = newvalue.asBoolean();
+    setBalance(mBalance);
+}
 
 void LLStatusBar::onUpdateFilterTerm()
 {
-    LLWString searchValue = utf8str_to_wstring( mFilterEdit->getValue().asString() );
-    LLWStringUtil::toLower( searchValue );
+    const std::string searchValue = utf8str_tolower( mFilterEdit->getValue().asString() );
 
     if( !mSearchData || mSearchData->mLastFilter == searchValue )
         return;
@@ -726,14 +642,13 @@ void collectChildren( LLMenuGL *aMenu, ll::statusbar::SearchableItemPtr aParentM
     {
         LLMenuItemGL *pMenu = aMenu->getItem( i );
 
-        ll::statusbar::SearchableItemPtr pItem( new ll::statusbar::SearchableItem );
+        ll::statusbar::SearchableItemPtr pItem = std::make_shared<ll::statusbar::SearchableItem>();
         pItem->mCtrl = pMenu;
         pItem->mMenu = pMenu;
-        pItem->mLabel = utf8str_to_wstring( pMenu->ll::ui::SearchableControl::getSearchText() );
-        LLWStringUtil::toLower( pItem->mLabel );
+        pItem->mLabel = utf8str_tolower( pMenu->ll::ui::SearchableControl::getSearchText() );
         aParentMenu->mChildren.push_back( pItem );
 
-        LLMenuItemBranchGL *pBranch = dynamic_cast< LLMenuItemBranchGL* >( pMenu );
+        LLMenuItemBranchGL *pBranch = pMenu->as<LLMenuItemBranchGL>();
         if( pBranch )
             collectChildren( pBranch->getBranch(), pItem );
     }
@@ -742,8 +657,8 @@ void collectChildren( LLMenuGL *aMenu, ll::statusbar::SearchableItemPtr aParentM
 
 void LLStatusBar::collectSearchableItems()
 {
-    mSearchData.reset( new ll::statusbar::SearchData );
-    ll::statusbar::SearchableItemPtr pItem( new ll::statusbar::SearchableItem );
+    mSearchData = std::make_unique<ll::statusbar::SearchData>();
+    ll::statusbar::SearchableItemPtr pItem = std::make_shared<ll::statusbar::SearchableItem>();
     mSearchData->mRootMenu = pItem;
     collectChildren( gMenuBarView, pItem );
 }
@@ -779,14 +694,21 @@ void LLStatusBar::updateBalancePanelPosition()
     // Resize the L$ balance background to be wide enough for your balance plus the buy button
     const S32 HPAD = 24;
     LLRect balance_rect = mBoxBalance->getTextBoundingRect();
-    LLRect buy_rect = mBtnBuyL->getRect();
+    LLRect buy_rect = getChildView("buyL")->getRect();
+    LLRect shop_rect = getChildView("goShop")->getRect();
     LLRect balance_bg_rect = mBalanceBG->getRect();
-    balance_bg_rect.mLeft = balance_bg_rect.mRight - (buy_rect.getWidth() + balance_rect.getWidth() + HPAD);
+    balance_bg_rect.mLeft = balance_bg_rect.mRight - (buy_rect.getWidth() + shop_rect.getWidth() + balance_rect.getWidth() + HPAD);
     mBalanceBG->setShape(balance_bg_rect);
+}
+
+void LLStatusBar::setBalanceVisible(bool visible)
+{
+    mBoxBalance->setVisible(visible);
 }
 
 void LLStatusBar::updateClock()
 {
+    static LLCachedControl<bool> use_24h(gSavedSettings, "Use24HourClockInStatusBar", false);
     static LLCachedControl<bool> show_clock_seconds(gSavedSettings, "ShowStatusBarSeconds", false);
 
     // Get current UTC time, adjusted for the user's clock
@@ -794,19 +716,25 @@ void LLStatusBar::updateClock()
     time_t utc_time;
     utc_time = time_corrected();
 
-    static const std::string timeStrTemplate = getString("time");
-    static const std::string timeStrSecondsTemplate = getString("timeSeconds");
-    std::string timeStr = show_clock_seconds ? timeStrSecondsTemplate : timeStrTemplate;
+    std::string timeStr = show_clock_seconds ?
+    use_24h ? getString("time_sec") : getString("time_ampm_sec") :
+    use_24h ? getString("time") : getString("time_ampm");
+
     LLSD substitution;
-    substitution["datetime"] = (S32)utc_time;
-    LLStringUtil::format(timeStr, substitution);
+    substitution["datetime"] = (S32) utc_time;
+    LLStringUtil::format (timeStr, substitution);
     mTextTime->setText(timeStr);
 
     // set the tooltip to have the date
-    static const std::string dtStrTemplate = getString("timeTooltip");
-    std::string dtStr = dtStrTemplate;
-    LLStringUtil::format(dtStr, substitution);
-    mTextTime->setToolTip(dtStr);
+    std::string dtStr = getString("timeTooltip");
+    LLStringUtil::format (dtStr, substitution);
+    mTextTime->setToolTip (dtStr);
+}
+
+void LLStatusBar::onClickToggleClockStyle()
+{
+    gSavedSettings.setBOOL("Use24HourClockInStatusBar", !gSavedSettings.getBOOL("Use24HourClockInStatusBar"));
+    updateClock();
 }
 
 // Implements secondlife:///app/balance/request to request a L$ balance

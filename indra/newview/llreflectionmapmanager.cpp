@@ -6,6 +6,9 @@
  * Second Life Viewer Source Code
  * Copyright (C) 2022, Linden Research, Inc.
  *
+ * Alchemy Viewer Source Code
+ * Copyright © 2026, Rye <rye@alchemyviewer.org>
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation;
@@ -30,6 +33,10 @@
 
 #include <vector>
 
+#include <fmt/format.h>
+
+#include "alprobereach.h"
+#include "llagentcamera.h"
 #include "llviewercamera.h"
 #include "llspatialpartition.h"
 #include "llviewerregion.h"
@@ -46,9 +53,8 @@
 #pragma warning (disable : 4702) // compiler complains unreachable code
 #endif
 #define TINYEXR_USE_MINIZ 0
-#include "zlib.h"
-#define TINYEXR_IMPLEMENTATION
-#include "tinyexr/tinyexr.h"
+#include <zlib.h>
+#include <tinyexr.h>
 #if LL_WINDOWS
 #pragma warning (pop)
 #endif
@@ -72,21 +78,23 @@ void load_exr(const std::string& filename)
         U32 texName = 0;
         LLImageGL::generateTextures(1, &texName);
 
-        gEXRImage = new LLImageGL(texName, 4, GL_TEXTURE_2D, GL_RGB16F, GL_RGB16F, GL_FLOAT, LLTexUnit::TAM_CLAMP);
-        gEXRImage->setHasMipMaps(TRUE);
-        gEXRImage->setUseMipMaps(TRUE);
-        gEXRImage->setFilteringOption(LLTexUnit::TFO_TRILINEAR);
+        gEXRImage = new LLImageGL(texName, 4, GL_TEXTURE_2D, GL_RGB16F, GL_RGBA, GL_FLOAT);
+        gEXRImage->setHasMipMaps(true);
+        gEXRImage->setUseMipMaps(true);
+        gEXRImage->markStorageAllocated();
 
-        gGL.getTexUnit(0)->bind(gEXRImage);
+        gGL.getTextureSlot(0)->bind(gEXRImage);
 
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, width, height, 0, GL_RGBA, GL_FLOAT, out);
-
+        // Immutable storage with the full mip chain, upload and VRAM accounting in one
+        // call -- this used to be a raw mutable glTexImage2D bypassing the allocator.
+        LLImageGL::allocateTexture2D(GL_TEXTURE_2D, GL_RGB16F, width, height, GL_RGBA, GL_FLOAT, out,
+                                     LLImageGL::calcMipLevelCount(width, height));
 
         free(out); // release memory of image data
 
-        glGenerateMipmap(GL_TEXTURE_2D);
+        LLImageGL::generateMipmaps(GL_TEXTURE_2D);
 
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+        gGL.getTextureSlot(0)->unbind();
 
     }
     else
@@ -121,14 +129,41 @@ void hdri_preview()
         true);
 }
 
-extern BOOL gCubeSnapshot;
-extern BOOL gTeleportDisplay;
+extern bool gCubeSnapshot;
+extern bool gSnapshotOffMainView;
+extern bool gTeleportDisplay;
 
 static U32 sUpdateCount = 0;
 
-// get the next highest power of two of v (or v if v is already a power of two)
-//defined in llvertexbuffer.cpp
-extern U32 nhpo2(U32 v);
+#if !LL_RELEASE_FOR_DOWNLOAD
+namespace
+{
+    // Register the tail of the ReflectionProbes block for debug validation at shader load.
+    // Only the scalars are listed: the leading arrays are what fixes their offsets, so a
+    // packing surprise anywhere ahead of them shows up here, and these are the members with no
+    // other check -- the C++ struct's own size is the only thing pinning _ssrTailPad.
+    const bool s_probe_layout_registered = []
+    {
+#define LL_PROBE_LAYOUT(m) \
+        { -1, #m, (U32)offsetof(LLReflectionMapManager::ReflectionProbeData, m), false }
+        LLGLSLShader::registerEngineBlockLayout("ReflectionProbes",
+        {
+            LL_PROBE_LAYOUT(refmapCount),
+            LL_PROBE_LAYOUT(heroShape),
+            LL_PROBE_LAYOUT(heroMaxLod),
+            LL_PROBE_LAYOUT(heroProbeCount),
+            LL_PROBE_LAYOUT(iterationCount),
+            LL_PROBE_LAYOUT(rayStep),
+            LL_PROBE_LAYOUT(distanceBias),
+            LL_PROBE_LAYOUT(depthRejectBias),
+            LL_PROBE_LAYOUT(glossySampleCount),
+            LL_PROBE_LAYOUT(adaptiveStepMultiplier),
+        });
+#undef LL_PROBE_LAYOUT
+        return true;
+    }();
+}
+#endif // !LL_RELEASE_FOR_DOWNLOAD
 
 static void touch_default_probe(LLReflectionMap* probe)
 {
@@ -143,31 +178,68 @@ static void touch_default_probe(LLReflectionMap* probe)
 
 LLReflectionMapManager::LLReflectionMapManager()
 {
+    mDynamicProbeCount = LL_MAX_REFLECTION_PROBE_COUNT;
     initCubeFree();
+
+    mRenderTarget.setLabel("probe.snapshot");
+    mSHCoeffs.setLabel("probe.sh");
+    mSHPartial.setLabel("probe.sh.partial");
 }
 
 void LLReflectionMapManager::initCubeFree()
 {
     // start at 1 because index 0 is reserved for mDefaultProbe
-    for (int i = 1; i < LL_MAX_REFLECTION_PROBE_COUNT; ++i)
+    for (U32 i = 1; i < mDynamicProbeCount; ++i)
     {
         mCubeFree.push_back(i);
     }
 }
 
+// Order probes for the cube-slot handout below: placed probes first, then by distance.
+//
+// This order decides which probes exist in VRAM at all, so it is where artist intent has to be
+// honoured. Distance alone did the opposite: mDistance is (distance to origin - radius), so a
+// large influence volume reads as nearer than a small one the camera is equally far inside --
+// an automatic probe covering a 16m octree node has a radius of about 13.9, and a manual probe
+// on a 2m prim standing in the same spot has 1. The placed probe lost the slot every time.
+//
+// A probe's radius is not a statement about its importance when the octree chose it and is
+// exactly that when a person did, so priority leads and distance orders within each group.
+// Automatic probes are a fallback for space nobody placed a probe in; they should be what gives
+// when there is not enough room for everything.
 struct CompareProbeDistance
 {
-    LLReflectionMap* mDefaultProbe;
-
-    bool operator()(const LLPointer<LLReflectionMap>& lhs, const LLPointer<LLReflectionMap>& rhs)
+    bool operator()(const LLPointer<LLReflectionMap>& lhs, const LLPointer<LLReflectionMap>& rhs) const
     {
+        if (lhs->mPriority != rhs->mPriority)
+        {
+            return lhs->mPriority > rhs->mPriority;
+        }
+
         return lhs->mDistance < rhs->mDistance;
     }
 };
 
+// The mips a probe's chain makes, from its resolution down to 2x2, which are the levels of the cube array the probes are
+// written into and sampled from: 7 at 128.
+static U32 probe_mip_count(U32 resolution)
+{
+    return (U32)(log2((F32)resolution) + 0.5f);
+}
+
+// Whether the camera's view holds any of the box an occlusion query of `probe` draws (LLReflectionMap::doOcclusion): a
+// probe outside it cannot hold a pixel the view shows. Against the frustum without its far plane, as the infinite
+// projection draws terrain and water past it.
+static bool probe_in_view(LLCamera& camera, const LLReflectionMap* probe)
+{
+    LLVector4a extent;
+    extent.splat(probe->mRadius);
+    return camera.AABBInFrustumNoFarClip(probe->mOrigin, extent) != 0;
+}
+
 static F32 update_score(LLReflectionMap* p)
 {
-    return gFrameTimeSeconds - p->mLastUpdateTime  - p->mDistance*0.1f;
+    return (F32)(gFrameTimeSeconds - p->mLastUpdateTime) - p->mDistance*0.1f;
 }
 
 // return true if a is higher priority for an update than b
@@ -182,7 +254,11 @@ static bool check_priority(LLReflectionMap* a, LLReflectionMap* b)
         return true;
     }
     else if (!a->mComplete && !b->mComplete)
-    { //neither probe is complete, use distance
+    { //neither probe is complete, generate the placed one first, then use distance
+        if (a->mPriority != b->mPriority)
+        {
+            return a->mPriority > b->mPriority;
+        }
         return a->mDistance < b->mDistance;
     }
     else if (a->mComplete && b->mComplete)
@@ -203,12 +279,15 @@ static bool check_priority(LLReflectionMap* a, LLReflectionMap* b)
 // helper class to seed octree with probes
 void LLReflectionMapManager::update()
 {
-    if (!LLPipeline::sReflectionProbesEnabled || gTeleportDisplay || LLStartUp::getStartupState() < STATE_PRECACHE)
+    // Not until the resources are reconciled for probes, which a shader reload that stops short of it leaves undone.
+    if (!LLPipeline::sReflectionProbesEnabled || !gPipeline.resourcePlan().reflectionProbes() || gTeleportDisplay ||
+        LLStartUp::getStartupState() < STATE_PRECACHE)
     {
         return;
     }
 
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
+    LL_PROFILE_GPU_ZONE("reflection manager update");
     llassert(!gCubeSnapshot); // assert a snapshot is not in progress
     if (LLAppViewer::instance()->logoutRequestSent())
     {
@@ -220,25 +299,62 @@ void LLReflectionMapManager::update()
         resume();
     }
 
+    mResetFade = llmin((F32)(mResetFade + gFrameIntervalSeconds * 2.f), 1.f);
+
+    {
+        U32 probe_count_temp = mDynamicProbeCount;
+        // Sized from the probes that matter, not every probe registered: a far region's, or the one a teleport left,
+        // held slots it could not use.
+        mDynamicProbeCount = ALProbeReach::dynamicProbeCount(mRenderReflectionProbeLevel,
+                                                             mRenderReflectionProbeDynamicAllocation,
+                                                             mRelevantProbeCount,
+                                                             mRenderReflectionProbeCount);
+
+        mDynamicProbeCount = llmin(mDynamicProbeCount, LL_MAX_REFLECTION_PROBE_COUNT);
+
+        if (mDynamicProbeCount != probe_count_temp)
+            mResetFade = 1.f;
+    }
+
     initReflectionMaps();
 
     if (!mRenderTarget.isComplete())
     {
-        U32 color_fmt = GL_RGB16F;
-        U32 targetRes = mProbeResolution * 4; // super sample
+        U32 color_fmt = mHDR ? GL_R11F_G11F_B10F : GL_RGB8;
+        U32 targetRes = mProbeResolution * mSuperSample; // super sample
         mRenderTarget.allocate(targetRes, targetRes, color_fmt, true);
     }
 
     if (mMipChain.empty())
     {
         U32 res = mProbeResolution;
-        U32 count = (U32)(log2((F32)res) + 0.5f);
+        U32 count = probe_mip_count(res);
 
         mMipChain.resize(count);
         for (U32 i = 0; i < count; ++i)
         {
-            mMipChain[i].allocate(res, res, GL_RGB16F);
+            char label[32];
+            const auto result = fmt::format_to_n(label, sizeof(label), "probe.mip{}", i);
+            mMipChain[i].setLabel(std::string_view(label, (size_t)(result.out - label)));
+            mMipChain[i].allocate(res, res, mHDR ? GL_R11F_G11F_B10F : GL_RGB8);
             res /= 2;
+        }
+    }
+
+    {
+        // Scratch for the row-parallel SH projection in updateProbeFace: nine coefficients wide,
+        // one row per face row of the mip it integrates. Sized here, outside the reset guard in
+        // initReflectionMaps, so a change of ALProbeSHProjectionRes resizes this and nothing else.
+        static LLCachedControl<bool> two_pass(gSavedSettings, "ALProbeSHProjectionTwoPass", true);
+        S32 sh_mip = 0;
+        const U32 sh_rows = two_pass ? 6 * shProjectionRes(sh_mip) : 0;
+        if (mSHPartial.isComplete() && mSHPartial.getHeight() != sh_rows)
+        {
+            mSHPartial.release();
+        }
+        if (sh_rows > 0 && !mSHPartial.isComplete())
+        {
+            mSHPartial.allocate(LL_SH_COEFF_COUNT, sh_rows, GL_RGBA16F);
         }
     }
 
@@ -246,18 +362,6 @@ void LLReflectionMapManager::update()
 
     LLVector4a camera_pos;
     camera_pos.load3(LLViewerCamera::instance().getOrigin().mV);
-
-    // process kill list
-    for (auto& probe : mKillList)
-    {
-        auto const & iter = std::find(mProbes.begin(), mProbes.end(), probe);
-        if (iter != mProbes.end())
-        {
-            deleteProbe((U32)(iter - mProbes.begin()));
-        }
-    }
-
-    mKillList.clear();
 
     // process create list
     for (auto& probe : mCreateList)
@@ -267,23 +371,113 @@ void LLReflectionMapManager::update()
 
     mCreateList.clear();
 
+    // Before the sort, so that a probe gone takes no eclipse test, face render or cube slot.
+    deleteUnreferencedProbes();
+
     if (mProbes.empty())
     {
         return;
     }
 
+    // Probes track the viewer objects they are attached to, then which of them the view can reach this frame is worked
+    // out, before anything this frame asks whether one is relevant. The distance measured here is the one the sort
+    // below orders by.
+    {
+        const F32 draw_distance = gAgentCamera.mDrawDistance;
+        U32 relevant = 0;
+        for (auto& probe : mProbes)
+        {
+            probe->syncToViewerObject();
+
+            LLVector4a d;
+            d.setSub(camera_pos, probe->mOrigin);
+            probe->mDistance = d.getLength3().getF32() - probe->mRadius;
+            probe->mInReach = probe == mDefaultProbe
+                || ALProbeReach::inReach(probe->mDistance, draw_distance, probe->mInReach);
+            relevant += (probe == mDefaultProbe || probe->isRelevant()) ? 1 : 0;
+        }
+        mRelevantProbeCount = ALProbeReach::stepRelevant(relevant, mRelevantProbeCount);
+    }
+
 
     bool did_update = false;
 
-    static LLCachedControl<S32> sDetail(gSavedSettings, "RenderReflectionProbeDetail", -1);
-    static LLCachedControl<S32> sLevel(gSavedSettings, "RenderReflectionProbeLevel", 3);
-
-    bool realtime = sDetail >= (S32)LLReflectionMapManager::DetailLevel::REALTIME;
+    bool realtime = mRenderReflectionProbeDetail >= (S32)LLReflectionMapManager::DetailLevel::REALTIME;
 
     LLReflectionMap* closestDynamic = nullptr;
 
     LLReflectionMap* oldestProbe = nullptr;
     LLReflectionMap* oldestOccluded = nullptr;
+
+    // Occlusion state only means anything for as long as the queries that produce it keep
+    // running, and they stop whenever LLPipeline::sUseOcclusion drops out of its "query"
+    // level -- the UseOcclusion setting, a feature-table veto, or simply turning on wireframe.
+    // Nothing used to clear mOccluded when that happened, so every probe that was occluded at
+    // that instant stayed occluded for the rest of the session: dropped by getReflectionMaps,
+    // skipped by the neighbour packer, and unable to recover, because recovering needs a query
+    // result and no query would ever run again. The one probe that escaped was whichever one
+    // the camera stood inside, since that path answers false before issuing anything.
+    if (LLPipeline::sUseOcclusion <= 1)
+    {
+        for (auto& probe : mProbes)
+        {
+            probe->clearOcclusion();
+        }
+    }
+
+    // Work out which automatic probes a manual probe has made redundant.
+    //
+    // An automatic probe is a fallback for space nobody placed a probe in. Where a placed probe
+    // has swallowed its whole influence volume it can no longer change a single pixel -- see
+    // ALProbeEclipse for what "swallowed" has to mean for that to be true of each volume shape --
+    // so the cube slot and the place in the update queue it holds are pure waste. Only probes
+    // that are actually rendering get to evict anything, or a probe still generating would
+    // leave a hole where the one it displaced used to be. Every automatic probe is asked of
+    // every placed one, each placed probe's shape worked out once a frame, and a pair whose
+    // centres lie farther apart than the placed probe could swallow across is turned away first.
+    {
+        LL_PROFILE_ZONE_NAMED_CATEGORY_DISPLAY("rmmu - manual eclipse");
+
+        // Slack, applied in whichever direction preserves the current state: a probe sitting on
+        // the boundary of a manual probe that is moving would otherwise flip every frame, and
+        // each flip costs it a full twelve-pass regeneration.
+        const F32 ECLIPSE_HYSTERESIS = 0.5f;
+
+        mEclipse.clear(ECLIPSE_HYSTERESIS);
+
+        for (auto& probe : mProbes)
+        {
+            if (probe != mDefaultProbe && probe->mViewerObject && probe->mComplete &&
+                probe->mCubeIndex != -1 && probe->mFadeIn >= 1.f && probe->isRelevant())
+            {
+                probe->addEclipser(mEclipse);
+            }
+        }
+
+        for (auto& probe : mProbes)
+        {
+            if (probe == mDefaultProbe || probe->mViewerObject)
+            { // only automatic probes are ever displaced
+                continue;
+            }
+
+            F32 margin = probe->mInsideManualProbe ? ECLIPSE_HYSTERESIS : -ECLIPSE_HYSTERESIS;
+            probe->mInsideManualProbe = mEclipse.size() > 0 &&
+                mEclipse.eclipses(LLVector3(probe->mOrigin.getF32ptr()), probe->mRadius, margin);
+        }
+    }
+
+    // A probe that stopped being relevant partway through its twelve passes is dropped rather than
+    // finished, by the same rule the scheduling loop below uses to skip one. Every remaining pass
+    // renders the whole scene for a probe that is about to lose its cube slot in the release pass,
+    // or, when whatever registered it is gone, to be deleted outright. It comes after the eclipse
+    // pass above so that it judges on this frame's mInsideManualProbe, as the scheduling loop does:
+    // judged on last frame's, a probe whose eclipser had just gone would be abandoned here, found
+    // relevant again a few lines later, and start its twelve passes over.
+    if (mUpdatingProbe != nullptr && mUpdatingProbe != mDefaultProbe && !mUpdatingProbe->isRelevant())
+    {
+        abandonProbeUpdate();
+    }
 
     if (mUpdatingProbe != nullptr)
     {
@@ -291,7 +485,34 @@ void LLReflectionMapManager::update()
         doProbeUpdate();
     }
 
-    // update distance to camera for all probes
+    // Update distance to camera for all probes.
+    //
+    // This has to happen before the sort below, before the cube slot handout that follows it,
+    // and before check_priority's tie-break -- all three consume mDistance. It used to be done
+    // inside the scheduling loop further down, one frame after the sort that reads it, and only
+    // for probes that loop did not skip: an irrelevant probe, or any probe at all while paused,
+    // kept whatever value it last held and sorted on that. A newly created probe holds -1, which
+    // is nearer than anything real.
+    for (auto& probe : mProbes)
+    {
+        if (probe == mDefaultProbe)
+        {
+            // 64m for the purposes of prioritization once it has been generated once, and a
+            // hard boost while it has not
+            probe->mDistance = probe->mComplete ? 64.f : -4096.f;
+            continue;
+        }
+
+        if (!probe->isRelevant())
+        { // sorts to the very back, so the release pass below reclaims its cube slot -- that
+          // pass only ever looks past mReflectionProbeCount, so a probe that stopped mattering
+          // while close to the camera used to hold its slot indefinitely
+            probe->mDistance = FLT_MAX;
+            continue;
+        }
+        // a relevant probe keeps the distance its reach was measured at
+    }
+
     std::sort(mProbes.begin()+1, mProbes.end(), CompareProbeDistance());
     llassert(mProbes[0] == mDefaultProbe);
     llassert(mProbes[0]->mCubeArray == mTexture);
@@ -299,19 +520,30 @@ void LLReflectionMapManager::update()
 
     // make sure we're assigning cube slots to the closest probes
 
-    // first free any cube indices for distant probes
-    for (U32 i = mReflectionProbeCount; i < mProbes.size(); ++i)
+    // first free any cube indices for distant probes, and for probes that can no longer affect
+    // anything. The second case was unreachable before: relevance had no bearing on the sort, so
+    // an irrelevant probe near the camera sat inside the budget and held its slot indefinitely,
+    // while still being complete enough for getReflectionMaps to keep handing it to the shader.
+    // Index 0 is the default probe and is never released.
+    for (U32 i = 1; i < mProbes.size(); ++i)
     {
         LLReflectionMap* probe = mProbes[i];
         llassert(probe != nullptr);
 
-        if (probe->mCubeIndex != -1 && mUpdatingProbe != probe)
+        if (probe && probe->mCubeIndex != -1 && mUpdatingProbe != probe &&
+            (i >= mReflectionProbeCount || !probe->isRelevant()))
         { // free this index
             mCubeFree.push_back(probe->mCubeIndex);
 
             probe->mCubeArray = nullptr;
             probe->mCubeIndex = -1;
             probe->mComplete = false;
+            probe->mFadeIn = 0;
+            // Cleared with the rest of the render state. A probe that gets a slot back later
+            // would otherwise start out culled by a query taken back when it still had
+            // something to show, and need two more occlusion passes to say so -- on top of the
+            // twelve it needs to regenerate.
+            probe->clearOcclusion();
         }
     }
 
@@ -323,7 +555,10 @@ void LLReflectionMapManager::update()
         // find the closest probe that needs a cube index
         LLReflectionMap* probe = mProbes[i];
 
-        if (probe->mCubeIndex == -1)
+        // Relevance checked here as well as in the release pass above. When there are fewer
+        // probes than slots every probe is inside the budget, so without this an irrelevant one
+        // would be handed a slot and have it taken back on the next frame, forever.
+        if (probe->mCubeIndex == -1 && probe->isRelevant())
         {
             S32 idx = allocateCubeIndex();
             llassert(idx > 0); //if we're still in this loop, mCubeFree should not be empty and allocateCubeIndex should be returning good indices
@@ -335,46 +570,35 @@ void LLReflectionMapManager::update()
     for (unsigned int i = 0; i < mProbes.size(); ++i)
     {
         LLReflectionMap* probe = mProbes[i];
-        if (probe->getNumRefs() == 1)
-        { // no references held outside manager, delete this probe
-            deleteProbe(i);
-            --i;
-            continue;
-        }
-
-        if (probe != mDefaultProbe.get() &&
+        if (probe != mDefaultProbe &&
             (!probe->isRelevant() || mPaused))
         { // skip irrelevant probes (or all non-default probes if paused)
             continue;
-        }
-
-        LLVector4a d;
-
-        if (probe != mDefaultProbe.get())
-        {
-            if (probe->mViewerObject) //make sure probes track the viewer objects they are attached to
-            {
-                probe->mOrigin.load3(probe->mViewerObject->getPositionAgent().mV);
-            }
-            d.setSub(camera_pos, probe->mOrigin);
-            probe->mDistance = d.getLength3().getF32() - probe->mRadius;
-        }
-        else if (probe->mComplete)
-        {
-            // make default probe have a distance of 64m for the purposes of prioritization (if it's already been generated once)
-            probe->mDistance = 64.f;
-        }
-        else
-        {
-            probe->mDistance = -4096.f; //boost priority of default probe when it's not complete
         }
 
         if (probe->mComplete)
         {
             probe->autoAdjustOrigin();
             probe->mFadeIn = llmin((F32) (probe->mFadeIn + gFrameIntervalSeconds), 1.f);
+
+            // Rebuild the neighbour graph once the influence volume has drifted away from the
+            // one it was built against.
+            //
+            // The shader stops its scan at the first probe covering a pixel and then considers
+            // only that probe's neighbours, which is sound only while the graph is current: two
+            // probes that both contain a point necessarily intersect, so the second is reachable
+            // from the first. The graph was only ever rebuilt when a probe finished a full
+            // twelve-pass update, so a probe riding a moving object described where it used to
+            // be, and a pixel it covered could be skipped outright because whichever probe the
+            // scan started from had never heard of it. Rebuilding here also fixes the other
+            // side, since the search phase writes into both lists.
+            if (probe->neighborsAreStale())
+            {
+                updateNeighbors(probe);
+            }
         }
-        if (probe->mOccluded && probe->mComplete)
+        // Out of view, a probe shows nothing either, and is passed over the same way.
+        if ((probe->mOccluded || probe->mOutOfView) && probe->mComplete)
         {
             if (oldestOccluded == nullptr)
             {
@@ -403,6 +627,13 @@ void LLReflectionMapManager::update()
         {
             closestDynamic = probe;
         }
+
+        if (mRenderReflectionProbeLevel == 0)
+        {
+            // only update default probe when coverage is set to none
+            llassert(probe == mDefaultProbe);
+            break;
+        }
     }
 
     if (realtime && closestDynamic != nullptr)
@@ -429,12 +660,12 @@ void LLReflectionMapManager::update()
     static LLCachedControl<F32> sUpdatePeriod(gSavedSettings, "RenderDefaultProbeUpdatePeriod", 2.f);
     if ((gFrameTimeSeconds - mDefaultProbe->mLastUpdateTime) < sUpdatePeriod)
     {
-        if (sLevel == 0)
+        if (mRenderReflectionProbeLevel == 0)
         { // when probes are disabled don't update the default probe more often than the prescribed update period
             oldestProbe = nullptr;
         }
     }
-    else if (sLevel > 0)
+    else if (mRenderReflectionProbeLevel > 0)
     { // when probes are enabled don't update the default probe less often than the prescribed update period
       oldestProbe = mDefaultProbe;
     }
@@ -460,8 +691,21 @@ void LLReflectionMapManager::update()
     }
 }
 
+void LLReflectionMapManager::refreshSettings()
+{
+    mRenderReflectionProbeDetail = gSavedSettings.getS32("RenderReflectionProbeDetail");
+    mRenderReflectionProbeLevel = gSavedSettings.getS32("RenderReflectionProbeLevel");
+    mRenderReflectionProbeCount = gSavedSettings.getU32("RenderReflectionProbeCount");
+    mRenderReflectionProbeDynamicAllocation = gSavedSettings.getS32("RenderReflectionProbeDynamicAllocation");
+}
+
 LLReflectionMap* LLReflectionMapManager::addProbe(LLSpatialGroup* group)
 {
+    if (!LLPipeline::sReflectionProbesEnabled)
+    {
+        return nullptr;
+    }
+
     LLReflectionMap* probe = new LLReflectionMap();
     probe->mGroup = group;
 
@@ -490,6 +734,11 @@ LLReflectionMap* LLReflectionMapManager::addProbe(LLSpatialGroup* group)
     return probe;
 }
 
+U32 LLReflectionMapManager::probeCount()
+{
+    return mDynamicProbeCount;
+}
+
 struct CompareProbeDepth
 {
     bool operator()(const LLReflectionMap* lhs, const LLReflectionMap* rhs)
@@ -502,23 +751,48 @@ void LLReflectionMapManager::getReflectionMaps(std::vector<LLReflectionMap*>& ma
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
 
-    const LLMatrix4a modelview = gGLModelView;
+    const LLMatrix4a& modelview = LLViewerCamera::getCurrent().getModelview();
     LLVector4a oa; // scratch space for transformed origin
+
+    // Occlusion is measured from the main camera, so it says nothing about what a probe capture
+    // rendering from somewhere else can see. llviewerdisplay stops the queries for the duration
+    // of a snapshot for exactly that reason -- "don't read or write it during cube snapshots" --
+    // but only the write half was ever honoured, and this is the read. Without it every capture
+    // omits whatever the player happens not to be looking at, and bakes that into the probe. A
+    // snapshot queries none (LLPipeline::doOcclusion) and keeps the main view's: its camera is the
+    // main one, or a tile of it, so the probes that view hides are hidden from it too, and none of
+    // them takes the slot of one it sees. A 360 capture's faces look elsewhere, and shade with
+    // every probe.
+    const bool honor_occlusion = !gCubeSnapshot && !gSnapshotOffMainView;
+
+    // Those views also leave out what lies outside the camera's frustum, judged on this frame's camera. The occlusion
+    // queries take no probe outside it (doOcclusion), whose answer would come frames after the view turned back to it.
+    //
+    // Occlusion leaves out only the automatic probes. A query's answer is three frames old at the least
+    // (ALQueryPool::MIN_RESULT_AGE), so a probe a wall hid stays out for those frames after the camera has come round
+    // it. An automatic probe overlaps its neighbours, which stand in for it meanwhile; a placed one has evicted the
+    // automatic probes it swallows (ALProbeEclipse), so nothing would but the default probe's sky. An occluded placed
+    // probe holds no pixel the view shows, and costs the pixels only the test that it does not.
+    LLViewerCamera& camera = LLViewerCamera::instance();
 
     U32 count = 0;
     U32 lastIdx = 0;
     for (U32 i = 0; count < maps.size() && i < mProbes.size(); ++i)
     {
-        mProbes[i]->mLastBindTime = gFrameTimeSeconds; // something wants to use this probe, indicate it's been requested
-        if (mProbes[i]->mCubeIndex != -1)
+        // Every probe that does not make the list gets its index cleared, not just the ones
+        // without a cube slot. A probe that is occluded or not yet complete used to keep the
+        // index it held on some earlier frame, and that slot now belongs to a different probe:
+        // the neighbour packer rejects -1 but has no way to tell a stale index from a live one,
+        // so a neighbour entry could point at an unrelated probe.
+        if (mProbes[i]->mCubeIndex != -1 && mProbes[i]->mComplete &&
+            !(mForceDefaultProbe && mProbes[i] != mDefaultProbe) &&
+            !(honor_occlusion && ((mProbes[i]->mOccluded && mProbes[i]->mViewerObject.isNull()) ||
+                                  (mProbes[i] != mDefaultProbe && !probe_in_view(camera, mProbes[i])))))
         {
-            if (!mProbes[i]->mOccluded && mProbes[i]->mComplete)
-            {
-                maps[count++] = mProbes[i];
-                modelview.affineTransform(mProbes[i]->mOrigin, oa);
-                mProbes[i]->mMinDepth = -oa.getF32ptr()[2] - mProbes[i]->mRadius;
-                mProbes[i]->mMaxDepth = -oa.getF32ptr()[2] + mProbes[i]->mRadius;
-            }
+            maps[count++] = mProbes[i];
+            modelview.affineTransform(mProbes[i]->mOrigin, oa);
+            mProbes[i]->mMinDepth = -oa.getF32ptr()[2] - mProbes[i]->mRadius;
+            mProbes[i]->mMaxDepth = -oa.getF32ptr()[2] + mProbes[i]->mRadius;
         }
         else
         {
@@ -572,10 +846,21 @@ LLReflectionMap* LLReflectionMapManager::registerSpatialGroup(LLSpatialGroup* gr
 
 LLReflectionMap* LLReflectionMapManager::registerViewerObject(LLViewerObject* vobj)
 {
+    if (!LLPipeline::sReflectionProbesEnabled)
+    {
+        return nullptr;
+    }
+
     llassert(vobj != nullptr);
 
     LLReflectionMap* probe = new LLReflectionMap();
     probe->mViewerObject = vobj;
+    // A placed probe, and it is one from the moment it exists. This used to be derived inside
+    // autoAdjustOrigin, which is a placement pass and does not run on a probe until it has
+    // already won a cube slot -- so a new manual probe carried an automatic probe's priority
+    // through the sort that hands slots out, and in a region with none free it could never
+    // reach the code that would have told the sort otherwise.
+    probe->mPriority = 1;
     probe->mOrigin.load3(vobj->getPositionAgent().mV);
 
     if (gCubeSnapshot)
@@ -602,12 +887,35 @@ S32 LLReflectionMapManager::allocateCubeIndex()
     return -1;
 }
 
-void LLReflectionMapManager::deleteProbe(U32 i)
+void LLReflectionMapManager::deleteUnreferencedProbes()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
-    LLReflectionMap* probe = mProbes[i];
+    // Probes grow with the regions: a 64-probe grid for each region's terrain, and one for each 16 m node of its
+    // volumes. Erasing each probe gone from the middle of the list took time growing with the square of them, when a
+    // region left took its probes all at once. Now each is released and let go of where it stands, and the list is
+    // closed up once, keeping the rest in their distance order.
+    bool any = false;
+    for (U32 i = 1; i < mProbes.size(); ++i)
+    {
+        LLPointer<LLReflectionMap>& probe = mProbes[i];
+        if (probe->getNumRefs() == 1)
+        { // no references held outside manager, delete this probe
+            releaseProbe(probe);
+            probe = nullptr;
+            any = true;
+        }
+    }
+    if (any)
+    {
+        mProbes.erase(std::remove_if(mProbes.begin() + 1, mProbes.end(),
+                                     [](const LLPointer<LLReflectionMap>& probe) { return probe.isNull(); }),
+                      mProbes.end());
+    }
+}
 
-    llassert(probe != mDefaultProbe.get());
+void LLReflectionMapManager::releaseProbe(LLReflectionMap* probe)
+{
+    llassert(probe != mDefaultProbe);
 
     if (probe->mCubeIndex != -1)
     { // mark the cube index used by this probe as being free
@@ -615,8 +923,7 @@ void LLReflectionMapManager::deleteProbe(U32 i)
     }
     if (mUpdatingProbe == probe)
     {
-        mUpdatingProbe = nullptr;
-        mUpdatingFace = 0;
+        abandonProbeUpdate();
     }
 
     // remove from any Neighbors lists
@@ -626,8 +933,18 @@ void LLReflectionMapManager::deleteProbe(U32 i)
         llassert(iter != other->mNeighbors.end());
         other->mNeighbors.erase(iter);
     }
+}
 
-    mProbes.erase(mProbes.begin() + i);
+void LLReflectionMapManager::abandonProbeUpdate()
+{
+    mUpdatingProbe = nullptr;
+    mUpdatingFace = 0;
+
+    // The irradiance half runs first and the radiance half is what marks a probe complete. Left
+    // set, this would start the next probe on its radiance half: it would skip the irradiance
+    // projection altogether and be marked complete on whatever SH coefficients its slot's
+    // previous owner left behind.
+    mRadiancePass = false;
 }
 
 
@@ -675,6 +992,8 @@ void LLReflectionMapManager::doProbeUpdate()
 // In effect this simulates single-bounce lighting.
 void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
+    LL_PROFILE_GPU_ZONE("probe update");
     // hacky hot-swap of camera specific render targets
     gPipeline.mRT = &gPipeline.mAuxillaryRT;
 
@@ -685,7 +1004,7 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
         mLightScale = max_local_light_ambiance / probe->getAmbiance();
     }
 
-    if (probe == mDefaultProbe.get())
+    if (probe == mDefaultProbe)
     {
         touch_default_probe(probe);
 
@@ -701,6 +1020,7 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
     }
     else
     {
+        llassert(mRenderReflectionProbeLevel > 0); // should never update a probe that's not the default probe if reflection coverage is none
         probe->update(mRenderTarget.getWidth(), face);
     }
 
@@ -731,30 +1051,28 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
         gGL.flush();
         U32 res = mProbeResolution * 2;
 
-        static LLStaticHashedString resScale("resScale");
-        static LLStaticHashedString direction("direction");
-        static LLStaticHashedString znear("znear");
-        static LLStaticHashedString zfar("zfar");
-
         LLRenderTarget* screen_rt = &gPipeline.mAuxillaryRT.screen;
 
-        // perform a gaussian blur on the super sampled render before downsampling
+        // perform a gaussian blur on the super sampled render before downsampling. A capture the
+        // size of mip 0 (ALProbeSuperSample 1) has nothing to downsample, and the blur would only
+        // soften it.
+        if (screen_rt->getWidth() != mMipChain[0].getWidth())
         {
             gGaussianProgram.bind();
-            gGaussianProgram.uniform1f(resScale, 1.f / (mProbeResolution * 2));
-            S32 diffuseChannel = gGaussianProgram.enableTexture(LLShaderMgr::DEFERRED_DIFFUSE, LLTexUnit::TT_TEXTURE);
+            gGaussianProgram.uniform1f(LLShaderMgr::RES_SCALE, 1.f / (mProbeResolution * 2));
+            S32 diffuseChannel = gGaussianProgram.enableTexture(LLShaderMgr::DEFERRED_DIFFUSE);
 
             // horizontal
-            gGaussianProgram.uniform2f(direction, 1.f, 0.f);
-            gGL.getTexUnit(diffuseChannel)->bind(screen_rt);
+            gGaussianProgram.uniform2f(LLShaderMgr::DIRECTION, 1.f, 0.f);
+            gGL.getTextureSlot(diffuseChannel)->bind(screen_rt);
             mRenderTarget.bindTarget();
             gPipeline.mScreenTriangleVB->setBuffer();
             gPipeline.mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
             mRenderTarget.flush();
 
             // vertical
-            gGaussianProgram.uniform2f(direction, 0.f, 1.f);
-            gGL.getTexUnit(diffuseChannel)->bind(&mRenderTarget);
+            gGaussianProgram.uniform2f(LLShaderMgr::DIRECTION, 0.f, 1.f);
+            gGL.getTextureSlot(diffuseChannel)->bind(&mRenderTarget);
             screen_rt->bindTarget();
             gPipeline.mScreenTriangleVB->setBuffer();
             gPipeline.mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
@@ -762,10 +1080,10 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
         }
 
 
-        S32 mips = (S32)(log2((F32)mProbeResolution) + 0.5f);
+        S32 mips = (S32)probe_mip_count(mProbeResolution);
 
         gReflectionMipProgram.bind();
-        S32 diffuseChannel = gReflectionMipProgram.enableTexture(LLShaderMgr::DEFERRED_DIFFUSE, LLTexUnit::TT_TEXTURE);
+        S32 diffuseChannel = gReflectionMipProgram.enableTexture(LLShaderMgr::DEFERRED_DIFFUSE);
 
         for (int i = 0; i < mMipChain.size(); ++i)
         {
@@ -773,15 +1091,15 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
             mMipChain[i].bindTarget();
             if (i == 0)
             {
-                gGL.getTexUnit(diffuseChannel)->bind(screen_rt);
+                gGL.getTextureSlot(diffuseChannel)->bind(screen_rt);
             }
             else
             {
-                gGL.getTexUnit(diffuseChannel)->bind(&(mMipChain[i - 1]));
+                gGL.getTextureSlot(diffuseChannel)->bind(&(mMipChain[i - 1]));
             }
 
 
-            gReflectionMipProgram.uniform1f(resScale, 1.f/(mProbeResolution*2));
+            gReflectionMipProgram.uniform1f(LLShaderMgr::RES_SCALE, 1.f/(mProbeResolution*2));
 
             gPipeline.mScreenTriangleVB->setBuffer();
             gPipeline.mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
@@ -795,7 +1113,7 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
                 LL_PROFILE_GPU_ZONE("probe mip copy");
                 mTexture->bind(0);
                 //glCopyTexSubImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, mip, 0, 0, probe->mCubeIndex * 6 + face, 0, 0, res, res);
-                glCopyTexSubImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, mip, 0, 0, sourceIdx * 6 + face, 0, 0, res, res);
+                mTexture->copyFaceFromFramebuffer(mip, sourceIdx, face, res);
                 //if (i == 0)
                 //{
                     //glCopyTexSubImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, mip, 0, 0, probe->mCubeIndex * 6 + face, 0, 0, res, res);
@@ -809,24 +1127,23 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
         gGL.matrixMode(gGL.MM_MODELVIEW);
         gGL.popMatrix();
 
-        gGL.getTexUnit(diffuseChannel)->unbind(LLTexUnit::TT_TEXTURE);
+        gGL.getTextureSlot(diffuseChannel)->unbind();
         gReflectionMipProgram.unbind();
     }
 
     if (face == 5)
     {
-        mMipChain[0].bindTarget();
-        static LLStaticHashedString sSourceIdx("sourceIdx");
-
         if (isRadiancePass())
         {
+            mMipChain[0].bindTarget();
+
             //generate radiance map (even if this is not the irradiance map, we need the mip chain for the irradiance map)
             gRadianceGenProgram.bind();
             mVertexBuffer->setBuffer();
 
-            S32 channel = gRadianceGenProgram.enableTexture(LLShaderMgr::REFLECTION_PROBES, LLTexUnit::TT_CUBE_MAP_ARRAY);
+            S32 channel = gRadianceGenProgram.enableTexture(LLShaderMgr::REFLECTION_PROBES);
             mTexture->bind(channel);
-            gRadianceGenProgram.uniform1i(sSourceIdx, sourceIdx);
+            gRadianceGenProgram.uniform1i(LLShaderMgr::SOURCE_IDX, sourceIdx);
             gRadianceGenProgram.uniform1f(LLShaderMgr::REFLECTION_PROBE_MAX_LOD, mMaxProbeLOD);
             gRadianceGenProgram.uniform1f(LLShaderMgr::REFLECTION_PROBE_STRENGTH, 1.f);
 
@@ -835,13 +1152,10 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
             for (int i = 0; i < mMipChain.size(); ++i)
             {
                 LL_PROFILE_GPU_ZONE("probe radiance gen");
-                static LLStaticHashedString sMipLevel("mipLevel");
-                static LLStaticHashedString sRoughness("roughness");
-                static LLStaticHashedString sWidth("u_width");
 
-                gRadianceGenProgram.uniform1f(sRoughness, (F32)i / (F32)(mMipChain.size() - 1));
-                gRadianceGenProgram.uniform1f(sMipLevel, (GLfloat)i);
-                gRadianceGenProgram.uniform1i(sWidth, mProbeResolution);
+                gRadianceGenProgram.uniform1f(LLShaderMgr::ROUGHNESS, (F32)i / (F32)(mMipChain.size() - 1));
+                gRadianceGenProgram.uniform1f(LLShaderMgr::MIP_LEVEL, (GLfloat)i);
+                gRadianceGenProgram.uniform1i(LLShaderMgr::U_WIDTH, mProbeResolution);
 
                 for (int cf = 0; cf < 6; ++cf)
                 { // for each cube face
@@ -854,67 +1168,123 @@ void LLReflectionMapManager::updateProbeFace(LLReflectionMap* probe, U32 face)
 
                     mVertexBuffer->drawArrays(gGL.TRIANGLE_STRIP, 0, 4);
 
-                    glCopyTexSubImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, i, 0, 0, probe->mCubeIndex * 6 + cf, 0, 0, res, res);
+                    mTexture->copyFaceFromFramebuffer(i, probe->mCubeIndex, cf, res);
                 }
 
                 if (i != mMipChain.size() - 1)
                 {
                     res /= 2;
-                    glViewport(0, 0, res, res);
+                    gGL.setViewport(0, 0, res, res);
                 }
             }
 
             gRadianceGenProgram.unbind();
+            mMipChain[0].flush();
         }
         else
         {
-            //generate irradiance map
-            gIrradianceGenProgram.bind();
-            S32 channel = gIrradianceGenProgram.enableTexture(LLShaderMgr::REFLECTION_PROBES, LLTexUnit::TT_CUBE_MAP_ARRAY);
-            mTexture->bind(channel);
+            LL_PROFILE_GPU_ZONE("probe sh project");
 
-            gIrradianceGenProgram.uniform1i(sSourceIdx, sourceIdx);
-            gIrradianceGenProgram.uniform1f(LLShaderMgr::REFLECTION_PROBE_MAX_LOD, mMaxProbeLOD);
+            // Nine coefficients replace the 16x16x6 irradiance cubemap this used to convolve.
+            // The old pass re-integrated the environment once per output texel; this integrates
+            // it once, into the only nine numbers irradiance actually has.
+            //
+            // Integrate the mip ALProbeSHProjectionRes asks for, not mip 0. Averaging texels
+            // before an integral does not change the integral, and the target basis cannot
+            // represent anything the finer mip would add.
+            S32 sh_mip = 0;
+            const U32 sh_res = shProjectionRes(sh_mip);
 
-            mVertexBuffer->setBuffer();
-            int start_mip = 0;
-            // find the mip target to start with based on irradiance map resolution
-            for (start_mip = 0; start_mip < mMipChain.size(); ++start_mip)
+            // The last draw is the same for both forms below: four fragments write this probe's
+            // packed row of mSHCoeffs. This probe owns one row and must not disturb any other, so
+            // the viewport is the write mask -- the target is never cleared.
+            auto draw_coefficients = [&](LLGLSLShader& program)
             {
-                if (mMipChain[start_mip].getWidth() == LL_IRRADIANCE_MAP_RESOLUTION)
+                program.uniform1i(LLShaderMgr::U_WIDTH, (S32)sh_res);
+
+                mSHCoeffs.bindTarget();
+                gGL.setViewport(0, probe->mCubeIndex, LL_SH_PACKED_TEXELS, 1);
+
+                mVertexBuffer->setBuffer();
+                mVertexBuffer->drawArrays(gGL.TRIANGLE_STRIP, 0, 4);
+
+                mSHCoeffs.flush();
+                program.unbind();
+            };
+
+            static LLCachedControl<bool> two_pass(gSavedSettings, "ALProbeSHProjectionTwoPass", true);
+            const U32 sh_rows = 6 * sh_res;
+            if (two_pass && mSHPartial.isComplete() && mSHPartial.getHeight() == sh_rows)
+            {
+                // Row-parallel form: 9 x 6R fragments each integrate one face row into
+                // mSHPartial, then four fragments add the rows and pack them. The single-pass form
+                // below serialises the whole cube inside each of four fragments, which is what made
+                // it a multi-millisecond stall however few texels it read.
                 {
-                    break;
-                }
-            }
+                    LL_PROFILE_GPU_ZONE("probe sh rows");
+                    gSHProjectionRowsProgram.bind();
+                    S32 channel = gSHProjectionRowsProgram.enableTexture(LLShaderMgr::REFLECTION_PROBES);
+                    mTexture->bind(channel);
 
-            //for (int i = start_mip; i < mMipChain.size(); ++i)
-            {
-                int i = start_mip;
-                LL_PROFILE_GPU_ZONE("probe irradiance gen");
-                glViewport(0, 0, mMipChain[i].getWidth(), mMipChain[i].getHeight());
-                for (int cf = 0; cf < 6; ++cf)
-                { // for each cube face
-                    LLCoordFrame frame;
-                    frame.lookAt(LLVector3(0, 0, 0), LLCubeMapArray::sClipToCubeLookVecs[cf], LLCubeMapArray::sClipToCubeUpVecs[cf]);
+                    gSHProjectionRowsProgram.uniform1i(LLShaderMgr::SOURCE_IDX, sourceIdx);
+                    gSHProjectionRowsProgram.uniform1f(LLShaderMgr::MIP_LEVEL, (GLfloat)sh_mip);
+                    gSHProjectionRowsProgram.uniform1i(LLShaderMgr::U_WIDTH, (S32)sh_res);
 
-                    F32 mat[16];
-                    frame.getOpenGLRotation(mat);
-                    gGL.loadMatrix(mat);
+                    mSHPartial.bindTarget();
+                    // bindTarget sets the viewport to the whole target, which is exactly this
+                    // strip; restated because the draw depends on it.
+                    gGL.setViewport(0, 0, LL_SH_COEFF_COUNT, sh_rows);
 
+                    mVertexBuffer->setBuffer();
                     mVertexBuffer->drawArrays(gGL.TRIANGLE_STRIP, 0, 4);
 
-                    S32 res = mMipChain[i].getWidth();
-                    mIrradianceMaps->bind(channel);
-                    glCopyTexSubImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, i - start_mip, 0, 0, probe->mCubeIndex * 6 + cf, 0, 0, res, res);
-                    mTexture->bind(channel);
+                    mSHPartial.flush();
+                    gSHProjectionRowsProgram.unbind();
+                }
+                {
+                    LL_PROFILE_GPU_ZONE("probe sh reduce");
+                    gSHProjectionReduceProgram.bind();
+                    // texelFetch source: point sampled, so nothing is filtered across rows
+                    gSHProjectionReduceProgram.bindTexture(LLShaderMgr::SH_PARTIAL, &mSHPartial, ALSamplers::PointClamp);
+                    draw_coefficients(gSHProjectionReduceProgram);
                 }
             }
+            else
+            {
+                // Single pass: four fragments each walk the whole cube. Kept for A/B captures
+                // and as the fallback when the partial target is not there.
+                gSHProjectionProgram.bind();
+                S32 channel = gSHProjectionProgram.enableTexture(LLShaderMgr::REFLECTION_PROBES);
+                mTexture->bind(channel);
+
+                gSHProjectionProgram.uniform1i(LLShaderMgr::SOURCE_IDX, sourceIdx);
+                gSHProjectionProgram.uniform1f(LLShaderMgr::MIP_LEVEL, (GLfloat)sh_mip);
+                draw_coefficients(gSHProjectionProgram);
+            }
         }
-
-        mMipChain[0].flush();
-
-        gIrradianceGenProgram.unbind();
     }
+}
+
+U32 LLReflectionMapManager::shProjectionRes(S32& mip) const
+{
+    // Face edge length the SH projection integrates over. Irradiance is band-limited to nine
+    // coefficients, so this only has to be fine enough not to alias the source before the
+    // integral -- it is not an output resolution and does not bound reconstruction quality.
+    // scripts/content_tools/check_sh_projection.py puts the 8x8 default within half a percent
+    // of a 128x128 integration; 4x4 is the floor, where that error passes one percent. The
+    // cost scales with the texel count, so 32 (the old fixed value) is sixteen times 8.
+    static LLCachedControl<S32> projection_res(gSavedSettings, "ALProbeSHProjectionRes", 8);
+    const U32 target = llmin((U32)llmax((S32)projection_res, 4), mProbeResolution);
+
+    // Every probe resolution writes mips down to 2x2, so the walk always reaches the target.
+    mip = 0;
+    U32 res = mProbeResolution;
+    while (res > target && (size_t)(mip + 1) < mMipChain.size())
+    {
+        res >>= 1;
+        ++mip;
+    }
+    return res;
 }
 
 void LLReflectionMapManager::reset()
@@ -938,12 +1308,26 @@ void LLReflectionMapManager::shift(const LLVector4a& offset)
     for (auto& probe : mProbes)
     {
         probe->mOrigin.add(offset);
+
+        // Carried along, because a rigid translation of every probe at once leaves the neighbour
+        // graph describing exactly the same geometry. Without this a region crossing would mark
+        // all of them stale on the same frame and rebuild the whole graph against itself.
+        if (probe->mNeighborRadius >= 0.f)
+        {
+            probe->mNeighborOrigin.add(offset);
+        }
     }
 }
 
 void LLReflectionMapManager::updateNeighbors(LLReflectionMap* probe)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
+
+    // Recorded whether or not there is a list to build. The default probe never has neighbours,
+    // and without this it would report itself stale on every frame forever.
+    probe->mNeighborOrigin = probe->mOrigin;
+    probe->mNeighborRadius = probe->mRadius;
+
     if (mDefaultProbe == probe)
     {
         return;
@@ -989,66 +1373,39 @@ void LLReflectionMapManager::updateUniforms()
     }
 
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
+    LL_PROFILE_GPU_ZONE("rmmu - uniforms")
 
-    // structure for packing uniform buffer object
-    // see class3/deferred/reflectionProbeF.glsl
-    struct ReflectionProbeData
+
+    // Have active manual probes live-track the object they're associated with, BEFORE anything
+    // derives from their origin or radius.
+    //
+    // getReflectionMaps takes mMinDepth/mMaxDepth from these values and sorts the array on
+    // mMinDepth, and refBucket -- which is the shader's lower bound for its scan -- is only
+    // valid while that sort holds. Refreshing afterwards, as this used to, described where the
+    // probe was in the bucket and uploaded where it is in refSphere, and a probe whose bucket
+    // entry no longer covers it is one the shader scans straight past. Manual probes are the
+    // only ones that get this refresh, so they were the only ones that could vanish from it.
+    for (auto& probe : mProbes)
     {
-        // for box probes, matrix that transforms from camera space to a [-1, 1] cube representing the bounding box of
-        // the box probe
-        LLMatrix4 refBox[LL_MAX_REFLECTION_PROBE_COUNT];
-
-        LLMatrix4 heroBox;
-
-        // for sphere probes, origin (xyz) and radius (w) of refmaps in clip space
-        LLVector4 refSphere[LL_MAX_REFLECTION_PROBE_COUNT];
-
-        // extra parameters
-        //  x - irradiance scale
-        //  y - radiance scale
-        //  z - fade in
-        //  w - znear
-        LLVector4 refParams[LL_MAX_REFLECTION_PROBE_COUNT];
-
-        LLVector4 heroSphere;
-
-        // indices used by probe:
-        //  [i][0] - cubemap array index for this probe
-        //  [i][1] - index into "refNeighbor" for probes that intersect this probe
-        //  [i][2] - number of probes  that intersect this probe, or -1 for no neighbors
-        //  [i][3] - priority (probe type stored in sign bit - positive for spheres, negative for boxes)
-        GLint refIndex[LL_MAX_REFLECTION_PROBE_COUNT][4];
-
-        // list of neighbor indices
-        GLint refNeighbor[4096];
-
-        GLint refBucket[256][4]; //lookup table for which index to start with for the given Z depth
-        // numbrer of active refmaps
-        GLint refmapCount;
-
-        GLint     heroShape;
-        GLint     heroMipCount;
-        GLint     heroProbeCount;
-    };
+        probe->syncToViewerObject();
+    }
 
     mReflectionMaps.resize(mReflectionProbeCount);
     getReflectionMaps(mReflectionMaps);
-
-    ReflectionProbeData rpd;
 
     F32 minDepth[256];
 
     for (int i = 0; i < 256; ++i)
     {
-        rpd.refBucket[i][0] = mReflectionProbeCount;
-        rpd.refBucket[i][1] = mReflectionProbeCount;
-        rpd.refBucket[i][2] = mReflectionProbeCount;
-        rpd.refBucket[i][3] = mReflectionProbeCount;
+        mProbeData.refBucket[i][0] = mReflectionProbeCount;
+        mProbeData.refBucket[i][1] = mReflectionProbeCount;
+        mProbeData.refBucket[i][2] = mReflectionProbeCount;
+        mProbeData.refBucket[i][3] = mReflectionProbeCount;
         minDepth[i] = FLT_MAX;
     }
 
     // load modelview matrix into matrix 4a
-    LLMatrix4a modelview = gGLModelView;
+    const LLMatrix4a& modelview = LLViewerCamera::getCurrent().getModelview();
     LLVector4a oa; // scratch space for transformed origin
 
     S32 count = 0;
@@ -1057,12 +1414,16 @@ void LLReflectionMapManager::updateUniforms()
     LLEnvironment& environment = LLEnvironment::instance();
     LLSettingsSky::ptr_t psky = environment.getCurrentSky();
 
-    static LLCachedControl<bool> should_auto_adjust(gSavedSettings, "RenderSkyAutoAdjustLegacy", true);
+    static LLCachedControl<bool> should_auto_adjust(gSavedSettings, "RenderSkyAutoAdjustLegacy", false);
     F32 minimum_ambiance = psky->getReflectionProbeAmbiance(should_auto_adjust);
 
     bool is_ambiance_pass = gCubeSnapshot && !isRadiancePass();
     F32 ambscale = is_ambiance_pass ? 0.f : 1.f;
+    ambscale *= mResetFade;
+    ambscale = llmax(0, ambscale);
     F32 radscale = is_ambiance_pass ? 0.5f : 1.f;
+    radscale *= mResetFade;
+    radscale = llmax(0, radscale);
 
     for (auto* refmap : mReflectionMaps)
     {
@@ -1071,7 +1432,7 @@ void LLReflectionMapManager::updateUniforms()
             break;
         }
 
-        if (refmap != mDefaultProbe.get())
+        if (refmap != mDefaultProbe)
         {
             // bucket search data
             // theory of operation:
@@ -1088,7 +1449,7 @@ void LLReflectionMapManager::updateUniforms()
                 if (refmap->mMinDepth < minDepth[i])
                 {
                     minDepth[i] = refmap->mMinDepth;
-                    rpd.refBucket[i][0] = refmap->mProbeIndex;
+                    mProbeData.refBucket[i][0] = refmap->mProbeIndex;
                 }
             }
         }
@@ -1098,45 +1459,31 @@ void LLReflectionMapManager::updateUniforms()
 
         llassert(refmap->mCubeIndex >= 0); // should always be  true, if not, getReflectionMaps is bugged
 
-        {
-            if (refmap->mViewerObject && refmap->mViewerObject->getVolume())
-            { // have active manual probes live-track the object they're associated with
-                LLVOVolume* vobj = (LLVOVolume*)refmap->mViewerObject;
+        modelview.affineTransform(refmap->mOrigin, oa);
+        mProbeData.refSphere[count].set(oa.getF32ptr());
+        mProbeData.refSphere[count].mV[3] = refmap->mRadius;
 
-                refmap->mOrigin.load3(vobj->getPositionAgent().mV);
-
-                if (vobj->getReflectionProbeIsBox())
-                {
-                    LLVector3 s = vobj->getScale().scaledVec(LLVector3(0.5f, 0.5f, 0.5f));
-                    refmap->mRadius = s.magVec();
-                }
-                else
-                {
-                    refmap->mRadius = refmap->mViewerObject->getScale().mV[0] * 0.5f;
-                }
-            }
-            modelview.affineTransform(refmap->mOrigin, oa);
-            rpd.refSphere[count].set(oa.getF32ptr());
-            rpd.refSphere[count].mV[3] = refmap->mRadius;
-        }
-
-        rpd.refIndex[count][0] = refmap->mCubeIndex;
+        mProbeData.refIndex[count][0] = refmap->mCubeIndex;
         llassert(nc % 4 == 0);
-        rpd.refIndex[count][1] = nc / 4;
-        rpd.refIndex[count][3] = refmap->mPriority;
+        mProbeData.refIndex[count][1] = nc / 4;
+        mProbeData.refIndex[count][3] = refmap->mPriority;
 
         // for objects that are reflection probes, use the volume as the influence volume of the probe
         // only possibile influence volumes are boxes and spheres, so detect boxes and treat everything else as spheres
-        if (refmap->getBox(rpd.refBox[count]))
+        if (refmap->getBox(mProbeData.refBox[count]))
         { // negate priority to indicate this probe has a box influence volume
-            rpd.refIndex[count][3] = -rpd.refIndex[count][3];
+            // Negated from at least 1, because -0 and 0 are the same integer: a box probe that
+            // reached here with priority 0 would be read back as an automatic SPHERE, losing
+            // both its shape and its precedence. A box influence volume only exists on a probe
+            // attached to a viewer object, which is a manual probe by definition.
+            mProbeData.refIndex[count][3] = -llmax(mProbeData.refIndex[count][3], 1);
         }
 
-        rpd.refParams[count].set(
+        mProbeData.refParams[count].set(
             llmax(minimum_ambiance, refmap->getAmbiance())*ambscale, // ambiance scale
             radscale, // radiance scale
             refmap->mFadeIn, // fade in weight
-            oa.getF32ptr()[2] - refmap->mRadius); // z near
+            refmap->mMinDepth); // the sort key; the shader's scan stops past the pixel's depth
 
         S32 ni = nc; // neighbor ("index") - index into refNeighbor to write indices for current reflection probe's neighbors
         {
@@ -1152,14 +1499,20 @@ void LLReflectionMapManager::updateUniforms()
                     break;
                 }
 
+                // mProbeIndex alone decides this. getReflectionMaps clears it on every probe it
+                // leaves out, so it already carries occlusion, completeness and the cube slot,
+                // and it is the only one of those that agrees with the list the shader will
+                // actually index. Re-testing mOccluded here would disagree with it during a
+                // cube snapshot, where occlusion measured from the main camera is ignored:
+                // the probe would be in the scan list and unreachable as a neighbour.
                 GLint idx = neighbor->mProbeIndex;
-                if (idx == -1 || neighbor->mOccluded || neighbor->mCubeIndex == -1)
+                if (idx == -1)
                 {
                     continue;
                 }
 
                 // this neighbor may be sampled
-                rpd.refNeighbor[ni++] = idx;
+                mProbeData.refNeighbor[ni++] = idx;
 
                 neighbor_count++;
                 if (neighbor_count >= max_neighbors)
@@ -1172,11 +1525,11 @@ void LLReflectionMapManager::updateUniforms()
         if (nc == ni)
         {
             //no neighbors, tag as empty
-            rpd.refIndex[count][1] = -1;
+            mProbeData.refIndex[count][1] = -1;
         }
         else
         {
-            rpd.refIndex[count][2] = ni - nc;
+            mProbeData.refIndex[count][2] = ni - nc;
 
             // move the cursor forward
             nc = ni;
@@ -1214,30 +1567,29 @@ void LLReflectionMapManager::updateUniforms()
     }
 #endif
 
-    rpd.refmapCount = count;
+    mProbeData.refmapCount = count;
 
     gPipeline.mHeroProbeManager.updateUniforms();
 
     // Get the hero data.
 
-    rpd.heroBox = gPipeline.mHeroProbeManager.mHeroData.heroBox;
-    rpd.heroSphere = gPipeline.mHeroProbeManager.mHeroData.heroSphere;
-    rpd.heroShape  = gPipeline.mHeroProbeManager.mHeroData.heroShape;
-    rpd.heroMipCount = gPipeline.mHeroProbeManager.mHeroData.heroMipCount;
-    rpd.heroProbeCount = gPipeline.mHeroProbeManager.mHeroData.heroProbeCount;
+    mProbeData.heroBox = gPipeline.mHeroProbeManager.mHeroData.heroBox;
+    mProbeData.heroSphere = gPipeline.mHeroProbeManager.mHeroData.heroSphere;
+    mProbeData.heroShape  = gPipeline.mHeroProbeManager.mHeroData.heroShape;
+    mProbeData.heroMaxLod     = gPipeline.mHeroProbeManager.mHeroData.heroMaxLod;
+    mProbeData.heroProbeCount = gPipeline.mHeroProbeManager.mHeroData.heroProbeCount;
 
-    //copy rpd into uniform buffer object
-    if (mUBO == 0)
-    {
-        glGenBuffers(1, &mUBO);
-    }
+    // SSR march parameters ride along in this block rather than being re-pushed loose on every
+    // bindReflectionProbes; they are constant for the frame.
+    mProbeData.iterationCount         = (F32)LLPipeline::RenderScreenSpaceReflectionIterations;
+    mProbeData.rayStep                = LLPipeline::RenderScreenSpaceReflectionRayStep;
+    mProbeData.distanceBias           = LLPipeline::RenderScreenSpaceReflectionDistanceBias;
+    mProbeData.depthRejectBias        = LLPipeline::RenderScreenSpaceReflectionDepthRejectBias;
+    mProbeData.glossySampleCount      = (F32)LLPipeline::RenderScreenSpaceReflectionGlossySamples;
+    mProbeData.adaptiveStepMultiplier = LLPipeline::RenderScreenSpaceReflectionAdaptiveStepMultiplier;
 
-    {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_DISPLAY("rmmsu - update buffer");
-        glBindBuffer(GL_UNIFORM_BUFFER, mUBO);
-        glBufferData(GL_UNIFORM_BUFFER, sizeof(ReflectionProbeData), &rpd, GL_STREAM_DRAW);
-        glBindBuffer(GL_UNIFORM_BUFFER, 0);
-    }
+    //copy mProbeData into uniform buffer object
+    mUBO.update(&mProbeData, sizeof(ReflectionProbeData));
 
 #if 0
     if (!gCubeSnapshot)
@@ -1247,7 +1599,7 @@ void LLReflectionMapManager::updateUniforms()
             LLViewerObject* vobj = probe->mViewerObject;
             if (vobj)
             {
-                F32 time = (F32)gFrameTimeSeconds - probe->mLastUpdateTime;
+                F32 time = (F32)(gFrameTimeSeconds - probe->mLastUpdateTime);
                 vobj->setDebugText(llformat("%d/%d/%d/%.1f - %.1f/%.1f", probe->mCubeIndex, probe->mProbeIndex, (U32) probe->mNeighbors.size(), probe->mMinDepth, probe->mMaxDepth, time), time > 1.f ? LLColor4::white : LLColor4::green);
             }
         }
@@ -1262,11 +1614,11 @@ void LLReflectionMapManager::setUniforms()
         return;
     }
 
-    if (mUBO == 0)
+    if (!mUBO.allocated())
     {
         updateUniforms();
     }
-    glBindBufferBase(GL_UNIFORM_BUFFER, 1, mUBO);
+    mUBO.bind(LLGLSLShader::UB_REFLECTION_PROBES);
 }
 
 
@@ -1369,11 +1721,39 @@ void LLReflectionMapManager::renderDebug()
 
 void LLReflectionMapManager::initReflectionMaps()
 {
-    U32 count = LL_MAX_REFLECTION_PROBE_COUNT;
+    // What the probe pack was planned for, which a face renders into at the probe resolution
+    // times the supersample (ALRenderResourcePlan::reflectionProbes): the manager builds what it
+    // reads from the same inputs, so the two cannot disagree. Nothing while probes are off.
+    const std::optional<ALRenderResourcePlan::ProbeManager>& planned = gPipeline.resourcePlan().reflectionProbes();
+    if (!planned)
+    {
+        return;
+    }
+    const U32 probe_resolution = planned->mResolution;
 
-    static LLCachedControl<U32> ref_probe_res(gSavedSettings, "RenderReflectionProbeResolution", 128U);
-    U32 probe_resolution = nhpo2(llclamp(ref_probe_res(), (U32)64, (U32)512));
-    if (mTexture.isNull() || mReflectionProbeCount != count || mProbeResolution != probe_resolution || mReset)
+    // The supersample sizes the scratch target as it sizes the pack. 1, 2 or 4: the blur and
+    // downsample below assume a power of two.
+    if (planned->mSuperSample != mSuperSample)
+    {
+        mSuperSample = planned->mSuperSample;
+        mRenderTarget.release();
+    }
+
+    // HDR picks the colour format of the cube array, the scratch target and the mip chain, so a
+    // change rebuilds all three, and with the cube array every probe's contents.
+    const bool hdr = planned->mHDR;
+    const bool hdr_changed = hdr != mHDR;
+    if (hdr_changed)
+    {
+        mHDR = hdr;
+        mRenderTarget.release();
+        mMipChain.clear();
+    }
+
+    // No irradiance resolution to size any more: irradiance is nine SH coefficients whatever
+    // the environment looks like, so the setting that used to pick a cubemap edge length is gone.
+    if (mTexture.isNull() || mReflectionProbeCount != mDynamicProbeCount || mProbeResolution != probe_resolution ||
+        !mSHCoeffs.isComplete() || mReset || hdr_changed)
     {
         if(mProbeResolution != probe_resolution)
         {
@@ -1382,23 +1762,42 @@ void LLReflectionMapManager::initReflectionMaps()
         }
 
         gEXRImage = nullptr;
-
         mReset = false;
-        mReflectionProbeCount = count;
+        mReflectionProbeCount = mDynamicProbeCount;
         mProbeResolution = probe_resolution;
         mMaxProbeLOD = log2f((F32)mProbeResolution) - 1.f; // number of mips - 1
 
-        if (mTexture.isNull() ||
+        // Signed storage: the linear and quadratic bands are negative over half the sphere, so
+        // none of the unsigned float formats the radiance chain uses can hold these. Halves
+        // packed in integer texels (shPackUtilF.glsl), so a pixel reads a probe in four fetches. A
+        // row a probe, kept with what each row holds wherever the probe count leaves the size alone.
+        const ALRenderTargetDesc sh_desc{ .width  = LL_SH_PACKED_TEXELS,
+                                          .height = mReflectionProbeCount + 2,
+                                          .color  = { GL_RGBA32UI } };
+        const bool sh_kept = mSHCoeffs.ensure(sh_desc) == LLRenderTarget::EnsureResult::Kept;
+
+        bool new_texture = false;
+        if (mTexture.isNull() || hdr_changed ||
             mTexture->getWidth() != mProbeResolution ||
             mReflectionProbeCount + 2 != mTexture->getCount())
         {
-            mTexture = new LLCubeMapArray();
+#if 0 // Cubemap copy critically flawed and overflows
+            if (mTexture)
+            {
+                mTexture = new LLCubeMapArray(*mTexture, mProbeResolution, mReflectionProbeCount + 2);
+            }
+            else
+#endif
+            {
+                mTexture = new LLCubeMapArray();
 
-            // store mReflectionProbeCount+2 cube maps, final two cube maps are used for render target and radiance map generation source)
-            mTexture->allocate(mProbeResolution, 3, mReflectionProbeCount + 2);
-
-            mIrradianceMaps = new LLCubeMapArray();
-            mIrradianceMaps->allocate(LL_IRRADIANCE_MAP_RESOLUTION, 3, mReflectionProbeCount, FALSE);
+                // store mReflectionProbeCount+2 cube maps, final two cube maps are used for render target and radiance map generation
+                // source). Only the levels the mip chain writes: a 1x1 level would hold nothing, and a tap at
+                // max_probe_lod filters toward it.
+                mTexture->allocate(mProbeResolution, 3, mReflectionProbeCount + 2, LLImageGLMemory::REFLECTION_PROBE, true,
+                                   mHDR, probe_mip_count(mProbeResolution));
+                new_texture = true;
+            }
         }
 
         // reset probe state
@@ -1407,8 +1806,10 @@ void LLReflectionMapManager::initReflectionMaps()
         mRadiancePass = false;
         mRealtimeRadiancePass = false;
 
-        // if default probe already exists, remember whether or not it's complete (SL-20498)
-        bool default_complete = mDefaultProbe.isNull() ? false : mDefaultProbe->mComplete;
+        // if default probe already exists, remember whether or not it's complete (SL-20498). Not over
+        // a new cube array or new coefficients, whose storage holds nothing until the default probe
+        // renders into it again.
+        bool default_complete = !new_texture && sh_kept && mDefaultProbe.notNull() && mDefaultProbe->mComplete;
 
         for (auto& probe : mProbes)
         {
@@ -1418,6 +1819,14 @@ void LLReflectionMapManager::initReflectionMaps()
             probe->mCubeArray = nullptr;
             probe->mCubeIndex = -1;
             probe->mNeighbors.clear();
+            probe->mNeighborRadius = -1.f; // list cleared, so it describes nothing
+            probe->mFadeIn = 0;
+            // Both of these decide whether a probe is allowed to render, so a reset that left
+            // them standing could not clear a probe that was stuck on either -- and this is the
+            // path a teleport, a sky change or a probe-count change goes through, which is
+            // exactly where someone would expect to get their probes back.
+            probe->clearOcclusion();
+            probe->mInsideManualProbe = false;
         }
 
         mCubeFree.clear();
@@ -1452,6 +1861,11 @@ void LLReflectionMapManager::initReflectionMaps()
 
         buff->getVertexStrider(v);
 
+        // NOTE: z=-1 is load-bearing. radianceGenV/irradianceGenV use this position for BOTH
+        // the clip-space gl_Position AND (rotated by modelview) the cubemap SAMPLE DIRECTION,
+        // so z is the forward axis of the convolution -- do NOT flatten it. The clip-volume
+        // conflict under reverse-Z (z=-1 is outside ZERO_TO_ONE) is resolved in the shaders,
+        // which remap only the output clip z while keeping the direction from this raw z=-1.
         v[0] = LLVector3(-1, -1, -1);
         v[1] = LLVector3(1, -1, -1);
         v[2] = LLVector3(-1, 1, -1);
@@ -1463,6 +1877,35 @@ void LLReflectionMapManager::initReflectionMaps()
     }
 }
 
+bool LLReflectionMapManager::freeResources()
+{
+    const bool held = mTexture.notNull() || mRenderTarget.isComplete() || !mMipChain.empty() || mSHCoeffs.isComplete() ||
+                      mSHPartial.isComplete() || mUBO.allocated() || mVertexBuffer.notNull();
+
+    abandonProbeUpdate();
+
+    // A probe's own reference keeps the cube array alive, so each lets go of it.
+    for (auto& probe : mProbes)
+    {
+        probe->mCubeArray  = nullptr;
+        probe->mCubeIndex  = -1;
+        probe->mProbeIndex = -1;
+        probe->mComplete   = false;
+    }
+    mCubeFree.clear();
+    initCubeFree();
+
+    mTexture = nullptr;
+    mSHCoeffs.release();
+    mSHPartial.release();
+    mRenderTarget.release();
+    mMipChain.clear();
+    mUBO.release();
+    mVertexBuffer = nullptr;
+
+    return held;
+}
+
 void LLReflectionMapManager::cleanup()
 {
     mVertexBuffer = nullptr;
@@ -1471,20 +1914,18 @@ void LLReflectionMapManager::cleanup()
     mMipChain.clear();
 
     mTexture = nullptr;
-    mIrradianceMaps = nullptr;
+    mSHCoeffs.release();
+    mSHPartial.release();
 
     mProbes.clear();
-    mKillList.clear();
     mCreateList.clear();
 
     mReflectionMaps.clear();
-    mUpdatingFace = 0;
+    abandonProbeUpdate();
 
     mDefaultProbe = nullptr;
-    mUpdatingProbe = nullptr;
 
-    glDeleteBuffers(1, &mUBO);
-    mUBO = 0;
+    mUBO.release();
 
     // note: also called on teleport (not just shutdown), so make sure we're in a good "starting" state
     initCubeFree();
@@ -1492,50 +1933,54 @@ void LLReflectionMapManager::cleanup()
 
 void LLReflectionMapManager::doOcclusion()
 {
+    LLViewerCamera& camera = LLViewerCamera::instance();
     LLVector4a eye;
-    eye.load3(LLViewerCamera::instance().getOrigin().mV);
+    eye.load3(camera.getOrigin().mV);
 
     for (auto& probe : mProbes)
     {
-        if (probe != nullptr && probe != mDefaultProbe)
+        if (probe.isNull() || probe == mDefaultProbe)
         {
-            probe->doOcclusion(eye);
+            continue;
         }
+
+        // A probe holding no cube data, or one relevance has switched off, cannot reach the
+        // frame whatever a query says about it -- and each query costs a box draw, so this was
+        // up to a couple of hundred of them per frame spent on probes with nothing to show.
+        // Cleared rather than left to go stale: a probe that becomes eligible again should be
+        // culled by a query taken while it had something to show, not by one taken before.
+        if (probe->mCubeIndex == -1 || !probe->isRelevant())
+        {
+            probe->clearOcclusion();
+            continue;
+        }
+
+        // Nor one outside the view. Its box draws nothing there, so the query would answer occluded, and the probe would
+        // stay out of the list for the frames a new answer takes once the view turned back to it. getReflectionMaps
+        // leaves it out while it is out of view, on each frame's own camera.
+        if (!probe_in_view(camera, probe))
+        {
+            probe->clearOcclusion();
+            probe->mOutOfView = true;
+            continue;
+        }
+
+        // Back in view, the scheduler takes it again: the query clears occlusion only with the camera inside the
+        // probe, so a probe the view came back to from outside would otherwise be passed over for good.
+        probe->mOutOfView = false;
+        probe->doOcclusion(eye);
     }
 }
 
 void LLReflectionMapManager::forceDefaultProbeAndUpdateUniforms(bool force)
 {
-    static std::vector<bool> mProbeWasOccluded;
+    // A flag getReflectionMaps reads rather than every other probe marked occluded, which a placed
+    // probe stays in the list through, and which left the occlusion state to be saved and restored.
+    llassert(mForceDefaultProbe != force);
+    mForceDefaultProbe = force;
 
     if (force)
     {
-        llassert(mProbeWasOccluded.empty());
-
-        for (size_t i = 0; i < mProbes.size(); ++i)
-        {
-            auto& probe = mProbes[i];
-            mProbeWasOccluded.push_back(probe->mOccluded);
-            if (probe != nullptr && probe != mDefaultProbe)
-            {
-                probe->mOccluded = true;
-            }
-        }
-
         updateUniforms();
-    }
-    else
-    {
-        llassert(mProbes.size() == mProbeWasOccluded.size());
-
-        const size_t n = llmin(mProbes.size(), mProbeWasOccluded.size());
-        for (size_t i = 0; i < n; ++i)
-        {
-            auto& probe = mProbes[i];
-            llassert(probe->mOccluded == (probe != mDefaultProbe));
-            probe->mOccluded = mProbeWasOccluded[i];
-        }
-        mProbeWasOccluded.clear();
-        mProbeWasOccluded.shrink_to_fit();
     }
 }

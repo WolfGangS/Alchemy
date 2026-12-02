@@ -38,6 +38,8 @@ class LLPanelGroupBulkImpl;
 class LLPanelGroupBulk : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelGroupBulk, LLPanel);
+
     LLPanelGroupBulk(const LLUUID& group_id);
     /*virtual*/ ~LLPanelGroupBulk();
 
@@ -46,9 +48,9 @@ public:
     virtual void submit() = 0;
 
 public:
-    virtual void clear();
+    virtual void clear() override;
     virtual void update();
-    virtual void draw();
+    virtual void draw() override;
 
 protected:
     virtual void updateGroupName();
@@ -68,7 +70,6 @@ protected:
     bool mPendingGroupPropertiesUpdate;
     bool mPendingRoleDataUpdate;
     bool mPendingMemberDataUpdate;
-    boost::signals2::connection mAvatarNameCacheConnection;
 };
 
 #endif // LL_LLPANELGROUPBULK_H

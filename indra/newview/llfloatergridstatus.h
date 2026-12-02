@@ -39,32 +39,34 @@ class LLFloaterGridStatus final :
     public LLFloaterWebContent
 {
 public:
+    AL_VIEW_TYPE(LLFloaterGridStatus, LLFloaterWebContent);
+
     typedef LLSDParamAdapter<_Params> Params;
 
     LLFloaterGridStatus(const Params& key);
 
-    /*virtual*/ void onOpen(const LLSD& key);
-    /*virtual*/ void handleReshape(const LLRect& new_rect, bool by_user = false);
+    /*virtual*/ void onOpen(const LLSD& key) override;
+    /*virtual*/ void handleReshape(const LLRect& new_rect, bool by_user = false) override;
 
     static bool checkGridStatusRSS();
     static void getGridStatusRSSCoro();
 
     void startGridStatusTimer();
-    BOOL isFirstUpdate() { return mIsFirstUpdate; }
-    void setFirstUpdate(BOOL first_update) { mIsFirstUpdate = first_update; }
+    bool isFirstUpdate() { return mIsFirstUpdate; }
+    void setFirstUpdate(bool first_update) { mIsFirstUpdate = first_update; }
 
     static LLFloaterGridStatus* getInstance();
 
 
 private:
-    /*virtual*/ BOOL postBuild();
+    /*virtual*/ bool postBuild() override;
 
     void applyPreferredRect();
 
     static std::map<std::string, std::string> sItemsMap;
 
     LLFrameTimer    mGridStatusTimer;
-    BOOL            mIsFirstUpdate;
+    bool            mIsFirstUpdate;
 };
 
 #endif  // LL_LLFLOATERGRIDSTATUS_H

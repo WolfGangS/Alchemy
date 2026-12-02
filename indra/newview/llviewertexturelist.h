@@ -31,32 +31,35 @@
 //#include "message.h"
 #include "llgl.h"
 #include "llviewertexture.h"
+#include "altexturetable.h"
 #include "llui.h"
+#include <deque>
 #include <list>
-#include <set>
+#include <boost/unordered_set.hpp>
 #include "lluiimage.h"
 
 const U32 LL_IMAGE_REZ_LOSSLESS_CUTOFF = 128;
 
-const BOOL MIPMAP_YES = TRUE;
-const BOOL MIPMAP_NO = FALSE;
+const bool MIPMAP_YES = true;
+const bool MIPMAP_NO = false;
 
-const BOOL GL_TEXTURE_YES = TRUE;
-const BOOL GL_TEXTURE_NO = FALSE;
+const bool GL_TEXTURE_YES = true;
+const bool GL_TEXTURE_NO = false;
 
-const BOOL IMMEDIATE_YES = TRUE;
-const BOOL IMMEDIATE_NO = FALSE;
+const bool IMMEDIATE_YES = true;
+const bool IMMEDIATE_NO = false;
 
 class LLImageJ2C;
+enum class EJ2CContent : U8;
 class LLMessageSystem;
 class LLTextureView;
 
-typedef void (*LLImageCallback)(BOOL success,
+typedef void (*LLImageCallback)(bool success,
                                 LLViewerFetchedTexture *src_vi,
                                 LLImageRaw* src,
                                 LLImageRaw* src_aux,
                                 S32 discard_level,
-                                BOOL final,
+                                bool final,
                                 void* userdata);
 
 enum ETexListType
@@ -68,7 +71,7 @@ enum ETexListType
 struct LLTextureKey
 {
     LLTextureKey();
-    LLTextureKey(LLUUID id, ETexListType tex_type);
+    LLTextureKey(const LLUUID& id, ETexListType tex_type);
     LLUUID textureId;
     ETexListType textureType;
 
@@ -84,17 +87,18 @@ struct LLTextureKey
         }
     }
 
-    friend bool operator==(const LLTextureKey& lhs, const LLTextureKey& rhs)
+    friend bool operator==(const LLTextureKey& key1, const LLTextureKey& key2)
     {
-        return lhs.textureId == rhs.textureId && lhs.textureType == rhs.textureType;
+        return key1.textureId == key2.textureId && key1.textureType == key2.textureType;
     }
 
-    friend std::size_t hash_value(LLTextureKey const& id)
+    // boost::hash, for the texture list's flat index. The list type is one
+    // bit of entropy; a full-width constant keeps it out of the tag bits the
+    // map probes on, where adding it to the low bits would put it.
+    friend size_t hash_value(const LLTextureKey& key) noexcept
     {
-        std::size_t seed = 0;
-        boost::hash_combine(seed, id.textureId);
-        boost::hash_combine(seed, id.textureType);
-        return seed;
+        return hash_value(key.textureId)
+             ^ (static_cast<size_t>(key.textureType) * static_cast<size_t>(0x9E3779B97F4A7C15ull));
     }
 };
 
@@ -119,6 +123,13 @@ public:
                                                      const S32 max_image_dimentions = LLViewerFetchedTexture::MAX_IMAGE_SIZE_DEFAULT,
                                                      bool force_square = false,
                                                      bool force_lossless = false);
+    // As above, for an image holding `content`, which the encoder may code
+    // and resize it by.
+    static LLPointer<LLImageJ2C> convertToUploadFile(LLPointer<LLImageRaw> raw_image,
+                                                     EJ2CContent content,
+                                                     const S32 max_image_dimentions = LLViewerFetchedTexture::MAX_IMAGE_SIZE_DEFAULT,
+                                                     bool force_square = false,
+                                                     bool force_lossless = false);
     static void processImageNotInDatabase( LLMessageSystem *msg, void **user_data );
 
 public:
@@ -128,15 +139,12 @@ public:
     void init();
     void shutdown();
     void dump();
-    void destroyGL(BOOL save_state = TRUE);
-    void restoreGL();
-    BOOL isInitialized() const {return mInitialized;}
+    void destroyGL();
+    bool isInitialized() const {return mInitialized;}
 
     void findTexturesByID(const LLUUID &image_id, std::vector<LLViewerFetchedTexture*> &output);
     LLViewerFetchedTexture *findImage(const LLUUID &image_id, ETexListType tex_type);
     LLViewerFetchedTexture *findImage(const LLTextureKey &search_key);
-
-    void dirtyImage(LLViewerFetchedTexture *image);
 
     // Using image stats, determine what images are necessary, and perform image updates.
     void updateImages(F32 max_time);
@@ -147,7 +155,7 @@ public:
 
     void handleIRCallback(void **data, const S32 number);
 
-    S32 getNumImages()                  { return mImageList.size(); }
+    S32 getNumImages()                  { return static_cast<S32>(mImages.size()); }
 
     // Local UI images
     // Local UI images
@@ -156,14 +164,14 @@ public:
     void doPrefetchImages();
 
     void clearFetchingRequests();
-    void setDebugFetching(LLViewerFetchedTexture* tex, S32 debug_level);
 
-private:
     // do some book keeping on the specified texture
     // - updates decode priority
     // - updates desired discard level
     // - cleans up textures that haven't been referenced in awhile
-    void updateImageDecodePriority(LLViewerFetchedTexture* imagep);
+    void updateImageDecodePriority(LLViewerFetchedTexture* imagep, bool flush_images = true);
+
+private:
     F32  updateImagesCreateTextures(F32 max_time);
     F32  updateImagesFetchTextures(F32 max_time);
     void updateImagesUpdateStats();
@@ -172,12 +180,9 @@ private:
     void addImage(LLViewerFetchedTexture *image, ETexListType tex_type);
     void deleteImage(LLViewerFetchedTexture *image);
 
-    void addImageToList(LLViewerFetchedTexture *image);
-    void removeImageFromList(LLViewerFetchedTexture *image);
-
     LLViewerFetchedTexture * getImage(const LLUUID &image_id,
                                      FTType f_type = FTT_DEFAULT,
-                                     BOOL usemipmap = TRUE,
+                                     bool usemipmap = true,
                                      LLViewerTexture::EBoostLevel boost_priority = LLGLTexture::BOOST_NONE,     // Get the requested level immediately upon creation.
                                      S8 texture_type = LLViewerTexture::FETCHED_TEXTURE,
                                      LLGLint internal_format = 0,
@@ -185,9 +190,9 @@ private:
                                      LLHost request_from_host = LLHost()
                                      );
 
-    LLViewerFetchedTexture * getImageFromFile(const std::string& filename,
+    LLViewerFetchedTexture * getImageFromFile(std::string_view filename,
                                      FTType f_type = FTT_LOCAL_FILE,
-                                     BOOL usemipmap = TRUE,
+                                     bool usemipmap = true,
                                      LLViewerTexture::EBoostLevel boost_priority = LLGLTexture::BOOST_NONE,     // Get the requested level immediately upon creation.
                                      S8 texture_type = LLViewerTexture::FETCHED_TEXTURE,
                                      LLGLint internal_format = 0,
@@ -197,17 +202,20 @@ private:
 
     LLViewerFetchedTexture* getImageFromUrl(const std::string& url,
                                      FTType f_type,
-                                     BOOL usemipmap = TRUE,
+                                     bool usemipmap = true,
                                      LLViewerTexture::EBoostLevel boost_priority = LLGLTexture::BOOST_NONE,     // Get the requested level immediately upon creation.
                                      S8 texture_type = LLViewerTexture::FETCHED_TEXTURE,
                                      LLGLint internal_format = 0,
-                                     LLGLenum primary_format = 0,
+                                      LLGLenum primary_format = 0,
                                      const LLUUID& force_id = LLUUID::null
                                      );
 
+    LLImageRaw* getRawImageFromMemory(const U8* data, U32 size, std::string_view mimetype);
+    LLViewerFetchedTexture* getImageFromMemory(const U8* data, U32 size, std::string_view mimetype);
+
     LLViewerFetchedTexture* createImage(const LLUUID &image_id,
                                      FTType f_type,
-                                     BOOL usemipmap = TRUE,
+                                     bool usemipmap = true,
                                      LLViewerTexture::EBoostLevel boost_priority = LLGLTexture::BOOST_NONE,     // Get the requested level immediately upon creation.
                                      S8 texture_type = LLViewerTexture::FETCHED_TEXTURE,
                                      LLGLint internal_format = 0,
@@ -217,33 +225,41 @@ private:
 
     // Request image from a specific host, used for baked avatar textures.
     // Implemented in header in case someone changes default params above. JC
-    LLViewerFetchedTexture* getImageFromHost(const LLUUID& image_id, FTType f_type, const LLHost& host)
-    { return getImage(image_id, f_type, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE, 0, 0, host); }
+    LLViewerFetchedTexture* getImageFromHost(const LLUUID& image_id, FTType f_type, LLHost host)
+    { return getImage(image_id, f_type, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE, 0, 0, host); }
 
 public:
-    typedef std::set<LLPointer<LLViewerFetchedTexture> > image_list_t;
-    image_list_t mLoadingStreamList;
-    image_list_t mCreateTextureList;
+    typedef boost::unordered_set<LLPointer<LLViewerFetchedTexture>> image_list_t;
+    typedef std::queue<LLPointer<LLViewerFetchedTexture> > image_queue_t;
+    typedef ALTextureTable<LLTextureKey, LLViewerFetchedTexture> image_table_t;
+
+    // images that have been loaded but are waiting to be uploaded to GL
+    image_queue_t mCreateTextureList;
+
+    // images that must be downscaled quickly so we don't run out of memory
+    image_queue_t mDownScaleQueue;
+
     image_list_t mCallbackList;
-    image_list_t mFastCacheList;
 
-    // Note: just raw pointers because they are never referenced, just compared against
-    std::set<LLViewerFetchedTexture*> mDirtyTextureList;
+    // new textures waiting for their first look in the fast cache, oldest first
+    std::deque<LLPointer<LLViewerFetchedTexture>> mFastCacheList;
 
-    BOOL mForceResetTextureStats;
+    bool mForceResetTextureStats;
+
+    // to make "for (auto& imagep : gTextureList)" work
+    image_table_t::const_iterator begin() const { return mImages.begin(); }
+    image_table_t::const_iterator end() const { return mImages.end(); }
 
 private:
-    using uuid_map_t = std::map< LLTextureKey, LLPointer<LLViewerFetchedTexture> >;
-    uuid_map_t mUUIDMap;
-    LLTextureKey mLastUpdateKey;
-
-    typedef std::set < LLPointer<LLViewerFetchedTexture> > image_priority_list_t;
-    image_priority_list_t mImageList;
+    // Every fetched texture, keyed by id and list type, in the dense order
+    // the update window walks. The table holds the list's one reference to
+    // each texture; min_refs in updateImageDecodePriority counts on that.
+    image_table_t mImages;
 
     // simply holds on to LLViewerFetchedTexture references to stop them from being purged too soon
-    std::set<LLPointer<LLViewerFetchedTexture> > mImagePreloads;
+    boost::unordered_set<LLPointer<LLViewerFetchedTexture>> mImagePreloads;
 
-    BOOL mInitialized ;
+    bool mInitialized ;
     LLFrameTimer mForceDecodeTimer;
 
 private:
@@ -252,33 +268,39 @@ private:
     LOG_CLASS(LLViewerTextureList);
 };
 
-class LLUIImageList final : public LLImageProviderInterface, public LLSingleton<LLUIImageList>
+class LLUIImageList : public LLImageProviderInterface, public LLSingleton<LLUIImageList>
 {
     LLSINGLETON_EMPTY_CTOR(LLUIImageList);
 public:
     // LLImageProviderInterface
     /*virtual*/ LLPointer<LLUIImage> getUIImageByID(const LLUUID& id, S32 priority) override;
-    /*virtual*/ LLPointer<LLUIImage> getUIImage(const std::string& name, S32 priority) override;
+    /*virtual*/ LLPointer<LLUIImage> getUIImage(std::string_view name, S32 priority) override;
+    // Every name textures.xml declares is preloaded into the map, whether
+    // its file is fetched now or later, so membership is the answer.
+    bool hasUIImage(std::string_view name) const override { return mUIImages.find(name) != mUIImages.end(); }
     void cleanUp() override;
+
+    // Every named image, for whoever offers them by name.
+    const auto& getUIImages() const { return mUIImages; }
 
     bool initFromFile();
 
-    LLPointer<LLUIImage> preloadUIImage(const std::string& name, const std::string& filename, BOOL use_mips, const LLRect& scale_rect, const LLRect& clip_rect, LLUIImage::EScaleStyle stype);
+    LLPointer<LLUIImage> preloadUIImage(const std::string& name, const std::string& filename, bool use_mips, const LLRect& scale_rect, const LLRect& clip_rect, LLUIImage::EScaleStyle stype);
 
-    static void onUIImageLoaded( BOOL success, LLViewerFetchedTexture *src_vi, LLImageRaw* src, LLImageRaw* src_aux, S32 discard_level, BOOL final, void* userdata );
+    static void onUIImageLoaded( bool success, LLViewerFetchedTexture *src_vi, LLImageRaw* src, LLImageRaw* src_aux, S32 discard_level, bool final, void* userdata );
 private:
-    LLPointer<LLUIImage> loadUIImageByName(const std::string& name, const std::string& filename,
-                                   BOOL use_mips = FALSE, const LLRect& scale_rect = LLRect::null,
+    LLPointer<LLUIImage> loadUIImageByName(std::string_view name, std::string_view filename,
+                                   bool use_mips = false, const LLRect& scale_rect = LLRect::null,
                                    const LLRect& clip_rect = LLRect::null,
                                    LLViewerTexture::EBoostLevel boost_priority = LLGLTexture::BOOST_UI,
                                    LLUIImage::EScaleStyle = LLUIImage::SCALE_INNER);
     LLPointer<LLUIImage> loadUIImageByID(const LLUUID& id,
-                                 BOOL use_mips = FALSE, const LLRect& scale_rect = LLRect::null,
+                                 bool use_mips = false, const LLRect& scale_rect = LLRect::null,
                                  const LLRect& clip_rect = LLRect::null,
                                  LLViewerTexture::EBoostLevel boost_priority = LLGLTexture::BOOST_UI,
                                  LLUIImage::EScaleStyle = LLUIImage::SCALE_INNER);
 
-    LLPointer<LLUIImage> loadUIImage(LLViewerFetchedTexture* imagep, const std::string& name, BOOL use_mips = FALSE, const LLRect& scale_rect = LLRect::null, const LLRect& clip_rect = LLRect::null, LLUIImage::EScaleStyle = LLUIImage::SCALE_INNER);
+    LLPointer<LLUIImage> loadUIImage(LLViewerFetchedTexture* imagep, std::string_view name, bool use_mips = false, const LLRect& scale_rect = LLRect::null, const LLRect& clip_rect = LLRect::null, LLUIImage::EScaleStyle = LLUIImage::SCALE_INNER);
 
 
     struct LLUIImageLoadData
@@ -288,7 +310,7 @@ private:
         LLRect mImageClipRegion;
     };
 
-    typedef boost::unordered_map< std::string, LLPointer<LLUIImage> > uuid_ui_image_map_t;
+    typedef boost::unordered_map< std::string, LLPointer<LLUIImage>, ll::string_hash, std::equal_to<> > uuid_ui_image_map_t;
     uuid_ui_image_map_t mUIImages;
 
     //
@@ -297,10 +319,10 @@ private:
     std::list< LLPointer<LLViewerFetchedTexture> > mUITextureList ;
 };
 
-const BOOL GLTEXTURE_TRUE = TRUE;
-const BOOL GLTEXTURE_FALSE = FALSE;
-const BOOL MIPMAP_TRUE = TRUE;
-const BOOL MIPMAP_FALSE = FALSE;
+const bool GLTEXTURE_TRUE = true;
+const bool GLTEXTURE_FALSE = false;
+const bool MIPMAP_TRUE = true;
+const bool MIPMAP_FALSE = false;
 
 extern LLViewerTextureList gTextureList;
 

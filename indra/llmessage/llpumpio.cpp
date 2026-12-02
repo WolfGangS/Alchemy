@@ -34,7 +34,6 @@
 #include "apr_poll.h"
 
 #include "llapr.h"
-#include "llfasttimer.h"
 #include "llstl.h"
 
 // These should not be enabled in production, but they can be
@@ -119,7 +118,7 @@ void ll_debug_poll_fd(const char* msg, const apr_pollfd_t* poll)
 /**
  * @class
  */
-class LLChainSleeper final : public LLRunnable
+class LLChainSleeper : public LLRunnable
 {
 public:
     static LLRunner::run_ptr_t build(LLPumpIO* pump, S32 key)
@@ -127,7 +126,7 @@ public:
         return LLRunner::run_ptr_t(new LLChainSleeper(pump, key));
     }
 
-    void run(LLRunner* runner, S64 handle) override
+    virtual void run(LLRunner* runner, S64 handle)
     {
         mPump->clearLock(mKey);
     }
@@ -174,6 +173,12 @@ LLPumpIO::LLPumpIO(apr_pool_t* pool) :
 
 LLPumpIO::~LLPumpIO()
 {
+    // Removed as the pump removes them, which frees the client data their
+    // descriptors carry: the list's own destructor would not.
+    for (current_chain_t chain = mRunningChains.begin(); chain != mRunningChains.end();)
+    {
+        chain = removeRunningChain(chain);
+    }
     cleanup();
 }
 
@@ -181,17 +186,18 @@ bool LLPumpIO::prime(apr_pool_t* pool)
 {
     cleanup();
     initialize(pool);
-    return ((pool == NULL) ? false : true);
+    return pool != nullptr;
 }
 
 bool LLPumpIO::addChain(const chain_t& chain, F32 timeout, bool has_curl_request)
 {
-    if(chain.empty()) return false;
+    if (chain.empty())
+        return false;
 
     LLChainInfo info;
     info.mHasCurlRequest = has_curl_request;
     info.setTimeoutSeconds(timeout);
-    info.mData = std::make_shared<LLBufferArray>();
+    info.mData = LLIOPipe::buffer_ptr_t(new LLBufferArray);
     info.mData->setThreaded(has_curl_request);
     LLLinkInfo link;
 #if LL_DEBUG_PIPE_TYPE_IN_PUMP
@@ -218,12 +224,13 @@ bool LLPumpIO::addChain(
     LLSD context,
     F32 timeout)
 {
-
     // remember that if the caller is providing a full link
     // description, we need to have that description matched to a
     // particular buffer.
-    if(!data) return false;
-    if(links.empty()) return false;
+    if (!data)
+        return false;
+    if (links.empty())
+        return false;
 
 #if LL_DEBUG_PIPE_TYPE_IN_PUMP
     LL_DEBUGS() << "LLPumpIO::addChain() " << links[0].mPipe << " '"
@@ -243,10 +250,11 @@ bool LLPumpIO::addChain(
 bool LLPumpIO::setTimeoutSeconds(F32 timeout)
 {
     // If no chain is running, return failure.
-    if(mRunningChains.end() == mCurrentChain)
+    if (mRunningChains.end() == mCurrentChain)
     {
         return false;
     }
+
     (*mCurrentChain).setTimeoutSeconds(timeout);
     return true;
 }
@@ -254,7 +262,7 @@ bool LLPumpIO::setTimeoutSeconds(F32 timeout)
 void LLPumpIO::adjustTimeoutSeconds(F32 delta)
 {
     // Ensure a chain is running
-    if(mRunningChains.end() != mCurrentChain)
+    if (mRunningChains.end() != mCurrentChain)
     {
         (*mCurrentChain).adjustTimeoutSeconds(delta);
     }
@@ -263,27 +271,27 @@ void LLPumpIO::adjustTimeoutSeconds(F32 delta)
 static std::string events_2_string(apr_int16_t events)
 {
     std::ostringstream ostr;
-    if(events & APR_POLLIN)
+    if (events & APR_POLLIN)
     {
         ostr << "read,";
     }
-    if(events & APR_POLLPRI)
+    if (events & APR_POLLPRI)
     {
         ostr << "priority,";
     }
-    if(events & APR_POLLOUT)
+    if (events & APR_POLLOUT)
     {
         ostr << "write,";
     }
-    if(events & APR_POLLERR)
+    if (events & APR_POLLERR)
     {
         ostr << "error,";
     }
-    if(events & APR_POLLHUP)
+    if (events & APR_POLLHUP)
     {
         ostr << "hangup,";
     }
-    if(events & APR_POLLNVAL)
+    if (events & APR_POLLNVAL)
     {
         ostr << "invalid,";
     }
@@ -292,7 +300,8 @@ static std::string events_2_string(apr_int16_t events)
 
 bool LLPumpIO::setConditional(LLIOPipe* pipe, const apr_pollfd_t* poll)
 {
-    if(!pipe) return false;
+    if (!pipe)
+        return false;
     ll_debug_poll_fd("Set conditional", poll);
 
     LL_DEBUGS() << "Setting conditionals (" << (poll ? events_2_string(poll->reqevents) :"null")
@@ -418,6 +427,13 @@ void LLPumpIO::pump()
 
 LLPumpIO::current_chain_t LLPumpIO::removeRunningChain(LLPumpIO::current_chain_t& run_chain)
 {
+    // The pollset still holds the chain's descriptors, and the client data
+    // freed below: the next poll would read it for a descriptor still ready,
+    // so the pollset is rebuilt first, however the chain came to be removed.
+    if(!(*run_chain).mDescriptors.empty())
+    {
+        mRebuildPollset = true;
+    }
     std::for_each(
                 (*run_chain).mDescriptors.begin(),
                 (*run_chain).mDescriptors.end(),
@@ -684,9 +700,6 @@ void LLPumpIO::pump(const S32& poll_timeout)
             // This chain is done. Clean up any allocated memory and
             // erase the chain info.
             run_chain = removeRunningChain(run_chain);
-
-            // *NOTE: may not always need to rebuild the pollset.
-            mRebuildPollset = true;
         }
         else
         {
@@ -814,7 +827,7 @@ void LLPumpIO::rebuildPollset()
     running_chains_t::iterator run_end = mRunningChains.end();
     for(; run_it != run_end; ++run_it)
     {
-        size += (*run_it).mDescriptors.size();
+        size += static_cast<U32>((*run_it).mDescriptors.size());
     }
     //LL_DEBUGS() << "found " << size << " descriptors." << LL_ENDL;
     if(size)

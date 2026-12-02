@@ -37,6 +37,9 @@
 
 #include "llappviewer.h"
 #include "llbutton.h"
+#if LL_VELOPACK
+#include "llvelopack.h"
+#endif
 #include "llcheckboxctrl.h"
 #include "llcommandhandler.h"       // for secondlife:///app/login/
 #include "llcombobox.h"
@@ -48,6 +51,7 @@
 #include "llstartup.h"
 #include "lltextbox.h"
 #include "llui.h"
+#include "llframetimer.h"
 #include "lluiconstants.h"
 #include "llslurl.h"
 #include "llversioninfo.h"
@@ -61,19 +65,22 @@
 #include "llmediactrl.h"
 #include "llrootview.h"
 
+#include "llfloaterjoin.h"
 #include "llfloatertos.h"
 #include "lltrans.h"
 #include "llglheaders.h"
 #include "llpanelloginlistener.h"
 #include "stringize.h"
 
-#include <boost/algorithm/string.hpp>
+#if LL_WINDOWS
+#pragma warning(disable: 4355)      // 'this' used in initializer list
+#endif  // LL_WINDOWS
 
 #include "llsdserialize.h"
 
 LLPanelLogin *LLPanelLogin::sInstance = NULL;
-BOOL LLPanelLogin::sCapslockDidNotification = FALSE;
-BOOL LLPanelLogin::sCredentialSet = FALSE;
+bool LLPanelLogin::sCapslockDidNotification = false;
+bool LLPanelLogin::sCredentialSet = false;
 
 // Helper functions
 
@@ -172,6 +179,19 @@ public:
 };
 LLLoginLocationAutoHandler gLoginLocationAutoHandler;
 
+std::string getShortGridLabel(const std::string& slurl_grid)
+{
+    if (slurl_grid == MAINGRID)
+    {
+        return LLTrans::getString("AgniGridLabelShort");
+    }
+    if (slurl_grid == BETAGRID)
+    {
+        return LLTrans::getString("AditiGridLabelShort");
+    }
+    return LLGridManager::getInstance()->getGridLabel(slurl_grid);
+}
+
 //---------------------------------------------------------------------------
 // Public methods
 //---------------------------------------------------------------------------
@@ -181,17 +201,18 @@ LLPanelLogin::LLPanelLogin(const LLRect &rect,
 :   LLPanel(),
     mCallback(callback),
     mCallbackData(cb_data),
-    mListener(new LLPanelLoginListener(this)),
-    mFirstLoginThisInstall(gSavedSettings.getBOOL("FirstLoginThisInstall")),
+    mListener(std::make_unique<LLPanelLoginListener>(this)),
     mUsernameLength(0),
     mPasswordLength(0),
     mLocationLength(0),
-    mShowFavorites(false)
+    mShowFavorites(false),
+    mAlertNotif(false),
+    mLoginBtn(nullptr)
 {
-    setBackgroundVisible(FALSE);
-    setBackgroundOpaque(TRUE);
+    setBackgroundVisible(false);
+    setBackgroundOpaque(true);
 
-    mPasswordModified = FALSE;
+    mPasswordModified = false;
 
     sInstance = this;
 
@@ -201,8 +222,7 @@ LLPanelLogin::LLPanelLogin(const LLRect &rect,
         login_holder->addChild(this);
     }
 
-    buildFromFile("panel_login.xml");
-
+    buildFromFile( "panel_login.xml");
     reshape(rect.getWidth(), rect.getHeight());
 
     LLLineEditor* password_edit(getChild<LLLineEditor>("password_edit"));
@@ -210,20 +230,49 @@ LLPanelLogin::LLPanelLogin(const LLRect &rect,
     // STEAM-14: When user presses Enter with this field in focus, initiate login
     password_edit->setCommitCallback(boost::bind(&LLPanelLogin::onClickConnect, false));
 
+    childSetAction("connect_btn", onClickConnect, this);
+    childSetAction("sign_btn", onClickSignUp, this);
+
+    mLoginBtn = getChild<LLButton>("connect_btn");
+    setDefaultBtn(mLoginBtn);
+
     // change z sort of clickable text to be behind buttons
     sendChildToBack(getChildView("forgot_password_text"));
-    sendChildToBack(getChildView("sign_up_text"));
 
-    LLComboBox* favorites_combo = getChild<LLComboBox>("start_location_combo");
-    updateLocationSelectorsVisibility(); // separate so that it can be called from preferences
-    favorites_combo->setReturnCallback(boost::bind(&LLPanelLogin::onClickConnect, false));
-    favorites_combo->setFocusLostCallback(boost::bind(&LLPanelLogin::onLocationSLURL, this));
+    mLoginStack = getChild<LLLayoutStack>("login_stack");
+    mGridPanel = getChild<LLLayoutPanel>("grid_panel");
 
-    LLComboBox* server_choice_combo = getChild<LLComboBox>("server_combo");
-    server_choice_combo->setCommitCallback(boost::bind(&LLPanelLogin::onSelectServer, this));
+    std::string current_grid = LLGridManager::getInstance()->getGrid();
 
-    refreshGridList();
-    mGridListChangedConnection = LLGridManager::getInstance()->addGridListChangedCallback(boost::bind(&LLPanelLogin::refreshGridList, this));
+        LLComboBox* favorites_combo = getChild<LLComboBox>("start_location_combo");
+        updateLocationSelectorsVisibility(); // separate so that it can be called from preferences
+        favorites_combo->setReturnCallback(boost::bind(&LLPanelLogin::onClickConnect, false));
+        favorites_combo->setFocusLostCallback(boost::bind(&LLPanelLogin::onLocationSLURL, this));
+
+        LLComboBox* server_choice_combo = getChild<LLComboBox>("server_combo");
+        server_choice_combo->setCommitCallback(boost::bind(&LLPanelLogin::onSelectServer, this));
+
+        // Load all of the grids, sorted, and then add a bar and the current grid at the top
+        server_choice_combo->removeall();
+
+        std::map<std::string, std::string> known_grids = LLGridManager::getInstance()->getKnownGrids();
+        for (std::map<std::string, std::string>::iterator grid_choice = known_grids.begin();
+            grid_choice != known_grids.end();
+            grid_choice++)
+        {
+            if (!grid_choice->first.empty() && current_grid != grid_choice->first)
+            {
+                LL_DEBUGS("AppInit") << "adding " << grid_choice->first << LL_ENDL;
+                server_choice_combo->add(getShortGridLabel(grid_choice->first), grid_choice->first);
+            }
+        }
+        server_choice_combo->sortByName();
+
+        LL_DEBUGS("AppInit") << "adding current " << current_grid << LL_ENDL;
+        server_choice_combo->add(getShortGridLabel(current_grid),
+            current_grid,
+            ADD_TOP);
+        server_choice_combo->selectFirstItem();
 
     LLSLURL start_slurl(LLStartUp::getStartSLURL());
     // The StartSLURL might have been set either by an explicit command-line
@@ -237,7 +286,7 @@ LLPanelLogin::LLPanelLogin(const LLRect &rect,
     // explicit command-line grid, which is different from the default SLURL's
     // -- do NOT override the explicit command-line grid with the grid from
     // the default SLURL!
-    bool force_grid{ start_slurl.getGrid() != LLGridManager::getInstance()->getGrid() &&
+    bool force_grid{ start_slurl.getGrid() != current_grid &&
                      gSavedSettings.getString("CmdLineLoginLocation").empty() &&
                    ! gSavedSettings.getString("CmdLineGridChoice").empty() };
     if ( !start_slurl.isSpatial() ) // has a start been established by the command line or NextLoginLocation ?
@@ -263,20 +312,16 @@ LLPanelLogin::LLPanelLogin(const LLRect &rect,
         onUpdateStartSLURL(start_slurl); // updates grid if needed
     }
 
-    childSetAction("connect_btn", onClickConnect, this);
-
-    LLButton* def_btn = getChild<LLButton>("connect_btn");
-    setDefaultBtn(def_btn);
+    std::string channel = LLVersionInfo::instance().getChannel();
+    std::string version = stringize(LLVersionInfo::instance().getShortVersion(), " (",
+                                    LLVersionInfo::instance().getBuild(), ')');
 
     LLTextBox* forgot_password_text = getChild<LLTextBox>("forgot_password_text");
     forgot_password_text->setClickedCallback(onClickForgotPassword, NULL);
 
-    LLTextBox* sign_up_text = getChild<LLTextBox>("sign_up_text");
-    sign_up_text->setClickedCallback(onClickSignUp, NULL);
-
     // get the web browser control
-    LLMediaCtrl* web_browser = getChild<LLMediaCtrl>("login_html");
-    web_browser->addObserver(this);
+    mWebBrowser = getChild<LLMediaCtrl>("login_html");
+    mWebBrowser->addObserver(this);
 
     loadLoginPage();
 
@@ -285,30 +330,23 @@ LLPanelLogin::LLPanelLogin(const LLRect &rect,
     // STEAM-14: When user presses Enter with this field in focus, initiate login
     username_combo->setCommitCallback(boost::bind(&LLPanelLogin::onUserListCommit, this));
     username_combo->setReturnCallback(boost::bind(&LLPanelLogin::onClickConnect, this));
-    username_combo->setKeystrokeOnEsc(TRUE);
+    username_combo->setKeystrokeOnEsc(true);
 
 
     LLCheckBoxCtrl* remember_name = getChild<LLCheckBoxCtrl>("remember_name");
     remember_name->setCommitCallback(boost::bind(&LLPanelLogin::onRememberUserCheck, this));
     getChild<LLCheckBoxCtrl>("remember_password")->setCommitCallback(boost::bind(&LLPanelLogin::onRememberPasswordCheck, this));
+
+    mAlertListener = LLNotifications::instance().getChannel("Alerts")->connectChanged([this](const LLSD& notify){ return onUpdateNotification(notify); });
 }
 
 void LLPanelLogin::addFavoritesToStartLocation()
 {
-    if (mFirstLoginThisInstall)
-    {
-        // first login panel has no favorites, just update name length and buttons
-        std::string user_defined_name = getChild<LLComboBox>("username_combo")->getSimple();
-        mUsernameLength = user_defined_name.length();
-        updateLoginButtons();
-        return;
-    }
-
     // Clear the combo.
     LLComboBox* combo = getChild<LLComboBox>("start_location_combo");
     if (!combo) return;
-    S32 num_items = combo->getItemCount();
-    for (S32 i = num_items - 1; i > 1; i--)
+    int num_items = combo->getItemCount();
+    for (int i = num_items - 1; i > 1; i--)
     {
         combo->remove(i);
     }
@@ -319,7 +357,7 @@ void LLPanelLogin::addFavoritesToStartLocation()
     LLStringUtil::toLower(user_defined_name);
     std::string filename = gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, "stored_favorites_" + LLGridManager::getInstance()->getGrid() + ".xml");
     std::string old_filename = gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, "stored_favorites.xml");
-    mUsernameLength = user_defined_name.length();
+    mUsernameLength = static_cast<unsigned int>(user_defined_name.length());
     updateLoginButtons();
 
     std::string::size_type index = user_defined_name.find_first_of(" ._");
@@ -373,7 +411,7 @@ void LLPanelLogin::addFavoritesToStartLocation()
                 gSavedSettings.setBOOL("RememberPassword", save_password);
                 if (!save_password)
                 {
-                    getChild<LLButton>("connect_btn")->setEnabled(false);
+                    mLoginBtn->setEnabled(false);
                 }
                 update_password_setting = false;
             }
@@ -392,7 +430,7 @@ void LLPanelLogin::addFavoritesToStartLocation()
         }
         if (update_password_setting)
         {
-            gSavedSettings.setBOOL("UpdateRememberPasswordSetting", TRUE);
+            gSavedSettings.setBOOL("UpdateRememberPasswordSetting", true);
         }
         break;
     }
@@ -407,9 +445,6 @@ void LLPanelLogin::addFavoritesToStartLocation()
 
 LLPanelLogin::~LLPanelLogin()
 {
-    if (mGridListChangedConnection.connected())
-        mGridListChangedConnection.disconnect();
-
     LLPanelLogin::sInstance = NULL;
 
     // Controls having keyboard focus by default
@@ -418,7 +453,7 @@ LLPanelLogin::~LLPanelLogin()
 }
 
 // virtual
-void LLPanelLogin::setFocus(BOOL b)
+void LLPanelLogin::setFocus(bool b)
 {
     if(b != hasFocus())
     {
@@ -442,8 +477,8 @@ void LLPanelLogin::giveFocus()
         std::string username = sInstance->getChild<LLUICtrl>("username_combo")->getValue().asString();
         std::string pass = sInstance->getChild<LLUICtrl>("password_edit")->getValue().asString();
 
-        BOOL have_username = !username.empty();
-        BOOL have_pass = !pass.empty();
+        bool have_username = !username.empty();
+        bool have_pass = !pass.empty();
 
         LLLineEditor* edit = NULL;
         LLComboBox* combo = NULL;
@@ -461,12 +496,12 @@ void LLPanelLogin::giveFocus()
 
         if (edit)
         {
-            edit->setFocus(TRUE);
+            edit->setFocus(true);
             edit->selectAll();
         }
         else if (combo)
         {
-            combo->setFocus(TRUE);
+            combo->setFocus(true);
         }
     }
 }
@@ -484,7 +519,7 @@ void LLPanelLogin::show(const LLRect &rect,
     if( !gFocusMgr.getKeyboardFocus() )
     {
         // Grab focus and move cursor to first enabled control
-        sInstance->setFocus(TRUE);
+        sInstance->setFocus(true);
     }
 
     // Make sure that focus always goes here (and use the latest sInstance that was just created)
@@ -499,6 +534,24 @@ void LLPanelLogin::reshapePanel()
         LLRect rect = sInstance->getRect();
         sInstance->reshape(rect.getWidth(), rect.getHeight());
     }
+}
+
+//static
+void LLPanelLogin::setCredentialFields(const std::string& username, const std::string& password)
+{
+    if (!sInstance)
+        return;
+    sInstance->getChild<LLComboBox>("username_combo")->setLabel(username);
+    sInstance->mUsernameLength = static_cast<unsigned int>(username.length());
+    sInstance->getChild<LLUICtrl>("password_edit")->setValue(password);
+    sInstance->mPasswordLength = static_cast<unsigned int>(password.length());
+    sInstance->mPasswordModified = true;
+    sInstance->updateLoginButtons();
+
+    sInstance->getChild<LLUICtrl>("remember_name")->setValue(true);
+    LLUICtrl* remember_password = sInstance->getChild<LLUICtrl>("remember_password");
+    remember_password->setValue(true);
+    remember_password->setEnabled(true);
 }
 
 //static
@@ -526,16 +579,8 @@ void LLPanelLogin::resetFields()
         // function is used to reset list in case of changes by external sources
         return;
     }
-    if (sInstance->mFirstLoginThisInstall)
-    {
-        // no list to populate
-        LL_WARNS() << "Shouldn't happen, user should have no ability to modify list on first install" << LL_ENDL;
-    }
-    else
-    {
-        LLPointer<LLCredential> cred = gSecAPIHandler->loadCredential(LLGridManager::getInstance()->getGrid());
-        sInstance->populateUserList(cred);
-    }
+    LLPointer<LLCredential> cred = gSecAPIHandler->loadCredential(LLGridManager::getInstance()->getGrid());
+    sInstance->populateUserList(cred);
 }
 
 // static
@@ -546,7 +591,7 @@ void LLPanelLogin::setFields(LLPointer<LLCredential> credential)
         LL_WARNS() << "Attempted fillFields with no login view shown" << LL_ENDL;
         return;
     }
-    sCredentialSet = TRUE;
+    sCredentialSet = true;
     LL_INFOS("Credentials") << "Setting login fields to " << *credential << LL_ENDL;
 
     LLSD identifier = credential.notNull() ? credential->getIdentifier() : LLSD();
@@ -564,13 +609,13 @@ void LLPanelLogin::setFields(LLPointer<LLCredential> credential)
             login_id += lastname;
         }
         sInstance->getChild<LLComboBox>("username_combo")->setLabel(login_id);
-        sInstance->mUsernameLength = login_id.length();
+        sInstance->mUsernameLength = static_cast<unsigned int>(login_id.length());
     }
     else if(identifier.has("type") && (std::string)identifier["type"] == "account")
     {
         std::string login_id = identifier["account_name"].asString();
         sInstance->getChild<LLComboBox>("username_combo")->setLabel(login_id);
-        sInstance->mUsernameLength = login_id.length();
+        sInstance->mUsernameLength = static_cast<unsigned int>(login_id.length());
     }
     else
     {
@@ -594,7 +639,7 @@ void LLPanelLogin::setFields(LLPointer<LLCredential> credential)
         // nice row of asterisks.
         const std::string filler("123456789!123456");
         sInstance->getChild<LLUICtrl>("password_edit")->setValue(filler);
-        sInstance->mPasswordLength = filler.length();
+        sInstance->mPasswordLength = static_cast<unsigned int>(filler.length());
         sInstance->updateLoginButtons();
     }
     else
@@ -682,7 +727,7 @@ void LLPanelLogin::getFields(LLPointer<LLCredential>& credential,
 
 
 // static
-BOOL LLPanelLogin::areCredentialFieldsDirty()
+bool LLPanelLogin::areCredentialFieldsDirty()
 {
     if (!sInstance)
     {
@@ -710,11 +755,17 @@ void LLPanelLogin::updateLocationSelectorsVisibility()
 {
     if (sInstance)
     {
-        BOOL show_start = gSavedSettings.getBOOL("ShowStartLocation");
-        sInstance->getChild<LLLayoutPanel>("start_location_panel")->setVisible(show_start);
-
-        BOOL show_server = gSavedSettings.getBOOL("ForceShowGrid");
-        sInstance->getChild<LLLayoutPanel>("grid_panel")->setVisible(show_server);
+        bool show_server = gSavedSettings.getBOOL("ForceShowGrid");
+        LLComboBox* server_combo = sInstance->getChild<LLComboBox>("server_combo");
+        if ( server_combo )
+        {
+            server_combo->setVisible(show_server);
+        }
+        if (LLTextBox* grid_txt = sInstance->getChild<LLTextBox>("grid_text"))
+        {
+            grid_txt->setVisible(show_server);
+        }
+        sInstance->collapseGridPanel(!show_server);
     }
 }
 
@@ -750,7 +801,7 @@ void LLPanelLogin::onUpdateStartSLURL(const LLSLURL& new_start_slurl)
 
                 // update the grid selector to match the slurl
                 LLComboBox* server_combo = sInstance->getChild<LLComboBox>("server_combo");
-                std::string server_label(LLGridManager::getInstance()->getGridLabel(slurl_grid));
+                std::string server_label(getShortGridLabel(slurl_grid));
                 server_combo->setSimple(server_label);
 
                 updateServer(); // to change the links and splash screen
@@ -759,7 +810,7 @@ void LLPanelLogin::onUpdateStartSLURL(const LLSLURL& new_start_slurl)
             {
 
                 location_combo->setLabel(new_start_slurl.getLocationString());
-                sInstance->mLocationLength = new_start_slurl.getLocationString().length();
+                sInstance->mLocationLength = static_cast<unsigned int>(new_start_slurl.getLocationString().length());
                 sInstance->updateLoginButtons();
             }
         }
@@ -775,6 +826,8 @@ void LLPanelLogin::onUpdateStartSLURL(const LLSLURL& new_start_slurl)
 
     case LLSLURL::HOME_LOCATION:
         //location_combo->setCurrentByIndex(0); // home location
+        break;
+    case LLSLURL::LAST_LOCATION:
         break;
 
     default:
@@ -823,11 +876,9 @@ void LLPanelLogin::setAlwaysRefresh(bool refresh)
 {
     if (sInstance && LLStartUp::getStartupState() < STATE_LOGIN_CLEANUP)
     {
-        LLMediaCtrl* web_browser = sInstance->getChild<LLMediaCtrl>("login_html");
-
-        if (web_browser)
+        if (sInstance->mWebBrowser)
         {
-            web_browser->setAlwaysRefresh(refresh);
+            sInstance->mWebBrowser->setAlwaysRefresh(refresh);
         }
     }
 }
@@ -856,7 +907,7 @@ void LLPanelLogin::loadLoginPage()
     // First Login?
     if (gSavedSettings.getBOOL("FirstLoginThisInstall"))
     {
-        params["firstlogin"] = "TRUE"; // not bool: server expects string TRUE
+        params["firstlogin"] = "true"; // not bool: server expects string true
     }
 
     // Channel and Version
@@ -882,18 +933,37 @@ void LLPanelLogin::loadLoginPage()
                                      login_page.path(),
                                      params));
 
-    gViewerWindow->setMenuBackgroundColor(false, LLGridManager::getInstance()->isInSLBeta());
+    gViewerWindow->setMenuBackgroundColor(false, !LLGridManager::getInstance()->isInProductionGrid());
 
-    LLMediaCtrl* web_browser = sInstance->getChild<LLMediaCtrl>("login_html");
-    if (web_browser->getCurrentNavUrl() != login_uri.asString())
+    if (sInstance->mWebBrowser)
     {
-        LL_DEBUGS("AppInit") << "loading:    " << login_uri << LL_ENDL;
-        web_browser->navigateTo( login_uri.asString(), "text/html" );
+        if (sInstance->mWebBrowser->getCurrentNavUrl() != login_uri.asString())
+        {
+            LL_DEBUGS("AppInit") << "loading:    " << login_uri << LL_ENDL;
+            sInstance->mWebBrowser->navigateTo(login_uri.asString(), "text/html");
+        }
+    }
+    else
+    {
+        LL_WARNS("AppInit") << "No web browser control for login panel" << LL_ENDL;
     }
 }
 
-void LLPanelLogin::handleMediaEvent(LLPluginClassMedia* /*self*/, EMediaEvent event)
+void LLPanelLogin::handleMediaEvent(LLPluginClassMedia* self, EMediaEvent event)
 {
+    constexpr F32 REFRESH_DELAY = 2.f;
+    switch (event)
+    {
+        case MEDIA_EVENT_SIZE_CHANGED:
+        {
+            mForceRefreshTimer.reset();
+            mForceRefreshTimer.setTimerExpirySec(REFRESH_DELAY);
+            mForceRefresh = true;
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 //---------------------------------------------------------------------------
@@ -902,12 +972,25 @@ void LLPanelLogin::handleMediaEvent(LLPluginClassMedia* /*self*/, EMediaEvent ev
 // static
 void LLPanelLogin::onClickConnect(bool commit_fields)
 {
-    if (sInstance && sInstance->mCallback)
+#if LL_VELOPACK
+    // In theory, you should never be able to get here.
+    // If there's a required update, try as you might you're not supposed to actually close the downloading update dialog.
+    // But just in case...
+    if (velopack_is_required_update_in_progress())
+    {
+        LLSD args;
+        args["VERSION"] = velopack_get_required_update_version();
+        LLNotificationsUtil::add("DownloadingUpdate", args);
+        return;
+    }
+#endif
+
+    if (sInstance && sInstance->mCallback && !sInstance->mAlertNotif)
     {
         if (commit_fields)
         {
             // JC - Make sure the fields all get committed.
-            sInstance->setFocus(FALSE);
+            sInstance->setFocus(false);
         }
 
         LLComboBox* combo = sInstance->getChild<LLComboBox>("server_combo");
@@ -915,8 +998,17 @@ void LLPanelLogin::onClickConnect(bool commit_fields)
 
         // the grid definitions may come from a user-supplied grids.xml, so they may not be good
         LL_DEBUGS("AppInit")<<"grid "<<combo_val.asString()<<LL_ENDL;
-
-        LLGridManager::getInstance()->setGridChoice(combo_val.asString(), true, true);
+        try
+        {
+            LLGridManager::getInstance()->setGridChoice(combo_val.asString());
+        }
+        catch (LLInvalidGridName ex)
+        {
+            LLSD args;
+            args["GRID"] = ex.name();
+            LLNotificationsUtil::add("InvalidGrid", args);
+            return;
+        }
 
         // The start location SLURL has already been sent to LLStartUp::setStartSLURL
 
@@ -926,9 +1018,7 @@ void LLPanelLogin::onClickConnect(bool commit_fields)
         if(username.empty())
         {
             // user must type in something into the username field
-            LLSD args;
-            args["create_account_url"] = LLGridManager::getInstance()->getCreateAccountURL();
-            LLNotificationsUtil::add("MustHaveAccountToLogIn", args);
+            LLNotificationsUtil::add("MustHaveAccountToLogIn");
         }
         else if(password.empty())
         {
@@ -936,66 +1026,35 @@ void LLPanelLogin::onClickConnect(bool commit_fields)
         }
         else
         {
-            sCredentialSet = FALSE;
-            string_vec_t login_uris;
-            LLGridManager::getInstance()->getLoginURIs(login_uris);
-            if (std::none_of(login_uris.begin(), login_uris.end(),
-                [](auto& uri) -> bool { return boost::algorithm::starts_with(uri, "https://"); }
-            ))
+            sCredentialSet = false;
+            LLPointer<LLCredential> cred;
+            bool remember_1, remember_2;
+            getFields(cred, remember_1, remember_2);
+            std::string identifier_type;
+            cred->identifierType(identifier_type);
+            LLSD allowed_credential_types;
+            LLGridManager::getInstance()->getLoginIdentifierTypes(allowed_credential_types);
+
+            // check the typed in credential type against the credential types expected by the server.
+            for(LLSD::array_iterator i = allowed_credential_types.beginArray();
+                i != allowed_credential_types.endArray();
+                i++)
             {
-                //LLSD payload;
-                //payload["username"] = username;
-                //payload["password"] = password;
-                LLNotificationsUtil::add("InsecureLogin",
-                    LLSD().with("GRID", LLGridManager::getInstance()->getGridLabel()), LLSD(), &connectCallback);
-                return;
+
+                if(i->asString() == identifier_type)
+                {
+                    // yay correct credential type
+                    sInstance->mCallback(0, sInstance->mCallbackData);
+                    return;
+                }
             }
-            connect();
+
+            // Right now, maingrid is the only thing that is picky about
+            // credential format, as it doesn't yet allow account (single username)
+            // format creds.  - Rox.  James, we wanna fix the message when we change
+            // this.
+            LLNotificationsUtil::add("InvalidCredentialFormat");
         }
-    }
-}
-
-//static
-void LLPanelLogin::connectCallback(const LLSD& notification, const LLSD& response)
-{
-    S32 option = LLNotificationsUtil::getSelectedOption(notification, response);
-    if (option != 0)  return;
-
-    connect();
-}
-
-// static
-void LLPanelLogin::connect()
-{
-    if (sInstance && sInstance->mCallback)
-    {
-        LLPointer<LLCredential> cred;
-        bool remember_1, remember_2;
-        getFields(cred, remember_1, remember_2);
-        std::string identifier_type;
-        cred->identifierType(identifier_type);
-        LLSD allowed_credential_types;
-        LLGridManager::getInstance()->getLoginIdentifierTypes(allowed_credential_types);
-
-        // check the typed in credential type against the credential types expected by the server.
-        for (LLSD::array_iterator i = allowed_credential_types.beginArray();
-            i != allowed_credential_types.endArray();
-            i++)
-        {
-
-            if (i->asString() == identifier_type)
-            {
-                // yay correct credential type
-                sInstance->mCallback(0, sInstance->mCallbackData);
-                return;
-            }
-        }
-
-        // Right now, maingrid is the only thing that is picky about
-        // credential format, as it doesn't yet allow account (single username)
-        // format creds.  - Rox.  James, we wanna fix the message when we change
-        // this.
-        LLNotificationsUtil::add("InvalidCredentialFormat");
     }
 }
 
@@ -1010,17 +1069,14 @@ void LLPanelLogin::onClickForgotPassword(void*)
 {
     if (sInstance )
     {
-        LLWeb::loadURLExternal(LLGridManager::getInstance()->getForgotPasswordURL());
+        LLWeb::loadURLExternal(sInstance->getString( "forgot_password_url" ));
     }
 }
 
-// static
+//static
 void LLPanelLogin::onClickSignUp(void*)
 {
-    if (sInstance)
-    {
-        LLWeb::loadURLExternal(LLGridManager::getInstance()->getCreateAccountURL());
-    }
+    LLFloaterReg::showInstance("join");
 }
 
 // static
@@ -1071,8 +1127,7 @@ void LLPanelLogin::onRememberUserCheck(void*)
         LLComboBox* user_combo(sInstance->getChild<LLComboBox>("username_combo"));
 
         bool remember = remember_name->getValue().asBoolean();
-        if (!sInstance->mFirstLoginThisInstall
-            && user_combo->getCurrentIndex() != -1
+        if (user_combo->getCurrentIndex() != -1
             && !remember)
         {
             remember = true;
@@ -1091,7 +1146,7 @@ void LLPanelLogin::onRememberPasswordCheck(void*)
 {
     if (sInstance)
     {
-        gSavedSettings.setBOOL("UpdateRememberPasswordSetting", TRUE);
+        gSavedSettings.setBOOL("UpdateRememberPasswordSetting", true);
 
         LLPointer<LLCredential> cred;
         bool remember_user, remember_password;
@@ -1106,15 +1161,15 @@ void LLPanelLogin::onRememberPasswordCheck(void*)
 void LLPanelLogin::onPassKey(LLLineEditor* caller, void* user_data)
 {
     LLPanelLogin *self = (LLPanelLogin *)user_data;
-    self->mPasswordModified = TRUE;
-    if (gKeyboard->getKeyDown(KEY_CAPSLOCK) && sCapslockDidNotification == FALSE)
+    self->mPasswordModified = true;
+    if (gKeyboard->getKeyDown(KEY_CAPSLOCK) && !sCapslockDidNotification)
     {
         // *TODO: use another way to notify user about enabled caps lock, see EXT-6858
-        sCapslockDidNotification = TRUE;
+        sCapslockDidNotification = true;
     }
 
     LLLineEditor* password_edit(self->getChild<LLLineEditor>("password_edit"));
-    self->mPasswordLength = password_edit->getText().length();
+    self->mPasswordLength = static_cast<unsigned int>(password_edit->getText().length());
     self->updateLoginButtons();
 }
 
@@ -1123,71 +1178,80 @@ void LLPanelLogin::updateServer()
 {
     if (sInstance)
     {
-        // if they've selected another grid, we should load the credentials
-        // for that grid and set them to the UI. But if there were any modifications to
-        // fields, modifications should carry over.
-        // Not sure if it should carry over password but it worked like this before login changes
-        // Example: you started typing in and found that your are under wrong grid,
-        // you switch yet don't lose anything
-        constexpr S32 MAX_PASSWORD_SL{16};
-        constexpr S32 MAX_PASSWORD_OPENSIM{64};
-        LLLineEditor* pswd_edit = sInstance->getChild<LLLineEditor>("password_edit");
-        pswd_edit->setMaxTextChars(LLGridManager::getInstance()->isInSecondlife() ? MAX_PASSWORD_SL : MAX_PASSWORD_OPENSIM);
-        if (sInstance->areCredentialFieldsDirty())
+        try
         {
-            // save modified creds
-            LLComboBox* user_combo = sInstance->getChild<LLComboBox>("username_combo");
+            // if they've selected another grid, we should load the credentials
+            // for that grid and set them to the UI. But if there were any modifications to
+            // fields, modifications should carry over.
+            // Not sure if it should carry over password but it worked like this before login changes
+            // Example: you started typing in and found that your are under wrong grid,
+            // you switch yet don't lose anything
+            if (sInstance->areCredentialFieldsDirty())
+            {
+                // save modified creds
+                LLComboBox* user_combo = sInstance->getChild<LLComboBox>("username_combo");
+                LLLineEditor* pswd_edit = sInstance->getChild<LLLineEditor>("password_edit");
+                std::string username = user_combo->getSimple();
+                LLStringUtil::trim(username);
+                std::string password = pswd_edit->getValue().asString();
 
-            std::string username = user_combo->getSimple();
-            LLStringUtil::trim(username);
-            std::string password = pswd_edit->getValue().asString();
+                // populate dropbox and setFields
+                // Note: following call is related to initializeLoginInfo()
+                LLPointer<LLCredential> credential = gSecAPIHandler->loadCredential(LLGridManager::getInstance()->getGrid());
+                sInstance->populateUserList(credential);
 
-            // populate dropbox and setFields
-            // Note: following call is related to initializeLoginInfo()
-            LLPointer<LLCredential> credential = gSecAPIHandler->loadCredential(LLGridManager::getInstance()->getGrid());
-            sInstance->populateUserList(credential);
+                // restore creds
+                user_combo->setTextEntry(username);
+                pswd_edit->setValue(password);
+                sInstance->mUsernameLength = static_cast<unsigned int>(username.length());
+                sInstance->mPasswordLength = static_cast<unsigned int>(password.length());
+            }
+            else
+            {
+                // populate dropbox and setFields
+                // Note: following call is related to initializeLoginInfo()
+                LLPointer<LLCredential> credential = gSecAPIHandler->loadCredential(LLGridManager::getInstance()->getGrid());
+                sInstance->populateUserList(credential);
+            }
 
-            // restore creds
-            user_combo->setTextEntry(username);
-            pswd_edit->setValue(password);
-            sInstance->mUsernameLength = username.length();
-            sInstance->mPasswordLength = password.length();
+            // update the login panel links
+            bool system_grid = LLGridManager::getInstance()->isSystemGrid();
+
+            // Want to vanish not only create_new_account_btn, but also the
+            // title text over it, so turn on/off the whole layout_panel element.
+            sInstance->getChild<LLLayoutPanel>("links")->setVisible(system_grid);
+            sInstance->getChildView("forgot_password_text")->setVisible(system_grid);
+
+            // grid changed so show new splash screen (possibly)
+            loadLoginPage();
         }
-        else
+        catch (LLInvalidGridName ex)
         {
-            // populate dropbox and setFields
-            // Note: following call is related to initializeLoginInfo()
-            LLPointer<LLCredential> credential = gSecAPIHandler->loadCredential(LLGridManager::getInstance()->getGrid());
-            sInstance->populateUserList(credential);
+            LL_WARNS("AppInit")<<"server '"<<ex.name()<<"' selection failed"<<LL_ENDL;
+            LLSD args;
+            args["GRID"] = ex.name();
+            LLNotificationsUtil::add("InvalidGrid", args);
+            return;
         }
-
-        // Want to vanish not only create_new_account_btn, but also the
-        // title text over it, so turn on/off the whole layout_panel element.
-        //sInstance->getChild<LLLayoutPanel>("links")->setVisible(!LLGridManager::getInstance()->getCreateAccountURL().empty());
-        sInstance->getChildView("forgot_password_text")->setVisible(!LLGridManager::getInstance()->getForgotPasswordURL().empty());
-
-        // grid changed so show new splash screen (possibly)
-        loadLoginPage();
     }
 }
 
 void LLPanelLogin::updateLoginButtons()
 {
-    LLButton* login_btn = getChild<LLButton>("connect_btn");
-
-    login_btn->setEnabled(mUsernameLength != 0 && mPasswordLength != 0);
-
-    if (!mFirstLoginThisInstall)
+    if (!mLoginBtn)
     {
-        LLComboBox* user_combo = getChild<LLComboBox>("username_combo");
-        LLCheckBoxCtrl* remember_name = getChild<LLCheckBoxCtrl>("remember_name");
-        if (user_combo->getCurrentIndex() != -1)
-        {
-            remember_name->setValue(true);
-            LLCheckBoxCtrl* remember_pass = getChild<LLCheckBoxCtrl>("remember_password");
-            remember_pass->setEnabled(TRUE);
-        } // Note: might be good idea to do "else remember_name->setValue(mRememberedState)" but it might behave 'weird' to user
+        return;
     }
+    mLoginBtn->setEnabled(mUsernameLength != 0 && mPasswordLength != 0 && !mAlertNotif);
+
+    LLComboBox* user_combo = getChild<LLComboBox>("username_combo");
+    LLCheckBoxCtrl* remember_name = getChild<LLCheckBoxCtrl>("remember_name");
+    if (user_combo->getCurrentIndex() != -1)
+    {
+        remember_name->setValue(true);
+        LLCheckBoxCtrl* remember_pass = getChild<LLCheckBoxCtrl>("remember_password");
+        remember_pass->setEnabled(true);
+    } // Note: might be good idea to do "else remember_name->setValue(mRememberedState)" but it might behave 'weird' to user
 }
 
 void LLPanelLogin::populateUserList(LLPointer<LLCredential> credential)
@@ -1212,7 +1276,7 @@ void LLPanelLogin::populateUserList(LLPointer<LLCredential> credential)
             if (cr_iter->second.notNull()) // basic safety in case of future changes
             {
                 // cr_iter->first == user_id , to be able to be find it in case we select it
-                user_combo->add(LLPanelLogin::getUserName(cr_iter->second), cr_iter->first, ADD_BOTTOM, TRUE);
+                user_combo->add(LLPanelLogin::getUserName(cr_iter->second), cr_iter->first, ADD_BOTTOM, true);
             }
             cr_iter++;
         }
@@ -1347,28 +1411,48 @@ std::string LLPanelLogin::getUserName(LLPointer<LLCredential> &cred)
     return "unknown";
 }
 
-void LLPanelLogin::refreshGridList()
+bool LLPanelLogin::onUpdateNotification(const LLSD& notify)
 {
-    // Load all of the grids, sorted, and then add a bar and the current grid at the top
-    LLComboBox* server_choice_combo = getChild<LLComboBox>("server_combo");
-    server_choice_combo->removeall();
-
-    const std::string& current_grid = LLGridManager::getInstance()->getGrid();
-    std::map<std::string, std::string> known_grids = LLGridManager::getInstance()->getKnownGrids();
-    for (std::map<std::string, std::string>::iterator grid_choice = known_grids.begin();
-        grid_choice != known_grids.end(); grid_choice++)
+    // disable Login button while alert notification is displayed
+    LLNotificationPtr notifyp = LLNotifications::instance().find(notify["id"].asUUID());
+    if (notifyp && notifyp->getName() == "PromptOptionalUpdate")
     {
-        if (!grid_choice->first.empty() && current_grid != grid_choice->first)
+        std::string sigtype = notify["sigtype"].asString();
+        if (sigtype == "add")
         {
-            LL_DEBUGS("AppInit") << "adding " << grid_choice->first << LL_ENDL;
-            server_choice_combo->add(grid_choice->second, grid_choice->first);
+            mAlertNotif = true;
         }
+        else if (sigtype == "delete")
+        {
+            mAlertNotif = false;
+        }
+        updateLoginButtons();
     }
-    server_choice_combo->sortByName();
-    server_choice_combo->addSeparator(ADD_TOP);
+    return false;
+}
 
-    LL_DEBUGS("AppInit") << "adding current " << current_grid << LL_ENDL;
-    server_choice_combo->add(LLGridManager::getInstance()->getGridLabel(), current_grid, ADD_TOP);
-    server_choice_combo->selectFirstItem();
-    updateServer();
+void LLPanelLogin::collapseGridPanel(bool collapse)
+{
+    if (mGridPanel->isCollapsed() == collapse)
+    {
+        return;
+    }
+    mLoginStack->collapsePanel(mGridPanel, collapse);
+    mLoginStack->updateLayout();
+}
+
+void LLPanelLogin::draw()
+{
+    LLPanel::draw();
+
+    // Workaround for the black screen issue (see #5607)
+    // Should be removed after the proper fix for resizing is implemented
+    if (mForceRefresh && mForceRefreshTimer.hasExpired())
+    {
+        if (mWebBrowser->getMediaPlugin())
+        {
+            mWebBrowser->getMediaPlugin()->forceRenderRefresh();
+        }
+        mForceRefresh = false;
+    }
 }

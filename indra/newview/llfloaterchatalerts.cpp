@@ -43,7 +43,7 @@ static LLDefaultChildRegistry::Register<LLSoundDropTarget> r("sound_drop_target"
 
 LLSoundDropTarget::LLSoundDropTarget(const LLSoundDropTarget::Params& p)
     : LLView(p)
-    , m_pDropSignal(NULL)
+    , m_pDropSignal(nullptr)
 {
 }
 
@@ -52,26 +52,26 @@ LLSoundDropTarget::~LLSoundDropTarget()
     delete m_pDropSignal;
 }
 
-BOOL LLSoundDropTarget::handleDragAndDrop(S32 x, S32 y, MASK mask, BOOL drop, EDragAndDropType cargo_type, void* cargo_data, EAcceptance* accept, std::string& tooltip_msg)
+bool LLSoundDropTarget::handleDragAndDrop(S32 x, S32 y, MASK mask, bool drop, EDragAndDropType cargo_type, void* cargo_data, EAcceptance* accept, std::string& tooltip_msg)
 {
-    BOOL fHandled = FALSE;
+    bool fHandled = false;
     if (getParent())
     {
         switch (cargo_type)
         {
             case DAD_SOUND:
                 {
-                    const LLViewerInventoryItem* pItem = (LLViewerInventoryItem*)cargo_data;
-                    if (gInventory.getItem(pItem->getUUID()))
+                    const LLViewerInventoryItem* pItem = static_cast<LLViewerInventoryItem*>(cargo_data);
+                    if (pItem && gInventory.getItem(pItem->getUUID()))
                     {
                         *accept = ACCEPT_YES_COPY_SINGLE;
 
                         if (drop)
                         {
-                            if ( (m_pDropSignal) && (!m_pDropSignal->empty()) )
+                            if ((m_pDropSignal) && (!m_pDropSignal->empty()))
                                 (*m_pDropSignal)(pItem->getUUID());
                             else
-                                getParent()->notifyParent(LLSD().with("item_id", pItem->getUUID()));;
+                                getParent()->notifyParent(LLSD().with("item_id", pItem->getUUID()));
                         }
                     }
                     else
@@ -86,7 +86,7 @@ BOOL LLSoundDropTarget::handleDragAndDrop(S32 x, S32 y, MASK mask, BOOL drop, ED
                 break;
         }
 
-        fHandled = TRUE;
+        fHandled = true;
     }
     return fHandled;
 }
@@ -104,20 +104,21 @@ boost::signals2::connection LLSoundDropTarget::setDropCallback(const drop_signal
 
 LLFloaterChatAlerts::LLFloaterChatAlerts(const LLSD& sdKey)
     : LLFloater(sdKey)
-    , m_pAlertList(NULL)
+    , m_pAlertList(nullptr)
     , m_fNewEntry(false)
-    , m_pKeywordEditor(NULL)
-    , m_pKeywordCase(NULL)
-    , m_pColorCtrl(NULL)
+    , m_pKeywordEditor(nullptr)
+    , m_pKeywordCase(nullptr)
+    , m_pColorCtrl(nullptr)
     , m_fSoundChanged(false)
-    , m_pSoundIconCtrl(NULL)
-    , m_pSoundEditor(NULL)
-    , m_pSoundClearBtn(NULL)
-    , m_pTriggerChat(NULL)
-    , m_pTriggerIM(NULL)
-    , m_pTriggerGroup(NULL)
+    , m_pSoundIconCtrl(nullptr)
+    , m_pSoundEditor(nullptr)
+    , m_pSoundClearBtn(nullptr)
+    , m_pTriggerChat(nullptr)
+    , m_pTriggerIM(nullptr)
+    , m_pTriggerGroup(nullptr)
     , m_fChatAlertsEnabled(false)
     , m_fPendingSave(false)
+    , m_fPendingSaveNotification(false)
 {
 }
 
@@ -126,15 +127,15 @@ LLFloaterChatAlerts::~LLFloaterChatAlerts()
     mChatAlertsConnection.disconnect();
 }
 
-BOOL LLFloaterChatAlerts::canClose()
+bool LLFloaterChatAlerts::canClose()
 {
     if (isEntryDirty())
     {
         m_fPendingSave = true;
         onEntrySaveChanges(LLUUID::null, true);
-        return FALSE;
+        return false;
     }
-    return TRUE;
+    return true;
 }
 
 void LLFloaterChatAlerts::onOpen(const LLSD& sdKey)
@@ -147,8 +148,13 @@ void LLFloaterChatAlerts::onClose(bool app_quitting)
     LLTextParser::instance().saveToDisk();
 }
 
-BOOL LLFloaterChatAlerts::postBuild(void)
+bool LLFloaterChatAlerts::postBuild()
 {
+    // Capture a handle once postBuild has wired this floater into the registry.
+    // The notification callback below uses this to detect a destroyed floater
+    // before re-entering member state.
+    m_FloaterHandle = getHandle();
+
     m_pAlertList = findChild<LLScrollListCtrl>("alerts_list");
     m_pAlertList->setCommitOnKeyboardMovement(true);
     m_pAlertList->setCommitOnSelectionChange(true);
@@ -179,7 +185,7 @@ BOOL LLFloaterChatAlerts::postBuild(void)
     mChatAlertsConnection = gSavedSettings.getControl("ChatAlerts")->getSignal()->connect(
             boost::bind(&LLFloaterChatAlerts::onToggleChatAlerts, this, _2));
 
-    return TRUE;
+    return true;
 }
 
 S32 LLFloaterChatAlerts::notifyParent(const LLSD& sdInfo)
@@ -218,7 +224,10 @@ void LLFloaterChatAlerts::onEntryNew()
 
 void LLFloaterChatAlerts::onEntryDelete()
 {
-    const LLUUID idEntry = m_pAlertList->getFirstSelected()->getUUID();
+    LLScrollListItem* selected = m_pAlertList->getFirstSelected();
+    if (!selected)
+        return;
+    const LLUUID idEntry = selected->getUUID();
     if (idEntry.notNull())
     {
         LLTextParser::instance().removeHighlight(idEntry);
@@ -228,20 +237,21 @@ void LLFloaterChatAlerts::onEntryDelete()
 
 void LLFloaterChatAlerts::onEntrySave()
 {
+    LLHighlightEntry  newEntry;
     LLHighlightEntry* pEntry = (m_idCurEntry.notNull()) ? LLTextParser::instance().getHighlightById(m_idCurEntry)
-                                                        : (m_fNewEntry) ? new LLHighlightEntry() : NULL;
-    if ( (pEntry) && (m_pKeywordEditor->getLength() > 0) )
+                                                        : (m_fNewEntry ? &newEntry : nullptr);
+    if ((pEntry) && (m_pKeywordEditor->getLengthBytes() > 0))
     {
-        if ( (m_pKeywordEditor->isDirty()) || (m_fNewEntry) )
+        if ((m_pKeywordEditor->isDirty()) || (m_fNewEntry))
         {
             pEntry->mPattern = m_pKeywordEditor->getText();
             boost::trim(pEntry->mPattern);
         }
-        if ( (m_pKeywordCase->isDirty()) || (m_fNewEntry) )
+        if ((m_pKeywordCase->isDirty()) || (m_fNewEntry))
         {
             pEntry->mCaseSensitive = m_pKeywordCase->get();
         }
-        if ( (m_pColorCtrl->isDirty()) || (m_fNewEntry) )
+        if ((m_pColorCtrl->isDirty()) || (m_fNewEntry))
         {
             pEntry->mColor.set(m_pColorCtrl->get());
         }
@@ -252,23 +262,33 @@ void LLFloaterChatAlerts::onEntrySave()
             const LLViewerInventoryItem* pItem = gInventory.getItem(m_idSoundItem);
             pEntry->mSoundAsset = (pItem) ? pItem->getAssetUUID() : LLUUID::null;
             pEntry->mSoundItem = m_idSoundItem;
+
+            // Preload now so the first alert fire after this save doesn't pay
+            // the asset-fetch latency. handleLoadChatAlertSounds only runs
+            // once at login, so newly-assigned sounds wouldn't otherwise be
+            // primed until they actually triggered.
+            if (gAssetStorage && pEntry->mSoundAsset.notNull() && gAudiop &&
+                !gAssetStorage->hasLocalAsset(pEntry->mSoundAsset, LLAssetType::AT_SOUND))
+            {
+                gAssetStorage->getAssetData(pEntry->mSoundAsset, LLAssetType::AT_SOUND, LLAudioEngine::assetCallback, nullptr);
+            }
         }
 
-        if ( (m_pTriggerChat->isDirty()) || (m_fNewEntry) )
+        if ((m_pTriggerChat->isDirty()) || (m_fNewEntry))
         {
             if (m_pTriggerChat->get())
                 pEntry->mCategoryMask |= LLHighlightEntry::CAT_NEARBYCHAT;
             else
                 pEntry->mCategoryMask &= ~LLHighlightEntry::CAT_NEARBYCHAT;
         }
-        if ( (m_pTriggerIM->isDirty()) || (m_fNewEntry) )
+        if ((m_pTriggerIM->isDirty()) || (m_fNewEntry))
         {
             if (m_pTriggerIM->get())
                 pEntry->mCategoryMask |= LLHighlightEntry::CAT_IM;
             else
                 pEntry->mCategoryMask &= ~LLHighlightEntry::CAT_IM;
         }
-        if ( (m_pTriggerGroup->isDirty()) || (m_fNewEntry) )
+        if ((m_pTriggerGroup->isDirty()) || (m_fNewEntry))
         {
             if (m_pTriggerGroup->get())
                 pEntry->mCategoryMask |= LLHighlightEntry::CAT_GROUP;
@@ -282,8 +302,6 @@ void LLFloaterChatAlerts::onEntrySave()
 
             refreshList();
             m_pAlertList->setSelectedByValue(pEntry->getId(), true);
-
-            delete pEntry;
         }
         else
         {
@@ -294,63 +312,91 @@ void LLFloaterChatAlerts::onEntrySave()
 
 void LLFloaterChatAlerts::onEntrySaveChanges(const LLUUID& idNewEntry, bool fCloseFloater)
 {
-    // HACK: the scroll list control seems to trigger the commit callback multiple times over different mouse events
-    //       so we try and get rid of duplicate notifcations by delaying showing them slightly
-    if (m_fPendingSave)
+    // The scroll list ctrl fires its commit callback on multiple mouse events; we
+    // delay the prompt one idle tick and dedupe so a single user gesture only
+    // shows one modal. Three guards needed to avoid stuck/stale modals:
+    //   1. m_fPendingSave: nothing requested a prompt → bail
+    //   2. m_fPendingSaveNotification: a modal is already in flight → bail (don't
+    //      stack identical dialogs that all block close)
+    //   3. !isEntryDirty(): the entry was already saved/reverted by an earlier
+    //      modal response → bail (don't show a stale prompt for a clean entry)
+    if (!m_fPendingSave)
+        return;
+    if (m_fPendingSaveNotification || !isEntryDirty())
     {
         m_fPendingSave = false;
-
-        // We don't want to trigger the commit callback
-        m_pAlertList->setCommitOnSelectionChange(false);
-        m_pAlertList->setSelectedByValue(m_idCurEntry, true);
-        m_pAlertList->setCommitOnSelectionChange(true);
-
-        LLNotificationsUtil::add("SaveChanges", LLSD(), LLSD().with("cur_sel", m_idCurEntry).with("new_sel", idNewEntry).with("close", fCloseFloater),
-            boost::bind(&LLFloaterChatAlerts::onEntrySaveChangesCallback, this, _1, _2));
+        return;
     }
+    m_fPendingSave = false;
+    m_fPendingSaveNotification = true;
+
+    // We don't want to trigger the commit callback
+    m_pAlertList->setCommitOnSelectionChange(false);
+    m_pAlertList->setSelectedByValue(m_idCurEntry, true);
+    m_pAlertList->setCommitOnSelectionChange(true);
+
+    // Capture our handle so the callback survives a closed floater without dereferencing
+    // a freed `this`.
+    LLHandle<LLFloater> handle = m_FloaterHandle;
+    LLNotificationsUtil::add(
+        "SaveChanges", LLSD(),
+        LLSD().with("cur_sel", m_idCurEntry).with("new_sel", idNewEntry).with("close", fCloseFloater),
+        [handle](const LLSD& notification, const LLSD& response)
+        {
+            LLFloaterChatAlerts* pFloater = static_cast<LLFloaterChatAlerts*>(handle.get());
+            if (!pFloater)
+                return;
+            pFloater->onEntrySaveChangesCallback(notification, response);
+        });
 }
 
 void LLFloaterChatAlerts::onEntrySaveChangesCallback(const LLSD& notification, const LLSD& response)
 {
+    m_fPendingSaveNotification = false;
+
     const LLUUID idCurSel = notification["payload"]["cur_sel"].asUUID();
     const LLUUID idNewSel = notification["payload"]["new_sel"].asUUID();
 
     // Only process if the current item still matches
-    if (idCurSel == m_idCurEntry)
+    if (idCurSel != m_idCurEntry)
+        return;
+
+    S32 idxOption = LLNotificationsUtil::getSelectedOption(notification, response);
+    switch (idxOption)
     {
-        S32 idxOption = LLNotificationsUtil::getSelectedOption(notification, response);
-        switch(idxOption)
-        {
-            case 0:   // "Yes"
-                onEntrySave();
-            case 1:   // "No"
-                if (idNewSel.notNull())
-                {
-                    // Select existing
-                    m_pAlertList->setCommitOnSelectionChange(false);
-                    m_pAlertList->setSelectedByValue(idNewSel, true);
-                    m_pAlertList->setCommitOnSelectionChange(true);
-                    refreshEntry(false);
-                }
-                else
-                {
-                    // Create new
-                    m_pAlertList->deselectAllItems(true);
-                    refreshEntry(true);
-                    m_pKeywordEditor->setFocus(true);
-                }
+        case 0:   // "Yes"
+            onEntrySave();
+            [[fallthrough]];
+        case 1:   // "No"
+            if (idNewSel.notNull())
+            {
+                // Select existing
+                m_pAlertList->setCommitOnSelectionChange(false);
+                m_pAlertList->setSelectedByValue(idNewSel, true);
+                m_pAlertList->setCommitOnSelectionChange(true);
+                refreshEntry(false);
+            }
+            else
+            {
+                // Create new
+                m_pAlertList->deselectAllItems(true);
+                refreshEntry(true);
+                m_pKeywordEditor->setFocus(true);
+            }
 
-                if (notification["payload"]["close"].asBoolean())
-                {
-                    closeFloater();
-                }
-
-                break;
-            case 2:   // "Cancel"
-            default:
-                LLAppViewer::instance()->abortQuit();
-                break;
-        }
+            if (notification["payload"]["close"].asBoolean())
+            {
+                closeFloater();
+            }
+            break;
+        case 2:   // "Cancel"
+        default:
+            // No-op: the list selection was already reverted at the top of
+            // onEntrySaveChanges and the close was blocked by canClose(), so
+            // the user stays on their dirty entry. (The archive called
+            // LLAppViewer::abortQuit() here, which only makes sense in a quit
+            // flow we're not in.)
+            break;
     }
 }
 
@@ -395,7 +441,7 @@ void LLFloaterChatAlerts::onToggleChatAlerts(const LLSD& sdValue)
 void LLFloaterChatAlerts::onToggleTriggerType()
 {
     // Make sure at least one of the trigger checkboxes is checked at all times
-    if ( (!m_pTriggerChat->get()) && (!m_pTriggerIM->get()) && (!m_pTriggerGroup->get()) )
+    if ((!m_pTriggerChat->get()) && (!m_pTriggerIM->get()) && (!m_pTriggerGroup->get()))
     {
         m_pTriggerChat->set(true);
     }
@@ -422,11 +468,8 @@ void LLFloaterChatAlerts::refreshList()
     sdColumns[0]["type"] = "text";
 
     const LLTextParser::highlight_list_t& highlights = LLTextParser::instance().getHighlights();
-    for (LLTextParser::highlight_list_t::const_iterator itHighlight = highlights.begin();
-            itHighlight != highlights.end(); ++itHighlight)
+    for (const LLHighlightEntry& entry : highlights)
     {
-        const LLHighlightEntry& entry = *itHighlight;
-
         sdColumns[0]["value"] = entry.mPattern;
         sdRow["value"] = entry.getId();
 
@@ -441,9 +484,9 @@ void LLFloaterChatAlerts::refreshList()
 void LLFloaterChatAlerts::refreshEntry(bool fNewEntry)
 {
     m_fNewEntry = fNewEntry;
-    m_idCurEntry = m_pAlertList->getSelectedValue().asUUID();;
-    const LLHighlightEntry* pEntry = (m_idCurEntry.notNull()) ? LLTextParser::instance().getHighlightById(m_idCurEntry) : NULL;
-    bool fEnable = (NULL != pEntry) || (fNewEntry);
+    m_idCurEntry = m_pAlertList->getSelectedValue().asUUID();
+    const LLHighlightEntry* pEntry = (m_idCurEntry.notNull()) ? LLTextParser::instance().getHighlightById(m_idCurEntry) : nullptr;
+    bool fEnable = (pEntry != nullptr) || (fNewEntry);
 
     findChild<LLButton>("alerts_delete_btn")->setEnabled(m_idCurEntry.notNull());
     findChild<LLButton>("alerts_save_btn")->setEnabled(fEnable);
@@ -451,14 +494,14 @@ void LLFloaterChatAlerts::refreshEntry(bool fNewEntry)
 
     findChild<LLUICtrl>("alerts_keyword_label")->setEnabled(fEnable);
     m_pKeywordEditor->setEnabled(fEnable);
-    m_pKeywordEditor->setText( (pEntry) ? pEntry->mPattern : "" );
+    m_pKeywordEditor->setText((pEntry) ? pEntry->mPattern : "");
     m_pKeywordEditor->resetDirty();
     m_pKeywordCase->setEnabled(fEnable);
-    m_pKeywordCase->set( (pEntry) ? pEntry->mCaseSensitive : false );
+    m_pKeywordCase->set((pEntry) ? pEntry->mCaseSensitive : false);
     m_pKeywordCase->resetDirty();
     findChild<LLUICtrl>("alerts_color_label")->setEnabled(fEnable);
     m_pColorCtrl->setEnabled(fEnable);
-    m_pColorCtrl->set( (pEntry) ? pEntry->mColor : LLColor4::white );
+    m_pColorCtrl->set((pEntry) ? pEntry->mColor : LLColor4::white);
     m_pColorCtrl->resetDirty();
 
     findChild<LLView>("sound_drop_target")->setEnabled(fEnable);
@@ -469,13 +512,13 @@ void LLFloaterChatAlerts::refreshEntry(bool fNewEntry)
 
     findChild<LLUICtrl>("alerts_trigger_label")->setEnabled(fEnable);
     m_pTriggerChat->setEnabled(fEnable);
-    m_pTriggerChat->set( (pEntry) ? pEntry->mCategoryMask & LLHighlightEntry::CAT_NEARBYCHAT: fNewEntry );
+    m_pTriggerChat->set((pEntry) ? (pEntry->mCategoryMask & LLHighlightEntry::CAT_NEARBYCHAT) != 0 : fNewEntry);
     m_pTriggerChat->resetDirty();
     m_pTriggerIM->setEnabled(fEnable);
-    m_pTriggerIM->set( (pEntry) ? pEntry->mCategoryMask & LLHighlightEntry::CAT_IM : fNewEntry );
+    m_pTriggerIM->set((pEntry) ? (pEntry->mCategoryMask & LLHighlightEntry::CAT_IM) != 0 : fNewEntry);
     m_pTriggerIM->resetDirty();
     m_pTriggerGroup->setEnabled(fEnable);
-    m_pTriggerGroup->set( (pEntry) ? pEntry->mCategoryMask & LLHighlightEntry::CAT_GROUP : fNewEntry );
+    m_pTriggerGroup->set((pEntry) ? (pEntry->mCategoryMask & LLHighlightEntry::CAT_GROUP) != 0 : fNewEntry);
     m_pTriggerGroup->resetDirty();
 }
 
@@ -484,7 +527,7 @@ void LLFloaterChatAlerts::refreshSound()
     const LLViewerInventoryItem* pItem = gInventory.getItem(m_idSoundItem);
     if (pItem)
     {
-        std::string strIconName = LLInventoryIcon::getIconName(pItem->getType(), pItem->getInventoryType(), pItem->getFlags());
+        std::string_view strIconName = LLInventoryIcon::getIconName(pItem->getType(), pItem->getInventoryType(), pItem->getFlags());
 
         m_idSoundItem = pItem->getUUID();
         m_pSoundIconCtrl->setValue(strIconName);
@@ -492,15 +535,15 @@ void LLFloaterChatAlerts::refreshSound()
         m_pSoundEditor->setText(pItem->getName());
         m_pSoundClearBtn->setVisible(true);
 
-        if ( (gAssetStorage) && (!gAssetStorage->hasLocalAsset(pItem->getAssetUUID(), LLAssetType::AT_SOUND)) && (gAudiop) )
+        if ((gAssetStorage) && (!gAssetStorage->hasLocalAsset(pItem->getAssetUUID(), LLAssetType::AT_SOUND)) && (gAudiop))
         {
-            gAssetStorage->getAssetData(pItem->getAssetUUID(), LLAssetType::AT_SOUND, LLAudioEngine::assetCallback, NULL);
+            gAssetStorage->getAssetData(pItem->getAssetUUID(), LLAssetType::AT_SOUND, LLAudioEngine::assetCallback, nullptr);
         }
     }
     else
     {
         m_pSoundIconCtrl->setVisible(false);
-        m_pSoundEditor->setText( (m_idSoundItem.notNull()) ? m_idSoundItem.asString() : LLStringUtil::null );
+        m_pSoundEditor->setText((m_idSoundItem.notNull()) ? m_idSoundItem.asString() : LLStringUtil::null);
         m_pSoundClearBtn->setVisible(false);
     }
 }

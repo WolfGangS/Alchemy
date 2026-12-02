@@ -45,10 +45,8 @@ public:
     LLFocusableElement();
     virtual ~LLFocusableElement();
 
-    virtual bool isFocusView() const { return false; }
-
-    virtual void    setFocus( BOOL b );
-    virtual BOOL    hasFocus() const;
+    virtual void    setFocus( bool b );
+    virtual bool    hasFocus() const;
 
     typedef boost::signals2::signal<void(LLFocusableElement*)> focus_signal_t;
 
@@ -58,9 +56,9 @@ public:
     boost::signals2::connection setTopLostCallback(const focus_signal_t::slot_type& cb);
 
     // These were brought up the hierarchy from LLView so that we don't have to use dynamic_cast when dealing with keyboard focus.
-    virtual BOOL    handleKey(KEY key, MASK mask, BOOL called_from_parent);
-    virtual BOOL    handleKeyUp(KEY key, MASK mask, BOOL called_from_parent);
-    virtual BOOL    handleUnicodeChar(llwchar uni_char, BOOL called_from_parent);
+    virtual bool    handleKey(KEY key, MASK mask, bool called_from_parent);
+    virtual bool    handleKeyUp(KEY key, MASK mask, bool called_from_parent);
+    virtual bool    handleUnicodeChar(llwchar uni_char, bool called_from_parent);
 
     /**
      * If true this LLFocusableElement wants to receive KEYUP and KEYDOWN messages
@@ -70,14 +68,31 @@ public:
     virtual bool    wantsKeyUpKeyDown() const;
     virtual bool    wantsReturnKey() const;
 
+    // The element as a view, or null for one that is not.
+    virtual LLView* asView() { return nullptr; }
+
     virtual void    onTopLost();    // called when registered as top ctrl and user clicks elsewhere
 protected:
     virtual void    onFocusReceived();
     virtual void    onFocusLost();
-    focus_signal_t*  mFocusLostCallback;
-    focus_signal_t*  mFocusReceivedCallback;
-    focus_signal_t*  mFocusChangedCallback;
-    focus_signal_t*  mTopLostCallback;
+
+private:
+    // Four signals of which a view almost always has none. Focus callbacks are
+    // set on a handful of controls, and every LLView in the viewer inherits
+    // this class -- an open inventory holds two hundred thousand of them. The
+    // block is allocated by whichever callback is connected first.
+    struct FocusCallbacks
+    {
+        focus_signal_t* mFocusLost { nullptr };
+        focus_signal_t* mFocusReceived { nullptr };
+        focus_signal_t* mFocusChanged { nullptr };
+        focus_signal_t* mTopLost { nullptr };
+
+        ~FocusCallbacks();
+    };
+
+    FocusCallbacks* mFocusCallbacks { nullptr };
+    FocusCallbacks& focusCallbacks();
 };
 
 
@@ -90,24 +105,29 @@ public:
     // Mouse Captor
     void            setMouseCapture(LLMouseHandler* new_captor);    // new_captor = NULL to release the mouse.
     LLMouseHandler* getMouseCapture() const { return mMouseCaptor; }
+    LLView*         getMouseCaptureView() const { return mMouseCaptorView; }
     void            removeMouseCaptureWithoutCallback( const LLMouseHandler* captor );
-    BOOL            childHasMouseCapture( const LLView* parent ) const;
+    bool            childHasMouseCapture( const LLView* parent ) const;
 
     // Keyboard Focus
-    void            setKeyboardFocus(LLFocusableElement* new_focus, BOOL lock = FALSE, BOOL keystrokes_only = FALSE);       // new_focus = NULL to release the focus.
+    void            setKeyboardFocus(LLFocusableElement* new_focus, bool lock = false, bool keystrokes_only = false);       // new_focus = NULL to release the focus.
     LLFocusableElement*     getKeyboardFocus() const { return mKeyboardFocus; }
+    // The focused element as a view, or null when it is not one.
+    LLView*         getKeyboardFocusView() const { return mKeyboardFocusView; }
+    // As a control, or null when it is not one.
+    LLUICtrl*       getKeyboardFocusCtrl() const;
     LLFocusableElement*     getLastKeyboardFocus() const { return mLastKeyboardFocus; }
-    BOOL            childHasKeyboardFocus( const LLView* parent ) const;
+    bool            childHasKeyboardFocus( const LLView* parent ) const;
     void            removeKeyboardFocusWithoutCallback( const LLFocusableElement* focus );
-    BOOL            getKeystrokesOnly() { return mKeystrokesOnly; }
-    void            setKeystrokesOnly(BOOL keystrokes_only) { mKeystrokesOnly = keystrokes_only; }
+    bool            getKeystrokesOnly() const { return mKeystrokesOnly; }
+    void            setKeystrokesOnly(bool keystrokes_only) { mKeystrokesOnly = keystrokes_only; }
 
     F32             getFocusFlashAmt() const;
-    S32             getFocusFlashWidth() const { return ll_round(ll_lerp(1.f, 3.f, getFocusFlashAmt())); }
+    S32             getFocusFlashWidth() const;
     LLColor4        getFocusColor() const;
     void            triggerFocusFlash();
-    BOOL            getAppHasFocus() const { return mAppHasFocus; }
-    void            setAppHasFocus(BOOL focus);
+    bool            getAppHasFocus() const { return mAppHasFocus; }
+    void            setAppHasFocus(bool focus);
     LLView*     getLastFocusForGroup(LLView* subtree_root) const;
     void            clearLastFocusForGroup(LLView* subtree_root);
 
@@ -121,13 +141,13 @@ public:
     void            setTopCtrl(LLUICtrl* new_top);
     LLUICtrl*       getTopCtrl() const                  { return mTopCtrl; }
     void            removeTopCtrlWithoutCallback( const LLUICtrl* top_view );
-    BOOL            childIsTopCtrl( const LLView* parent ) const;
+    bool            childIsTopCtrl( const LLView* parent ) const;
 
     // All Three
     void            releaseFocusIfNeeded( LLView* top_view );
     void            lockFocus();
     void            unlockFocus();
-    BOOL            focusLocked() const { return mLockedView != NULL; }
+    bool            focusLocked() const { return mLockedView != nullptr; }
 
     bool            keyboardFocusHasAccelerators() const;
 
@@ -138,19 +158,24 @@ private:
 
     // Mouse Captor
     LLMouseHandler*     mMouseCaptor;               // Mouse events are premptively routed to this object
+    LLView*             mMouseCaptorView;           // the same object as a view, or null when it is not one
 
     // Keyboard Focus
+    // The view is kept beside the element because every control that draws
+    // asks whether it has focus, and reaching the view from the element is a
+    // cross-cast. Both are written together, in the two places either is.
     LLFocusableElement* mKeyboardFocus;             // Keyboard events are preemptively routed to this object
+    LLView*             mKeyboardFocusView;         // the same object as a view, or null when it is not one
     LLFocusableElement* mLastKeyboardFocus;         // who last had focus
     LLFocusableElement* mDefaultKeyboardFocus;
-    BOOL                mKeystrokesOnly;
+    bool                mKeystrokesOnly;
 
     // Top View
     LLUICtrl*           mTopCtrl;
 
     LLFrameTimer        mFocusFlashTimer;
 
-    BOOL                mAppHasFocus;
+    bool                mAppHasFocus;
 
     Impl * mImpl;
 };

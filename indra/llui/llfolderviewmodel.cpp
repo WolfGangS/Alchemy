@@ -38,8 +38,7 @@ std::string LLFolderViewModelCommon::getStatusText(bool is_empty_folder)
 {
     if (!contentsReady() || mFolderView->getViewModelItem()->getLastFilterGeneration() < getFilter().getCurrentGeneration())
     {
-        static const std::string SEARCHING_STR = LLTrans::getString("Searching");
-        return SEARCHING_STR;
+        return LLTrans::getString("Searching");
     }
     else
     {
@@ -66,5 +65,8 @@ std::string::size_type LLFolderViewModelItemCommon::getFilterStringOffset()
 
 std::string::size_type LLFolderViewModelItemCommon::getFilterStringSize()
 {
-    return mRootViewModel.getFilter().getFilterStringSize();
+    // What the filter measured for this item when it passed, alongside the
+    // offset above. Asking the filter again would answer about the search term
+    // rather than about the span it matched here.
+    return mStringFilterSize;
 }

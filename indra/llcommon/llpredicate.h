@@ -33,7 +33,7 @@ namespace LLPredicate
 {
     template<typename ENUM> class Rule;
 
-    extern const U32 cPredicateFlagsFromEnum[5];
+    extern LL_COMMON_API const U32 cPredicateFlagsFromEnum[5];
 
     template<typename ENUM>
     class Value
@@ -136,9 +136,10 @@ namespace LLPredicate
         :   mRule(other)
         {}
 
-        Rule() = default;
+        Rule()
+        {}
 
-        void require(ENUM e, bool match)
+        void mandate(ENUM e, bool match)
         {
             mRule.set(e, match);
         }
@@ -153,7 +154,7 @@ namespace LLPredicate
             return (mRule && value).someSet();
         }
 
-        bool require(const Value<ENUM> value) const
+        bool mandates(const Value<ENUM> value) const
         {
             return (mRule && value).someSet() && (!mRule && value).noneSet();
         }

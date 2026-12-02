@@ -32,13 +32,12 @@
 #include "llappviewer.h"
 #include "llglslshader.h"
 #include "llviewershadermgr.h"
-#include "lldrawpoolwater.h"
 
 //-----------------------------------------------------------------------------------
 //static variables definitions
 //-----------------------------------------------------------------------------------
 U32 LLViewerOctreeEntryData::sCurVisible = 10; //reserve the low numbers for special use.
-BOOL LLViewerOctreeDebug::sInDebug = FALSE;
+bool LLViewerOctreeDebug::sInDebug = false;
 
 static LLTrace::CountStatHandle<S32> sOcclusionQueries("occlusion_queries", "Number of occlusion queries executed"),
                                      sNumObjectsOccluded("occluded_objects", "Count of objects being occluded by a query"),
@@ -134,8 +133,6 @@ LLVertexBuffer* ll_create_cube_vb(U32 type_mask)
     return ret;
 }
 
-
-#define LL_TRACK_PENDING_OCCLUSION_QUERIES 0
 
 const F32 SG_OCCLUSION_FUDGE = 0.25f;
 #define SG_DISCARD_TOLERANCE 0.01f
@@ -566,7 +563,7 @@ void LLViewerOctreeGroup::rebound()
     }
     else if (mOctreeNode->getChildCount() == 0)
     { //copy object bounding box if this is a leaf
-        boundObjects(TRUE, mExtents[0], mExtents[1]);
+        boundObjects(true, mExtents[0], mExtents[1]);
         mBounds[0] = mObjectBounds[0];
         mBounds[1] = mObjectBounds[1];
     }
@@ -594,7 +591,7 @@ void LLViewerOctreeGroup::rebound()
             newMin.setMin(newMin, min);
         }
 
-        boundObjects(FALSE, newMin, newMax);
+        boundObjects(false, newMin, newMax);
 
         mBounds[0].setAdd(newMin, newMax);
         mBounds[0].mul(0.5f);
@@ -632,7 +629,7 @@ void LLViewerOctreeGroup::handleDestruction(const TreeNode* node)
         return;
     }
     setState(DEAD);
-    for (OctreeNode::element_iter i = mOctreeNode->getDataBegin(), i_end = mOctreeNode->getDataEnd(); i != i_end; ++i)
+    for (OctreeNode::element_iter i = mOctreeNode->getDataBegin(); i != mOctreeNode->getDataEnd(); ++i)
     {
         LLViewerOctreeEntry* obj = *i;
         if (obj && obj->getGroup() == this)
@@ -700,7 +697,7 @@ LLViewerOctreeGroup* LLViewerOctreeGroup::getParent()
 }
 
 //virtual
-bool LLViewerOctreeGroup::boundObjects(BOOL empty, LLVector4a& minOut, LLVector4a& maxOut)
+bool LLViewerOctreeGroup::boundObjects(bool empty, LLVector4a& minOut, LLVector4a& maxOut)
 {
     const OctreeNode* node = mOctreeNode;
 
@@ -754,19 +751,19 @@ bool LLViewerOctreeGroup::boundObjects(BOOL empty, LLVector4a& minOut, LLVector4
         maxOut.setMax(maxOut, newMax);
     }
 
-    return TRUE;
+    return true;
 }
 
 //virtual
-BOOL LLViewerOctreeGroup::isVisible() const
+bool LLViewerOctreeGroup::isVisible() const
 {
-    return mVisible[LLViewerCamera::sCurCameraID] >= LLViewerOctreeEntryData::getCurrentFrame() ? TRUE : FALSE;
+    return mVisible[LLViewerCamera::sCurCameraID] >= LLViewerOctreeEntryData::getCurrentFrame();
 }
 
 //virtual
-BOOL LLViewerOctreeGroup::isRecentlyVisible() const
+bool LLViewerOctreeGroup::isRecentlyVisible() const
 {
-    return FALSE;
+    return false;
 }
 
 void LLViewerOctreeGroup::setVisible()
@@ -790,40 +787,14 @@ void LLViewerOctreeGroup::checkStates()
 //-------------------------------------------------------------------------------------------
 //occulsion culling functions and classes
 //-------------------------------------------------------------------------------------------
-std::set<U32> LLOcclusionCullingGroup::sPendingQueries;
 
-static std::queue<GLuint> sFreeQueries;
-
-#define QUERY_POOL_SIZE 1024
-
-U32 LLOcclusionCullingGroup::getNewOcclusionQueryObjectName()
+ALQueryKind LLOcclusionCullingGroup::queryKind() const
 {
-    LL_PROFILE_ZONE_SCOPED;
-
-    if (sFreeQueries.empty())
-    {
-        //seed 1024 query names into the free query pool
-        GLuint queries[1024];
-        glGenQueries(1024, queries);
-        for (int i = 0; i < 1024; ++i)
-        {
-            sFreeQueries.push(queries[i]);
-        }
-    }
-
-    // pull from pool
-    GLuint ret = sFreeQueries.front();
-    sFreeQueries.pop();
-    return ret;
-}
-
-void LLOcclusionCullingGroup::releaseOcclusionQueryObjectName(GLuint name)
-{
-    if (name != 0)
-    {
-        LL_PROFILE_ZONE_SCOPED;
-        sFreeQueries.push(name);
-    }
+    // Conservative where the context has it: the GPU may answer from its coarse depth alone, erring only toward
+    // "visible", which costs at most a group drawn that the scene hid. Not the object cache's: a cache group seen has
+    // every object in it created, and its textures and meshes fetched (LLVOCachePartition::processOccluders).
+    return mSpatialPartition->mPartitionType != LLViewerRegion::PARTITION_VO_CACHE ? ALQueryKind::Occlusion
+                                                                                    : ALQueryKind::OcclusionExact;
 }
 
 //=====================================
@@ -873,8 +844,6 @@ LLOcclusionCullingGroup::LLOcclusionCullingGroup(OctreeNode* node, LLViewerOctre
 
     for (U32 i = 0; i < LLViewerCamera::NUM_CAMERAS; i++)
     {
-        mOcclusionQuery[i] = 0;
-        mOcclusionCheckCount[i] = 0;
         mOcclusionIssued[i] = 0;
         mOcclusionState[i] = parent ? SG_STATE_INHERIT_MASK & parent->mOcclusionState[i] : 0;
         mVisible[i] = 0;
@@ -883,21 +852,35 @@ LLOcclusionCullingGroup::LLOcclusionCullingGroup(OctreeNode* node, LLViewerOctre
 
 LLOcclusionCullingGroup::~LLOcclusionCullingGroup()
 {
-    releaseOcclusionQueryObjectNames();
 }
 
-BOOL LLOcclusionCullingGroup::needsUpdate()
+bool LLOcclusionCullingGroup::needsUpdate()
 {
-    return (LLDrawable::getCurrentFrame() % mSpatialPartition->mLODPeriod == mLODHash) ? TRUE : FALSE;
+    return LLDrawable::getCurrentFrame() % mSpatialPartition->mLODPeriod == mLODHash;
 }
 
-BOOL LLOcclusionCullingGroup::isRecentlyVisible() const
+bool LLOcclusionCullingGroup::isOcclusionRetestDue()
+{
+    return !isOcclusionState(QUERY_PENDING)
+        && gFrameCount - mOcclusionIssued[LLViewerCamera::sCurCameraID] >= mSpatialPartition->mLODPeriod;
+}
+
+U32 LLOcclusionCullingGroup::sOcclusionForgotten[LLViewerCamera::NUM_CAMERAS] = {};
+
+//static
+void LLOcclusionCullingGroup::forgetOcclusion(U32 camera)
+{
+    llassert(camera < LLViewerCamera::NUM_CAMERAS);
+    sOcclusionForgotten[camera] = gFrameCount;
+}
+
+bool LLOcclusionCullingGroup::isRecentlyVisible() const
 {
     const S32 MIN_VIS_FRAME_RANGE = 2;
     return (LLDrawable::getCurrentFrame() - mVisible[LLViewerCamera::sCurCameraID]) < MIN_VIS_FRAME_RANGE ;
 }
 
-BOOL LLOcclusionCullingGroup::isAnyRecentlyVisible() const
+bool LLOcclusionCullingGroup::isAnyRecentlyVisible() const
 {
     const S32 MIN_VIS_FRAME_RANGE = 2;
     return (LLDrawable::getCurrentFrame() - mAnyVisible) < MIN_VIS_FRAME_RANGE ;
@@ -906,7 +889,7 @@ BOOL LLOcclusionCullingGroup::isAnyRecentlyVisible() const
 //virtual
 void LLOcclusionCullingGroup::handleChildAddition(const OctreeNode* parent, OctreeNode* child)
 {
-    if (child->getListenerCount() == 0)
+    if (!child->hasListeners())
     {
         new LLOcclusionCullingGroup(child, mSpatialPartition);
     }
@@ -920,18 +903,6 @@ void LLOcclusionCullingGroup::handleChildAddition(const OctreeNode* parent, Octr
     ((LLViewerOctreeGroup*)child->getListener(0))->unbound();
 }
 
-void LLOcclusionCullingGroup::releaseOcclusionQueryObjectNames()
-{
-    for (U32 i = 0; i < LLViewerCamera::NUM_CAMERAS; ++i)
-    {
-        if (mOcclusionQuery[i])
-        {
-            releaseOcclusionQueryObjectName(mOcclusionQuery[i]);
-            mOcclusionQuery[i] = 0;
-        }
-    }
-}
-
 void LLOcclusionCullingGroup::setOcclusionState(U32 state, S32 mode /* = STATE_MODE_SINGLE */ )
 {
     switch (mode)
@@ -942,11 +913,6 @@ void LLOcclusionCullingGroup::setOcclusionState(U32 state, S32 mode /* = STATE_M
             add(sNumObjectsOccluded, 1);
         }
         mOcclusionState[LLViewerCamera::sCurCameraID] |= state;
-        if ((state & DISCARD_QUERY) && mOcclusionQuery[LLViewerCamera::sCurCameraID])
-        {
-            releaseOcclusionQueryObjectName(mOcclusionQuery[LLViewerCamera::sCurCameraID]);
-            mOcclusionQuery[LLViewerCamera::sCurCameraID] = 0;
-        }
         break;
 
     case STATE_MODE_DIFF:
@@ -969,18 +935,35 @@ void LLOcclusionCullingGroup::setOcclusionState(U32 state, S32 mode /* = STATE_M
         for (U32 i = 0; i < LLViewerCamera::NUM_CAMERAS; i++)
         {
             mOcclusionState[i] |= state;
-
-            if ((state & DISCARD_QUERY) && mOcclusionQuery[i])
-            {
-                releaseOcclusionQueryObjectName(mOcclusionQuery[i]);
-                mOcclusionQuery[i] = 0;
-            }
         }
         break;
 
     default:
         break;
     }
+}
+
+// A query is out exactly while QUERY_PENDING is set, so that nothing waits on the flag for an answer no query will give:
+// the object cache's cull holds a group's objects back while its query is pending (LLVOCacheOctreeCull::processGroup),
+// and a group whose box holds the camera is asked nothing until the camera leaves it (doOcclusion).
+void LLOcclusionCullingGroup::endQuery(U32 camera)
+{
+    mOcclusionQuery[camera] = {};
+    mOcclusionState[camera] &= ~QUERY_PENDING;
+}
+
+void LLOcclusionCullingGroup::discardAllQueries()
+{
+    for (U32 i = 0; i < LLViewerCamera::NUM_CAMERAS; i++)
+    {
+        endQuery(i);
+    }
+}
+
+bool LLOcclusionCullingGroup::queryStateAgrees() const
+{
+    const U32 camera = LLViewerCamera::sCurCameraID;
+    return ((mOcclusionState[camera] & QUERY_PENDING) != 0) == mOcclusionQuery[camera].isValid();
 }
 
 class LLSpatialClearOcclusionState : public OctreeTraveler
@@ -1014,6 +997,46 @@ public:
         }
     }
 };
+
+// Below a group found visible, the queries still pending that were begun before its occlusion hid them. A hidden
+// group is not visited, so its query is neither read nor discarded while it is hidden, and once the group above is seen
+// the result left answers for the view as it was: it would hide the group again for another round trip, one more for
+// each level the occlusion reached. Each is discarded instead, so the group is drawn and queried afresh, erring toward
+// visible as the cull does. The walk goes only through the groups the occlusion reached.
+class LLSpatialDiscardStaleQueries : public OctreeTraveler
+{
+public:
+    void traverse(const OctreeNode* n) override
+    {
+        LLOcclusionCullingGroup* group = (LLOcclusionCullingGroup*)n->getListener(0);
+        if (group && group->isOcclusionState(LLOcclusionCullingGroup::OCCLUDED))
+        {
+            OctreeTraveler::traverse(n);
+        }
+    }
+
+    void visit(const OctreeNode* branch) override
+    {
+        LLOcclusionCullingGroup* group = (LLOcclusionCullingGroup*)branch->getListener(0);
+        if (group)
+        {
+            group->discardQuery();
+        }
+    }
+};
+
+void LLOcclusionCullingGroup::discardStaleQueriesBelow()
+{
+    if (!mOctreeNode || !isOcclusionState(OCCLUDED))
+    {
+        return;
+    }
+    LLSpatialDiscardStaleQueries discard;
+    for (U32 i = 0; i < mOctreeNode->getChildCount(); ++i)
+    {
+        discard.traverse(mOctreeNode->getChild(i));
+    }
+}
 
 void LLOcclusionCullingGroup::clearOcclusionState(U32 state, S32 mode /* = STATE_MODE_SINGLE */)
 {
@@ -1055,12 +1078,12 @@ void LLOcclusionCullingGroup::clearOcclusionState(U32 state, S32 mode /* = STATE
     }
 }
 
-BOOL LLOcclusionCullingGroup::earlyFail(LLCamera* camera, const LLVector4a* bounds)
+bool LLOcclusionCullingGroup::earlyFail(LLCamera* camera, const LLVector4a* bounds)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_OCTREE;
     if (camera->getOrigin().isExactlyZero())
     {
-        return FALSE;
+        return false;
     }
 
     const F32 vel = SG_OCCLUSION_FUDGE*2.f;
@@ -1073,7 +1096,7 @@ BOOL LLOcclusionCullingGroup::earlyFail(LLCamera* camera, const LLVector4a* boun
 
     /*if (r.magVecSquared() > 1024.0*1024.0)
     {
-        return TRUE;
+        return true;
     }*/
 
     LLVector4a e;
@@ -1087,16 +1110,26 @@ BOOL LLOcclusionCullingGroup::earlyFail(LLCamera* camera, const LLVector4a* boun
     S32 lt = e.lessThan(min).getGatheredBits() & 0x7;
     if (lt)
     {
-        return FALSE;
+        return false;
     }
 
     S32 gt = e.greaterThan(max).getGatheredBits() & 0x7;
     if (gt)
     {
-        return FALSE;
+        return false;
     }
 
-    return TRUE;
+    return true;
+}
+
+bool LLOcclusionCullingGroup::holdsCamera(LLCamera* camera, const LLVector4a* shift)
+{
+    LLVector4a bounds[2] = { mBounds[0], mBounds[1] };
+    if (shift)
+    {
+        bounds[0].add(*shift);
+    }
+    return earlyFail(camera, bounds);
 }
 
 U32 LLOcclusionCullingGroup::getLastOcclusionIssuedTime()
@@ -1104,69 +1137,65 @@ U32 LLOcclusionCullingGroup::getLastOcclusionIssuedTime()
     return mOcclusionIssued[LLViewerCamera::sCurCameraID];
 }
 
-void LLOcclusionCullingGroup::checkOcclusion()
+bool LLOcclusionCullingGroup::checkOcclusion()
 {
-    if (LLPipeline::sUseOcclusion < 2) return;  // 0 - NoOcclusion, 1 = ReadOnly, 2 = ModifyOcclusionState  TODO: DJH 11-2021 ENUM this
+    if (LLPipeline::sUseOcclusion < 2) return false;  // 0 - NoOcclusion, 1 = ReadOnly, 2 = ModifyOcclusionState  TODO: DJH 11-2021 ENUM this
 
     LL_PROFILE_ZONE_SCOPED_CATEGORY_OCTREE;
+    const U32 camera = LLViewerCamera::sCurCameraID;
+    llassert(queryStateAgrees());
+    if (mOcclusionIssued[camera] < sOcclusionForgotten[camera] && isOcclusionState(OCCLUDED | QUERY_PENDING))
+    {   // what this camera found before forgetOcclusion() is let go: seen, and nothing out
+        endQuery(camera);
+        clearOcclusionState(OCCLUDED);
+        return false;
+    }
+
     LLOcclusionCullingGroup* parent = (LLOcclusionCullingGroup*)getParent();
     if (parent && parent->isOcclusionState(LLOcclusionCullingGroup::OCCLUDED))
     {   //if the parent has been marked as occluded, the child is implicitly occluded
-        clearOcclusionState(QUERY_PENDING | DISCARD_QUERY);
-        return;
+        endQuery(camera);
+        return false;
     }
 
-    if (mOcclusionQuery[LLViewerCamera::sCurCameraID] && isOcclusionState(QUERY_PENDING))
+    if (isOcclusionState(QUERY_PENDING))
     {
-        if (isOcclusionState(DISCARD_QUERY))
-        {   // delete the query to avoid holding onto hundreds of pending queries
-            releaseOcclusionQueryObjectName(mOcclusionQuery[LLViewerCamera::sCurCameraID]);
-            mOcclusionQuery[LLViewerCamera::sCurCameraID] = 0;
-            // mark non-occluded
-            clearOcclusionState(LLOcclusionCullingGroup::OCCLUDED, LLOcclusionCullingGroup::STATE_MODE_DIFF);
-            clearOcclusionState(QUERY_PENDING | DISCARD_QUERY);
-        }
-        else
+        // Pending until the pool has read the frame it was issued in, its age (AlchemyRenderQueryResultAge) frames on
+        // at the soonest, and the group issues no other meanwhile (doOcclusion): one query in flight a group and camera,
+        // however dense the scene. The pool waits for a frame only once the GPU is ALQueryPool::FRAMES frames behind,
+        // which bounds how old the state kept here is.
+        U64 passed = 0;
+        ALQueryPool::Status status;
         {
-            GLuint available;
+            LL_PROFILE_ZONE_NAMED_CATEGORY_OCTREE("co - query result");
+            status = gGL.queries().result(mOcclusionQuery[camera], passed);
+        }
+
+        if (status != ALQueryPool::Status::Pending)
+        {
+            endQuery(camera);
+            if (status == ALQueryPool::Status::Ready && passed == 0)
             {
-                LL_PROFILE_ZONE_NAMED_CATEGORY_OCTREE("co - query available");
-                glGetQueryObjectuiv(mOcclusionQuery[LLViewerCamera::sCurCameraID], GL_QUERY_RESULT_AVAILABLE, &available);
-                mOcclusionCheckCount[LLViewerCamera::sCurCameraID]++;
+                setOcclusionState(LLOcclusionCullingGroup::OCCLUDED, LLOcclusionCullingGroup::STATE_MODE_DIFF);
             }
-
-            static LLCachedControl<S32> occlusion_timeout(gSavedSettings, "RenderOcclusionTimeout", 4);
-
-            if (available || mOcclusionCheckCount[LLViewerCamera::sCurCameraID] > occlusion_timeout)
-            {
-                mOcclusionCheckCount[LLViewerCamera::sCurCameraID] = 0;
-                GLuint query_result;    // Will be # samples drawn, or a boolean depending on mHasOcclusionQuery2 (both are type GLuint)
-                {
-                    LL_PROFILE_ZONE_NAMED_CATEGORY_OCTREE("co - query result");
-                    glGetQueryObjectuiv(mOcclusionQuery[LLViewerCamera::sCurCameraID], GL_QUERY_RESULT, &query_result);
-                }
-#if LL_TRACK_PENDING_OCCLUSION_QUERIES
-                sPendingQueries.erase(mOcclusionQuery[LLViewerCamera::sCurCameraID]);
-#endif
-
-                if (query_result > 0)
-                {
-                    clearOcclusionState(LLOcclusionCullingGroup::OCCLUDED, LLOcclusionCullingGroup::STATE_MODE_DIFF);
-                }
-                else
-                {
-                    setOcclusionState(LLOcclusionCullingGroup::OCCLUDED, LLOcclusionCullingGroup::STATE_MODE_DIFF);
-                }
-                clearOcclusionState(QUERY_PENDING);
+            else
+            {   // seen, or expired unread: erring toward visible, as the cull does
+                discardStaleQueriesBelow();
+                clearOcclusionState(LLOcclusionCullingGroup::OCCLUDED, LLOcclusionCullingGroup::STATE_MODE_DIFF);
             }
+            return status == ALQueryPool::Status::Ready && passed > 0;
         }
     }
-    else if (mSpatialPartition->isOcclusionEnabled() && isOcclusionState(LLOcclusionCullingGroup::OCCLUDED))
-    {   //check occlusion has been issued for occluded node that has not had a query issued
-        assert_states_valid(this);
-        //clearOcclusionState(LLOcclusionCullingGroup::OCCLUDED, LLOcclusionCullingGroup::STATE_MODE_DIFF);
-        assert_states_valid(this);
-    }
+    return false;
+}
+
+void LLOcclusionCullingGroup::takeForSeen()
+{
+    discardQuery();
+    assert_states_valid(this);
+    discardStaleQueriesBelow(); // before OCCLUDED goes, which it reads
+    clearOcclusionState(LLOcclusionCullingGroup::OCCLUDED, LLOcclusionCullingGroup::STATE_MODE_DIFF);
+    assert_states_valid(this);
 }
 
 void LLOcclusionCullingGroup::doOcclusion(LLCamera* camera, const LLVector4a* shift)
@@ -1183,45 +1212,39 @@ void LLOcclusionCullingGroup::doOcclusion(LLCamera* camera, const LLVector4a* sh
             bounds[0].add(*shift);
         }
 
-        F32 OCCLUSION_FUDGE_Z = SG_OCCLUSION_FUDGE; //<-- #Solution #2
-        if (LLPipeline::RENDER_TYPE_VOIDWATER == mSpatialPartition->mDrawableType)
+        // A shadow camera's map is fit to its cascade again each frame, and slides over the scene: a box partly beside it
+        // would count only the part inside, and a group found hidden there would stay hidden as the rest slid in. Only a
+        // box wholly inside the map is asked; the rest are taken as seen, as a box the camera is inside is.
+        bool beside_map = false;
+        if (LLPipeline::sShadowRender)
         {
-            OCCLUSION_FUDGE_Z = 1.;
+            LLVector4a fudge;
+            fudge.splat(SG_OCCLUSION_FUDGE);
+            LLVector4a radius;
+            radius.setAdd(bounds[1], fudge);
+            beside_map = camera->AABBInFrustumNoFarClip(bounds[0], radius) != 2;
         }
 
-        if (earlyFail(camera, bounds))
+        llassert(queryStateAgrees());
+        if (beside_map || earlyFail(camera, bounds))
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_OCTREE("doOcclusion - early fail");
-            setOcclusionState(LLOcclusionCullingGroup::DISCARD_QUERY);
-            assert_states_valid(this);
-            clearOcclusionState(LLOcclusionCullingGroup::OCCLUDED, LLOcclusionCullingGroup::STATE_MODE_DIFF);
-            assert_states_valid(this);
+            takeForSeen();
         }
         else
         {
-            if (!isOcclusionState(QUERY_PENDING) || isOcclusionState(DISCARD_QUERY))
+            if (!isOcclusionState(QUERY_PENDING))
             {
-                { //no query pending, or previous query to be discarded
+                { //no query out
                     LL_PROFILE_ZONE_NAMED_CATEGORY_OCTREE("doOcclusion - render");
 
-                    if (!mOcclusionQuery[LLViewerCamera::sCurCameraID])
-                    {
-                        mOcclusionQuery[LLViewerCamera::sCurCameraID] = getNewOcclusionQueryObjectName();
+                    ALQueryScope query(gGL.queries(), queryKind());
+                    if (!query.ticket().isValid())
+                    {   // the pool refused it, its target held: nothing is out, and the group keeps its state
+                        return;
                     }
+                    mOcclusionQuery[LLViewerCamera::sCurCameraID] = query.ticket();
 
-                    // Depth clamp all water to avoid it being culled as a result of being
-                    // behind the far clip plane, and in the case of edge water to avoid
-                    // it being culled while still visible.
-                    bool const use_depth_clamp = (mSpatialPartition->mDrawableType == LLPipeline::RENDER_TYPE_WATER ||
-                                                mSpatialPartition->mDrawableType == LLPipeline::RENDER_TYPE_VOIDWATER);
-
-                    LLGLEnable clamp(use_depth_clamp ? GL_DEPTH_CLAMP : 0);
-
-                    U32 mode = gGLManager.mGLVersion >= 3.29f ? GL_ANY_SAMPLES_PASSED : GL_SAMPLES_PASSED;
-
-#if LL_TRACK_PENDING_OCCLUSION_QUERIES
-                    sPendingQueries.insert(mOcclusionQuery[LLViewerCamera::sCurCameraID]);
-#endif
                     add(sOcclusionQueries, 1);
 
                     {
@@ -1230,39 +1253,14 @@ void LLOcclusionCullingGroup::doOcclusion(LLCamera* camera, const LLVector4a* sh
                         //store which frame this query was issued on
                         mOcclusionIssued[LLViewerCamera::sCurCameraID] = gFrameCount;
 
-                        {
-                            LL_PROFILE_ZONE_NAMED("glBeginQuery");
-
-                            //get an occlusion query that hasn't been used in awhile
-                            releaseOcclusionQueryObjectName(mOcclusionQuery[LLViewerCamera::sCurCameraID]);
-                            mOcclusionQuery[LLViewerCamera::sCurCameraID] = getNewOcclusionQueryObjectName();
-                            glBeginQuery(mode, mOcclusionQuery[LLViewerCamera::sCurCameraID]);
-                        }
-
                         LLGLSLShader* shader = LLGLSLShader::sCurBoundShaderPtr;
                         llassert(shader);
 
                         shader->uniform3fv(LLShaderMgr::BOX_CENTER, 1, bounds[0].getF32ptr());
                         shader->uniform3f(LLShaderMgr::BOX_SIZE, bounds[1][0]+SG_OCCLUSION_FUDGE,
                                                                  bounds[1][1]+SG_OCCLUSION_FUDGE,
-                                                                 bounds[1][2]+OCCLUSION_FUDGE_Z);
+                                                                 bounds[1][2]+SG_OCCLUSION_FUDGE);
 
-                        if (!use_depth_clamp && mSpatialPartition->mDrawableType == LLPipeline::RENDER_TYPE_VOIDWATER)
-                        {
-                            LL_PROFILE_ZONE_NAMED_CATEGORY_OCTREE("doOcclusion - draw water");
-
-                            LLGLSquashToFarClip squash;
-                            if (camera->getOrigin().isExactlyZero())
-                            { //origin is invalid, draw entire box
-                                gPipeline.mCubeVB->drawRange(LLRender::TRIANGLE_FAN, 0, 7, 8, 0);
-                                gPipeline.mCubeVB->drawRange(LLRender::TRIANGLE_FAN, 0, 7, 8, b111*8);
-                            }
-                            else
-                            {
-                                gPipeline.mCubeVB->drawRange(LLRender::TRIANGLE_FAN, 0, 7, 8, get_box_fan_indices(camera, bounds[0]));
-                            }
-                        }
-                        else
                         {
                             LL_PROFILE_ZONE_NAMED_CATEGORY_OCTREE("doOcclusion - draw");
                             if (camera->getOrigin().isExactlyZero())
@@ -1275,18 +1273,12 @@ void LLOcclusionCullingGroup::doOcclusion(LLCamera* camera, const LLVector4a* sh
                                 gPipeline.mCubeVB->drawRange(LLRender::TRIANGLE_FAN, 0, 7, 8, get_box_fan_indices(camera, bounds[0]));
                             }
                         }
-
-                        {
-                            LL_PROFILE_ZONE_NAMED("glEndQuery");
-                            glEndQuery(mode);
-                        }
                     }
                 }
 
                 {
                     LL_PROFILE_ZONE_NAMED_CATEGORY_OCTREE("doOcclusion - set state");
                     setOcclusionState(LLOcclusionCullingGroup::QUERY_PENDING);
-                    clearOcclusionState(LLOcclusionCullingGroup::DISCARD_QUERY);
                 }
             }
         }
@@ -1301,7 +1293,7 @@ void LLOcclusionCullingGroup::doOcclusion(LLCamera* camera, const LLVector4a* sh
 //-----------------------------------------------------------------------------------
 LLViewerOctreePartition::LLViewerOctreePartition() :
     mRegionp(NULL),
-    mOcclusionEnabled(TRUE),
+    mOcclusionEnabled(true),
     mDrawableType(0),
     mLODSeed(0),
     mLODPeriod(1)
@@ -1324,7 +1316,7 @@ void LLViewerOctreePartition::cleanup()
     mOctree = nullptr;
 }
 
-BOOL LLViewerOctreePartition::isOcclusionEnabled()
+bool LLViewerOctreePartition::isOcclusionEnabled()
 {
     return mOcclusionEnabled || LLPipeline::sUseOcclusion > 2;
 }
@@ -1353,7 +1345,7 @@ void LLViewerOctreeCull::traverse(const OctreeNode* n)
     if (mRes == 2 ||
         (mRes && group->hasState(LLViewerOctreeGroup::SKIP_FRUSTUM_CHECK)))
     {   //fully in, just add everything
-        OctreeTraveler::traverse(n);
+        mNearFirst ? traverseNearFirst(n, mEye) : OctreeTraveler::traverse(n);
     }
     else
     {
@@ -1361,7 +1353,7 @@ void LLViewerOctreeCull::traverse(const OctreeNode* n)
 
         if (mRes)
         { //at least partially in, run on down
-            OctreeTraveler::traverse(n);
+            mNearFirst ? traverseNearFirst(n, mEye) : OctreeTraveler::traverse(n);
         }
 
         mRes = 0;

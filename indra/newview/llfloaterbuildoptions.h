@@ -43,10 +43,12 @@ class LLFloaterBuildOptions final
     :   public LLFloater
 {
 public:
-    virtual BOOL postBuild();
+    AL_VIEW_TYPE(LLFloaterBuildOptions, LLFloater);
 
-    /*virtual*/ void onOpen(const LLSD& key);
-    /*virtual*/ void onClose(bool app_quitting);
+    bool postBuild() override;
+
+    void onOpen(const LLSD& key) override;
+    void onClose(bool app_quitting) override;
 
 private:
     friend class LLFloaterReg;

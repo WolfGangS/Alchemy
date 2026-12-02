@@ -36,10 +36,12 @@
 class LLFloaterTrackPicker final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterTrackPicker, LLFloater);
+
     LLFloaterTrackPicker(LLView * owner, const LLSD &params = LLSD());
     virtual ~LLFloaterTrackPicker() override;
 
-    virtual BOOL postBuild() override;
+    virtual bool postBuild() override;
     virtual void onClose(bool app_quitting) override;
     void         showPicker(const LLSD &args);
 

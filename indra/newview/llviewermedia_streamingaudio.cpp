@@ -33,6 +33,7 @@
 #include "llviewermedia_streamingaudio.h"
 
 #include "llmimetypes.h"
+#include "llsdutil.h"
 #include "lldir.h"
 
 LLStreamingAudio_MediaPlugins::LLStreamingAudio_MediaPlugins() :
@@ -60,15 +61,30 @@ void LLStreamingAudio_MediaPlugins::start(const std::string& url)
     if(!mMediaPlugin)
         return;
 
-    if (!url.empty()) {
+    if (!url.empty())
+    {
         LL_INFOS() << "Starting internet stream: " << url << LL_ENDL;
-        mURL = url;
-        mMediaPlugin->loadURI ( url );
+
+        mURL = url; // keep original url here for comparison purposes
+        std::string snt_url = url;
+        LLStringUtil::trim(snt_url);
+        size_t pos = snt_url.find(' ');
+        if (pos != std::string::npos)
+        {
+            // fmod permited having names after the url and people were using it.
+            // People label their streams this way, ignore the 'label'.
+            snt_url = snt_url.substr(0, pos);
+        }
+        mMediaPlugin->loadURI(snt_url);
         mMediaPlugin->start();
         LL_INFOS() << "Playing stream..." << LL_ENDL;
-    } else {
+    }
+    else
+    {
         LL_INFOS() << "setting stream to NULL"<< LL_ENDL;
         mURL.clear();
+        mLastPlaying = 0;
+        setMetadata(LLSD());
         mMediaPlugin->stop();
         delete mMediaPlugin;
         mMediaPlugin = nullptr;
@@ -78,6 +94,8 @@ void LLStreamingAudio_MediaPlugins::start(const std::string& url)
 void LLStreamingAudio_MediaPlugins::stop()
 {
     LL_INFOS() << "Stopping internet stream." << LL_ENDL;
+    mLastPlaying = 0;
+    setMetadata(LLSD());
     if(mMediaPlugin)
     {
         mMediaPlugin->stop();
@@ -107,8 +125,29 @@ void LLStreamingAudio_MediaPlugins::pause(int pause)
 
 void LLStreamingAudio_MediaPlugins::update()
 {
-    if (mMediaPlugin)
-        mMediaPlugin->idle();
+    if (!mMediaPlugin)
+        return;
+
+    mMediaPlugin->idle();
+
+    // The ticker hears of new tags, as FMOD's stream tells it, and of the
+    // stream starting or pausing, which is all a stream without tags says.
+    const int playing = isPlaying();
+    // A plugin that has sent no tags yet holds none, which is no tags, as
+    // mMetadata keeps it; else the two differ every frame until tags come.
+    const LLSD& raw = mMediaPlugin->getMediaMetadata();
+    const LLSD metadata = raw.isMap() ? raw : LLSD::emptyMap();
+    if (playing != mLastPlaying || !llsd_equals(metadata, mMetadata))
+    {
+        mLastPlaying = playing;
+        setMetadata(metadata);
+    }
+}
+
+void LLStreamingAudio_MediaPlugins::setMetadata(const LLSD& metadata)
+{
+    mMetadata = metadata.isMap() ? metadata : LLSD::emptyMap();
+    mMetadataUpdateSignal(mMetadata);
 }
 
 int LLStreamingAudio_MediaPlugins::isPlaying()

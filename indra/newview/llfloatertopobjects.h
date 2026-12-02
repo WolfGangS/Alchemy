@@ -53,6 +53,8 @@ class LLFloaterTopObjects final : public LLFloater
 {
     friend class LLFloaterReg;
 public:
+    AL_VIEW_TYPE(LLFloaterTopObjects, LLFloater);
+
     // Opens the floater on screen.
 //  static void show();
 
@@ -63,12 +65,17 @@ public:
 
     void clearList();
     void updateSelectionInfo();
-    virtual BOOL postBuild();
+    virtual bool postBuild() override;
 
     void onRefresh();
 
     static void setMode(U32 mode);
     void disableRefreshBtn();
+
+    // Whether it waits on an answer of top scripts filtered by owner, and
+    // whose: the region's answer says neither who asked nor what for, and
+    // Script Studio asks the same (ALScriptWorkspace::processLandStatReply).
+    bool waitsForOwner(std::string& owner) const;
 
 private:
     LLFloaterTopObjects(const LLSD& key);
@@ -112,7 +119,13 @@ private:
     U32 mFlags;
     std::string mFilter;
 
-    BOOL mInitialized;
+    // What was last asked, until its answer comes.
+    bool        mWaiting     = false;
+    U32         mAskedMode   = 0;
+    U32         mAskedFlags  = 0;
+    std::string mAskedFilter;
+
+    bool mInitialized;
 
     F32 mtotalScore;
 

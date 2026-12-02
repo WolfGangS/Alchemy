@@ -37,34 +37,36 @@
 #include "llmath.h"
 #include "v4color.h"
 #include "lldir.h"
+#include "lluicolor.h"
 
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
-#include <boost/bind.hpp>
+#include <algorithm>
 #include <boost/algorithm/string.hpp>
-// [/SL:KB]
 
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
+//
+// LLHighlightEntry
+//
+
 LLHighlightEntry::LLHighlightEntry()
-    : mId(LLUUID::generateNewID())
-    , mCategoryMask(CAT_NONE)
+    : mCategoryMask(CAT_NONE)
     , mCondition(CONTAINS)
     , mCaseSensitive(false)
     , mColor(LLColor4::white)
     , mColorReadOnly(true)
     , mHighlightType(PART)
     , mFlashWindow(false)
+    , mId(LLUUID::generateNewID())
 {
 }
 
 LLHighlightEntry::LLHighlightEntry(const LLSD& sdEntry)
-    : mId(LLUUID::generateNewID())
-    , mCategoryMask(CAT_NONE)
+    : mCategoryMask(CAT_NONE)
     , mCondition(CONTAINS)
     , mCaseSensitive(false)
     , mColor(LLColor4::white)
     , mColorReadOnly(true)
     , mHighlightType(PART)
     , mFlashWindow(false)
+    , mId(LLUUID::generateNewID())
 {
     if (sdEntry.has("id"))
         mId = sdEntry["id"].asUUID();
@@ -108,273 +110,208 @@ LLSD LLHighlightEntry::toLLSD() const
     sdEntry["flash_window"] = mFlashWindow;
     return sdEntry;
 }
-// [/SL:KB]
 
-//
-// Member Functions
-//
-
-LLTextParser::LLTextParser()
-:   mLoaded(false)
-{}
-
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
 S32 LLHighlightEntry::findPattern(const std::string& text, S32 cat_mask) const
 {
-    if ( (mPattern.empty()) || ((mCategoryMask & cat_mask) == 0) )
+    if ((mPattern.empty()) || ((mCategoryMask & cat_mask) == 0))
         return -1;
 
     size_t idxFound = std::string::npos;
     switch (mCondition)
     {
         case CONTAINS:
-            {
-                boost::iterator_range<std::string::const_iterator> itRange = (mCaseSensitive) ? boost::find_first(text, mPattern) : boost::ifind_first(text, mPattern);
-                if (!itRange.empty())
-                    idxFound = itRange.begin() - text.begin();
-            }
-            break;
-        case MATCHES:
-            {
-                if ( ((mCaseSensitive) && (boost::equals(text, mPattern))) || (boost::iequals(text, mPattern)) )
-                    idxFound = 0;
-            }
-            break;
-        case STARTS_WITH:
-            {
-                if ( ((mCaseSensitive) && (boost::starts_with(text, mPattern))) || (boost::istarts_with(text, mPattern)) )
-                    idxFound = 0;
-            }
-            break;
-        case ENDS_WITH:
-            {
-                if ( ((mCaseSensitive) && (boost::ends_with(text, mPattern))) || (boost::iends_with(text, mPattern)) )
-                    idxFound = text.length() - mPattern.length();
-            }
-            break;
-    }
-    return idxFound;
-}
-// [/SL:KB]
-//S32 LLTextParser::findPattern(const std::string &text, LLSD highlight)
-//{
-//  if (!highlight.has("pattern")) return -1;
-//
-//  std::string pattern=std::string(highlight["pattern"]);
-//  std::string ltext=text;
-//
-//  if (!(bool)highlight["case_sensitive"])
-//  {
-//      ltext   = utf8str_tolower(text);
-//      pattern= utf8str_tolower(pattern);
-//  }
-//
-//  size_t found=std::string::npos;
-//
-//  switch ((S32)highlight["condition"])
-//  {
-//      case CONTAINS:
-//          found = ltext.find(pattern);
-//          break;
-//      case MATCHES:
-//          found = (! ltext.compare(pattern) ? 0 : std::string::npos);
-//          break;
-//      case STARTS_WITH:
-//          found = (! ltext.find(pattern) ? 0 : std::string::npos);
-//          break;
-//      case ENDS_WITH:
-//          S32 pos = ltext.rfind(pattern);
-//          if (pos >= 0 && (ltext.length()-pattern.length()==pos)) found = pos;
-//          break;
-//  }
-//  return found;
-//}
-
-//LLSD LLTextParser::parsePartialLineHighlights(const std::string &text, const LLColor4 &color, EHighlightPosition part, S32 index)
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
-LLTextParser::partial_results_t LLTextParser::parsePartialLineHighlights(const std::string &text, S32 cat_mask, EHighlightPosition part, S32 index)
-// [/SL:KB]
-{
-//  loadKeywords();
-//
-//  //evil recursive string atomizer.
-//  LLSD ret_llsd, start_llsd, middle_llsd, end_llsd;
-//
-//  for (S32 i=index;i<mHighlights.size();i++)
-//  {
-//      S32 condition = mHighlights[i]["condition"];
-//      if ((S32)mHighlights[i]["highlight"]==PART && condition!=MATCHES)
-//      {
-//          if ( (condition==STARTS_WITH && part==START) ||
-//               (condition==ENDS_WITH   && part==END)   ||
-//                condition==CONTAINS    || part==WHOLE )
-//          {
-//              S32 start = findPattern(text,mHighlights[i]);
-//              if (start >= 0 )
-//              {
-//                  S32 end =  std::string(mHighlights[i]["pattern"]).length();
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
-    partial_results_t resStart, resMiddle, resEnd;
-
-    for (S32 i = index; i < mHighlightEntries.size(); i++)
-    {
-        const LLHighlightEntry& entry = mHighlightEntries[i];
-        if ( (entry.mHighlightType == LLHighlightEntry::PART) && (entry.mCondition != LLHighlightEntry::MATCHES) )
         {
-            if ( (entry.mCondition == LLHighlightEntry::STARTS_WITH && part == START) ||
-                 (entry.mCondition == LLHighlightEntry::ENDS_WITH   && part == END)   ||
-                  entry.mCondition == LLHighlightEntry::CONTAINS    || part == WHOLE )
-            {
-                S32 start = entry.findPattern(text, cat_mask);
-                if (start >= 0 )
-                {
-                    S32 end = entry.mPattern.length();
-// [/SL:KB]
-                    S32 len = text.length();
-                    EHighlightPosition newpart;
-                    if (start==0)
-                    {
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
-                        resStart.push_back(partial_result_t(text.substr(0, end), &entry));
-// [/SL:KB]
-//                      start_llsd[0]["text"] =text.substr(0,end);
-//                      start_llsd[0]["color"]=mHighlights[i]["color"];
-
-                        if (end < len)
-                        {
-                            if (part==END   || part==WHOLE) newpart=END; else newpart=MIDDLE;
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
-                            resEnd = parsePartialLineHighlights(text.substr(end), cat_mask, newpart, i);
-// [/SL:KB]
-//                          end_llsd=parsePartialLineHighlights(text.substr( end ),color,newpart,i);
-                        }
-                    }
-                    else
-                    {
-                        if (part==START || part==WHOLE) newpart=START; else newpart=MIDDLE;
-
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
-                        resStart = parsePartialLineHighlights(text.substr(0,start), cat_mask, newpart, i+1);
-// [/SL:KB]
-//                      start_llsd=parsePartialLineHighlights(text.substr(0,start),color,newpart,i+1);
-
-                        if (end < len)
-                        {
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
-                            resMiddle.push_back(partial_result_t(text.substr(start,end), &entry));
-// [/SL:KB]
-//                          middle_llsd[0]["text"] =;
-//                          middle_llsd[0]["color"]=mHighlights[i]["color"];
-
-                            if (part==END   || part==WHOLE) newpart=END; else newpart=MIDDLE;
-
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
-                            resEnd = parsePartialLineHighlights(text.substr(start + end), cat_mask, newpart, i);
-// [/SL:KB]
-//                          end_llsd=parsePartialLineHighlights(text.substr( (start+end) ),color,newpart,i);
-                        }
-                        else
-                        {
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
-                            resEnd.push_back(partial_result_t(text.substr(start,end), &entry));
-// [/SL:KB]
-//                          end_llsd[0]["text"] =text.substr(start,end);
-//                          end_llsd[0]["color"]=mHighlights[i]["color"];
-                        }
-                    }
-
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
-                    partial_results_t resFinal(resStart.size() + resMiddle.size() + resEnd.size());
-                    resFinal.splice(resFinal.end(), resStart);
-                    resFinal.splice(resFinal.end(), resMiddle);
-                    resFinal.splice(resFinal.end(), resEnd);
-                    return resFinal;
-// [/SL:KB]
-//                  S32 retcount=0;
-//
-//                  //FIXME These loops should be wrapped into a subroutine.
-//                  for (LLSD::array_iterator iter = start_llsd.beginArray();
-//                       iter != start_llsd.endArray();++iter)
-//                  {
-//                      LLSD highlight = *iter;
-//                      ret_llsd[retcount++]=highlight;
-//                  }
-//
-//                  for (LLSD::array_iterator iter = middle_llsd.beginArray();
-//                       iter != middle_llsd.endArray();++iter)
-//                  {
-//                      LLSD highlight = *iter;
-//                      ret_llsd[retcount++]=highlight;
-//                  }
-//
-//                  for (LLSD::array_iterator iter = end_llsd.beginArray();
-//                       iter != end_llsd.endArray();++iter)
-//                  {
-//                      LLSD highlight = *iter;
-//                      ret_llsd[retcount++]=highlight;
-//                  }
-//
-//                  return ret_llsd;
-                }
-            }
+            boost::iterator_range<std::string::const_iterator> itRange = (mCaseSensitive) ? boost::find_first(text, mPattern) : boost::ifind_first(text, mPattern);
+            if (!itRange.empty())
+                idxFound = itRange.begin() - text.begin();
+            break;
+        }
+        case MATCHES:
+        {
+            if (((mCaseSensitive) && (boost::equals(text, mPattern))) || (!mCaseSensitive && boost::iequals(text, mPattern)))
+                idxFound = 0;
+            break;
+        }
+        case STARTS_WITH:
+        {
+            if (((mCaseSensitive) && (boost::starts_with(text, mPattern))) || (!mCaseSensitive && boost::istarts_with(text, mPattern)))
+                idxFound = 0;
+            break;
+        }
+        case ENDS_WITH:
+        {
+            if (((mCaseSensitive) && (boost::ends_with(text, mPattern))) || (!mCaseSensitive && boost::iends_with(text, mPattern)))
+                idxFound = text.length() - mPattern.length();
+            break;
         }
     }
-
-    //No patterns found.  Just send back what was passed in.
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
-    partial_results_t resFinal;
-    resFinal.push_back(partial_result_t(text, (const LLHighlightEntry*)NULL));
-    return resFinal;
-// [/SL:KB]
-//  ret_llsd[0]["text"] =text;
-//  LLSD color_sd = color.getValue();
-//  ret_llsd[0]["color"]=color_sd;
-//  return ret_llsd;
+    return (idxFound != std::string::npos) ? static_cast<S32>(idxFound) : -1;
 }
 
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
+//
+// LLTextParser
+//
+
+LLTextParser::LLTextParser()
+:   mLoaded(false)
+{}
+
+void LLTextParser::buildSets() const
+{
+    llassert(on_main_thread());
+    mSetsDirty = false;
+    // A condition is an anchor: the keyword at the text's start, at its end,
+    // or both, which ^ and $ are with the text read as one line
+    mCaseSet    = ALRegexSet(ALRegex::NO_MULTILINE);
+    mAnyCaseSet = ALRegexSet(ALRegex::NO_MULTILINE | ALRegex::ICASE);
+    mCaseEntries.clear();
+    mAnyCaseEntries.clear();
+    mAlwaysTried.assign(mHighlightEntries.size(), false);
+    for (size_t i = 0; i < mHighlightEntries.size(); ++i)
+    {
+        const LLHighlightEntry& entry = mHighlightEntries[i];
+        // An entry with no keyword holds nowhere
+        if (entry.mPattern.empty())
+            continue;
+
+        std::string pattern = ALRegex::escape(entry.mPattern);
+        if ((entry.mCondition == LLHighlightEntry::STARTS_WITH) || (entry.mCondition == LLHighlightEntry::MATCHES))
+            pattern.insert(0, "^");
+        if ((entry.mCondition == LLHighlightEntry::ENDS_WITH) || (entry.mCondition == LLHighlightEntry::MATCHES))
+            pattern += "$";
+
+        ALRegexSet& set = (entry.mCaseSensitive) ? mCaseSet : mAnyCaseSet;
+        if (set.add(pattern) >= 0)
+            ((entry.mCaseSensitive) ? mCaseEntries : mAnyCaseEntries).push_back(i);
+        else
+            mAlwaysTried[i] = true;
+    }
+    if ( ((!mCaseEntries.empty()) && (!mCaseSet.compile())) || ((!mAnyCaseEntries.empty()) && (!mAnyCaseSet.compile())) )
+        LL_WARNS() << "The highlight keywords could not be made one set; each is looked for in turn" << LL_ENDL;
+}
+
+bool LLTextParser::mayHold(const std::string& text, std::vector<bool>& may) const
+{
+    if (mSetsDirty)
+        buildSets();
+
+    // A set with no keywords holds none; one that cannot say leaves any entry
+    // able to
+    std::vector<S32> case_hits, any_case_hits;
+    if ( ((!mCaseEntries.empty()) && (!mCaseSet.match(text, case_hits))) ||
+         ((!mAnyCaseEntries.empty()) && (!mAnyCaseSet.match(text, any_case_hits))) )
+    {
+        return false;
+    }
+
+    may = mAlwaysTried;
+    for (const S32 hit : case_hits)
+        may[mCaseEntries[hit]] = true;
+    for (const S32 hit : any_case_hits)
+        may[mAnyCaseEntries[hit]] = true;
+    return true;
+}
+
+LLTextParser::parser_out_vec_t LLTextParser::parsePartialLineHighlights(const std::string& text, S32 cat_mask, EHighlightPosition part, S32 index)
+{
+    parser_out_vec_t result;
+
+    // Only the entries the text can hold are looked for in it
+    std::vector<bool> may;
+    const bool        sets_say = mayHold(text, may);
+
+    for (S32 i = index, size = static_cast<S32>(mHighlightEntries.size()); i < size; i++)
+    {
+        const LLHighlightEntry& entry = mHighlightEntries[i];
+        if ((entry.mHighlightType != LLHighlightEntry::PART) || (entry.mCondition == LLHighlightEntry::MATCHES))
+            continue;
+        if ((sets_say) && (!may[i]))
+            continue;
+
+        if (!((entry.mCondition == LLHighlightEntry::STARTS_WITH && part == START) ||
+              (entry.mCondition == LLHighlightEntry::ENDS_WITH   && part == END)   ||
+              (entry.mCondition == LLHighlightEntry::CONTAINS)                     ||
+              (part == WHOLE)))
+        {
+            continue;
+        }
+
+        S32 start = entry.findPattern(text, cat_mask);
+        if (start < 0)
+            continue;
+
+        const S32 end = static_cast<S32>(entry.mPattern.length());
+        const S32 len = static_cast<S32>(text.length());
+        EHighlightPosition newpart;
+
+        parser_out_vec_t resStart, resMiddle, resEnd;
+        if (start == 0)
+        {
+            resStart.emplace_back(text.substr(0, end), &entry);
+
+            if (end < len)
+            {
+                newpart = (part == END || part == WHOLE) ? END : MIDDLE;
+                resEnd = parsePartialLineHighlights(text.substr(end), cat_mask, newpart, i);
+            }
+        }
+        else
+        {
+            newpart = (part == START || part == WHOLE) ? START : MIDDLE;
+            resStart = parsePartialLineHighlights(text.substr(0, start), cat_mask, newpart, i + 1);
+
+            if (end < len)
+            {
+                resMiddle.emplace_back(text.substr(start, end), &entry);
+
+                newpart = (part == END || part == WHOLE) ? END : MIDDLE;
+                resEnd = parsePartialLineHighlights(text.substr(start + end), cat_mask, newpart, i);
+            }
+            else
+            {
+                resEnd.emplace_back(text.substr(start, end), &entry);
+            }
+        }
+
+        result.reserve(resStart.size() + resMiddle.size() + resEnd.size());
+        result.insert(result.end(), resStart.begin(), resStart.end());
+        result.insert(result.end(), resMiddle.begin(), resMiddle.end());
+        result.insert(result.end(), resEnd.begin(), resEnd.end());
+        return result;
+    }
+
+    // No patterns matched — send back the text untouched
+    result.emplace_back(text, static_cast<const LLHighlightEntry*>(nullptr));
+    return result;
+}
+
 bool LLTextParser::parseFullLineHighlights(const std::string& text, S32 cat_mask, const LLHighlightEntry** ppEntry) const
 {
-    for (const LLHighlightEntry& entry : mHighlightEntries)
+    // Only the entries the text can hold are looked for in it
+    std::vector<bool> may;
+    const bool        sets_say = mayHold(text, may);
+
+    for (size_t i = 0; i < mHighlightEntries.size(); ++i)
     {
-        if ( (entry.mHighlightType == LLHighlightEntry::ALL) || (entry.mCondition == LLHighlightEntry::MATCHES) )
+        const LLHighlightEntry& entry = mHighlightEntries[i];
+        if ((sets_say) && (!may[i]))
+            continue;
+        if ((entry.mHighlightType == LLHighlightEntry::ALL) || (entry.mCondition == LLHighlightEntry::MATCHES))
         {
-            if (std::string::npos != entry.findPattern(text, cat_mask))
+            if (entry.findPattern(text, cat_mask) >= 0)
             {
                 if (ppEntry)
                     *ppEntry = &entry;
-                return TRUE;
+                return true;
             }
         }
     }
-    return FALSE;   //No matches found.
+    return false;
 }
-// [/SL:KB]
-//bool LLTextParser::parseFullLineHighlights(const std::string &text, LLColor4 *color)
-//{
-//  loadKeywords();
-//
-//  for (S32 i=0;i<mHighlights.size();i++)
-//  {
-//      if ((S32)mHighlights[i]["highlight"]==ALL || (S32)mHighlights[i]["condition"]==MATCHES)
-//      {
-//          if (findPattern(text,mHighlights[i]) >= 0 )
-//          {
-//              LLSD color_llsd = mHighlights[i]["color"];
-//              color->setValue(color_llsd);
-//              return TRUE;
-//          }
-//      }
-//  }
-//  return FALSE;   //No matches found.
-//}
 
-//std::string LLTextParser::getFileName()
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
 std::string LLTextParser::getFileName() const
-// [/SL:KB]
 {
-    std::string path=gDirUtilp->getExpandedFilename(LL_PATH_PER_SL_ACCOUNT, "");
+    std::string path = gDirUtilp->getExpandedFilename(LL_PATH_PER_SL_ACCOUNT, "");
 
     if (!path.empty())
     {
@@ -383,17 +320,21 @@ std::string LLTextParser::getFileName() const
     return path;
 }
 
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
 bool LLTextParser::loadKeywords()
 {
-    llifstream fileHighlights(getFileName());
+    const std::string filename = getFileName();
+    if (filename.empty())
+        return false;
+
+    llifstream fileHighlights(filename.c_str());
     if (!fileHighlights.is_open())
     {
-        LL_DEBUGS() << "Can't open highlights file for reading" << LL_ENDL;
+        LL_INFOS() << "No highlights file present" << LL_ENDL;
         return false;
     }
 
     mHighlightEntries.clear();
+    mSetsDirty = true;
 
     LLSD sdIn;
     if (LLSDSerialize::fromXML(sdIn, fileHighlights) == LLSDParser::PARSE_FAILURE)
@@ -402,38 +343,29 @@ bool LLTextParser::loadKeywords()
         return false;
     }
 
-    for (const LLSD& sdEntry : sdIn.asArray())
+    if (sdIn.isArray())
     {
-        mHighlightEntries.push_back(LLHighlightEntry(sdEntry));
+        for (LLSD::array_const_iterator it = sdIn.beginArray(); it != sdIn.endArray(); ++it)
+        {
+            mHighlightEntries.emplace_back(*it);
+        }
     }
 
+    mSetsDirty = true;
+    mLoaded = true;
     return true;
 }
-// [/SL:KB]
-//void LLTextParser::loadKeywords()
-//{
-//  if (mLoaded)
-//  {// keywords already loaded
-//      return;
-//  }
-//  std::string filename=getFileName();
-//  if (!filename.empty())
-//  {
-//      llifstream file;
-//      file.open(filename.c_str());
-//      if (file.is_open())
-//      {
-//          LLSDSerialize::fromXML(mHighlights, file);
-//      }
-//      file.close();
-//      mLoaded = true;
-//  }
-//}
 
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-10 (Catznip-3.3)
 void LLTextParser::saveToDisk() const
 {
-    llofstream fileHighlights(getFileName());
+    const std::string filename = getFileName();
+    if (filename.empty())
+    {
+        LL_WARNS() << "LLTextParser::saveToDisk() no valid user directory." << LL_ENDL;
+        return;
+    }
+
+    llofstream fileHighlights(filename.c_str());
     if (!fileHighlights.is_open())
     {
         LL_WARNS() << "Can't open highlights file for writing" << LL_ENDL;
@@ -447,44 +379,29 @@ void LLTextParser::saveToDisk() const
     }
     LLSDSerialize::toPrettyXML(out, fileHighlights);
 }
-// [/SL:KB]
-//bool LLTextParser::saveToDisk(LLSD highlights)
-//{
-//  mHighlights=highlights;
-//  std::string filename=getFileName();
-//  if (filename.empty())
-//  {
-//      LL_WARNS() << "LLTextParser::saveToDisk() no valid user directory." << LL_ENDL;
-//      return FALSE;
-//  }
-//  llofstream file;
-//  file.open(filename.c_str());
-//  LLSDSerialize::toPrettyXML(mHighlights, file);
-//  file.close();
-//  return TRUE;
-//}
 
-// [SL:KB] - Patch: Control-TextParser | Checked: 2012-07-17 (Catznip-3.3)
 void LLTextParser::addHighlight(const LLHighlightEntry& entry)
 {
-    // Make sure we don't already have it added
-    if (NULL != getHighlightById(entry.getId()))
+    if (getHighlightById(entry.getId()) != nullptr)
         return;
     mHighlightEntries.push_back(entry);
+    mSetsDirty = true;
 }
 
 LLHighlightEntry* LLTextParser::getHighlightById(const LLUUID& idEntry)
 {
-    highlight_list_t::iterator itEntry =
-        std::find_if(mHighlightEntries.begin(), mHighlightEntries.end(), boost::bind(&LLHighlightEntry::getId, _1) == idEntry);
-    return (mHighlightEntries.end() != itEntry) ? &(*itEntry) : NULL;
+    // What is handed out may be changed where it is
+    mSetsDirty = true;
+    auto it = std::find_if(mHighlightEntries.begin(), mHighlightEntries.end(),
+        [&idEntry](const LLHighlightEntry& e) { return e.getId() == idEntry; });
+    return (it != mHighlightEntries.end()) ? &(*it) : nullptr;
 }
 
 const LLHighlightEntry* LLTextParser::getHighlightById(const LLUUID& idEntry) const
 {
-    highlight_list_t::const_iterator itEntry =
-        std::find_if(mHighlightEntries.begin(), mHighlightEntries.end(), boost::bind(&LLHighlightEntry::getId, _1) == idEntry);
-    return (mHighlightEntries.end() != itEntry) ? &(*itEntry) : NULL;
+    auto it = std::find_if(mHighlightEntries.begin(), mHighlightEntries.end(),
+        [&idEntry](const LLHighlightEntry& e) { return e.getId() == idEntry; });
+    return (it != mHighlightEntries.end()) ? &(*it) : nullptr;
 }
 
 const LLTextParser::highlight_list_t& LLTextParser::getHighlights() const
@@ -494,9 +411,11 @@ const LLTextParser::highlight_list_t& LLTextParser::getHighlights() const
 
 void LLTextParser::removeHighlight(const LLUUID& idEntry)
 {
-    highlight_list_t::iterator itEntry =
-        std::find_if(mHighlightEntries.begin(), mHighlightEntries.end(), boost::bind(&LLHighlightEntry::getId, _1) == idEntry);
-    if (mHighlightEntries.end() != itEntry)
-        mHighlightEntries.erase(itEntry);
+    auto it = std::find_if(mHighlightEntries.begin(), mHighlightEntries.end(),
+        [&idEntry](const LLHighlightEntry& e) { return e.getId() == idEntry; });
+    if (it != mHighlightEntries.end())
+    {
+        mHighlightEntries.erase(it);
+        mSetsDirty = true;
+    }
 }
-// [/SL:KB]

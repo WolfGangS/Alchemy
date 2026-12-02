@@ -42,9 +42,11 @@ class LLTextEditor;
 typedef std::map<std::string,std::string> icon_map_t;
 
 
-class LLPanelGroupRoles : public LLPanelGroupTab
+class LLPanelGroupRoles final : public LLPanelGroupTab
 {
 public:
+    AL_VIEW_TYPE(LLPanelGroupRoles, LLPanelGroupTab);
+
     LLPanelGroupRoles();
     virtual ~LLPanelGroupRoles();
 
@@ -53,14 +55,14 @@ public:
     friend class LLPanelGroupRolesSubTab;
     friend class LLPanelGroupActionsSubTab;
 
-    virtual BOOL postBuild();
-    virtual BOOL isVisibleByAgent(LLAgent* agentp);
+    virtual bool postBuild() override;
+    virtual bool isVisibleByAgent(LLAgent* agentp) override;
 
 
     bool handleSubTabSwitch(const LLSD& data);
 
     // Checks if the current tab needs to be applied, and tries to switch to the requested tab.
-    BOOL attemptTransition();
+    bool attemptTransition();
 
     // Switches to the requested tab (will close() if requested is NULL)
     void transitionToTab();
@@ -70,21 +72,21 @@ public:
     bool onModalClose(const LLSD& notification, const LLSD& response);
 
     // Most of these messages are just passed on to the current sub-tab.
-    virtual void activate();
-    virtual void deactivate();
-    virtual bool needsApply(std::string& mesg);
-    virtual BOOL hasModal();
-    virtual bool apply(std::string& mesg);
-    virtual void cancel();
-    virtual void update(LLGroupChange gc);
+    virtual void activate() override;
+    virtual void deactivate() override;
+    virtual bool needsApply(std::string& mesg) override;
+    virtual bool hasModal() override;
+    virtual bool apply(std::string& mesg) override;
+    virtual void cancel() override;
+    virtual void update(LLGroupChange gc) override;
 
-    virtual void setGroupID(const LLUUID& id);
+    virtual void setGroupID(const LLUUID& id) override;
 
 protected:
     LLPanelGroupTab*        mCurrentTab;
     LLPanelGroupTab*        mRequestedTab;
     LLTabContainer* mSubTabContainer;
-    BOOL                    mFirstUse;
+    bool                    mFirstUse;
 
     std::string             mDefaultNeedsApplyMesg;
     std::string             mWantApplyMesg;
@@ -94,48 +96,51 @@ protected:
 class LLPanelGroupSubTab : public LLPanelGroupTab
 {
 public:
+    AL_VIEW_TYPE(LLPanelGroupSubTab, LLPanelGroupTab);
+
     LLPanelGroupSubTab();
     virtual ~LLPanelGroupSubTab();
 
-    virtual BOOL postBuild();
+    virtual bool postBuild() override;
 
     // This allows sub-tabs to collect child widgets from a higher level in the view hierarchy.
-    virtual BOOL postBuildSubTab(LLView* root);
+    virtual bool postBuildSubTab(LLView* root);
 
     virtual void setSearchFilter( const std::string& filter );
 
-    virtual void activate();
-    virtual void deactivate();
+    virtual void activate() override;
+    virtual void deactivate() override;
 
     // Helper functions
     bool matchesActionSearchFilter(std::string action);
 
 
-    void setFooterEnabled(BOOL enable);
+    void setFooterEnabled(bool enable);
 
-    virtual void setGroupID(const LLUUID& id);
+    virtual void setGroupID(const LLUUID& id) override;
 protected:
     void buildActionsList(LLScrollListCtrl* ctrl,
                                  U64 allowed_by_some,
                                  U64 allowed_by_all,
                                  LLUICtrl::commit_callback_t commit_callback,
-                                 BOOL show_all,
-                                 BOOL filter,
-                                 BOOL is_owner_role);
+                                 bool show_all,
+                                 bool filter,
+                                 bool is_owner_role);
     void buildActionCategory(LLScrollListCtrl* ctrl,
                                     U64 allowed_by_some,
                                     U64 allowed_by_all,
                                     LLRoleActionSet* action_set,
                                     LLUICtrl::commit_callback_t commit_callback,
-                                    BOOL show_all,
-                                    BOOL filter,
-                                    BOOL is_owner_role);
+                                    bool show_all,
+                                    bool filter,
+                                    bool is_owner_role);
 
 protected:
     LLPanel* mHeader; // Might not be present in xui of derived class (NULL)
     LLPanel* mFooter;
 
     LLFilterEditor* mSearchEditor;
+    boost::signals2::connection mSearchCommitConnection;
 
     std::string mSearchFilter;
 
@@ -146,17 +151,19 @@ protected:
     bool mHasGroupBanPower; // Used to communicate between action sets due to the dependency between
                             // GP_GROUP_BAN_ACCESS and GP_EJECT_MEMBER and GP_ROLE_REMOVE_MEMBER
 
-    void setOthersVisible(BOOL b);
+    void setOthersVisible(bool b);
 };
 
 
-class LLPanelGroupMembersSubTab : public LLPanelGroupSubTab
+class LLPanelGroupMembersSubTab final : public LLPanelGroupSubTab
 {
 public:
+    AL_VIEW_TYPE(LLPanelGroupMembersSubTab, LLPanelGroupSubTab);
+
     LLPanelGroupMembersSubTab();
     virtual ~LLPanelGroupMembersSubTab();
 
-    virtual BOOL postBuildSubTab(LLView* root);
+    virtual bool postBuildSubTab(LLView* root) override;
 
     static void onMemberSelect(LLUICtrl*, void*);
     void handleMemberSelect();
@@ -187,17 +194,17 @@ public:
     void applyMemberChanges();
     bool addOwnerCB(const LLSD& notification, const LLSD& response);
 
-    virtual void activate();
-    virtual void deactivate();
-    virtual void cancel();
-    virtual bool needsApply(std::string& mesg);
-    virtual bool apply(std::string& mesg);
-    virtual void update(LLGroupChange gc);
+    virtual void activate() override;
+    virtual void deactivate() override;
+    virtual void cancel() override;
+    virtual bool needsApply(std::string& mesg) override;
+    virtual bool apply(std::string& mesg) override;
+    virtual void update(LLGroupChange gc) override;
     void updateMembers();
 
-    virtual void draw();
+    virtual void draw() override;
 
-    virtual void setGroupID(const LLUUID& id);
+    virtual void setGroupID(const LLUUID& id) override;
 
     void addMemberToList(LLGroupMemberData* data);
     void onNameCache(const LLUUID& update_id, LLGroupMemberData* member, const LLAvatarName& av_name, const LLUUID& av_id);
@@ -222,9 +229,9 @@ protected:
     LLButton*           mEjectBtn;
     LLButton*           mBanBtn;
 
-    BOOL mChanged;
-    BOOL mPendingMemberUpdate;
-    BOOL mHasMatch;
+    bool mChanged;
+    bool mPendingMemberUpdate;
+    bool mHasMatch;
 
     LLTextEditor*   mActionDescription;
 
@@ -237,21 +244,23 @@ protected:
 };
 
 
-class LLPanelGroupRolesSubTab : public LLPanelGroupSubTab
+class LLPanelGroupRolesSubTab final : public LLPanelGroupSubTab
 {
 public:
+    AL_VIEW_TYPE(LLPanelGroupRolesSubTab, LLPanelGroupSubTab);
+
     LLPanelGroupRolesSubTab();
     virtual ~LLPanelGroupRolesSubTab();
 
-    virtual BOOL postBuildSubTab(LLView* root);
+    virtual bool postBuildSubTab(LLView* root) override;
 
-    virtual void activate();
-    virtual void deactivate();
-    virtual bool needsApply(std::string& mesg);
-    virtual bool apply(std::string& mesg);
-    virtual void cancel();
+    virtual void activate() override;
+    virtual void deactivate() override;
+    virtual bool needsApply(std::string& mesg) override;
+    virtual bool apply(std::string& mesg) override;
+    virtual void cancel() override;
     bool matchesSearchFilter(std::string rolename, std::string roletitle);
-    virtual void update(LLGroupChange gc);
+    virtual void update(LLGroupChange gc) override;
 
     static void onRoleSelect(LLUICtrl*, void*);
     void handleRoleSelect();
@@ -282,9 +291,9 @@ public:
 
     void saveRoleChanges(bool select_saved_role);
 
-    virtual void setGroupID(const LLUUID& id);
+    virtual void setGroupID(const LLUUID& id) override;
 
-    BOOL    mFirstOpen;
+    bool    mFirstOpen;
 
 protected:
     void handleActionCheck(LLUICtrl* ctrl, bool force);
@@ -299,36 +308,39 @@ protected:
     LLLineEditor* mRoleTitle;
     LLTextEditor* mRoleDescription;
 
+    LLUICtrl*       mMembersNotLoadedLbl;
     LLCheckBoxCtrl* mMemberVisibleCheck;
     LLButton*       mDeleteRoleButton;
     LLButton*       mCreateRoleButton;
     LLButton*       mCopyRoleButton;
 
     LLUUID  mSelectedRole;
-    BOOL    mHasRoleChange;
+    bool    mHasRoleChange;
     std::string mRemoveEveryoneTxt;
 };
 
 
-class LLPanelGroupActionsSubTab : public LLPanelGroupSubTab
+class LLPanelGroupActionsSubTab final : public LLPanelGroupSubTab
 {
 public:
+    AL_VIEW_TYPE(LLPanelGroupActionsSubTab, LLPanelGroupSubTab);
+
     LLPanelGroupActionsSubTab();
     virtual ~LLPanelGroupActionsSubTab();
 
-    virtual BOOL postBuildSubTab(LLView* root);
+    virtual bool postBuildSubTab(LLView* root) override;
 
 
-    virtual void activate();
-    virtual void deactivate();
-    virtual bool needsApply(std::string& mesg);
-    virtual bool apply(std::string& mesg);
-    virtual void update(LLGroupChange gc);
-    virtual void onFilterChanged();
+    virtual void activate() override;
+    virtual void deactivate() override;
+    virtual bool needsApply(std::string& mesg) override;
+    virtual bool apply(std::string& mesg) override;
+    virtual void update(LLGroupChange gc) override;
+    virtual void onFilterChanged() override;
 
     void handleActionSelect();
 
-    virtual void setGroupID(const LLUUID& id);
+    virtual void setGroupID(const LLUUID& id) override;
 protected:
     LLScrollListCtrl*   mActionList;
     LLScrollListCtrl*   mActionRoles;
@@ -338,17 +350,19 @@ protected:
 };
 
 
-class LLPanelGroupBanListSubTab : public LLPanelGroupSubTab
+class LLPanelGroupBanListSubTab final : public LLPanelGroupSubTab
 {
 public:
+    AL_VIEW_TYPE(LLPanelGroupBanListSubTab, LLPanelGroupSubTab);
+
     LLPanelGroupBanListSubTab();
     virtual ~LLPanelGroupBanListSubTab() {}
 
-    virtual BOOL postBuildSubTab(LLView* root);
+    virtual bool postBuildSubTab(LLView* root) override;
 
-    virtual void activate();
-    virtual void update(LLGroupChange gc);
-    virtual void draw();
+    virtual void activate() override;
+    virtual void update(LLGroupChange gc) override;
+    virtual void draw() override;
 
     static void onBanEntrySelect(LLUICtrl* ctrl, void* user_data);
     void handleBanEntrySelect();
@@ -369,7 +383,7 @@ protected:
     void populateBanList();
 
 public:
-    virtual void setGroupID(const LLUUID& id);
+    virtual void setGroupID(const LLUUID& id) override;
 
 protected:
     LLNameListCtrl* mBanList;

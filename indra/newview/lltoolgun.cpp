@@ -32,13 +32,13 @@
 #include "llagent.h"
 #include "llagentcamera.h"
 #include "llviewercontrol.h"
-#include "llsky.h"
 #include "llappviewer.h"
 #include "llresmgr.h"
 #include "llfontgl.h"
 #include "llui.h"
 #include "llviewertexturelist.h"
 #include "llviewercamera.h"
+#include "pipeline.h"
 // [RLVa:KB] - Checked: 2014-02-24 (RLVa-1.4.10)
 #include "llfocusmgr.h"
 // [/RLVa:KB]
@@ -60,7 +60,7 @@
 
 LLToolGun::LLToolGun( LLToolComposite* composite )
 :   LLTool( std::string("gun"), composite ),
-        mIsSelected(FALSE)
+        mIsSelected(false)
 {
     mCrosshairp = LLUI::getUIImage("crosshairs.tga");
 }
@@ -73,8 +73,8 @@ void LLToolGun::handleSelect()
 // [/RLVa:KB]
         gViewerWindow->hideCursor();
         gViewerWindow->moveCursorToCenter();
-        gViewerWindow->getWindow()->setMouseClipping(TRUE);
-        mIsSelected = TRUE;
+        gViewerWindow->getWindow()->setMouseClipping(true);
+        mIsSelected = true;
 // [RLVa:KB] - Checked: 2014-02-24 (RLVa-1.4.10)
     }
 // [/RLVa:KB]
@@ -84,11 +84,11 @@ void LLToolGun::handleDeselect()
 {
     gViewerWindow->moveCursorToCenter();
     gViewerWindow->showCursor();
-    gViewerWindow->getWindow()->setMouseClipping(FALSE);
-    mIsSelected = FALSE;
+    gViewerWindow->getWindow()->setMouseClipping(false);
+    mIsSelected = false;
 }
 
-BOOL LLToolGun::handleMouseDown(S32 x, S32 y, MASK mask)
+bool LLToolGun::handleMouseDown(S32 x, S32 y, MASK mask)
 {
     gGrabTransientTool = this;
     LLToolMgr::getInstance()->getCurrentToolset()->selectTool( LLToolGrab::getInstance() );
@@ -96,7 +96,7 @@ BOOL LLToolGun::handleMouseDown(S32 x, S32 y, MASK mask)
     return LLToolGrab::getInstance()->handleMouseDown(x, y, mask);
 }
 
-BOOL LLToolGun::handleHover(S32 x, S32 y, MASK mask)
+bool LLToolGun::handleHover(S32 x, S32 y, MASK mask)
 {
     if( gAgentCamera.cameraMouselook() && mIsSelected )
     {
@@ -131,7 +131,7 @@ BOOL LLToolGun::handleHover(S32 x, S32 y, MASK mask)
             if (mouse_sun)
             {
                 const LLVector3& sunpos = LLViewerCamera::getInstance()->getAtAxis();
-                gSky.setSunDirectionCFR(sunpos);
+                gPipeline.mSky.setSunDirectionCFR(sunpos);
                 gSavedSettings.setVector3("SkySunDefaultPosition", sunpos);
             }
 
@@ -139,7 +139,6 @@ BOOL LLToolGun::handleHover(S32 x, S32 y, MASK mask)
             if (mouse_moon)
             {
                 const LLVector3& moonpos = LLViewerCamera::getInstance()->getAtAxis();
-                gSky.setMoonDirectionCFR(moonpos);
                 gSavedSettings.setVector3("SkyMoonDefaultPosition", moonpos);
             }
 
@@ -147,21 +146,17 @@ BOOL LLToolGun::handleHover(S32 x, S32 y, MASK mask)
             gViewerWindow->hideCursor();
         }
 
-#ifdef SHOW_DEBUG
         LL_DEBUGS("UserInput") << "hover handled by LLToolGun (mouselook)" << LL_ENDL;
-#endif
     }
-#ifdef SHOW_DEBUG
     else
     {
         LL_DEBUGS("UserInput") << "hover handled by LLToolGun (not mouselook)" << LL_ENDL;
     }
-#endif
 
     // HACK to avoid assert: error checking system makes sure that the cursor is set during every handleHover.  This is actually a no-op since the cursor is hidden.
     gViewerWindow->setCursor(UI_CURSOR_ARROW);
 
-    return TRUE;
+    return true;
 }
 
 void LLToolGun::draw()
@@ -216,7 +211,7 @@ void LLToolGun::draw()
                 LLVector3d magicVector = (targetPosition - myPosition) * myRotation;
                 magicVector.setVec(-magicVector.mdV[VY], magicVector.mdV[VZ], magicVector.mdV[VX]);
 
-                if (magicVector.mdV[VX] > -0.75 && magicVector.mdV[VX] < 0.75 && magicVector.mdV[VZ] > 0.0 && magicVector.mdV[VY] > -1.5 && magicVector.mdV[VY] < 1.5) // Do not fuck with these, cheater. :(
+                if (magicVector.mdV[VX] > -0.75 && magicVector.mdV[VX] < 0.75 && magicVector.mdV[VZ] > 0.0 && magicVector.mdV[VY] > -1.5 && magicVector.mdV[VY] < 1.5) // Do not change with these, cheater. :(
                 {
                     crosshair_color = marker_color;
 

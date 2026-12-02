@@ -29,6 +29,7 @@
 
 #include "lltoolbar.h"
 
+#include "llcallbacklist.h"
 #include "llcommandmanager.h"
 #include "llmenugl.h"
 #include "lltrans.h"
@@ -38,6 +39,10 @@
 // uncomment this and remove the one in llui.cpp when there is an external reference to this translation unit
 // thanks, MSVC!
 //static LLDefaultChildRegistry::Register<LLToolBar> r1("toolbar");
+
+// Starts ahead of every bar's own count, so each asks its buttons once before
+// it first draws rather than showing whatever the parameters left them as.
+U32 LLToolBar::sRefreshGeneration = 1;
 
 namespace LLToolBarEnums
 {
@@ -86,6 +91,7 @@ namespace LLInitParam
 
 LLToolBar::Params::Params()
 :   button_display_mode("button_display_mode"),
+    commands("command"),
     side("side", SIDE_TOP),
     button_layout_mode("button_layout_mode", LLToolBarEnums::LAYOUT_NONE),
     button_icon("button_icon"),
@@ -100,7 +106,6 @@ LLToolBar::Params::Params()
     pad_bottom("pad_bottom"),
     pad_between("pad_between"),
     min_girth("min_girth"),
-    commands("command"),
     button_panel("button_panel")
 {}
 
@@ -115,14 +120,10 @@ LLToolBar::LLToolBar(const LLToolBar::Params& p)
     mPadBottom(p.pad_bottom),
     mPadBetween(p.pad_between),
     mMinGirth(p.min_girth),
-    mStartDragItemCallback(NULL),
-    mHandleDragItemCallback(NULL),
-    mHandleDropCallback(NULL),
+    mStartDragItemCallback(nullptr),
+    mHandleDragItemCallback(nullptr),
+    mHandleDropCallback(nullptr),
     mDragAndDropTarget(false),
-    mDragRank(0),
-    mDragx(0),
-    mDragy(0),
-    mDragGirth(0),
     mButtonType(p.button_display_mode),
     mLayoutType(p.button_layout_mode),
     mCenteringStack(nullptr),
@@ -132,20 +133,28 @@ LLToolBar::LLToolBar(const LLToolBar::Params& p)
     mRightMouseTargetButton(nullptr),
     mNeedsLayout(false),
     mModified(false),
-    mButtonAddSignal(NULL),
-    mButtonEnterSignal(NULL),
-    mButtonLeaveSignal(NULL),
-    mButtonRemoveSignal(NULL),
+    mButtonAddSignal(nullptr),
+    mButtonEnterSignal(nullptr),
+    mButtonLeaveSignal(nullptr),
+    mButtonRemoveSignal(nullptr),
     mCaretIcon(nullptr)
 {
     mButtonParams[LLToolBarEnums::BTNTYPE_ICONS_WITH_TEXT] = p.button_icon_and_text;
     mButtonParams[LLToolBarEnums::BTNTYPE_ICONS_ONLY] = p.button_icon;
     mButtonParams[LLToolBarEnums::BTNTYPE_ICONS_ONLY_SMALL] = p.button_icon_small;
     mButtonParams[LLToolBarEnums::BTNTYPE_TEXT_ONLY] = p.button_text;
+
+    // Whether a button's command is available or running, and where the buttons
+    // sit, are both asked here rather than in draw. Every bar registers: only
+    // the first of those is a read-only bar's business, but a bar that is never
+    // laid out never places its buttons at all.
+    gIdleCallbacks.addFunction(&LLToolBar::onIdleUpdate, this);
 }
 
 LLToolBar::~LLToolBar()
 {
+    gIdleCallbacks.deleteFunction(&LLToolBar::onIdleUpdate, this);
+
     auto menu = mPopupMenuHandle.get();
     if (menu)
     {
@@ -156,6 +165,66 @@ LLToolBar::~LLToolBar()
     delete mButtonEnterSignal;
     delete mButtonLeaveSignal;
     delete mButtonRemoveSignal;
+}
+
+// static
+void LLToolBar::onIdleUpdate(void* userdata)
+{
+    LLToolBar* toolbar = static_cast<LLToolBar*>(userdata);
+
+    // Nothing under a bar nobody can see needs settling, and this all used to
+    // be reached from draw, which is where that was decided for free.
+    if (!toolbar->isInVisibleChain())
+    {
+        return;
+    }
+
+    // States first. A button that gains or loses its pressed look resizes
+    // itself, and the pass after this is what places it.
+    //
+    // Only an editable bar has states to ask about; every bar has to be placed.
+    // This is the division draw() made before the work moved here, and losing
+    // it left the read-only bars with a layout flag nothing ever consumed.
+    if (!toolbar->mReadOnly)
+    {
+        toolbar->updateButtonStates();
+    }
+    toolbar->updateLayoutAsNeeded();
+}
+
+void LLToolBar::updateButtonStates()
+{
+    // Asking a button whether its command is available or running means running
+    // whatever predicate commands.xml named for it, and most of those look a
+    // floater up in the registry by name. Asked only when something that could
+    // have changed the answer has said so.
+    //
+    // Everything those predicates read is watched -- see the state watcher in
+    // lltoolbarview.cpp, which is where the list of what they read is written
+    // down. A command whose predicate reads something not on that list gets a
+    // button that never changes, so the list is part of adding one.
+    if (mRefreshedGeneration == sRefreshGeneration)
+    {
+        return;
+    }
+    mRefreshedGeneration = sRefreshGeneration;
+
+    for (LLToolBarButton* btn : mButtons)
+    {
+        const LLCommand* command = btn->mCommand;
+
+        if (command && btn->mIsEnabledSignal)
+        {
+            const bool button_command_enabled = (*btn->mIsEnabledSignal)(btn, command->isEnabledParameters());
+            btn->setEnabled(button_command_enabled);
+        }
+
+        if (command && btn->mIsRunningSignal)
+        {
+            const bool button_command_running = (*btn->mIsRunningSignal)(btn, command->isRunningParameters());
+            btn->setToggleState(button_command_running);
+        }
+    }
 }
 
 void LLToolBar::createContextMenu()
@@ -176,7 +245,7 @@ void LLToolBar::createContextMenu()
 
         // Create the context menu
         llassert(LLMenuGL::sMenuContainer != NULL);
-        LLContextMenu* menu = LLUICtrlFactory::createFromFile<LLContextMenu>("menu_toolbars.xml", LLMenuGL::sMenuContainer, LLMenuHolderGL::child_registry_t::instance());
+        LLContextMenu* menu = LLUICtrlFactory::instance().createFromFile<LLContextMenu>("menu_toolbars.xml", LLMenuGL::sMenuContainer, LLMenuHolderGL::child_registry_t::instance());
 
         if (menu)
         {
@@ -424,18 +493,18 @@ bool LLToolBar::flashCommand(const LLCommandId& commandId, bool flash, bool forc
         if (it != mButtonMap.end())
         {
             command_button = it->second;
-            command_button->setFlashing((BOOL)(flash),(BOOL)(force_flashing));
+            command_button->setFlashing((bool)(flash),(bool)(force_flashing));
         }
     }
 
     return (command_button != NULL);
 }
 
-BOOL LLToolBar::handleRightMouseDown(S32 x, S32 y, MASK mask)
+bool LLToolBar::handleRightMouseDown(S32 x, S32 y, MASK mask)
 {
     LLRect button_panel_rect;
     mButtonPanel->localRectToOtherView(mButtonPanel->getLocalRect(), &button_panel_rect, this);
-    BOOL handle_it_here = !mReadOnly && button_panel_rect.pointInRect(x, y);
+    bool handle_it_here = !mReadOnly && button_panel_rect.pointInRect(x, y);
 
     if (handle_it_here)
     {
@@ -469,9 +538,9 @@ BOOL LLToolBar::handleRightMouseDown(S32 x, S32 y, MASK mask)
     return handle_it_here;
 }
 
-BOOL LLToolBar::isButtonTypeChecked(const LLSD& userdata)
+bool LLToolBar::isButtonTypeChecked(const LLSD& userdata)
 {
-    BOOL retval = FALSE;
+    bool retval = false;
 
     const std::string setting_name = userdata.asString();
 
@@ -519,9 +588,9 @@ void LLToolBar::onButtonTypeChanged(const LLSD& userdata)
     }
 }
 
-BOOL LLToolBar::isLayoutChecked(const LLSD& userdata)
+bool LLToolBar::isLayoutChecked(const LLSD& userdata)
 {
-    BOOL retval = FALSE;
+    bool retval = false;
 
     const std::string& layout_name = userdata.asString();
 
@@ -545,7 +614,7 @@ BOOL LLToolBar::isLayoutChecked(const LLSD& userdata)
     return retval;
 }
 
-BOOL LLToolBar::checkOrientation(const LLSD& userdata) const
+bool LLToolBar::checkOrientation(const LLSD& userdata) const
 {
     switch (getOrientation(mSideType))
     {
@@ -554,7 +623,7 @@ BOOL LLToolBar::checkOrientation(const LLSD& userdata) const
         case LLLayoutStack::VERTICAL:
             return userdata.asString() == "vertical";
         default:
-            return FALSE;
+            return false;
     }
 }
 
@@ -813,7 +882,7 @@ void LLToolBar::updateLayoutAsNeeded()
         case LLToolBarEnums::LAYOUT_FILL:
             if (!mButtons.empty())
             {
-                equalized_width = (max_length - mPadBetween * (mButtons.size() + 1)) / mButtons.size();
+                equalized_width = (max_length - mPadBetween * ((S32)mButtons.size() + 1)) / (S32)mButtons.size();
             }
             break;
         case LLToolBarEnums::LAYOUT_LEFT:
@@ -845,7 +914,6 @@ void LLToolBar::updateLayoutAsNeeded()
 
         S32 button_clamped_width = equalized_width ? equalized_width
                 : button->mWidthRange.clamp(button->getRect().getWidth());
-
 
         S32 button_length = (orientation == LLLayoutStack::HORIZONTAL)
                             ? button_clamped_width
@@ -934,92 +1002,74 @@ void LLToolBar::updateLayoutAsNeeded()
     // re-center toolbar buttons
     mCenteringStack->updateLayout();
 
-    if (!mButtons.empty())
-    {
-        mButtonPanel->setVisible(TRUE);
-        mButtonPanel->setMouseOpaque(TRUE);
-    }
+    // Whether there is a panel to interact with at all follows from whether
+    // there are buttons on it, and that only changes when the buttons do --
+    // every place that changes them asks for a layout. The showing half was
+    // already here; the hiding half was being re-decided in draw, on every
+    // frame, to arrive at what it already said.
+    const bool has_buttons = !mButtons.empty();
+    mButtonPanel->setVisible(has_buttons);
+    mButtonPanel->setMouseOpaque(has_buttons);
 
     // don't clear flag until after we've resized ourselves, to avoid laying out every frame
     mNeedsLayout = false;
 }
 
+bool LLToolBar::postBuild()
+{
+    mCaretIcon = getChild<LLIconCtrl>("caret");
+    return LLUICtrl::postBuild();
+}
 
 void LLToolBar::draw()
 {
-    if (mButtons.empty())
-    {
-        mButtonPanel->setVisible(FALSE);
-        mButtonPanel->setMouseOpaque(FALSE);
-    }
-    else
-    {
-        mButtonPanel->setVisible(TRUE);
-        mButtonPanel->setMouseOpaque(TRUE);
-    }
-
-    // Update enable/disable state and highlight state for editable toolbars
-    if (!mReadOnly)
-    {
-        auto& commandManager = LLCommandManager::instance();
-        for (LLToolBarButton* btn : mButtons)
-        {
-            LLCommand* command = commandManager.getCommand(btn->mId);
-
-            if (command && btn->mIsEnabledSignal)
-            {
-                const bool button_command_enabled = (*btn->mIsEnabledSignal)(btn, command->isEnabledParameters());
-                btn->setEnabled(button_command_enabled);
-            }
-
-            if (command && btn->mIsRunningSignal)
-            {
-                const bool button_command_running = (*btn->mIsRunningSignal)(btn, command->isRunningParameters());
-                btn->setToggleState(button_command_running);
-            }
-        }
-    }
-
-    updateLayoutAsNeeded();
-    // rect may have shifted during layout
-    LLUI::popMatrix();
-    LLUI::pushMatrix();
-    LLUI::translate((F32)getRect().mLeft, (F32)getRect().mBottom);
+    // What every button shows, and where every button sits, are both settled
+    // on an idle callback now -- see onIdleUpdate. Idle runs ahead of the
+    // display for the frame, so nothing here is older than it was.
+    //
+    // Laying out moves and resizes this bar, and it used to do that from right
+    // here, after the parent had already pushed a matrix translated to where
+    // the bar was before. So the three lines that stood here popped that
+    // matrix, pushed another, and translated again with the new rectangle --
+    // correct, and balanced against the parent's own pop, but a view reaching
+    // into its caller's frame to repair a translation the caller had made in
+    // good faith. A bar that does not move while being drawn needs none of it.
 
     // Position the caret
-    if (!mCaretIcon)
+    // Todo: This shouldn't be on draw, but, as example, on hover
+    if (mCaretIcon)
     {
-        mCaretIcon = getChild<LLIconCtrl>("caret");
-    }
-
-    LLIconCtrl* caret = mCaretIcon;
-    caret->setVisible(FALSE);
-    if (mDragAndDropTarget && !mButtonCommands.empty())
-    {
-        LLRect caret_rect = caret->getRect();
-        if (getOrientation(mSideType) == LLLayoutStack::HORIZONTAL)
+        mCaretIcon->setVisible(false);
+        if (mDragAndDropTarget && !mButtonCommands.empty())
         {
-            caret->setRect(LLRect(mDragx-caret_rect.getWidth()/2+1,
-                                  mDragy,
-                                  mDragx+caret_rect.getWidth()/2+1,
-                                  mDragy-mDragGirth));
+            LLRect caret_rect = mCaretIcon->getRect();
+            if (getOrientation(mSideType) == LLLayoutStack::HORIZONTAL)
+            {
+                mCaretIcon->setRect(LLRect(mDragx - caret_rect.getWidth() / 2 + 1,
+                    mDragy,
+                    mDragx + caret_rect.getWidth() / 2 + 1,
+                    mDragy - mDragGirth));
+            }
+            else
+            {
+                mCaretIcon->setRect(LLRect(mDragx,
+                    mDragy + caret_rect.getHeight() / 2,
+                    mDragx + mDragGirth,
+                    mDragy - caret_rect.getHeight() / 2));
+            }
+            mCaretIcon->setVisible(true);
         }
-        else
-        {
-            caret->setRect(LLRect(mDragx,
-                                  mDragy+caret_rect.getHeight()/2,
-                                  mDragx+mDragGirth,
-                                  mDragy-caret_rect.getHeight()/2));
-        }
-        caret->setVisible(TRUE);
     }
 
     LLUICtrl::draw();
-    caret->setVisible(FALSE);
+    if (mCaretIcon)
+    {
+        mCaretIcon->setVisible(false);
+    }
     mDragAndDropTarget = false;
 }
 
-void LLToolBar::reshape(S32 width, S32 height, BOOL called_from_parent)
+void LLToolBar::reshape(S32 width, S32 height, bool called_from_parent)
 {
     LLUICtrl::reshape(width, height, called_from_parent);
     mNeedsLayout = true;
@@ -1067,11 +1117,15 @@ void LLToolBar::createButtons()
     mNeedsLayout = true;
 }
 
+void LLToolBarButton::setCommandId(const LLCommandId& id)
+{
+    mId = id;
+    mCommand = LLCommandManager::instance().getCommand(id);
+}
+
 void LLToolBarButton::callIfEnabled(LLUICtrl::commit_callback_t commit, LLUICtrl* ctrl, const LLSD& param )
 {
-    LLCommand* command = LLCommandManager::instance().getCommand(mId);
-
-    if (!mIsEnabledSignal || (*mIsEnabledSignal)(this, command->isEnabledParameters()))
+    if (!mIsEnabledSignal || (mCommand && (*mIsEnabledSignal)(this, mCommand->isEnabledParameters())))
     {
         commit(ctrl, param);
     }
@@ -1194,23 +1248,23 @@ boost::signals2::connection LLToolBar::setButtonRemoveCallback(const button_sign
     return connectSignal(mButtonRemoveSignal, cb);
 }
 
-BOOL LLToolBar::handleDragAndDrop(S32 x, S32 y, MASK mask, BOOL drop,
+bool LLToolBar::handleDragAndDrop(S32 x, S32 y, MASK mask, bool drop,
                                         EDragAndDropType cargo_type,
                                         void* cargo_data,
                                         EAcceptance* accept,
                                         std::string& tooltip_msg)
 {
     // If we have a drop callback, that means that we can handle the drop
-    BOOL handled = (mHandleDropCallback ? TRUE : FALSE);
+    bool handled = mHandleDropCallback != nullptr;
 
     // if drop is set, it's time to call the callback to get the operation done
     if (handled && drop)
     {
-        handled = mHandleDropCallback(cargo_data, x, y ,this);
+        handled = mHandleDropCallback(cargo_data, cargo_type, x, y, this);
     }
 
     // We accept only single tool drop on toolbars
-    *accept = (handled ? ACCEPT_YES_SINGLE : ACCEPT_NO);
+    *accept = handled ? ACCEPT_YES_SINGLE : ACCEPT_NO;
 
     // We'll use that flag to change the visual aspect of the toolbar target on draw()
     mDragAndDropTarget = false;
@@ -1225,7 +1279,7 @@ BOOL LLToolBar::handleDragAndDrop(S32 x, S32 y, MASK mask, BOOL drop,
             int orig_rank = getRankFromPosition(dragged_command);
             mDragRank = getRankFromPosition(x, y);
             // Don't DaD if we're dragging a command on itself
-            mDragAndDropTarget = ((orig_rank != RANK_NONE) && ((mDragRank == orig_rank) || ((mDragRank-1) == orig_rank)) ? false : true);
+            mDragAndDropTarget = (orig_rank == RANK_NONE) || ((mDragRank != orig_rank) && ((mDragRank - 1) != orig_rank));
             //LL_INFOS() << "Merov debug : DaD, rank = " << mDragRank << ", dragged uui = " << inv_item->getUUID() << LL_ENDL;
             /* Do the following if you want to animate the button itself
             LLCommandId dragged_command(inv_item->getUUID());
@@ -1235,7 +1289,7 @@ BOOL LLToolBar::handleDragAndDrop(S32 x, S32 y, MASK mask, BOOL drop,
         }
         else
         {
-            handled = FALSE;
+            handled = false;
         }
     }
 
@@ -1249,12 +1303,12 @@ LLToolBarButton::LLToolBarButton(const Params& p)
     mWidthRange(p.button_width),
     mDesiredHeight(p.desired_height),
     mId(""),
-    mIsEnabledSignal(NULL),
-    mIsRunningSignal(NULL),
-    mIsStartingSignal(NULL),
+    mIsEnabledSignal(nullptr),
+    mIsRunningSignal(nullptr),
+    mIsStartingSignal(nullptr),
     mIsDragged(false),
-    mStartDragItemCallback(NULL),
-    mHandleDragItemCallback(NULL),
+    mStartDragItemCallback(nullptr),
+    mHandleDragItemCallback(nullptr),
     mOriginalImageSelected(p.image_selected),
     mOriginalImageUnselected(p.image_unselected),
     mOriginalImagePressed(p.image_pressed),
@@ -1273,16 +1327,16 @@ LLToolBarButton::~LLToolBarButton()
     delete mIsStartingSignal;
 }
 
-BOOL LLToolBarButton::handleMouseDown(S32 x, S32 y, MASK mask)
+bool LLToolBarButton::handleMouseDown(S32 x, S32 y, MASK mask)
 {
     mMouseDownX = x;
     mMouseDownY = y;
     return LLButton::handleMouseDown(x, y, mask);
 }
 
-BOOL LLToolBarButton::handleHover(S32 x, S32 y, MASK mask)
+bool LLToolBarButton::handleHover(S32 x, S32 y, MASK mask)
 {
-    BOOL handled = FALSE;
+    bool handled = false;
 
     S32 mouse_distance_squared = (x - mMouseDownX) * (x - mMouseDownX) + (y - mMouseDownY) * (y - mMouseDownY);
     if (mouse_distance_squared > DRAG_N_DROP_DISTANCE_THRESHOLD * DRAG_N_DROP_DISTANCE_THRESHOLD
@@ -1293,7 +1347,7 @@ BOOL LLToolBarButton::handleHover(S32 x, S32 y, MASK mask)
         {
             mStartDragItemCallback(x, y, this);
             mIsDragged = true;
-            handled = TRUE;
+            handled = true;
         }
         else
         {
@@ -1315,7 +1369,7 @@ void LLToolBarButton::onMouseEnter(S32 x, S32 y, MASK mask)
     // Always highlight toolbar buttons, even if they are disabled
     if (!gFocusMgr.getMouseCapture() || gFocusMgr.getMouseCapture() == this)
     {
-        mNeedsHighlight = TRUE;
+        mNeedsHighlight = true;
     }
 
     LLToolBar* parent_toolbar = getParentByType<LLToolBar>();
@@ -1343,20 +1397,18 @@ void LLToolBarButton::onMouseCaptureLost()
 
 void LLToolBarButton::onCommit()
 {
-    LLCommand* command = LLCommandManager::instance().getCommand(mId);
-
-    if (!mIsEnabledSignal || (*mIsEnabledSignal)(this, command->isEnabledParameters()))
+    if (!mIsEnabledSignal || (mCommand && (*mIsEnabledSignal)(this, mCommand->isEnabledParameters())))
     {
         LLButton::onCommit();
     }
 }
 
-void LLToolBarButton::reshape(S32 width, S32 height, BOOL called_from_parent)
+void LLToolBarButton::reshape(S32 width, S32 height, bool called_from_parent)
 {
     LLButton::reshape(mWidthRange.clamp(width), height, called_from_parent);
 }
 
-void LLToolBarButton::setEnabled(BOOL enabled)
+void LLToolBarButton::setEnabled(bool enabled)
 {
     if (enabled)
     {
@@ -1385,13 +1437,13 @@ void LLToolBarButton::setEnabled(BOOL enabled)
 // [/RLVa:KB]
 }
 
-const std::string LLToolBarButton::getToolTip() const
+std::string LLToolBarButton::getToolTip() const
 {
     std::string tooltip;
 
-    if (labelIsTruncated() || getCurrentLabel().empty())
+    if (mCommand && (labelIsTruncated() || getCurrentLabel().empty()))
     {
-        tooltip = LLTrans::getString(LLCommandManager::instance().getCommand(mId)->labelRef()) + " -- " + LLView::getToolTip();
+        tooltip = LLTrans::getString(mCommand->labelRef()) + " -- " + LLView::getToolTip();
     }
     else
     {
@@ -1411,7 +1463,7 @@ void LLToolBar::LLCenterLayoutPanel::handleReshape(const LLRect& rect, bool by_u
 {
     LLLayoutPanel::handleReshape(rect, by_user);
 
-    if (!mReshapeCallback.empty())
+    if (mReshapeCallback != nullptr)
     {
         LLRect r;
         localRectToOtherView(mButtonPanel->getRect(), &r, gFloaterView);

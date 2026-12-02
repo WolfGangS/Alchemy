@@ -32,8 +32,7 @@
 #include "llpanellogin.h"
 #include "llviewercontrol.h"
 #include "llviewernetwork.h"
-#include "llworldmap.h"
-#include "llfiltersd2xmlrpc.h"
+
 #include "curl/curl.h"
 // [RLVa:KB] - Checked: 2010-04-05 (RLVa-1.2.0d)
 #include "rlvhandler.h"
@@ -43,14 +42,14 @@ const char* LLSLURL::SLURL_HTTPS_SCHEME      = "https";
 const char* LLSLURL::SLURL_SECONDLIFE_SCHEME = "secondlife";
 const char* LLSLURL::SLURL_SECONDLIFE_PATH   = "secondlife";
 const char* LLSLURL::SLURL_COM               = "slurl.com";
+
 // For DnD - even though www.slurl.com redirects to slurl.com in a browser, you  can copy and drag
 // text with www.slurl.com or a link explicitly pointing at www.slurl.com so testing for this
 // version is required also.
 
 const char* LLSLURL::WWW_SLURL_COM               = "www.slurl.com";
 const char* LLSLURL::MAPS_SECONDLIFE_COM         = "maps.secondlife.com";
-const char* LLSLURL::SLURL_X_GRID_INFO_SCHEME    = "x-grid-info";
-const char* LLSLURL::SLURL_X_GRID_LOCATION_INFO_SCHEME = "x-grid-location-info"; // <- deprecated!
+const char* LLSLURL::SLURL_X_GRID_LOCATION_INFO_SCHEME = "x-grid-location-info";
 const char* LLSLURL::SLURL_APP_PATH              = "app";
 const char* LLSLURL::SLURL_REGION_PATH           = "region";
 const char* LLSLURL::SIM_LOCATION_HOME           = "home";
@@ -74,10 +73,10 @@ LLSLURL::LLSLURL(const std::string& slurl)
     {
         LLURI slurl_uri;
         // parse the slurl as a uri
-        if (slurl.find(':') == std::string::npos)
+        if (slurl.find("://") == std::string::npos)
         {
-            // There may be no scheme ('secondlife:' etc.) passed in.  In that case
-            // we want to normalize the slurl by putting the appropriate scheme
+            // There may be no scheme ('secondlife://', 'https://' etc.) passed in. In that
+            // case we want to normalize the slurl by putting the appropriate scheme
             // in front of the slurl.  So, we grab the appropriate slurl base
             // from the grid manager which may be http://slurl.com/secondlife/ for maingrid, or
             // https://<hostname>/region/ for Standalone grid (the word region, not the region name)
@@ -108,6 +107,9 @@ LLSLURL::LLSLURL(const std::string& slurl)
         }
 
         LLSD path_array = slurl_uri.pathArray();
+        // A region taken from the host has been unescaped already, where one
+        // from the path, as pathArray gives it, has not.
+        bool region_unescaped = false;
 
         // determine whether it's a maingrid URI or an Standalone/open style URI
         // by looking at the scheme.  If it's a 'secondlife:' slurl scheme or
@@ -195,20 +197,24 @@ LLSLURL::LLSLURL(const std::string& slurl)
                     // it wasn't a /secondlife/<region> or /app/<params>, so it must be secondlife://<region>
                     // therefore the hostname will be the region name, and it's a location type
                     mType = LOCATION;
-                    // 'normalize' it so the region name is in fact the head of the path_array
-                    path_array.insert(0, slurl_uri.hostName());
+                    // 'normalize' it so the region name is in fact the head of the path_array.
+                    // With no host, as in secondlife:///<region>, it already is.
+                    if (!slurl_uri.hostName().empty())
+                    {
+                        path_array.insert(0, slurl_uri.hostName());
+                        region_unescaped = true;
+                    }
                 }
             }
         }
         else if ((slurl_uri.scheme() == LLSLURL::SLURL_HTTP_SCHEME) ||
-           (slurl_uri.scheme() == LLSLURL::SLURL_HTTPS_SCHEME) ||
-            (slurl_uri.scheme() == LLSLURL::SLURL_X_GRID_INFO_SCHEME) ||
-           (slurl_uri.scheme() == LLSLURL::SLURL_X_GRID_LOCATION_INFO_SCHEME))
+            (slurl_uri.scheme() == LLSLURL::SLURL_HTTPS_SCHEME) ||
+            (slurl_uri.scheme() == LLSLURL::SLURL_X_GRID_LOCATION_INFO_SCHEME))
         {
             // We're dealing with either a Standalone style slurl or slurl.com slurl
-          if ((slurl_uri.hostName() == LLSLURL::SLURL_COM) ||
-              (slurl_uri.hostName() == LLSLURL::WWW_SLURL_COM) ||
-              (slurl_uri.hostName() == LLSLURL::MAPS_SECONDLIFE_COM))
+            if ((slurl_uri.hostName() == LLSLURL::SLURL_COM) ||
+                (slurl_uri.hostName() == LLSLURL::WWW_SLURL_COM) ||
+                (slurl_uri.hostName() == LLSLURL::MAPS_SECONDLIFE_COM))
             {
                 // slurl.com implies maingrid
                 mGrid = MAINGRID;
@@ -221,14 +227,14 @@ LLSLURL::LLSLURL(const std::string& slurl)
                 // (or its a slurl.com or maps.secondlife.com URL).
                 if ((slurl_uri.scheme() == LLSLURL::SLURL_HTTP_SCHEME ||
                      slurl_uri.scheme() == LLSLURL::SLURL_HTTPS_SCHEME) &&
-                    LLGridManager::getInstance()->getGridByProbing(slurl_uri.hostName()) != LLGridManager::getInstance()->getGrid())
+                    slurl_uri.hostName() != LLGridManager::getInstance()->getGrid())
                 {
                     return;
                 }
 
                 // As it's a Standalone grid/open, we will always have a hostname, as Standalone/open  style
                 // urls are properly formed, unlike the stinky maingrid style
-                mGrid = slurl_uri.hostNameAndPort();
+                mGrid = slurl_uri.hostName();
             }
             if (path_array.size() == 0)
             {
@@ -267,7 +273,12 @@ LLSLURL::LLSLURL(const std::string& slurl)
 
         if (path_array.size() == 0)
         {
-            // we gotta have some stuff after the specifier as to whether it's a region or command
+            // we gotta have some stuff after the specifier as to whether it's a region or command;
+            // a location with no region is no location
+            if (mType == LOCATION)
+            {
+                mType = INVALID;
+            }
             return;
         }
 
@@ -282,8 +293,9 @@ LLSLURL::LLSLURL(const std::string& slurl)
 
             // Grab the parameters
             mAppPath = path_array;
-            // and the query
-            mAppQuery = slurl_uri.query();
+            // and the query, as the link writes it: the dispatcher reads its
+            // keys and values out of it, unescaping each once
+            mAppQuery = slurl_uri.escapedQuery();
             mAppQueryMap = slurl_uri.queryMap();
             return;
         }
@@ -293,11 +305,16 @@ LLSLURL::LLSLURL(const std::string& slurl)
             // are collectively optional
             // are optional
 
-            mRegion = LLURI::unescape(path_array[0].asString());
+            mRegion = region_unescaped ? path_array[0].asString() : LLURI::unescape(path_array[0].asString());
 
             if (LLStringUtil::containsNonprintable(mRegion))
             {
                 LLStringUtil::stripNonprintable(mRegion);
+            }
+            if (mRegion.empty())
+            {
+                mType = INVALID;
+                return;
             }
 
             path_array.erase(0);
@@ -306,8 +323,11 @@ LLSLURL::LLSLURL(const std::string& slurl)
             if (path_array.size() >= 2)
             {
                 mPosition = LLVector3(path_array); // this construction handles LLSD without all components (values default to 0.f)
-              if((F32(mPosition[VX]) < 0.f) || (mPosition[VX] > 8192.f) ||
-                 (F32(mPosition[VY]) < 0.f) || (mPosition[VY] > 8192.f))
+                // A NaN passes every comparison below, so it is refused first.
+                if (!mPosition.isFinite() ||
+                    (F32(mPosition[VX]) < 0.f) || (mPosition[VX] > REGION_WIDTH_METERS) ||
+                    (F32(mPosition[VY]) < 0.f) || (mPosition[VY] > REGION_WIDTH_METERS) ||
+                    (F32(mPosition[VZ]) < 0.f) || (mPosition[VZ] > REGION_HEIGHT_METERS))
                 {
                     mType = INVALID;
                     return;
@@ -341,11 +361,11 @@ LLSLURL::LLSLURL(const std::string& grid,
 {
     mGrid = grid;
     mRegion = region;
-    S32 x = ll_round(position[VX]);
-    S32 y = ll_round(position[VY]);
-    S32 z = ll_round(position[VZ]);
+    S32 x = ll_round((F32)fmod(position[VX], (F32)REGION_WIDTH_METERS));
+    S32 y = ll_round((F32)fmod(position[VY], (F32)REGION_WIDTH_METERS));
+    S32 z = ll_round((F32)position[VZ]);
     mType = LOCATION;
-    mPosition = LLVector3(x, y, z);
+    mPosition = LLVector3((F32)x, (F32)y, (F32)z);
 }
 
 // create a simstring
@@ -360,8 +380,8 @@ LLSLURL::LLSLURL(const std::string& grid,
          const std::string& region,
          const LLVector3d& global_position)
 {
-    *this = LLSLURL(grid, region,
-        LLVector3(global_position.mdV[VX], global_position.mdV[VY], global_position.mdV[VZ]));
+    *this = LLSLURL(LLGridManager::getInstance()->getGridId(grid), region,
+        LLVector3((F32)global_position.mdV[VX], (F32)global_position.mdV[VY], (F32)global_position.mdV[VZ]));
 }
 
 // create a slurl from a global position
@@ -395,27 +415,29 @@ std::string LLSLURL::getSLURLString() const
             S32 x = ll_round((F32)mPosition[VX]);
             S32 y = ll_round((F32)mPosition[VY]);
             S32 z = ll_round((F32)mPosition[VZ]);
-//              return LLGridManager::getInstance()->getSLURLBase(mGrid) +
-//              LLURI::escape(mRegion) + llformat("/%d/%d/%d",x,y,z);
+//          return LLGridManager::getInstance()->getSLURLBase(mGrid) +
+//          LLURI::escape(mRegion) + llformat("/%d/%d/%d",x,y,z);
 // [RLVa:KB] - Checked: 2010-04-05 (RLVa-1.2.0d) | Added: RLVa-1.2.0d
-                return LLGridManager::getInstance()->getSLURLBase(mGrid) +
+            return LLGridManager::getInstance()->getSLURLBase(mGrid) +
                     ( ((!gRlvHandler.hasBehaviour(RLV_BHVR_SHOWLOC)) || (!RlvUtil::isNearbyRegion(mRegion)))
-                        ? (fmt::format(FMT_COMPILE("{:s}/{:d}/{:d}/{:d}"), LLURI::escape(mRegion), x, y, z)) : RlvStrings::getString(RlvStringKeys::Hidden::Region) );
+                        ? (LLURI::escape(mRegion) + llformat("/%d/%d/%d",x,y,z)) : RlvStrings::getString(RlvStringKeys::Hidden::Region) );
 // [/RLVa:KB]
         }
         case APP:
         {
-            std::string app_url;
-            app_url += LLGridManager::getInstance()->getAppSLURLBase() + "/" + mAppCmd;
-            for(const LLSD& entry : mAppPath.asArray())
+            std::ostringstream app_url;
+            app_url << LLGridManager::getInstance()->getAppSLURLBase() << "/" << mAppCmd;
+            for (LLSD::array_const_iterator i = mAppPath.beginArray();
+                i != mAppPath.endArray();
+                i++)
             {
-                app_url += "/" + entry.asString();
+                app_url << "/" << i->asString();
             }
             if (mAppQuery.length() > 0)
             {
-                app_url += "?" + mAppQuery;
+                app_url << "?" << mAppQuery;
             }
-            return app_url;
+            return app_url.str();
         }
         default:
             LL_WARNS("AppInit") << "Unexpected SLURL type for SLURL string" << (int)mType << LL_ENDL;
@@ -445,7 +467,7 @@ std::string LLSLURL::getLoginString() const
             LL_WARNS("AppInit") << "Unexpected SLURL type (" << (int)mType << ")for login string" << LL_ENDL;
             break;
     }
-    return  xml_escape_string(unescaped_start.str());
+    return  LLStringFn::xml_encode(unescaped_start.str(), true);
 }
 
 bool LLSLURL::operator ==(const LLSLURL& rhs)

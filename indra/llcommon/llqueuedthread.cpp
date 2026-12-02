@@ -37,23 +37,27 @@
 // MAIN THREAD
 LLQueuedThread::LLQueuedThread(const std::string& name, bool threaded, bool should_pause) :
     LLThread(name),
-    mIdleThread(TRUE),
+    mIdleThread(true),
     mNextHandle(0),
-    mStarted(FALSE),
+    mStarted(false),
     mThreaded(threaded),
     mRequestQueue(name, 1024 * 1024)
 {
     llassert(threaded); // not threaded implementation is deprecated
-    mMainQueue = LL::WorkQueue::getInstance("mainloop");
 
+    // The thread starts when the owner calls start(), once the object is made.
+    if (mThreaded && should_pause)
+    {
+        pause();
+    }
+}
+
+// MAIN THREAD
+void LLQueuedThread::start()
+{
     if (mThreaded)
     {
-        if(should_pause)
-        {
-            pause() ; //call this before start the thread.
-        }
-
-        start();
+        LLThread::start();
     }
 }
 
@@ -75,12 +79,12 @@ void LLQueuedThread::shutdown()
     unpause(); // MAIN THREAD
     if (mThreaded)
     {
-        if (mRequestQueue.size() == 0)
-        {
-            mRequestQueue.close();
-        }
+        // Closed, the queue still runs what it holds, retries due later
+        // included, and the thread stops once it has run the last of it. A
+        // retry it can no longer post is left queued, for the loop below.
+        mRequestQueue.close();
 
-        S32 timeout = 100;
+        S32 timeout = 50;
         for ( ; timeout>0; timeout--)
         {
             if (isStopped())
@@ -101,19 +105,34 @@ void LLQueuedThread::shutdown()
     }
 
     QueuedRequest* req;
-    S32 active_count = 0;
+    S32 queued_count = 0;
+    bool  has_active = false;
+    lockData();
     while ( (req = (QueuedRequest*)mRequestHash.pop_element()) )
     {
-        if (req->getStatus() == STATUS_QUEUED || req->getStatus() == STATUS_INPROGRESS)
+        if (req->getStatus() == STATUS_INPROGRESS)
         {
-            ++active_count;
+            has_active = true;
+            req->setFlags(FLAG_ABORT | FLAG_AUTO_COMPLETE);
+            continue;
+        }
+        if (req->getStatus() == STATUS_QUEUED)
+        {
+            ++queued_count;
             req->setStatus(STATUS_ABORTED); // avoid assert in deleteRequest
         }
         req->deleteRequest();
     }
-    if (active_count)
+    unlockData();
+    if (queued_count)
     {
-        LL_WARNS() << "~LLQueuedThread() called with active requests: " << active_count << LL_ENDL;
+        LL_WARNS() << "~LLQueuedThread() called with unpocessed requests: " << queued_count << LL_ENDL;
+    }
+    if (has_active)
+    {
+        LL_WARNS() << "~LLQueuedThread() called with active requests!" << LL_ENDL;
+        ms_sleep(100); // last chance for request to finish
+        printQueueStats();
     }
 
     mRequestQueue.close();
@@ -143,15 +162,16 @@ size_t LLQueuedThread::updateQueue(F32 max_time_ms)
     // Frame Update
     if (mThreaded)
     {
-        // schedule a call to threadedUpdate for every call to updateQueue
-        if (!isQuitting())
+        // schedule a call to threadedUpdate for every call to updateQueue,
+        // unless it has nothing to do: then the post only wakes the thread
+        if (!isQuitting() && hasThreadedUpdate())
         {
-            mRequestQueue.post([=]()
+            mRequestQueue.post([=, this]()
                 {
                     LL_PROFILE_ZONE_NAMED_CATEGORY_THREAD("qt - update");
-                    mIdleThread = FALSE;
+                    mIdleThread = false;
                     threadedUpdate();
-                    mIdleThread = TRUE;
+                    mIdleThread = true;
                 }
             );
         }
@@ -191,7 +211,7 @@ size_t LLQueuedThread::getPending()
 // MAIN thread
 void LLQueuedThread::waitOnPending()
 {
-    while (true)
+    while(1)
     {
         update(0);
 
@@ -204,12 +224,40 @@ void LLQueuedThread::waitOnPending()
             yield();
         }
     }
+    return;
+}
+
+void LLQueuedThread::waitOnPending(F32 max_time_sec)
+{
+    LLTimer wait_timer;
+    wait_timer.reset();
+    while (1)
+    {
+        update(0);
+
+        if (mIdleThread)
+        {
+            break;
+        }
+
+        if (wait_timer.getElapsedTimeF64() >= max_time_sec)
+        {
+            LL_WARNS() << "waitOnPending() timed out after " << max_time_sec
+                << " seconds in thread: " << mName << LL_ENDL;
+            break;
+        }
+
+        if (mThreaded)
+        {
+            yield();
+        }
+    }
 }
 
 // MAIN thread
 void LLQueuedThread::printQueueStats()
 {
-    U32 size = mRequestQueue.size();
+    auto size = mRequestQueue.size();
     if (size > 0)
     {
         LL_INFOS() << llformat("Pending Requests:%d ", mRequestQueue.size()) << LL_ENDL;
@@ -242,9 +290,9 @@ bool LLQueuedThread::addRequest(QueuedRequest* req)
 #if _DEBUG
 //  LL_INFOS() << llformat("LLQueuedThread::Added req [%08d]",handle) << LL_ENDL;
 #endif
-
     unlockData();
 
+    llassert(!mRunCondition->isSelfLocked());
     mRequestQueue.post([this, req]() { processRequest(req); });
 
     return true;
@@ -297,7 +345,7 @@ LLQueuedThread::QueuedRequest* LLQueuedThread::getRequest(handle_t handle)
 {
     if (handle == nullHandle())
     {
-        return nullptr;
+        return 0;
     }
     lockData();
     QueuedRequest* res = (QueuedRequest*)mRequestHash.find(handle);
@@ -318,16 +366,32 @@ LLQueuedThread::status_t LLQueuedThread::getRequestStatus(handle_t handle)
     return res;
 }
 
+// Any thread
+void LLQueuedThread::wakeRequest(handle_t handle)
+{
+    mRequestQueue.post([this, handle]
+        {
+            LL_PROFILE_ZONE_NAMED("processRequest - wake");
+            retryRequest(handle, 0);
+        });
+}
+
 void LLQueuedThread::abortRequest(handle_t handle, bool autocomplete)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD;
     lockData();
     QueuedRequest* req = (QueuedRequest*)mRequestHash.find(handle);
+    const bool found(req != NULL);
     if (req)
     {
         req->setFlags(FLAG_ABORT | (autocomplete ? FLAG_AUTO_COMPLETE : 0));
     }
     unlockData();
+    // A request waiting for a wake sees the abort now, not at its fallback
+    if (found)
+    {
+        wakeRequest(handle);
+    }
 }
 
 // MAIN thread
@@ -391,7 +455,7 @@ void LLQueuedThread::processRequest(LLQueuedThread::QueuedRequest* req)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD;
 
-    mIdleThread = FALSE;
+    mIdleThread = false;
     //threadedUpdate();
 
     // Get next request from pool
@@ -451,66 +515,56 @@ void LLQueuedThread::processRequest(LLQueuedThread::QueuedRequest* req)
 
                 unlockData();
 
-#if 0
-                // try again on next frame
-                // NOTE: tried using "post" with a time in the future, but this
-                // would invariably cause this thread to wait for a long time (10+ ms)
-                // while work is pending
-                bool ret = LL::WorkQueue::postMaybe(
-                    mMainQueue,
-                    [=]()
-                    {
-                        LL_PROFILE_ZONE_NAMED("processRequest - retry");
-                        mRequestQueue.post([=]()
-                            {
-                                LL_PROFILE_ZONE_NAMED("processRequest - retry"); // <-- not redundant, track retry on both queues
-                                processRequest(req);
-                            });
-                    });
-                llassert(ret);
-#else
+                llassert(!mRunCondition->isSelfLocked());
+
+                // Try again in 16 ms, running whatever else is ready
+                // meanwhile, or sooner if wakeRequest() says what it waits
+                // on has happened. A request that waits for that wake is
+                // tried again only as a fallback, in case it never comes.
+                // Posted from this thread between requests, so the wait for
+                // the next one already knows this one's time.
                 using namespace std::chrono_literals;
-                auto retry_time = LL::WorkQueue::TimePoint::clock::now() + 16ms;
-                mRequestQueue.post([=]
+                const auto delay(req->waitsForWake() ? 250ms : 16ms);
+                const handle_t handle(req->getHashKey());
+                const U32 generation(++req->mRetryGeneration);
+                req->mRetryPending = true;
+                mRequestQueue.post([this, handle, generation]
                     {
                         LL_PROFILE_ZONE_NAMED("processRequest - retry");
-                        if (LL::WorkQueue::TimePoint::clock::now() < retry_time)
-                        {
-                            auto sleep_time = std::chrono::duration_cast<std::chrono::milliseconds>(retry_time - LL::WorkQueue::TimePoint::clock::now());
-
-                            if (sleep_time.count() > 0)
-                            {
-                                ms_sleep(sleep_time.count());
-                            }
-                        }
-                        processRequest(req);
-                    });
-#endif
-
+                        retryRequest(handle, generation);
+                    },
+                    LL::WorkSchedule::TimePoint::clock::now() + delay);
             }
         }
     }
 
-    mIdleThread = TRUE;
+    mIdleThread = true;
 }
 
-// virtual
-bool LLQueuedThread::runCondition()
+// Runs on its OWN thread. Found by handle, since a retry already run may
+// have finished the request and deleted it. While a retry is pending the
+// request is queued, which nothing else deletes.
+void LLQueuedThread::retryRequest(handle_t handle, U32 generation)
 {
-    // mRunCondition must be locked here
-    if (mRequestQueue.size() == 0 && mIdleThread)
-        return false;
-    else
-        return true;
+    lockData();
+    QueuedRequest* req = (QueuedRequest*)mRequestHash.find(handle);
+    unlockData();
+    if (req && req->mRetryPending && (0 == generation || req->mRetryGeneration == generation))
+    {
+        req->mRetryPending = false;
+        processRequest(req);
+    }
 }
 
 // virtual
 void LLQueuedThread::run()
 {
-    // call checPause() immediately so we don't try to do anything before the class is fully constructed
+    // A queue made paused waits here until it is unpaused. Nothing else holds
+    // it: the queue waits for its own work below, and a request posted to it
+    // signals nothing here, so a queued thread keeps LLThread's
+    // runCondition(), which never asks it to sleep.
     checkPause();
     startThread();
-    mStarted = TRUE;
 
 
     /*while (1)
@@ -519,7 +573,7 @@ void LLQueuedThread::run()
         // this will block on the condition until runCondition() returns true, the thread is unpaused, or the thread leaves the RUNNING state.
         checkPause();
 
-        mIdleThread = FALSE;
+        mIdleThread = false;
 
         threadedUpdate();
 
@@ -528,7 +582,7 @@ void LLQueuedThread::run()
         if (pending_work == 0)
         {
             //LL_PROFILE_ZONE_NAMED("LLQueuedThread - sleep");
-            mIdleThread = TRUE;
+            mIdleThread = true;
             //ms_sleep(1);
         }
         //LLThread::yield(); // thread should yield after each request
@@ -567,7 +621,12 @@ LLQueuedThread::QueuedRequest::QueuedRequest(LLQueuedThread::handle_t handle, U3
 
 LLQueuedThread::QueuedRequest::~QueuedRequest()
 {
-    llassert_always(mStatus == STATUS_DELETE);
+    if (mStatus != STATUS_DELETE)
+    {
+        // The only method to delete a request is deleteRequest(),
+        // it should have set the status to STATUS_DELETE
+        LL_ERRS() << "LLQueuedThread::QueuedRequest deleted with status " << mStatus << LL_ENDL;
+    }
 }
 
 //virtual

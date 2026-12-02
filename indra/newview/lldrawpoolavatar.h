@@ -35,21 +35,16 @@
 class LLVOAvatar;
 class LLVOVolume;
 class LLGLSLShader;
+class LLGLTexture;
 class LLFace;
 class LLVolume;
 class LLVolumeFace;
 
 extern U32 gFrameCount;
 
-class LLDrawPoolAvatar final : public LLFacePool
+class LLDrawPoolAvatar : public LLFacePool
 {
 public:
-    enum
-    {
-        SHADER_LEVEL_BUMP = 2,
-        SHADER_LEVEL_CLOTH = 3
-    };
-
     enum
     {
         VERTEX_DATA_MASK =  LLVertexBuffer::MAP_VERTEX |
@@ -60,11 +55,12 @@ public:
     };
 
     ~LLDrawPoolAvatar();
-    /*virtual*/ BOOL isDead();
+    /*virtual*/ bool isDead();
 
 typedef enum
     {
         SHADOW_PASS_AVATAR_OPAQUE,
+        SHADOW_PASS_AVATAR_OPAQUE_CUT,
         SHADOW_PASS_AVATAR_ALPHA_BLEND,
         SHADOW_PASS_AVATAR_ALPHA_MASK,
         NUM_SHADOW_PASSES
@@ -76,7 +72,7 @@ typedef enum
 
     LLDrawPoolAvatar(U32 type);
 
-    static LLMatrix4a& getModelView();
+    static LLMatrix4& getModelView();
 
     /*virtual*/ S32  getNumPasses();
     /*virtual*/ void beginRenderPass(S32 pass);
@@ -120,13 +116,29 @@ typedef enum
 
     void renderAvatars(LLVOAvatar *single_avatar, S32 pass = -1); // renders only one avatar if single_avatar is not null.
 
-    static BOOL sSkipOpaque;
-    static BOOL sSkipTransparent;
+    // Which body meshes the pass drawing now draws. The opaque shadow pass casts a body through the depth-only
+    // program, and SHADOW_PASS_AVATAR_OPAQUE_CUT the bodies whose bakes the deferred pass cuts out (sMinimumAlpha)
+    // through the alpha-tested one.
+    enum eShadowBakes
+    {
+        SHADOW_BAKES_ALL,
+        SHADOW_BAKES_SOLID,
+        SHADOW_BAKES_CUT
+    };
+    static bool shadowDrawsBake(const LLGLTexture* bake);
+
+    static bool sSkipOpaque;
+    static bool sSkipTransparent;
     static S32  sShadowPass;
+    static eShadowBakes sShadowBakes;
+    static bool sShadowCutBakeLeft; // a SHADOW_BAKES_SOLID draw passed over a cut bake
     static S32 sDiffuseChannel;
     static F32 sMinimumAlpha;
 
     static LLGLSLShader* sVertexProgram;
+
+private:
+    bool mShadowCutBakes = false; // the opaque pass left a mesh for the cut pass, in the shadow map being drawn
 };
 
 extern S32 AVATAR_OFFSET_POS;
@@ -136,5 +148,5 @@ extern S32 AVATAR_OFFSET_TEX1;
 extern S32 AVATAR_VERTEX_BYTES;
 const S32 AVATAR_BUFFER_ELEMENTS = 8192; // Needs to be enough to store all avatar vertices.
 
-extern BOOL gAvatarEmbossBumpMap;
+extern bool gAvatarEmbossBumpMap;
 #endif // LL_LLDRAWPOOLAVATAR_H

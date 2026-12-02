@@ -24,22 +24,22 @@
  */
 
 
+// Shared matrix stack + derived matrices, spliced from
+// class1/deferred/matricesBlock.glsl and bound at UB_MATRICES.
+//[ENGINE_BLOCK Matrices]
 #ifndef IS_HUD
 
 // default alpha implementation
 
 #ifdef HAS_SKIN
-uniform mat4 modelview_matrix;
-uniform mat4 projection_matrix;
-mat4 getObjectSkinnedTransform();
+mat3x4 getSkinBlend();
+vec3 skinDirection(mat3x4 b, vec3 dir);
+vec3 skinNormal(mat3x4 b, vec3 n);
+vec4 skinTransformH(mat3x4 b, vec3 pos, mat4 m);
 #else
-uniform mat3 normal_matrix;
-uniform mat4 modelview_projection_matrix;
 #endif
-uniform mat4 texture_matrix0;
 
 #if !defined(HAS_SKIN)
-uniform mat4 modelview_matrix;
 #endif
 
 out vec3 vary_position;
@@ -69,15 +69,15 @@ flat out float vary_sign;
 out vec3 vary_normal;
 
 vec2 texture_transform(vec2 vertex_texcoord, vec4[2] khr_gltf_transform, mat4 sl_animation_transform);
-vec3 tangent_space_transform(vec4 vertex_tangent, vec3 vertex_normal, vec4[2] khr_gltf_transform, mat4 sl_animation_transform);
+vec4 linearizeVertexTint(vec4 tint);
+vec4 tangent_space_transform(vec4 vertex_tangent, vec3 vertex_normal, vec4[2] khr_gltf_transform, mat4 sl_animation_transform);
 
 
 void main()
 {
 #ifdef HAS_SKIN
-    mat4 mat = getObjectSkinnedTransform();
-    mat = modelview_matrix * mat;
-    vec3 pos = (mat*vec4(position.xyz,1.0)).xyz;
+    mat3x4 skin = getSkinBlend();
+    vec3 pos = skinTransformH(skin, position.xyz, modelview_matrix).xyz;
     vary_position = pos;
     vec4 vert = projection_matrix * vec4(pos,1.0);
 #else
@@ -86,7 +86,9 @@ void main()
 #endif
     gl_Position = vert;
 
-    vary_fragcoord.xyz = vert.xyz;
+    // FS derives a screen UV as vary_fragcoord.xy / .z, so z carries clip w: clip.xy / clip.w
+    // is the NDC position under either depth convention.
+    vary_fragcoord.xyz = vec3(vert.xy, vert.w);
 
     base_color_texcoord = texture_transform(texcoord0, texture_base_color_transform, texture_matrix0);
     normal_texcoord = texture_transform(texcoord0, texture_normal_transform, texture_matrix0);
@@ -94,8 +96,8 @@ void main()
     emissive_texcoord = texture_transform(texcoord0, texture_emissive_transform, texture_matrix0);
 
 #ifdef HAS_SKIN
-    vec3 n = (mat*vec4(normal.xyz+position.xyz,1.0)).xyz-pos.xyz;
-    vec3 t = (mat*vec4(tangent.xyz+position.xyz,1.0)).xyz-pos.xyz;
+    vec3 n = mat3(modelview_matrix) * skinNormal(skin, normal.xyz);
+    vec3 t = mat3(modelview_matrix) * skinDirection(skin, tangent.xyz);
 #else //HAS_SKIN
     vec3 n = normal_matrix * normal;
     vec3 t = normal_matrix * tangent.xyz;
@@ -103,11 +105,12 @@ void main()
 
     n = normalize(n);
 
-    vary_tangent = normalize(tangent_space_transform(vec4(t, tangent.w), n, texture_normal_transform, texture_matrix0));
-    vary_sign = tangent.w;
+    vec4 transformed_tangent = tangent_space_transform(vec4(t, tangent.w), n, texture_normal_transform, texture_matrix0);
+    vary_tangent = normalize(transformed_tangent.xyz);
+    vary_sign = transformed_tangent.w;
     vary_normal = n;
 
-    vertex_color = diffuse_color;
+    vertex_color = linearizeVertexTint(diffuse_color);
 
 #if !defined(HAS_SKIN)
     vary_position = (modelview_matrix*vec4(position.xyz, 1.0)).xyz;
@@ -118,11 +121,8 @@ void main()
 
 // fullbright HUD alpha implementation
 
-uniform mat4 modelview_projection_matrix;
 
-uniform mat4 texture_matrix0;
 
-uniform mat4 modelview_matrix;
 
 out vec3 vary_position;
 
@@ -139,6 +139,7 @@ out vec2 emissive_texcoord;
 out vec4 vertex_color;
 
 vec2 texture_transform(vec2 vertex_texcoord, vec4[2] khr_gltf_transform, mat4 sl_animation_transform);
+vec4 linearizeVertexTint(vec4 tint);
 
 
 void main()
@@ -151,7 +152,7 @@ void main()
     base_color_texcoord = texture_transform(texcoord0, texture_base_color_transform, texture_matrix0);
     emissive_texcoord = texture_transform(texcoord0, texture_emissive_transform, texture_matrix0);
 
-    vertex_color = diffuse_color;
+    vertex_color = linearizeVertexTint(diffuse_color);
 }
 
 #endif

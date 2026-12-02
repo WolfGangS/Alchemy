@@ -29,25 +29,31 @@
 #include "llurlentry.h"
 #include "lluictrl.h"
 #include "lluri.h"
-#include "llurlmatch.h"
 #include "llurlregistry.h"
 #include "lluriparser.h"
 
 #include "llavatarnamecache.h"
 #include "llcachename.h"
+#include "llgamecontrol.h"
 #include "llkeyboard.h"
-#include "llregex.h"
 #include "llscrolllistctrl.h" // for LLUrlEntryKeybinding file parsing
 #include "lltrans.h"
 #include "lluicolortable.h"
 #include "message.h"
 #include "llexperiencecache.h"
-
-#define APP_HEADER_REGEX "((((x-grid-info://)|(x-grid-location-info://))[-\\w\\.]+(:\\d+)?/app)|(secondlife:///app))"
-#define X_GRID_OR_SECONDLIFE_HEADER_REGEX "((((x-grid-info://)|(x-grid-location-info://))[-\\w\\.]+(:\\d+)?/)|(secondlife://))"
+#include "v3dmath.h"
 
 // Utility functions
 std::string localize_slapp_label(const std::string& url, const std::string& full_name);
+
+LLUUID LLUrlEntryBase::sAgentID(LLUUID::null);
+LLUrlEntryBase::LLUrlEntryBase()
+{
+}
+
+LLUrlEntryBase::~LLUrlEntryBase()
+{
+}
 
 std::string LLUrlEntryBase::getUrl(const std::string &string) const
 {
@@ -60,12 +66,11 @@ std::string LLUrlEntryBase::getIcon(const std::string &url)
     return mIcon;
 }
 
-LLStyle::Params LLUrlEntryBase::getStyle() const
+LLStyle::Params LLUrlEntryBase::getStyle(const std::string &url) const
 {
-    static const LLUIColor html_link_col = LLUIColorTable::instance().getColor("HTMLLinkColor");
     LLStyle::Params style_params;
-    style_params.color = html_link_col;
-    style_params.readonly_color = html_link_col;
+    style_params.color = LLUIColorTable::instance().getColor("HTMLLinkColor");
+    style_params.readonly_color = LLUIColorTable::instance().getColor("HTMLLinkColor");
     style_params.font.style = "UNDERLINE";
     return style_params;
 }
@@ -172,57 +177,70 @@ void LLUrlEntryBase::callObservers(const std::string &id,
 bool LLUrlEntryBase::isLinkDisabled() const
 {
     // this allows us to have a global setting to turn off text hyperlink highlighting/action
-    static LLUICachedControl<bool> globally_disabled("DisableTextHyperlinkActions", false);
+    static LLCachedControl<bool> globally_disabled(*LLUI::getInstance()->mSettingGroups["config"], "DisableTextHyperlinkActions", false);
 
     return globally_disabled;
 }
 
 bool LLUrlEntryBase::isWikiLinkCorrect(const std::string &labeled_url) const
 {
-    LLWString wlabel = utf8str_to_wstring(getLabelFromWikiLink(labeled_url));
-    wlabel.erase(std::remove(wlabel.begin(), wlabel.end(), L'\u200B'), wlabel.end());
+    const std::string wiki_label = getLabelFromWikiLink(labeled_url);
 
-    // Unicode URL validation, see SL-15243
-    std::replace_if(wlabel.begin(),
-                    wlabel.end(),
-                    [](const llwchar &chr)
-                    {
-                        return (chr == L'\u2024') // "One Dot Leader"
-                               || (chr == L'\uFE52') // "Small Full Stop"
-                               || (chr == L'\uFF0E') // "Fullwidth Full Stop"
-                               // Not a decomposition, but suficiently similar
-                               || (chr == L'\u05C5'); // "Hebrew Mark Lower Dot"
-                    },
-                    L'\u002E'); // Dot "Full Stop"
-
-    std::replace_if(wlabel.begin(),
-        wlabel.end(),
-        [](const llwchar &chr)
+    // Unicode URL validation, see SL-15243. Confusables are folded onto the
+    // ASCII characters they imitate, so a label cannot disguise a different
+    // host. Each replacement is one byte where the character it replaces is
+    // several, so the string is rebuilt rather than edited in place.
+    std::string label;
+    label.reserve(wiki_label.size());
+    for (size_t i = 0; i < wiki_label.size(); )
     {
-        return (chr == L'\u02D0') // "Modifier Letter Colon"
-            || (chr == L'\uFF1A') // "Fullwidth Colon"
-            || (chr == L'\u2236') // "Ratio"
-            || (chr == L'\uFE55'); // "Small Colon"
-    },
-        L'\u003A'); // Colon
+        const size_t begin = i;
+        const LLCodepointAt at = utf8str_decode_at(wiki_label, i);
+        i = at.next;
 
-    std::replace_if(wlabel.begin(),
-        wlabel.end(),
-        [](const llwchar &chr)
-    {
-        return (chr == L'\uFF0F'); // "Fullwidth Solidus"
-    },
-        L'\u002F'); // Solidus
+        switch (at.cp)
+        {
+        case 0x200B:    // "Zero Width Space" -- removed outright
+            break;
 
-    std::string label = wstring_to_utf8str(wlabel);
+        case 0x2024:    // "One Dot Leader"
+        case 0xFE52:    // "Small Full Stop"
+        case 0xFF0E:    // "Fullwidth Full Stop"
+        case 0x05C5:    // "Hebrew Mark Lower Dot" -- not a decomposition, but sufficiently similar
+            label += '.';
+            break;
+
+        case 0x02D0:    // "Modifier Letter Colon"
+        case 0xFF1A:    // "Fullwidth Colon"
+        case 0x2236:    // "Ratio"
+        case 0xFE55:    // "Small Colon"
+            label += ':';
+            break;
+
+        case 0xFF0F:    // "Fullwidth Solidus"
+            label += '/';
+            break;
+
+        case 0x04BA:    // "Cyrillic Capital Letter Shha"
+        case 0x04BB:    // "Cyrillic Small Letter Shha" -- not a decomposition, but sufficiently similar
+            label += 'h';
+            break;
+
+        default:
+            // The character's own bytes, so malformed input survives as it
+            // arrived rather than being normalised into something else.
+            label.append(wiki_label, begin, at.next - begin);
+            break;
+        }
+    }
     if ((label.find(".com") != std::string::npos
          || label.find("www.") != std::string::npos)
         && label.find("://") == std::string::npos)
     {
-        label = "http://" + label;
+        label = "https://" + label;
     }
 
-    return (LLUrlRegistry::instance().hasUrl(label)) ? false : true;
+    return !LLUrlRegistry::instance().hasUrl(label);
 }
 
 std::string LLUrlEntryBase::urlToLabelWithGreyQuery(const std::string &url) const
@@ -232,7 +250,7 @@ std::string LLUrlEntryBase::urlToLabelWithGreyQuery(const std::string &url) cons
         return url;
     }
     LLUriParser up(escapeUrl(url));
-    if (up.normalize() == 0)
+    if (up.normalize())
     {
         std::string label;
         up.extractParts();
@@ -280,8 +298,7 @@ static std::string getStringAfterToken(const std::string str, const std::string 
 LLUrlEntryHTTP::LLUrlEntryHTTP()
     : LLUrlEntryBase()
 {
-    mPattern = boost::regex("https?://([^\\s/?\\.#]+\\.?)+\\.\\w+(:\\d+)?(/\\S*)?",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("https?://([^\\s/?\\.#]+\\.?)+\\.\\w+(:\\d+)?(/\\S*)?", ALRegex::ICASE);
     mMenuName = "menu_url_http.xml";
     mTooltip = LLTrans::getString("TooltipHttpUrl");
 }
@@ -300,7 +317,7 @@ std::string LLUrlEntryHTTP::getUrl(const std::string &string) const
 {
     if (string.find("://") == std::string::npos)
     {
-        return "http://" + escapeUrl(string);
+        return "https://" + escapeUrl(string);
     }
     return escapeUrl(string);
 }
@@ -316,8 +333,7 @@ std::string LLUrlEntryHTTP::getTooltip(const std::string &url) const
 //
 LLUrlEntryHTTPLabel::LLUrlEntryHTTPLabel()
 {
-    mPattern = boost::regex("\\[https?://\\S+[ \t]+[^\\]]+\\]",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("\\[https?://\\S+[ \t]+[^\\]]+\\]", ALRegex::ICASE);
     mMenuName = "menu_url_http.xml";
     mTooltip = LLTrans::getString("TooltipHttpUrl");
 }
@@ -341,8 +357,7 @@ std::string LLUrlEntryHTTPLabel::getUrl(const std::string &string) const
 LLUrlEntryInvalidSLURL::LLUrlEntryInvalidSLURL()
     : LLUrlEntryBase()
 {
-    mPattern = boost::regex("(https?://(maps.secondlife.com|slurl.com)/secondlife/|secondlife://(/app/(worldmap|teleport)/)?)[^ /]+(/-?[0-9]+){1,3}(/?(\\?title|\\?img|\\?msg)=\\S*)?/?",
-                                    boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("(https?://(maps.secondlife.com|slurl.com)/secondlife/|secondlife://(/app/(worldmap|teleport)/)?)[^ /]+(/-?[0-9]+){1,3}(/?(\\?title|\\?img|\\?msg)=\\S*)?/?", ALRegex::ICASE);
     mMenuName = "menu_url_http.xml";
     mTooltip = LLTrans::getString("TooltipHttpUrl");
 }
@@ -382,44 +397,44 @@ bool LLUrlEntryInvalidSLURL::isSLURLvalid(const std::string &url) const
 
     LLURI uri(url);
     LLSD path_array = uri.pathArray();
-    S32 path_parts = path_array.size();
+    auto path_parts = path_array.size();
     S32 x,y,z;
 
     if (path_parts == actual_parts)
     {
         // handle slurl with (X,Y,Z) coordinates
-        LLStringUtil::convertToS32(path_array[path_parts-3],x);
-        LLStringUtil::convertToS32(path_array[path_parts-2],y);
-        LLStringUtil::convertToS32(path_array[path_parts-1],z);
+        LLStringUtil::convertToS32(path_array[path_parts - 3].asStringRef(), x);
+        LLStringUtil::convertToS32(path_array[path_parts - 2].asStringRef(), y);
+        LLStringUtil::convertToS32(path_array[path_parts - 1].asStringRef(), z);
 
         if((x>= 0 && x<= 256) && (y>= 0 && y<= 256) && (z>= 0))
         {
-            return TRUE;
+            return true;
         }
     }
     else if (path_parts == (actual_parts-1))
     {
         // handle slurl with (X,Y) coordinates
 
-        LLStringUtil::convertToS32(path_array[path_parts-2],x);
-        LLStringUtil::convertToS32(path_array[path_parts-1],y);
+        LLStringUtil::convertToS32(path_array[path_parts - 2].asStringRef(), x);
+        LLStringUtil::convertToS32(path_array[path_parts - 1].asStringRef(), y);
         ;
         if((x>= 0 && x<= 256) && (y>= 0 && y<= 256))
         {
-                return TRUE;
+                return true;
         }
     }
     else if (path_parts == (actual_parts-2))
     {
         // handle slurl with (X) coordinate
-        LLStringUtil::convertToS32(path_array[path_parts-1],x);
+        LLStringUtil::convertToS32(path_array[path_parts - 1].asStringRef(), x);
         if(x>= 0 && x<= 256)
         {
-            return TRUE;
+            return true;
         }
     }
 
-    return FALSE;
+    return false;
 }
 
 //
@@ -428,8 +443,7 @@ bool LLUrlEntryInvalidSLURL::isSLURLvalid(const std::string &url) const
 LLUrlEntrySLURL::LLUrlEntrySLURL()
 {
     // see http://slurl.com/about.php for details on the SLURL format
-    mPattern = boost::regex("https?://(maps.secondlife.com|slurl.com)/secondlife/[^ /]+(/\\d+){0,3}(/?(\\?title|\\?img|\\?msg)=\\S*)?/?",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("https?://(maps.secondlife.com|slurl.com)/secondlife/[^ /]+(/\\d+){0,3}(/?(\\?title|\\?img|\\?msg)=\\S*)?/?", ALRegex::ICASE);
     mIcon = "Hand";
     mMenuName = "menu_url_slurl.xml";
     mTooltip = LLTrans::getString("TooltipSLURL");
@@ -447,7 +461,7 @@ std::string LLUrlEntrySLURL::getLabel(const std::string &url, const LLUrlLabelCa
 
     LLURI uri(url);
     LLSD path_array = uri.pathArray();
-    S32 path_parts = path_array.size();
+    auto path_parts = path_array.size();
     if (path_parts == 5)
     {
         // handle slurl with (X,Y,Z) coordinates
@@ -501,17 +515,17 @@ std::string LLUrlEntrySLURL::getLocation(const std::string &url) const
 //
 LLUrlEntrySecondlifeURL::LLUrlEntrySecondlifeURL()
 {
-    mPattern = boost::regex("((http://([-\\w\\.]*\\.)?(secondlife|lindenlab|tilia-inc)\\.com)"
-                            "|"
-                            "(http://([-\\w\\.]*\\.)?secondlifegrid\\.net)"
-                            "|"
-                            "(https://([-\\w\\.]*\\.)?(secondlife|lindenlab|tilia-inc)\\.com(:\\d{1,5})?)"
-                            "|"
-                            "(https://([-\\w\\.]*\\.)?secondlifegrid\\.net(:\\d{1,5})?)"
-                            "|"
-                            "(https?://([-\\w\\.]*\\.)?secondlife\\.io(:\\d{1,5})?))"
-                            "\\/\\S*",
-        boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("((http://([-\\w\\.]*\\.)?(secondlife|lindenlab|tilia-inc)\\.com)"
+                       "|"
+                       "(http://([-\\w\\.]*\\.)?secondlifegrid\\.net)"
+                       "|"
+                       "(https://([-\\w\\.]*\\.)?(secondlife|lindenlab|tilia-inc)\\.com(:\\d{1,5})?)"
+                       "|"
+                       "(https://([-\\w\\.]*\\.)?secondlifegrid\\.net(:\\d{1,5})?)"
+                       "|"
+                       "(https?://([-\\w\\.]*\\.)?secondlife\\.io(:\\d{1,5})?))"
+                       "\\/\\S*",
+                       ALRegex::ICASE);
 
     mIcon = "Hand";
     mMenuName = "menu_url_http.xml";
@@ -548,10 +562,13 @@ std::string LLUrlEntrySecondlifeURL::getTooltip(const std::string &url) const
 //
 LLUrlEntrySimpleSecondlifeURL::LLUrlEntrySimpleSecondlifeURL()
   {
-    mPattern = boost::regex("https?://([-\\w\\.]*\\.)?(secondlife|lindenlab|tilia-inc)\\.com(?!\\S)"
-                            "|"
-                            "https?://([-\\w\\.]*\\.)?secondlifegrid\\.net(?!\\S)",
-                            boost::regex::perl|boost::regex::icase);
+    // Only a host that ends where the text or a blank does, which the
+    // pattern reads and leaves out of the Url, group 1.
+    mPattern = ALRegex("(https?://([-\\w\\.]*\\.)?(secondlife|lindenlab|tilia-inc)\\.com"
+                       "|"
+                       "https?://([-\\w\\.]*\\.)?secondlifegrid\\.net)(?:\\s|$)",
+                       ALRegex::ICASE);
+    mUrlGroup = 1;
 
     mIcon = "Hand";
     mMenuName = "menu_url_http.xml";
@@ -564,8 +581,7 @@ LLUrlEntrySimpleSecondlifeURL::LLUrlEntrySimpleSecondlifeURL()
 //
 LLUrlEntryAgent::LLUrlEntryAgent()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/agent/[\\da-f-]+/\\w+",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/agent/[\\da-f-]+/\\w+", ALRegex::ICASE);
     mMenuName = "menu_url_agent.xml";
     mIcon = "Generic_Person";
 }
@@ -593,8 +609,7 @@ void LLUrlEntryAgent::callObservers(const std::string &id,
 void LLUrlEntryAgent::onAvatarNameCache(const LLUUID& id,
                                         const LLAvatarName& av_name)
 {
-    std::pair<avatar_name_cache_connection_map_t::iterator, avatar_name_cache_connection_map_t::iterator> range;
-    range = mAvatarNameCacheConnections.equal_range(id);
+    auto range = mAvatarNameCacheConnections.equal_range(id);
     for (avatar_name_cache_connection_map_t::iterator it = range.first; it != range.second; ++it)
     {
         if (it->second.connected())
@@ -613,6 +628,11 @@ void LLUrlEntryAgent::onAvatarNameCache(const LLUUID& id,
 LLUUID  LLUrlEntryAgent::getID(const std::string &string) const
 {
     return LLUUID(getIDStringFromUrl(string));
+}
+
+bool LLUrlEntryAgent::isAgentID(const std::string& url) const
+{
+    return sAgentID == getID(url);
 }
 
 std::string LLUrlEntryAgent::getTooltip(const std::string &string) const
@@ -651,10 +671,14 @@ std::string LLUrlEntryAgent::getTooltip(const std::string &string) const
     return LLTrans::getString("TooltipAgentUrl");
 }
 
-bool LLUrlEntryAgent::underlineOnHoverOnly(const std::string &string) const
+LLStyle::EUnderlineLink LLUrlEntryAgent::getUnderline(const std::string& string) const
 {
     std::string url = getUrl(string);
-    return LLStringUtil::endsWith(url, "/about") || LLStringUtil::endsWith(url, "/inspect");
+    if (LLStringUtil::endsWith(url, "/about") || LLStringUtil::endsWith(url, "/inspect"))
+    {
+        return LLStyle::EUnderlineLink::UNDERLINE_ON_HOVER;
+    }
+    return LLStyle::EUnderlineLink::UNDERLINE_ALWAYS;
 }
 
 std::string LLUrlEntryAgent::getLabel(const std::string &url, const LLUrlLabelCallback &cb)
@@ -689,19 +713,19 @@ std::string LLUrlEntryAgent::getLabel(const std::string &url, const LLUrlLabelCa
     }
     else
     {
-        boost::signals2::connection connection = LLAvatarNameCache::get(agent_id, boost::bind(&LLUrlEntryAgent::onAvatarNameCache, this, _1, _2));
-        mAvatarNameCacheConnections.insert(std::make_pair(agent_id, connection));
+        mAvatarNameCacheConnections.emplace(agent_id, LLAvatarNameCache::get(agent_id, boost::bind(&LLUrlEntryAgent::onAvatarNameCache, this, _1, _2)));
+
         addObserver(agent_id_string, url, cb);
         return LLTrans::getString("LoadingData");
     }
 }
 
-LLStyle::Params LLUrlEntryAgent::getStyle() const
+LLStyle::Params LLUrlEntryAgent::getStyle(const std::string &url) const
 {
-    static const LLUIColor html_link_col = LLUIColorTable::instance().getColor("HTMLLinkColor");
-    LLStyle::Params style_params = LLUrlEntryBase::getStyle();
-    style_params.color = html_link_col;
-    style_params.readonly_color = html_link_col;
+    LLStyle::Params style_params = LLUrlEntryBase::getStyle(url);
+    style_params.color = LLUIColorTable::instance().getColor("HTMLLinkColor");
+    style_params.readonly_color = LLUIColorTable::instance().getColor("HTMLLinkColor");
+
     return style_params;
 }
 
@@ -736,6 +760,10 @@ std::string localize_slapp_label(const std::string& url, const std::string& full
     {
         return LLTrans::getString("SLappAgentRemoveFriend") + " " + full_name;
     }
+    if (LLStringUtil::endsWith(url, "/mention"))
+    {
+        return "@" + full_name;
+    }
     return full_name;
 }
 
@@ -747,16 +775,48 @@ std::string LLUrlEntryAgent::getIcon(const std::string &url)
     return mIcon;
 }
 
+///
+/// LLUrlEntryAgentMention Describes a chat mention Url, e.g.,
+/// secondlife:///app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/mention
+///
+LLUrlEntryAgentMention::LLUrlEntryAgentMention()
+{
+    mPattern  = ALRegex(APP_HEADER_REGEX "/agent/[\\da-f-]+/mention", ALRegex::ICASE);
+    mMenuName = "menu_url_agent.xml";
+    mIcon = std::string();
+}
+
+LLStyle::EUnderlineLink LLUrlEntryAgentMention::getUnderline(const std::string& string) const
+{
+    return LLStyle::EUnderlineLink::UNDERLINE_NEVER;
+}
+
+LLStyle::Params LLUrlEntryAgentMention::getStyle(const std::string& url) const
+{
+    LLStyle::Params style_params = LLUrlEntryAgent::getStyle(url);
+    style_params.color = LLUIColorTable::instance().getColor("ChatMentionFont");
+    style_params.readonly_color = LLUIColorTable::instance().getColor("ChatMentionFont");
+    style_params.font.style = "NORMAL";
+    style_params.draw_highlight_bg = true;
+
+    LLUUID agent_id(getIDStringFromUrl(url));
+    style_params.highlight_bg_color = LLUIColorTable::instance().getColor((agent_id == sAgentID) ? "ChatSelfMentionHighlight" : "ChatMentionHighlight");
+
+    return style_params;
+}
+
 //
 // LLUrlEntryAgentName describes a Second Life agent name Url, e.g.,
 // secondlife:///app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/(completename|displayname|username)
-// x-grid-info://lincoln.lindenlab.com/app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/(completename|displayname|username)
+// x-grid-location-info://lincoln.lindenlab.com/app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/(completename|displayname|username)
 //
+LLUrlEntryAgentName::LLUrlEntryAgentName()
+{}
+
 void LLUrlEntryAgentName::onAvatarNameCache(const LLUUID& id,
-                                        const LLAvatarName& av_name)
+                                            const LLAvatarName& av_name)
 {
-    std::pair<avatar_name_cache_connection_map_t::iterator, avatar_name_cache_connection_map_t::iterator> range;
-    range = mAvatarNameCacheConnections.equal_range(id);
+    auto range = mAvatarNameCacheConnections.equal_range(id);
     for (avatar_name_cache_connection_map_t::iterator it = range.first; it != range.second; ++it)
     {
         if (it->second.connected())
@@ -799,14 +859,14 @@ std::string LLUrlEntryAgentName::getLabel(const std::string &url, const LLUrlLab
     }
     else
     {
-        boost::signals2::connection connection = LLAvatarNameCache::get(agent_id, boost::bind(&LLUrlEntryAgentName::onAvatarNameCache, this, _1, _2));
-        mAvatarNameCacheConnections.insert(std::make_pair(agent_id, connection));
+        mAvatarNameCacheConnections.emplace(agent_id, LLAvatarNameCache::get(agent_id, boost::bind(&LLUrlEntryAgentName::onAvatarNameCache, this, _1, _2)));
+
         addObserver(agent_id_string, url, cb);
         return LLTrans::getString("LoadingData");
     }
 }
 
-LLStyle::Params LLUrlEntryAgentName::getStyle() const
+LLStyle::Params LLUrlEntryAgentName::getStyle(const std::string &url) const
 {
     // don't override default colors
     return LLStyle::Params().is_link(false);
@@ -815,12 +875,11 @@ LLStyle::Params LLUrlEntryAgentName::getStyle() const
 //
 // LLUrlEntryAgentCompleteName describes a Second Life agent complete name Url, e.g.,
 // secondlife:///app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/completename
-// x-grid-info://lincoln.lindenlab.com/app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/completename
+// x-grid-location-info://lincoln.lindenlab.com/app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/completename
 //
 LLUrlEntryAgentCompleteName::LLUrlEntryAgentCompleteName()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/agent/[\\da-f-]+/completename",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/agent/[\\da-f-]+/completename", ALRegex::ICASE);
 }
 
 std::string LLUrlEntryAgentCompleteName::getName(const LLAvatarName& avatar_name)
@@ -831,12 +890,11 @@ std::string LLUrlEntryAgentCompleteName::getName(const LLAvatarName& avatar_name
 //
 // LLUrlEntryAgentLegacyName describes a Second Life agent legacy name Url, e.g.,
 // secondlife:///app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/legacyname
-// x-grid-info://lincoln.lindenlab.com/app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/legacyname
+// x-grid-location-info://lincoln.lindenlab.com/app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/legacyname
 //
 LLUrlEntryAgentLegacyName::LLUrlEntryAgentLegacyName()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/agent/[\\da-f-]+/legacyname",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/agent/[\\da-f-]+/legacyname", ALRegex::ICASE);
 }
 
 std::string LLUrlEntryAgentLegacyName::getName(const LLAvatarName& avatar_name)
@@ -847,12 +905,11 @@ std::string LLUrlEntryAgentLegacyName::getName(const LLAvatarName& avatar_name)
 //
 // LLUrlEntryAgentDisplayName describes a Second Life agent display name Url, e.g.,
 // secondlife:///app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/displayname
-// x-grid-info://lincoln.lindenlab.com/app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/displayname
+// x-grid-location-info://lincoln.lindenlab.com/app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/displayname
 //
 LLUrlEntryAgentDisplayName::LLUrlEntryAgentDisplayName()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/agent/[\\da-f-]+/displayname",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/agent/[\\da-f-]+/displayname", ALRegex::ICASE);
 }
 
 std::string LLUrlEntryAgentDisplayName::getName(const LLAvatarName& avatar_name)
@@ -863,12 +920,11 @@ std::string LLUrlEntryAgentDisplayName::getName(const LLAvatarName& avatar_name)
 //
 // LLUrlEntryAgentUserName describes a Second Life agent user name Url, e.g.,
 // secondlife:///app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/username
-// x-grid-info://lincoln.lindenlab.com/app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/username
+// x-grid-location-info://lincoln.lindenlab.com/app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/username
 //
 LLUrlEntryAgentUserName::LLUrlEntryAgentUserName()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/agent/[\\da-f-]+/username",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/agent/[\\da-f-]+/username", ALRegex::ICASE);
 }
 
 std::string LLUrlEntryAgentUserName::getName(const LLAvatarName& avatar_name)
@@ -888,7 +944,7 @@ extern const std::string& rlvGetAnonym(const LLAvatarName& avName);
 //
 LLUrlEntryAgentRLVAnonymizedName::LLUrlEntryAgentRLVAnonymizedName()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/agent/[\\da-f-]+/rlvanonym", boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/agent/[\\da-f-]+/rlvanonym", ALRegex::ICASE);
 }
 
 std::string LLUrlEntryAgentRLVAnonymizedName::getName(const LLAvatarName& avatar_name)
@@ -901,12 +957,11 @@ std::string LLUrlEntryAgentRLVAnonymizedName::getName(const LLAvatarName& avatar
 // LLUrlEntryGroup Describes a Second Life group Url, e.g.,
 // secondlife:///app/group/00005ff3-4044-c79f-9de8-fb28ae0df991/about
 // secondlife:///app/group/00005ff3-4044-c79f-9de8-fb28ae0df991/inspect
-// x-grid-info://lincoln.lindenlab.com/app/group/00005ff3-4044-c79f-9de8-fb28ae0df991/inspect
+// x-grid-location-info://lincoln.lindenlab.com/app/group/00005ff3-4044-c79f-9de8-fb28ae0df991/inspect
 //
 LLUrlEntryGroup::LLUrlEntryGroup()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/group/[\\da-f-]+/\\w+",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/group/[\\da-f-]+/\\w+", ALRegex::ICASE);
     mMenuName = "menu_url_group.xml";
     mIcon = "Generic_Group";
     mTooltip = LLTrans::getString("TooltipGroupUrl");
@@ -963,12 +1018,11 @@ std::string LLUrlEntryGroup::getLabel(const std::string &url, const LLUrlLabelCa
     }
 }
 
-LLStyle::Params LLUrlEntryGroup::getStyle() const
+LLStyle::Params LLUrlEntryGroup::getStyle(const std::string &url) const
 {
-    static const LLUIColor html_link_col = LLUIColorTable::instance().getColor("HTMLLinkColor");
-    LLStyle::Params style_params = LLUrlEntryBase::getStyle();
-    style_params.color = html_link_col;
-    style_params.readonly_color = html_link_col;
+    LLStyle::Params style_params = LLUrlEntryBase::getStyle(url);
+    style_params.color = LLUIColorTable::instance().getColor("HTMLLinkColor");
+    style_params.readonly_color = LLUIColorTable::instance().getColor("HTMLLinkColor");
     return style_params;
 }
 
@@ -982,9 +1036,8 @@ LLUrlEntryInventory::LLUrlEntryInventory()
     //*TODO: add supporting of inventory item names with whitespaces
     //this pattern cann't parse for example
     //secondlife:///app/inventory/0e346d8b-4433-4d66-a6b0-fd37083abc4c/select?name=name with spaces&param2=value
-    //x-grid-info://lincoln.lindenlab.com/app/inventory/0e346d8b-4433-4d66-a6b0-fd37083abc4c/select?name=name with spaces&param2=value
-    mPattern = boost::regex(APP_HEADER_REGEX "/inventory/[\\da-f-]+/\\w+\\S*",
-                            boost::regex::perl|boost::regex::icase);
+    //x-grid-location-info://lincoln.lindenlab.com/app/inventory/0e346d8b-4433-4d66-a6b0-fd37083abc4c/select?name=name with spaces&param2=value
+    mPattern = ALRegex(APP_HEADER_REGEX "/inventory/[\\da-f-]+/\\w+\\S*", ALRegex::ICASE);
     mMenuName = "menu_url_inventory.xml";
 }
 
@@ -1000,8 +1053,7 @@ std::string LLUrlEntryInventory::getLabel(const std::string &url, const LLUrlLab
 //
 LLUrlEntryObjectIM::LLUrlEntryObjectIM()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/objectim/[\\da-f-]+\?\\S*\\w",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("secondlife:///app/objectim/[\\da-f-]+\?\\S*\\w", ALRegex::ICASE);
     mMenuName = "menu_url_objectim.xml";
 }
 
@@ -1030,8 +1082,7 @@ std::string LLUrlEntryObjectIM::getLocation(const std::string &url) const
 
 LLUrlEntryChat::LLUrlEntryChat()
 {
-    mPattern = boost::regex("secondlife:///app/chat/\\d+/\\S+",
-        boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("secondlife:///app/chat/\\d+/\\S+", ALRegex::ICASE);
     mMenuName = "menu_url_slapp.xml";
     mTooltip = LLTrans::getString("TooltipSLAPP");
 }
@@ -1042,21 +1093,20 @@ std::string LLUrlEntryChat::getLabel(const std::string &url, const LLUrlLabelCal
 }
 
 // LLUrlEntryParcel statics.
-LLUUID  LLUrlEntryParcel::sAgentID(LLUUID::null);
 LLUUID  LLUrlEntryParcel::sSessionID(LLUUID::null);
 LLHost  LLUrlEntryParcel::sRegionHost;
 bool    LLUrlEntryParcel::sDisconnected(false);
 std::set<LLUrlEntryParcel*> LLUrlEntryParcel::sParcelInfoObservers;
+std::map<LLUUID, LLVector3d> LLUrlEntryParcel::sParcelPos;
 
 ///
 /// LLUrlEntryParcel Describes a Second Life parcel Url, e.g.,
 /// secondlife:///app/parcel/0000060e-4b39-e00b-d0c3-d98b1934e3a8/about
-/// x-grid-info://lincoln.lindenlab.com/app/parcel/0000060e-4b39-e00b-d0c3-d98b1934e3a8/about
+/// x-grid-location-info://lincoln.lindenlab.com/app/parcel/0000060e-4b39-e00b-d0c3-d98b1934e3a8/about
 ///
 LLUrlEntryParcel::LLUrlEntryParcel()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/parcel/[\\da-f-]+/about",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/parcel/[\\da-f-]+/about", ALRegex::ICASE);
     mMenuName = "menu_url_parcel.xml";
     mTooltip = LLTrans::getString("TooltipParcelUrl");
 
@@ -1071,7 +1121,7 @@ LLUrlEntryParcel::~LLUrlEntryParcel()
 std::string LLUrlEntryParcel::getLabel(const std::string &url, const LLUrlLabelCallback &cb)
 {
     LLSD path_array = LLURI(url).pathArray();
-    S32 path_parts = path_array.size();
+    auto path_parts = path_array.size();
 
     if (path_parts < 3) // no parcel id
     {
@@ -1139,6 +1189,20 @@ void LLUrlEntryParcel::processParcelInfo(const LLParcelData& parcel_data)
             url_entry->onParcelInfoReceived(parcel_data.parcel_id.asString(), label);
         }
     }
+    if (sParcelPos.find(parcel_data.parcel_id) == sParcelPos.end())
+    {
+        sParcelPos[parcel_data.parcel_id] = LLVector3d(parcel_data.global_x, parcel_data.global_y, parcel_data.global_z);
+    }
+}
+
+// static
+LLVector3d LLUrlEntryParcel::getParcelPos(const LLUUID& parcel_id)
+{
+    if (sParcelPos.find(parcel_id) != sParcelPos.end())
+    {
+        return sParcelPos[parcel_id];
+    }
+    return LLVector3d();
 }
 
 //
@@ -1146,8 +1210,7 @@ void LLUrlEntryParcel::processParcelInfo(const LLParcelData& parcel_data)
 //
 LLUrlEntryPlace::LLUrlEntryPlace()
 {
-    mPattern = boost::regex("((((x-grid-info://)|(x-grid-location-info://))[-\\w\\.]+(:\\d+)?/region/)|(secondlife://))\\S+/?(\\d+/\\d+/\\d+|\\d+/\\d+)/?",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("((x-grid-location-info://[-\\w\\.]+/region/)|(secondlife://))\\S+/?(\\d+/\\d+/\\d+|\\d+/\\d+)/?", ALRegex::ICASE);
     mMenuName = "menu_url_slurl.xml";
     mTooltip = LLTrans::getString("TooltipSLURL");
 }
@@ -1162,7 +1225,7 @@ std::string LLUrlEntryPlace::getLabel(const std::string &url, const LLUrlLabelCa
     LLURI uri(url);
     std::string location = unescapeUrl(uri.hostName());
     LLSD path_array = uri.pathArray();
-    S32 path_parts = path_array.size();
+    auto path_parts = path_array.size();
     if (path_parts == 3)
     {
         // handle slurl with (X,Y,Z) coordinates
@@ -1194,8 +1257,7 @@ std::string LLUrlEntryPlace::getLocation(const std::string &url) const
 //
 LLUrlEntryRegion::LLUrlEntryRegion()
 {
-    mPattern = boost::regex("secondlife:///app/region/[A-Za-z0-9()_%]+(/\\d+)?(/\\d+)?(/\\d+)?/?",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("secondlife:///app/region/[A-Za-z0-9()_%]+(/\\d+)?(/\\d+)?(/\\d+)?/?", ALRegex::ICASE);
     mMenuName = "menu_url_slurl.xml";
     mTooltip = LLTrans::getString("TooltipSLURL");
 }
@@ -1211,7 +1273,7 @@ std::string LLUrlEntryRegion::getLabel(const std::string &url, const LLUrlLabelC
     //
 
     LLSD path_array = LLURI(url).pathArray();
-    S32 path_parts = path_array.size();
+    auto path_parts = path_array.size();
 
     if (path_parts < 3) // no region name
     {
@@ -1254,12 +1316,11 @@ std::string LLUrlEntryRegion::getLocation(const std::string &url) const
 //
 // LLUrlEntryTeleport Describes a Second Life teleport Url, e.g.,
 // secondlife:///app/teleport/Ahern/50/50/50/
-// x-grid-info://lincoln.lindenlab.com/app/teleport/Ahern/50/50/50/
+// x-grid-location-info://lincoln.lindenlab.com/app/teleport/Ahern/50/50/50/
 //
 LLUrlEntryTeleport::LLUrlEntryTeleport()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/teleport/\\S+(/\\d+)?(/\\d+)?(/\\d+)?/?\\S*",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/teleport/\\S+(/\\d+)?(/\\d+)?(/\\d+)?/?\\S*", ALRegex::ICASE);
     mMenuName = "menu_url_teleport.xml";
     mTooltip = LLTrans::getString("TooltipTeleportUrl");
 }
@@ -1275,7 +1336,7 @@ std::string LLUrlEntryTeleport::getLabel(const std::string &url, const LLUrlLabe
     //
     LLURI uri(url);
     LLSD path_array = uri.pathArray();
-    S32 path_parts = path_array.size();
+    auto path_parts = path_array.size();
     std::string host = uri.hostName();
     std::string label = LLTrans::getString("SLurlLabelTeleport");
     if (!host.empty())
@@ -1328,8 +1389,7 @@ std::string LLUrlEntryTeleport::getLocation(const std::string &url) const
 //
 LLUrlEntrySL::LLUrlEntrySL()
 {
-    mPattern = boost::regex(X_GRID_OR_SECONDLIFE_HEADER_REGEX "(\\w+)?(:\\d+)?/\\S+",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("secondlife://(\\w+)?(:\\d+)?/\\S+", ALRegex::ICASE);
     mMenuName = "menu_url_slapp.xml";
     mTooltip = LLTrans::getString("TooltipSLAPP");
 }
@@ -1345,8 +1405,7 @@ std::string LLUrlEntrySL::getLabel(const std::string &url, const LLUrlLabelCallb
 //
 LLUrlEntrySLLabel::LLUrlEntrySLLabel()
 {
-    mPattern = boost::regex("\\[" X_GRID_OR_SECONDLIFE_HEADER_REGEX "\\S+[ \t]+[^\\]]+\\]",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("\\[secondlife://\\S+[ \t]+[^\\]]+\\]", ALRegex::ICASE);
     mMenuName = "menu_url_slapp.xml";
     mTooltip = LLTrans::getString("TooltipSLAPP");
 }
@@ -1376,17 +1435,17 @@ std::string LLUrlEntrySLLabel::getTooltip(const std::string &string) const
     return LLUrlEntryBase::getTooltip(string);
 }
 
-bool LLUrlEntrySLLabel::underlineOnHoverOnly(const std::string &string) const
+LLStyle::EUnderlineLink LLUrlEntrySLLabel::getUnderline(const std::string& string) const
 {
     std::string url = getUrl(string);
-    LLUrlMatch match;
+    LLUrlMatch  match;
     if (LLUrlRegistry::instance().findUrl(url, match))
     {
-        return match.underlineOnHoverOnly();
+        return match.getUnderline();
     }
 
     // unrecognized URL? should not happen
-    return LLUrlEntryBase::underlineOnHoverOnly(string);
+    return LLUrlEntryBase::getUnderline(string);
 }
 
 //
@@ -1394,8 +1453,7 @@ bool LLUrlEntrySLLabel::underlineOnHoverOnly(const std::string &string) const
 //
 LLUrlEntryWorldMap::LLUrlEntryWorldMap()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/worldmap/\\S+/?(\\d+)?/?(\\d+)?/?(\\d+)?/?\\S*",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/worldmap/\\S+/?(\\d+)?/?(\\d+)?/?(\\d+)?/?\\S*", ALRegex::ICASE);
     mMenuName = "menu_url_map.xml";
     mTooltip = LLTrans::getString("TooltipMapUrl");
 }
@@ -1410,7 +1468,7 @@ std::string LLUrlEntryWorldMap::getLabel(const std::string &url, const LLUrlLabe
     //
     LLURI uri(url);
     LLSD path_array = uri.pathArray();
-    S32 path_parts = path_array.size();
+    auto path_parts = path_array.size();
     if (path_parts < 3)
     {
         return url;
@@ -1435,8 +1493,7 @@ std::string LLUrlEntryWorldMap::getLocation(const std::string &url) const
 //
 LLUrlEntryNoLink::LLUrlEntryNoLink()
 {
-    mPattern = boost::regex("<nolink>.*?</nolink>",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("<nolink>.*?</nolink>", ALRegex::ICASE);
 }
 
 std::string LLUrlEntryNoLink::getUrl(const std::string &url) const
@@ -1450,7 +1507,7 @@ std::string LLUrlEntryNoLink::getLabel(const std::string &url, const LLUrlLabelC
     return getUrl(url);
 }
 
-LLStyle::Params LLUrlEntryNoLink::getStyle() const
+LLStyle::Params LLUrlEntryNoLink::getStyle(const std::string &url) const
 {
     // Don't render as URL (i.e. no context menu or hand cursor).
     return LLStyle::Params().is_link(false);
@@ -1462,8 +1519,7 @@ LLStyle::Params LLUrlEntryNoLink::getStyle() const
 //
 LLUrlEntryIcon::LLUrlEntryIcon()
 {
-    mPattern = boost::regex("<icon\\s*>\\s*([^<]*)?\\s*</icon\\s*>",
-                            boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex("<icon\\s*>\\s*([^<]*)?\\s*</icon\\s*>", ALRegex::ICASE);
 }
 
 std::string LLUrlEntryIcon::getUrl(const std::string &url) const
@@ -1480,9 +1536,9 @@ std::string LLUrlEntryIcon::getIcon(const std::string &url)
 {
     // Grep icon info between <icon>...</icon> tags
     // matches[1] contains the icon name/path
-    boost::match_results<std::string::const_iterator> matches;
-    mIcon = (ll_regex_match(url, matches, mPattern) && matches[1].matched)
-        ? matches[1]
+    ALRegexMatch matches;
+    mIcon = (mPattern.match(url, &matches) && matches.matched(1))
+        ? matches.str(1)
         : LLStringUtil::null;
     LLStringUtil::trim(mIcon);
     return mIcon;
@@ -1494,15 +1550,14 @@ std::string LLUrlEntryIcon::getIcon(const std::string &url)
 LLUrlEntryEmail::LLUrlEntryEmail()
     : LLUrlEntryBase()
 {
-    mPattern = boost::regex("(mailto:)?[\\w\\.\\-]+@[\\w\\.\\-]+\\.[a-z]{2,63}",
-                            boost::regex::perl | boost::regex::icase);
+    mPattern = ALRegex("(mailto:)?[\\w\\.\\-]+@[\\w\\.\\-]+\\.[a-z]{2,63}", ALRegex::ICASE);
     mMenuName = "menu_url_email.xml";
     mTooltip = LLTrans::getString("TooltipEmail");
 }
 
 std::string LLUrlEntryEmail::getLabel(const std::string &url, const LLUrlLabelCallback &cb)
 {
-    size_t pos = url.find("mailto:");
+    auto pos = url.find("mailto:");
 
     if (pos == std::string::npos)
     {
@@ -1524,8 +1579,7 @@ std::string LLUrlEntryEmail::getUrl(const std::string &string) const
 
 LLUrlEntryExperienceProfile::LLUrlEntryExperienceProfile()
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/experience/[\\da-f-]+/profile",
-        boost::regex::perl|boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/experience/[\\da-f-]+/profile", ALRegex::ICASE);
     mIcon = "Generic_Experience";
     mMenuName = "menu_url_experience.xml";
 }
@@ -1581,20 +1635,19 @@ LLUrlEntryIPv6::LLUrlEntryIPv6()
     : LLUrlEntryBase()
 {
     mHostPath = "https?://\\[([a-f0-9:]+:+)+[a-f0-9]+]";
-    mPattern = boost::regex(mHostPath + "(:\\d{1,5})?(/\\S*)?",
-        boost::regex::perl | boost::regex::icase);
+    mHostRegex = ALRegex(mHostPath, ALRegex::ICASE);
+    mPattern = ALRegex(mHostPath + "(:\\d{1,5})?(/\\S*)?", ALRegex::ICASE);
     mMenuName = "menu_url_http.xml";
     mTooltip = LLTrans::getString("TooltipHttpUrl");
 }
 
 std::string LLUrlEntryIPv6::getLabel(const std::string &url, const LLUrlLabelCallback &cb)
 {
-    boost::regex regex = boost::regex(mHostPath, boost::regex::perl | boost::regex::icase);
-    boost::match_results<std::string::const_iterator> matches;
+    ALRegexMatch matches;
 
-    if (ll_regex_search(url, matches, regex))
+    if (mHostRegex.search(url, &matches, 0, false, 0))
     {
-        return  url.substr(0, matches[0].length());
+        return  url.substr(0, matches.length());
     }
     else
     {
@@ -1604,10 +1657,9 @@ std::string LLUrlEntryIPv6::getLabel(const std::string &url, const LLUrlLabelCal
 
 std::string LLUrlEntryIPv6::getQuery(const std::string &url) const
 {
-    boost::regex regex = boost::regex(mHostPath, boost::regex::perl | boost::regex::icase);
-    boost::match_results<std::string::const_iterator> matches;
-
-    return ll_regex_replace(url, regex, "");
+    std::string query = url;
+    mHostRegex.replaceAll(query, "");
+    return query;
 }
 
 std::string LLUrlEntryIPv6::getUrl(const std::string &string) const
@@ -1623,8 +1675,7 @@ LLUrlEntryKeybinding::LLUrlEntryKeybinding()
     : LLUrlEntryBase()
     , pHandler(NULL)
 {
-    mPattern = boost::regex(APP_HEADER_REGEX "/keybinding/\\w+(\\?mode=\\w+)?$",
-                            boost::regex::perl | boost::regex::icase);
+    mPattern = ALRegex(APP_HEADER_REGEX "/keybinding/\\w+(\\?mode=\\w+)?$", ALRegex::ICASE);
     mMenuName = "menu_url_experience.xml";
 
     initLocalization();
@@ -1698,9 +1749,144 @@ void LLUrlEntryKeybinding::initLocalization()
     initLocalizationFromFile("control_table_contents_camera.xml");
     initLocalizationFromFile("control_table_contents_editing.xml");
     initLocalizationFromFile("control_table_contents_media.xml");
+    initLocalizationFromFile("control_table_contents_game_control.xml");
 }
 
 void LLUrlEntryKeybinding::initLocalizationFromFile(const std::string& filename)
+{
+    LLXMLNodePtr xmlNode;
+    LLScrollListCtrl::Contents contents;
+    if (!LLUICtrlFactory::getLayeredXMLNode(filename, xmlNode))
+    {
+        LL_WARNS() << "Failed to load " << filename << LL_ENDL;
+        return;
+    }
+    LLXUIParser parser;
+    parser.readXUI(xmlNode, contents, filename);
+
+    if (!contents.validateBlock())
+    {
+        LL_WARNS() << "Failed to validate " << filename << LL_ENDL;
+        return;
+    }
+
+    for (LLInitParam::ParamIterator<LLScrollListItem::Params>::const_iterator row_it = contents.rows.begin();
+         row_it != contents.rows.end();
+         ++row_it)
+    {
+        std::string control = row_it->value.getValue().asString();
+        if (!control.empty() && control != "menu_separator")
+        {
+            mLocalizations[control] =
+                LLLocalizationData(
+                                   row_it->columns.begin()->value.getValue().asString(),
+                                   row_it->columns.begin()->tool_tip.getValue()
+                );
+        }
+    }
+}
+
+
+//
+// LLUrlEntryGameController Displays currently assigned game control binding
+//
+LLUrlEntryGameController::LLUrlEntryGameController()
+    : LLUrlEntryBase()
+    , pKeyHandler(NULL)
+    , pControllerHandler(NULL)
+{
+    mPattern = ALRegex(APP_HEADER_REGEX "/gamecontroller/[\\w+-]+(\\?mode=\\w+)?$", ALRegex::ICASE);
+    mMenuName = "menu_url_experience.xml";
+
+    initLocalization();
+}
+
+std::string LLUrlEntryGameController::getLabel(const std::string& url, const LLUrlLabelCallback& cb)
+{
+    std::string control = getControlName(url);
+
+    std::string keybind = "";
+    if (pControllerHandler && pControllerHandler->hasHandlingDevice())
+    {
+        keybind = pControllerHandler->getBindingAsString(control);
+        LL_DEBUGS() << "Game Control Translate:" << control << " = " << keybind << LL_ENDL;
+        if(!keybind.empty())
+        {
+            std::map<std::string, LLLocalizationData>::iterator iter = mLocalizations.find(keybind);
+            if(iter != mLocalizations.end()) {
+                keybind = iter->second.mLocalization;
+            }
+            // Debug text change for testing
+            keybind = keybind + " (Game Control)";
+            return keybind;
+        }
+    }
+    // Fallback to key binding if game control binding is not found
+    if (pKeyHandler && keybind.empty())
+    {
+        LLStringUtil::toLower(control);
+        keybind = pKeyHandler->getKeyBindingAsString(getMode(url), "game_control_" + control);
+        LL_DEBUGS() << "Key Binding Translate:" << control << " = " << keybind << LL_ENDL;
+        if(!keybind.empty())
+        {
+            // Debug text change for testing
+            keybind = keybind + " (Key Binding)";
+            return keybind;
+        }
+    }
+
+    return "Unbound Control: " + control;
+}
+
+std::string LLUrlEntryGameController::getTooltip(const std::string& url) const
+{
+    std::string control = getControlName(url);
+
+    std::map<std::string, LLLocalizationData>::const_iterator iter = mLocalizations.find(control);
+    if (iter != mLocalizations.end())
+    {
+        return iter->second.mTooltip;
+    }
+    return url;
+}
+
+std::string LLUrlEntryGameController::getControlName(const std::string& url) const
+{
+    std::string search = "/gamecontroller/";
+    size_t pos_start = url.find(search);
+    if (pos_start == std::string::npos)
+    {
+        return std::string();
+    }
+    pos_start += search.size();
+
+    size_t pos_end = url.find("?mode=");
+    if (pos_end == std::string::npos)
+    {
+        pos_end = url.size();
+    }
+    return url.substr(pos_start, pos_end - pos_start);
+}
+
+std::string LLUrlEntryGameController::getMode(const std::string& url) const
+{
+    std::string search = "?mode=";
+    size_t pos_start = url.find(search);
+    if (pos_start == std::string::npos)
+    {
+        return std::string();
+    }
+    pos_start += search.size();
+    return url.substr(pos_start, url.size() - pos_start);
+}
+
+void LLUrlEntryGameController::initLocalization()
+{
+    initLocalizationFromFile("control_table_contents_game_control.xml");
+    // TODO : Need to add localization for other game control bindings specifically axes
+}
+
+void LLUrlEntryGameController::initLocalizationFromFile(const std::string& filename)
 {
     LLXMLNodePtr xmlNode;
     LLScrollListCtrl::Contents contents;

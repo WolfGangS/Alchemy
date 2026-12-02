@@ -30,14 +30,17 @@
 
 #include "llfloater.h"
 
-class LLFloaterDestinations final :
+class LLFloaterDestinations final:
     public LLFloater
 {
+public:
+    AL_VIEW_TYPE(LLFloaterDestinations, LLFloater);
+private:
     friend class LLFloaterReg;
 private:
     LLFloaterDestinations(const LLSD& key);
-    /*virtual*/ ~LLFloaterDestinations();
-    /*virtual*/ BOOL postBuild();
+    ~LLFloaterDestinations();
+    bool postBuild() override;
 };
 
 #endif

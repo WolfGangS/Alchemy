@@ -39,34 +39,37 @@ class LLModalDialog;
 class LLModalDialog : public LLFloater
 {
 public:
-    LLModalDialog( const LLSD& key, BOOL modal = true );
+    AL_VIEW_TYPE(LLModalDialog, LLFloater);
+
+    LLModalDialog( const LLSD& key, bool modal = true, bool hide_others = true );
     virtual     ~LLModalDialog();
 
-    /*virtual*/ BOOL    postBuild();
+    /*virtual*/ bool    postBuild() override;
 
     /*virtual*/ void    openFloater(const LLSD& key = LLSD());
-    /*virtual*/ void    onOpen(const LLSD& key);
+    /*virtual*/ void    onOpen(const LLSD& key) override;
 
-    /*virtual*/ void    reshape(S32 width, S32 height, BOOL called_from_parent = TRUE);
+    /*virtual*/ void    reshape(S32 width, S32 height, bool called_from_parent = true) override;
 
-    /*virtual*/ BOOL    handleMouseDown(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL    handleMouseUp(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL    handleHover(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL    handleScrollWheel(S32 x, S32 y, S32 clicks);
-    /*virtual*/ BOOL    handleDoubleClick(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL    handleRightMouseDown(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL    handleKeyHere(KEY key, MASK mask );
+    /*virtual*/ bool    handleMouseDown(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ bool    handleMouseUp(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ bool    handleHover(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ bool    handleScrollWheel(S32 x, S32 y, LLScrollDelta delta) override;
+    /*virtual*/ bool    handleScrollHWheel(S32 x, S32 y, LLScrollDelta delta) override;
+    /*virtual*/ bool    handleDoubleClick(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ bool    handleRightMouseDown(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ bool    handleKeyHere(KEY key, MASK mask ) override;
 
-    /*virtual*/ void    setVisible(BOOL visible);
-    /*virtual*/ void    draw();
+    /*virtual*/ void    setVisible(bool visible) override;
+    /*virtual*/ void    draw() override;
 
-    BOOL            isModal() const { return mModal; }
+    bool            isModal() const { return mModal; }
     void            stopModal();
 
     static void     onAppFocusLost();
     static void     onAppFocusGained();
 
-    static S32      activeCount() { return sModalStack.size(); }
+    static S32      activeCount() { return static_cast<S32>(sModalStack.size()); }
     static void     shutdownModals();
 
 protected:
@@ -75,7 +78,8 @@ protected:
 private:
 
     LLFrameTimer    mVisibleTime;
-    const BOOL      mModal;
+    const bool      mModal;
+    const bool      mHideOthers;
 
     static std::list<LLModalDialog*> sModalStack;  // Top of stack is currently being displayed
 };

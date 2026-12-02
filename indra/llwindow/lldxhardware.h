@@ -30,50 +30,7 @@
 #include <map>
 
 #include "stdtypes.h"
-#include "llstring.h"
 #include "llsd.h"
-
-class LLVersion
-{
-public:
-    LLVersion();
-    BOOL set(const std::string &version_string);
-    S32 getField(const S32 field_num);
-protected:
-    std::string mVersionString;
-    S32 mFields[4];
-    BOOL mValid;
-};
-
-class LLDXDriverFile
-{
-public:
-    std::string dump();
-
-public:
-    std::string mFilepath;
-    std::string mName;
-    std::string mVersionString;
-    LLVersion mVersion;
-    std::string mDateString;
-};
-
-class LLDXDevice
-{
-public:
-    ~LLDXDevice();
-    std::string dump();
-
-    LLDXDriverFile *findDriver(const std::string &driver);
-public:
-    std::string mName;
-    std::string mPCIString;
-    std::string mVendorID;
-    std::string mDeviceID;
-
-    typedef std::map<std::string, LLDXDriverFile *> driver_file_map_t;
-    driver_file_map_t mDriverFiles;
-};
 
 
 class LLDXHardware
@@ -81,12 +38,7 @@ class LLDXHardware
 public:
     LLDXHardware();
 
-    void setWriteDebugFunc(void (*func)(const char*));
     void cleanup();
-
-    // Returns TRUE on success.
-    // vram_only TRUE does a "light" probe.
-    BOOL updateVRAM();
 
     // WMI can return multiple GPU drivers
     // specify which one to output
@@ -98,29 +50,37 @@ public:
     } EGPUVendor;
     std::string getDriverVersionWMI(EGPUVendor vendor);
 
-    S32 getVRAM() const { return mVRAM; }
-
     LLSD getDisplayInfo();
 
-    // Will get memory of best GPU in MB, return memory on sucsess, 0 on failure
-    // Note: WMI is not accurate in some cases
-    static U64 getMBVideoMemoryViaDXGI();
+    // Raise gGLManager.mVRAM to the DXGI video-memory budget when the GL
+    // vendor paths (AMD associations / NVX memory info) didn't report one —
+    // matters mainly for Intel iGPUs. Must run with GL initialized. Shared
+    // by LLWindowWin32's window thread (checkDXMem) and the SDL backend.
+    static void updateVRAMBudgetFromDXGI();
 
-    // Find a particular device that matches the following specs.
-    // Empty strings indicate that you don't care.
-    // You can separate multiple devices with '|' chars to indicate you want
-    // ANY of them to match and return.
-    // LLDXDevice *findDevice(const std::string &vendor, const std::string &devices);
+    // --- Shared D3D11 <-> OpenGL interop (WGL_NV_DX_interop2) ---
+    // One D3D11 device + one wglDXOpenDeviceNV interop device for the whole
+    // process, brought up once after the GL context and WGL extensions exist.
+    // The zero-copy CEF media surfaces share these instead of each creating their
+    // own. Must be called with the GL context current. Returns true if available.
+    // No-op / false on platforms without WGL_NV_DX_interop2.
+    bool initGLDXInterop();
+    void cleanupGLDXInterop();
+    // Whether initGLDXInterop() opens the interop at all: only accelerated media paint uses it, so the viewer says before
+    // the window is made whether that is on, and a change takes a restart. Off until set.
+    void setGLDXInteropWanted(bool wanted) { mGLDXInteropWanted = wanted; }
+    bool hasGLDXInterop() const { return mGLDXInteropDevice != nullptr; }
+    void* getD3DDevice() const { return mD3DDevice; }            // ID3D11Device1*
+    void* getD3DContext() const { return mD3DContext; }          // ID3D11DeviceContext*
+    void* getGLDXInteropDevice() const { return mGLDXInteropDevice; } // wglDXOpenDeviceNV handle
 
-    // std::string dumpDevices();
-public:
-    typedef std::map<std::string, LLDXDevice *> device_map_t;
-    // device_map_t mDevices;
-protected:
-    S32 mVRAM; // stored in megabytes
+private:
+    void* mD3DDevice = nullptr;
+    void* mD3DContext = nullptr;
+    void* mGLDXInteropDevice = nullptr;
+    bool  mGLDXInteropWanted = false;
 };
 
-extern void (*gWriteDebug)(const char* msg);
 extern LLDXHardware gDXHardware;
 
 #endif // LL_LLDXHARDWARE_H

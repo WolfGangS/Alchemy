@@ -35,10 +35,12 @@ class LLFloaterWhiteListEntry final :
     public LLFloater
 {
     public:
+    AL_VIEW_TYPE(LLFloaterWhiteListEntry, LLFloater);
+
         LLFloaterWhiteListEntry(const LLSD& key);
         ~LLFloaterWhiteListEntry();
 
-        BOOL postBuild();
+        bool postBuild() override;
 
     private:
         LLLineEditor* mWhiteListEdit;

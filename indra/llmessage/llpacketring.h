@@ -1,7 +1,15 @@
 /**
  * @file llpacketring.h
- * @brief definition of LLPacketRing class for implementing a resend,
- * drop, or delay in packet transmissions
+ * @brief LLPacketRing: a simple ring buffer for LLPacketBuffers.
+ *
+ * LLPacketRing stores incoming UDP packets that have already been received
+ * from the network socket. It has no socket or proxy awareness; callers
+ * push packets in with pushPacket() and retrieve them in FIFO order with
+ * popPacket().
+ *
+ * The ring starts at DEFAULT_BUFFER_RING_SIZE slots and grows in increments
+ * of BUFFER_RING_EXPANSION up to MAX_BUFFER_RING_SIZE.  Once full at the
+ * ceiling, pushPacket() refuses the incoming packet.
  *
  * $LicenseInfo:firstyear=2001&license=viewerlgpl$
  * Second Life Viewer Source Code
@@ -25,16 +33,12 @@
  * $/LicenseInfo$
  */
 
-#ifndef LL_LLPACKETRING_H
-#define LL_LLPACKETRING_H
+#pragma once
 
-#include <queue>
+#include <vector>
 
-#include "llhost.h"
 #include "llpacketbuffer.h"
-#include "llproxy.h"
-#include "llthrottle.h"
-#include "net.h"
+
 
 class LLPacketRing
 {
@@ -42,60 +46,35 @@ public:
     LLPacketRing();
     ~LLPacketRing();
 
-    void cleanup();
+    // Copy 'packet' onto the tail of the ring, growing the ring when it is
+    // full. A ring full at its ceiling leaves the packet out and returns
+    // false: the oldest packet it holds may be a reliable one already acked,
+    // which its sender would never send again.
+    bool pushPacket(const LLPacketBuffer& packet);
 
-    void dropPackets(U32);
-    void setDropPercentage (F32 percent_to_drop);
-    void setUseInThrottle(const BOOL use_throttle);
-    void setUseOutThrottle(const BOOL use_throttle);
-    void setInBandwidth(const F32 bps);
-    void setOutBandwidth(const F32 bps);
-    S32  receivePacket (S32 socket, char *datap);
-    S32  receiveFromRing (S32 socket, char *datap);
+    // Whether pushPacket() would take a packet now.
+    bool hasRoom() const;
 
-    BOOL sendPacket(int h_socket, char * send_buffer, S32 buf_size, const LLHost& host);
+    // Copy the head (oldest) packet into 'packet'.
+    // Returns true if a packet was available, false if the ring was empty.
+    bool popPacket(LLPacketBuffer& packet);
 
-    inline LLHost getLastSender();
-    inline LLHost getLastReceivingInterface();
+    S32 getNumBufferedPackets() const { return (S32)(mNumBufferedPackets); }
+    S32 getNumBufferedBytes()   const { return mNumBufferedBytes; }
 
-    S32 getAndResetActualInBits()               { S32 bits = mActualBitsIn; mActualBitsIn = 0; return bits;}
-    S32 getAndResetActualOutBits()              { S32 bits = mActualBitsOut; mActualBitsOut = 0; return bits;}
-protected:
-    BOOL mUseInThrottle;
-    BOOL mUseOutThrottle;
-
-    // For simulating a lower-bandwidth connection - BPS
-    LLThrottle mInThrottle;
-    LLThrottle mOutThrottle;
-
-    S32 mActualBitsIn;
-    S32 mActualBitsOut;
-    S32 mMaxBufferLength;           // How much data can we queue up before dropping data.
-    S32 mInBufferLength;            // Current incoming buffer length
-    S32 mOutBufferLength;           // Current outgoing buffer length
-
-    F32 mDropPercentage;            // % of packets to drop
-    U32 mPacketsToDrop;             // drop next n packets
-
-    std::queue<LLPacketBuffer *> mReceiveQueue;
-    std::queue<LLPacketBuffer *> mSendQueue;
-
-    LLHost mLastSender;
-    LLHost mLastReceivingIF;
+    // Ratio of buffered packets to DEFAULT_BUFFER_RING_SIZE (0 = empty, 1 = nominal full).
+    F32 getBufferLoadRate() const;
 
 private:
-    BOOL sendPacketImpl(int h_socket, const char * send_buffer, S32 buf_size, const LLHost& host);
+    // Returns true if the ring was expanded, false if already at the ceiling.
+    bool expandRing();
+
+    std::vector<LLPacketBuffer*> mRing;
+    S16 mHeadIndex          { 0 };
+    S16 mNumBufferedPackets { 0 };
+    S32 mNumBufferedBytes   { 0 };
+
+    S32  mLeftOutSinceWarning { 0 };
+    F64  mLastLeftOutWarning  { 0.0 };
+    bool mWarnedLeftOut       { false };
 };
-
-
-inline LLHost LLPacketRing::getLastSender()
-{
-    return mLastSender;
-}
-
-inline LLHost LLPacketRing::getLastReceivingInterface()
-{
-    return mLastReceivingIF;
-}
-
-#endif

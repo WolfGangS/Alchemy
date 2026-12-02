@@ -46,8 +46,6 @@
 #include "llassettype.h"
 #include "lluuid.h"
 
-#include <boost/make_shared.hpp>
-
 ///
 /// The base llcorehttp library implements many HTTP idioms
 /// used in the viewer but not all.  That library intentionally
@@ -60,8 +58,8 @@
 namespace LLCoreHttpUtil
 {
 /// Allow access to to the property settings methods.
-typedef boost::function<bool(const std::string &)> BoolSettingQuery_t;
-typedef boost::function<void(const std::string &, bool, const std::string &)> BoolSettingUpdate_t;
+typedef std::function<bool(const std::string &)> BoolSettingQuery_t;
+typedef std::function<void(const std::string &, bool, const std::string &)> BoolSettingUpdate_t;
 
 void setPropertyMethods(BoolSettingQuery_t queryfn, BoolSettingUpdate_t updatefn);
 
@@ -261,7 +259,7 @@ inline LLCore::HttpHandle requestPatchWithLLSD(LLCore::HttpRequest::ptr_t & requ
 ///                      +- ["url"]     - The URL used to make the call.
 ///                      +- ["headers"] - A map of name name value pairs with the HTTP headers.
 ///
-class HttpCoroHandler : public LLCore::HttpHandler
+class HttpCoroHandler : public LLCore::HttpHandler, public std::enable_shared_from_this<HttpCoroHandler>
 {
 public:
 
@@ -274,20 +272,25 @@ public:
 
     virtual void onCompleted(LLCore::HttpHandle handle, LLCore::HttpResponse * response);
 
-    inline LLEventStream &getReplyPump()
-    {
-        return mReplyPump;
-    }
+    /// Suspend the calling coroutine until the reply is posted to its pump, and return it.
+    /// Main thread, as the reply is.
+    LLSD suspendUntilReply();
 
 protected:
     /// this method may modify the status value
-    virtual LLSD handleSuccess(LLCore::HttpResponse * response, LLCore::HttpStatus &status) = 0;
-    virtual LLSD parseBody(LLCore::HttpResponse *response, bool &success) = 0;
+    virtual LLSD handleSuccess(LLCore::HttpResponse * response, LLCore::HttpStatus &status) const = 0;
+    virtual LLSD parseBody(LLCore::HttpResponse *response, bool &success) const = 0;
 
 private:
-    void buildStatusEntry(LLCore::HttpResponse *response, LLCore::HttpStatus status, LLSD &result);
+    void buildStatusEntry(LLCore::HttpResponse *response, LLCore::HttpStatus status, LLSD &result) const;
+    void replyPost(LLCore::HttpResponse* response, LLCore::HttpStatus& status, LLSD& result);
 
     LLEventStream &mReplyPump;
+    // The pump is the waiting coroutine's, gone with it if it ends first -- stopped as the
+    // viewer quits, say -- while a reply parsed on the General queue is still on its way, and
+    // its name is then free for the next coroutine's. The reply is posted only while a
+    // coroutine waits on the pump in suspendUntilReply: the pump outlives every such wait.
+    bool mWaiting = false;
 };
 
 //=========================================================================
@@ -304,7 +307,8 @@ private:
 /// the request if they have not been previously specified in a supplied
 /// HttpHeaders object:
 ///     "Accept=application/llsd+xml"
-///     "X-SecondLife-UDP-Listen-Port=###"
+///     "Content-Type=application/llsd+xml"
+///     "X-SecondLife-UDP-Listen-Port=###" (to the grid only, see Destination)
 ///
 class HttpCoroutineAdapter
 {
@@ -322,7 +326,18 @@ public:
     typedef std::shared_ptr<HttpCoroutineAdapter> ptr_t;
     typedef std::weak_ptr<HttpCoroutineAdapter>   wptr_t;
 
-    HttpCoroutineAdapter(const std::string &name, LLCore::HttpRequest::policy_t policyId);
+    /// Who the requests go to. The simulator matches a capability request to
+    /// the viewer's circuit by the UDP port it listens on, so the grid is told
+    /// it; a server outside the grid, which a parcel's media or a translation
+    /// provider names, is not.
+    enum class Destination
+    {
+        Grid,
+        Outside
+    };
+
+    HttpCoroutineAdapter(std::string name, LLCore::HttpRequest::policy_t policyId,
+                         Destination destination = Destination::Grid);
     ~HttpCoroutineAdapter();
 
     /// Execute a Post transaction on the supplied URL and yield execution of
@@ -377,7 +392,7 @@ public:
         const std::string & url, std::string fileName,
         LLCore::HttpHeaders::ptr_t &headers)
     {
-        return postFileAndSuspend(request, url, std::move(fileName),
+        return postFileAndSuspend(request, url, fileName,
             std::make_shared<LLCore::HttpOptions>(), headers);
     }
 
@@ -391,7 +406,7 @@ public:
         const std::string & url, LLUUID assetId, LLAssetType::EType assetType,
         LLCore::HttpHeaders::ptr_t &headers)
     {
-        return postFileAndSuspend(request, url, std::move(assetId), assetType,
+        return postFileAndSuspend(request, url, assetId, assetType,
             std::make_shared<LLCore::HttpOptions>(), headers);
     }
 
@@ -484,7 +499,6 @@ public:
             std::make_shared<LLCore::HttpOptions>(),
             headers);
     }
-
 
     /// Execute a DELETE transaction on the supplied URL and yield execution of
     /// the coroutine until a result is available.
@@ -587,21 +601,21 @@ public:
     /// should match this form.
     /// @sa callbackHttpGet
     /// @sa callbackHttpPost
-    typedef boost::function<void(const LLSD &)> completionCallback_t;
+    typedef std::function<void(const LLSD &)> completionCallback_t;
 
-    static void callbackHttpGet(const std::string &url, LLCore::HttpRequest::policy_t policyId, completionCallback_t success = NULL, completionCallback_t failure = NULL);
-    static void callbackHttpGet(const std::string &url, completionCallback_t success = NULL, completionCallback_t failure = NULL)
+    static void callbackHttpGet(const std::string &url, LLCore::HttpRequest::policy_t policyId, completionCallback_t success = nullptr, completionCallback_t failure = nullptr);
+    static void callbackHttpGet(const std::string &url, completionCallback_t success = nullptr, completionCallback_t failure = nullptr)
     {
         callbackHttpGet(url, LLCore::HttpRequest::DEFAULT_POLICY_ID, success, failure);
     }
-    static void callbackHttpPost(const std::string &url, LLCore::HttpRequest::policy_t policyId, const LLSD &postData, completionCallback_t success = NULL, completionCallback_t failure = NULL);
-    static void callbackHttpPost(const std::string &url, const LLSD &postData, completionCallback_t success = NULL, completionCallback_t failure = NULL)
+    static void callbackHttpPost(const std::string &url, LLCore::HttpRequest::policy_t policyId, const LLSD &postData, completionCallback_t success = nullptr, completionCallback_t failure = nullptr);
+    static void callbackHttpPost(const std::string &url, const LLSD &postData, completionCallback_t success = nullptr, completionCallback_t failure = nullptr)
     {
         callbackHttpPost(url, LLCore::HttpRequest::DEFAULT_POLICY_ID, postData, success, failure);
     }
 
-    static void callbackHttpDel(const std::string &url, LLCore::HttpRequest::policy_t policyId, completionCallback_t success = NULL,
-                            completionCallback_t failure = NULL);
+    static void callbackHttpDel(const std::string& url, LLCore::HttpRequest::policy_t policyId, completionCallback_t success = nullptr,
+                            completionCallback_t failure = nullptr);
 
     /// Generic Get and post routines for HTTP via coroutines.
     /// These static methods do all required setup for the GET or POST operation.
@@ -670,6 +684,7 @@ private:
 
     std::string                     mAdapterName;
     LLCore::HttpRequest::policy_t   mPolicyId;
+    Destination                     mDestination;
 
     LLCore::HttpHandle              mYieldingHandle;
     LLCore::HttpRequest::wptr_t     mWeakRequest;

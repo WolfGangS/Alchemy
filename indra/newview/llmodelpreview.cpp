@@ -30,9 +30,10 @@
 
 #include "llmodelloader.h"
 #include "lldaeloader.h"
-#include "llgltfloader.h"
+#include "gltf/llgltfloader.h"
 #include "llfloatermodelpreview.h"
 
+#include "almeshsimplifier.h"
 #include "llagent.h"
 #include "llanimationstates.h"
 #include "llcallbacklist.h"
@@ -40,9 +41,9 @@
 #include "lldrawable.h"
 #include "llface.h"
 #include "lliconctrl.h"
+#include "lljointdata.h"
 #include "llmatrix4a.h"
 #include "llmeshrepository.h"
-#include "llmeshoptimizer.h"
 #include "llrender.h"
 #include "llsdutil_math.h"
 #include "llskinningutil.h"
@@ -59,7 +60,6 @@
 #include "llviewertexteditor.h"
 #include "llviewertexturelist.h"
 #include "llvoavatar.h"
-#include "llworld.h"
 #include "pipeline.h"
 
 // ui controls (from floater)
@@ -93,15 +93,16 @@ static const F32 PREVIEW_ZOOM_LIMIT(10.f);
 static const std::string DEFAULT_PHYSICS_MESH_NAME = "default_physics_shape";
 
 const F32 SKIN_WEIGHT_CAMERA_DISTANCE = 16.f;
+
 LLViewerFetchedTexture* bindMaterialDiffuseTexture(const LLImportMaterial& material)
 {
-    LLViewerFetchedTexture *texture = LLViewerTextureManager::getFetchedTexture(material.getDiffuseMap(), FTT_DEFAULT, TRUE, LLGLTexture::BOOST_PREVIEW);
+    LLViewerFetchedTexture *texture = LLViewerTextureManager::getFetchedTexture(material.getDiffuseMap(), FTT_DEFAULT, true, LLGLTexture::BOOST_PREVIEW);
 
     if (texture)
     {
         if (texture->getDiscardLevel() > -1)
         {
-            gGL.getTexUnit(0)->bind(texture, true);
+            gGL.getTextureSlot(0)->bindSampled(texture, ALSamplers::AnisoWrap, true);
             return texture;
         }
     }
@@ -132,28 +133,21 @@ std::string getLodSuffix(S32 lod)
     return suffix;
 }
 
-void FindModel(LLModelLoader::scene& scene, const std::string& name_to_match, LLModel*& baseModelOut, LLMatrix4& matOut)
+static bool FindModel(const LLModelLoader::scene& scene, const std::string& name_to_match, LLModel*& baseModelOut, LLMatrix4& matOut)
 {
-    LLModelLoader::scene::iterator base_iter = scene.begin();
-    bool found = false;
-    while (!found && (base_iter != scene.end()))
+    for (const auto& scene_pair : scene)
     {
-        matOut = base_iter->first;
-
-        LLModelLoader::model_instance_list::iterator base_instance_iter = base_iter->second.begin();
-        while (!found && (base_instance_iter != base_iter->second.end()))
+        for (const auto& model_iter : scene_pair.second)
         {
-            LLModelInstance& base_instance = *base_instance_iter++;
-            LLModel* base_model = base_instance.mModel;
-
-            if (base_model && (base_model->mLabel == name_to_match))
+            if (model_iter.mModel && (model_iter.mModel->mLabel == name_to_match))
             {
-                baseModelOut = base_model;
-                return;
+                baseModelOut = model_iter.mModel;
+                matOut = scene_pair.first;
+                return true;
             }
         }
-        base_iter++;
     }
+    return false;
 }
 
 //-----------------------------------------------------------------------------
@@ -161,7 +155,7 @@ void FindModel(LLModelLoader::scene& scene, const std::string& name_to_match, LL
 //-----------------------------------------------------------------------------
 
 LLModelPreview::LLModelPreview(S32 width, S32 height, LLFloater* fmp)
-    : LLViewerDynamicTexture(width, height, 3, ORDER_MIDDLE, FALSE), LLMutex()
+    : LLViewerDynamicTexture(width, height, 3, ORDER_MIDDLE), LLMutex()
     , mLodsQuery()
     , mLodsWithParsingError()
     , mPelvisZOffset(0.0f)
@@ -170,23 +164,25 @@ LLModelPreview::LLModelPreview(S32 width, S32 height, LLFloater* fmp)
     , mPhysicsSearchLOD(LLModel::LOD_PHYSICS)
     , mResetJoints(false)
     , mModelNoErrors(true)
+    , mLoading(false)
+    , mModelLoader(nullptr)
     , mLastJointUpdate(false)
     , mFirstSkinUpdate(true)
     , mHasDegenerate(false)
-    , mImporterDebug(LLCachedControl<bool>(gSavedSettings, "ImporterDebug", false))
+    , mNumOfFetchingTextures(0)
+    , mTexturesNeedScaling(false)
+    , mImporterDebug(LLCachedControl<bool>(gSavedSettings, "ImporterDebugVerboseLogging", false))
 {
-    mNeedsUpdate = TRUE;
+    mNeedsUpdate = true;
     mCameraDistance = 0.f;
     mCameraYaw = 0.f;
     mCameraPitch = 0.f;
     mCameraZoom = 1.f;
     mTextureName = 0;
     mPreviewLOD = 0;
-    mModelLoader = NULL;
     mMaxTriangleLimit = 0;
     mDirty = false;
     mGenLOD = false;
-    mLoading = false;
     mLookUpLodFiles = false;
     mLoadState = LLModelLoader::STARTING;
     mGroup = 0;
@@ -212,9 +208,13 @@ LLModelPreview::LLModelPreview(S32 width, S32 height, LLFloater* fmp)
 
 LLModelPreview::~LLModelPreview()
 {
+    LLMutexLock lock(this);
+
     if (mModelLoader)
     {
         mModelLoader->shutdown();
+        mModelLoader = NULL;
+        mLoading = false;
     }
 
     if (mPreviewAvatar)
@@ -230,8 +230,11 @@ LLModelPreview::~LLModelPreview()
     {
         clearModel(i);
     }
+    mSimplifiers.clear();
     mBaseModel.clear();
     mBaseScene.clear();
+
+    LLLoadedCallbackEntry::cleanUpCallbackList(&mCallbackTextureList);
 }
 
 void LLModelPreview::updateDimentionsAndOffsets()
@@ -242,7 +245,7 @@ void LLModelPreview::updateDimentionsAndOffsets()
 
     std::set<LLModel*> accounted;
 
-    mPelvisZOffset = mFMP ? mFMP->childGetValue("pelvis_offset").asReal() : 3.0f;
+    mPelvisZOffset = mFMP ? (F32)mFMP->childGetValue("pelvis_offset").asReal() : 3.0f;
 
     if (mFMP && mFMP->childGetValue("upload_joints").asBoolean())
     {
@@ -262,7 +265,7 @@ void LLModelPreview::updateDimentionsAndOffsets()
             accounted.insert(instance.mModel);
 
             // update instance skin info for each lods pelvisZoffset
-            for (int j = 0; j<LLModel::NUM_LODS; ++j)
+            for (int j = 0; j < LLModel::NUM_LODS; ++j)
             {
                 if (instance.mLOD[j])
                 {
@@ -272,9 +275,16 @@ void LLModelPreview::updateDimentionsAndOffsets()
         }
     }
 
-    F32 scale = mFMP ? mFMP->childGetValue("import_scale").asReal()*2.f : 2.f;
+    F32 scale = mFMP ? (F32)mFMP->childGetValue("import_scale").asReal()*2.f : 2.f;
 
     mDetailsSignal((F32)(mPreviewScale[0] * scale), (F32)(mPreviewScale[1] * scale), (F32)(mPreviewScale[2] * scale));
+
+    // <SK:Nexii> Mesh uploader pivot: metres follow the model's size
+    if (LLFloaterModelPreview::sInstance && LLFloaterModelPreview::sInstance->mModelPreview == this)
+    {
+        LLFloaterModelPreview::sInstance->updatePivotControls();
+    }
+    // </SK:Nexii>
 
     updateStatusMessages();
 }
@@ -293,17 +303,18 @@ void LLModelPreview::rebuildUploadData()
 
     LLSpinCtrl* scale_spinner = mFMP->getChild<LLSpinCtrl>("import_scale");
 
-    F32 scale = scale_spinner->getValue().asReal();
+    F32 scale = (F32)scale_spinner->getValue().asReal();
+    mPivotScale = scale; // <SK:Nexii> Mesh uploader pivot: the scale the transforms below carry
 
     LLMatrix4 scale_mat;
     scale_mat.initScale(LLVector3(scale, scale, scale));
 
     F32 max_scale = 0.f;
 
-    BOOL legacyMatching = gSavedSettings.getBOOL("ImporterLegacyMatching");
+    bool legacyMatching = gSavedSettings.getBOOL("ImporterLegacyMatching");
     U32 load_state = 0;
 
-    for (LLModelLoader::scene::iterator iter = mBaseScene.begin(); iter != mBaseScene.end(); ++iter)
+    for (auto iter = mBaseScene.begin(); iter != mBaseScene.end(); ++iter)
     { //for each transform in scene
         LLMatrix4 mat = iter->first;
 
@@ -322,10 +333,8 @@ void LLModelPreview::rebuildUploadData()
 
         mat *= scale_mat;
 
-        for (LLModelLoader::model_instance_list::iterator model_iter = iter->second.begin(); model_iter != iter->second.end();)
-        { // for each instance with said transform applied
-            LLModelInstance instance = *model_iter++;
-
+        for (LLModelInstance& instance : iter->second)
+        { //for each instance with said transform applied
             LLModel* base_model = instance.mModel;
 
             if (base_model && !requested_name.empty())
@@ -357,7 +366,7 @@ void LLModelPreview::rebuildUploadData()
                     }
                     else
                     {
-                        //Physics can be inherited from other LODs or loaded, so we need to adjust what extension we are searching for
+                        // Physics can be inherited from other LODs or loaded, so we need to adjust what extension we are searching for
                         extensionLOD = mPhysicsSearchLOD;
                     }
 
@@ -368,9 +377,9 @@ void LLModelPreview::rebuildUploadData()
                         name_to_match += toAdd;
                     }
 
-                    FindModel(mScene[i], name_to_match, lod_model, transform);
+                    bool found = FindModel(mScene[i], name_to_match, lod_model, transform);
 
-                    if (!lod_model && i != LLModel::LOD_PHYSICS)
+                    if (!found && i != LLModel::LOD_PHYSICS)
                     {
                         if (mImporterDebug)
                         {
@@ -383,7 +392,7 @@ void LLModelPreview::rebuildUploadData()
                         }
 
                         int searchLOD = (i > LLModel::LOD_HIGH) ? LLModel::LOD_HIGH : i;
-                        while ((searchLOD <= LLModel::LOD_HIGH) && !lod_model)
+                        for (; searchLOD <= LLModel::LOD_HIGH; ++searchLOD)
                         {
                             std::string name_to_match = instance.mLabel;
                             llassert(!name_to_match.empty());
@@ -397,8 +406,8 @@ void LLModelPreview::rebuildUploadData()
 
                             // See if we can find an appropriately named model in LOD 'searchLOD'
                             //
-                            FindModel(mScene[searchLOD], name_to_match, lod_model, transform);
-                            searchLOD++;
+                            if (FindModel(mScene[searchLOD], name_to_match, lod_model, transform))
+                                break;
                         }
                     }
                 }
@@ -543,6 +552,29 @@ void LLModelPreview::rebuildUploadData()
             }
             instance.mTransform = mat;
             mUploadData.push_back(instance);
+
+            // if uploading textures, make sure textures are present
+            if (mFMP->childGetValue("upload_textures").asBoolean()) // too early to cheack if still loading
+            {
+                for (auto& mat_pair : instance.mMaterial)
+                {
+                    LLImportMaterial& material = mat_pair.second;
+
+                    if (material.mDiffuseMapFilename.size())
+                    {
+                        LLViewerFetchedTexture* texture = LLMeshUploadThread::FindViewerTexture(material);
+                        if (texture && texture->isMissingAsset())
+                        {
+                            // in case user provided a missing file later
+                            texture->setIsMissingAsset(false);
+                            texture->setLoadedCallback(LLModelPreview::textureLoadedCallback, 0, true, false, new LLHandle<LLModelPreview>(getHandle()), &mCallbackTextureList, false);
+                            texture->forceToSaveRawImage(0, F32_MAX);
+                            texture->updateFetch();
+                            mNumOfFetchingTextures++;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -553,7 +585,7 @@ void LLModelPreview::rebuildUploadData()
         for (U32 model_ind = 0; model_ind < mModel[lod].size(); ++model_ind)
         {
             bool found_model = false;
-            for (LLMeshUploadThread::instance_list::iterator iter = mUploadData.begin(); iter != mUploadData.end(); ++iter)
+            for (LLMeshUploadThread::instance_list_t::iterator iter = mUploadData.begin(); iter != mUploadData.end(); ++iter)
             {
                 LLModelInstance& instance = *iter;
                 if (instance.mLOD[lod] == mModel[lod][model_ind])
@@ -592,7 +624,7 @@ void LLModelPreview::rebuildUploadData()
         setLoadState(LLModelLoader::DONE);
     }
 
-    F32 max_import_scale = (LLWorld::getInstance()->getRegionMaxPrimScale() - 0.1f)/max_scale;
+    F32 max_import_scale = (DEFAULT_MAX_PRIM_SCALE - 0.1f) / max_scale;
 
     F32 max_axis = llmax(mPreviewScale.mV[0], mPreviewScale.mV[1]);
     max_axis = llmax(max_axis, mPreviewScale.mV[2]);
@@ -608,6 +640,7 @@ void LLModelPreview::rebuildUploadData()
         scale_spinner->setValue(max_import_scale);
     }
 
+    updatePivotHold(); // <SK:Nexii> Mesh uploader pivot: the offsets an upload takes follow the data just built
 }
 
 void LLModelPreview::saveUploadData(bool save_skinweights, bool save_joint_positions, bool lock_scale_if_joint_position)
@@ -669,7 +702,7 @@ void LLModelPreview::saveUploadData(const std::string& filename,
                 save_skinweights,
                 save_joint_positions,
                 lock_scale_if_joint_position,
-                FALSE, TRUE, instance.mModel->mSubmodelID);
+                LLModel::WRITE_BINARY, true, instance.mModel->mSubmodelID);
 
             data["mesh"][instance.mModel->mLocalID] = str.str();
         }
@@ -693,6 +726,7 @@ void LLModelPreview::clearModel(S32 lod)
     mVertexBuffer[lod].clear();
     mModel[lod].clear();
     mScene[lod].clear();
+    dropFacesCopiesOfLostModels();
 }
 
 void LLModelPreview::getJointAliases(JointMap& joint_map)
@@ -731,6 +765,10 @@ void LLModelPreview::loadModel(std::string filename, S32 lod, bool force_disable
         LL_WARNS() << out.str() << LL_ENDL;
         LLFloaterModelPreview::addStringToLog(out, true);
         assert(lod >= LLModel::LOD_IMPOSTOR && lod < LLModel::NUM_LODS);
+        if (mModelLoader == nullptr)
+        {
+            mLoading = false;
+        }
         return;
     }
 
@@ -758,8 +796,12 @@ void LLModelPreview::loadModel(std::string filename, S32 lod, bool force_disable
 
     mLODFile[lod] = filename;
 
-    std::map<std::string, std::string> joint_alias_map;
+    std::map<std::string, std::string, std::less<>> joint_alias_map;
     getJointAliases(joint_alias_map);
+
+    LLHandle<LLModelPreview> preview_handle = getHandle();
+    auto load_textures_cb =
+            [preview_handle](LLImportMaterial& material, void* opaque) { return LLModelPreview::loadTextures(material, preview_handle); };
 
     // three possible file extensions, .dae .gltf .glb
     // check for .dae and if not then assume one of the .gl??
@@ -772,7 +814,7 @@ void LLModelPreview::loadModel(std::string filename, S32 lod, bool force_disable
             lod,
             &LLModelPreview::loadedCallback,
             &LLModelPreview::lookupJointByName,
-            &LLModelPreview::loadTextures,
+            load_textures_cb,
             &LLModelPreview::stateChangedCallback,
             this,
             mJointTransformMap,
@@ -780,23 +822,29 @@ void LLModelPreview::loadModel(std::string filename, S32 lod, bool force_disable
             joint_alias_map,
             LLSkinningUtil::getMaxJointCount(),
             gSavedSettings.getU32("ImporterModelLimit"),
+            gSavedSettings.getU32("ImporterDebugMode"),
             gSavedSettings.getBOOL("ImporterPreprocessDAE"));
     }
     else
     {
+        LLVOAvatar* av = getPreviewAvatar();
+        std::vector<LLJointData> viewer_skeleton;
+        av->getJointMatricesAndHierarhy(viewer_skeleton);
         mModelLoader = new LLGLTFLoader(
             filename,
             lod,
             &LLModelPreview::loadedCallback,
             &LLModelPreview::lookupJointByName,
-            &LLModelPreview::loadTextures,
+            load_textures_cb,
             &LLModelPreview::stateChangedCallback,
             this,
             mJointTransformMap,
             mJointsFromNode,
             joint_alias_map,
             LLSkinningUtil::getMaxJointCount(),
-            gSavedSettings.getU32("ImporterModelLimit"));
+            gSavedSettings.getU32("ImporterModelLimit"),
+            gSavedSettings.getU32("ImporterDebugMode"),
+            viewer_skeleton);
     }
 
     if (force_disable_slm)
@@ -882,14 +930,16 @@ void LLModelPreview::clearIncompatible(S32 lod)
 
                 if (i == LLModel::LOD_HIGH)
                 {
+                    mSimplifiers.clear();
                     mBaseModel = mModel[lod];
                     mBaseScene = mScene[lod];
-                    mVertexBuffer[5].clear();
+                    mVertexBuffer[LLModel::NUM_LODS].clear();
                     replaced_base_model = true;
                 }
             }
         }
     }
+    dropFacesCopiesOfLostModels();
 
     if (replaced_base_model && !mGenLOD)
     {
@@ -920,6 +970,12 @@ void LLModelPreview::clearIncompatible(S32 lod)
                     mLodsQuery.push_back(i);
                 }
             }
+        }
+
+        if (!mLodsQuery.empty())
+        {
+            // What the fee was quoted for is being made again.
+            mModelUpdatedSignal(true);
         }
 
         // Subscribe if we have pending work and not subscribed yet
@@ -959,10 +1015,13 @@ void LLModelPreview::loadModelCallback(S32 loaded_lod)
     setRigValidForJointPositionUpload(mModelLoader->isRigValidForJointPositionUpload());
     setLegacyRigFlags(mModelLoader->getLegacyRigFlags());
 
+    mTexturesNeedScaling |= mModelLoader->mTexturesNeedScaling;
     mModelLoader->loadTextures();
+    warnTextureScaling();
 
     if (loaded_lod == -1)
     { //populate all LoDs from model loader scene
+        mSimplifiers.clear();
         mBaseModel.clear();
         mBaseScene.clear();
 
@@ -1041,9 +1100,7 @@ void LLModelPreview::loadModelCallback(S32 loaded_lod)
             {
                 fmp->enableViewOption("show_joint_overrides");
                 mViewOption["show_joint_overrides"] = true;
-                fmp->childSetValue("show_joint_overrides", true);
                 fmp->enableViewOption("show_joint_positions");
-                fmp->childSetValue("show_joint_positions", true);
                 mViewOption["show_joint_positions"] = true;
                 fmp->childSetValue("upload_joints", true);
             }
@@ -1105,10 +1162,11 @@ void LLModelPreview::loadModelCallback(S32 loaded_lod)
                 mGenLOD = true;
             }
 
+            mSimplifiers.clear();
             mBaseModel = mModel[loaded_lod];
 
             mBaseScene = mScene[loaded_lod];
-            mVertexBuffer[5].clear();
+            mVertexBuffer[LLModel::NUM_LODS].clear();
         }
         else
         {
@@ -1120,18 +1178,18 @@ void LLModelPreview::loadModelCallback(S32 loaded_lod)
                 mDefaultPhysicsShapeP = out_model;
                 mWarnOfUnmatchedPhyicsMeshes = true;
             }
-            BOOL legacyMatching = gSavedSettings.getBOOL("ImporterLegacyMatching");
+            bool legacyMatching = gSavedSettings.getBOOL("ImporterLegacyMatching");
             if (!legacyMatching)
             {
                 if (!mBaseModel.empty())
                 {
-                    BOOL name_based = FALSE;
-                    BOOL has_submodels = FALSE;
+                    bool name_based = false;
+                    bool has_submodels = false;
                     for (U32 idx = 0; idx < mBaseModel.size(); ++idx)
                     {
                         if (mBaseModel[idx]->mSubmodelID)
                         { // don't do index-based renaming when the base model has submodels
-                            has_submodels = TRUE;
+                            has_submodels = true;
                             if (mImporterDebug)
                             {
                                 std::ostringstream out;
@@ -1149,15 +1207,14 @@ void LLModelPreview::loadModelCallback(S32 loaded_lod)
 
                         LLModel* found_model = NULL;
                         LLMatrix4 transform;
-                        FindModel(mBaseScene, loaded_name, found_model, transform);
-                        if (found_model)
+                        if (FindModel(mBaseScene, loaded_name, found_model, transform))
                         { // don't rename correctly named models (even if they are placed in a wrong order)
-                            name_based = TRUE;
+                            name_based = true;
                         }
 
                         if (mModel[loaded_lod][idx]->mSubmodelID)
                         { // don't rename the models when loaded LOD model has submodels
-                            has_submodels = TRUE;
+                            has_submodels = true;
                         }
                     }
 
@@ -1224,7 +1281,7 @@ void LLModelPreview::loadModelCallback(S32 loaded_lod)
     {
         if (!mBaseModel.empty())
         {
-            const std::string& model_name = mBaseModel[0]->getName();
+            std::string model_name = mBaseModel.front()->getName();
             LLLineEditor* description_form = mFMP->getChild<LLLineEditor>("description_form");
             if (description_form->getText().empty())
             {
@@ -1236,6 +1293,7 @@ void LLModelPreview::loadModelCallback(S32 loaded_lod)
             LLFloaterModelPreview::addStringToLog("ModelLoaded", args, false, loaded_lod);
         }
     }
+    dropFacesCopiesOfLostModels();
     refresh();
 
     mModelLoadedSignal();
@@ -1245,6 +1303,8 @@ void LLModelPreview::loadModelCallback(S32 loaded_lod)
 
 void LLModelPreview::resetPreviewTarget()
 {
+    LLMutexLock lock(this);
+
     if (mModelLoader)
     {
         mPreviewTarget = (mModelLoader->mExtents[0] + mModelLoader->mExtents[1]) * 0.5f;
@@ -1266,47 +1326,46 @@ void LLModelPreview::generateNormals()
         return;
     }
 
-    F32 angle_cutoff = mFMP->childGetValue("crease_angle").asReal();
+    F32 angle_cutoff = (F32)mFMP->childGetValue("crease_angle").asReal();
+
+    // The faces rewritten here may be the base models', as their
+    // simplifiers took them.
+    mSimplifiers.clear();
 
     mRequestedCreaseAngle[which_lod] = angle_cutoff;
 
     angle_cutoff *= DEG_TO_RAD;
 
-    if (which_lod == 3 && !mBaseModel.empty())
+    // Every model's faces are copied before any is rewritten: the base's
+    // models are the high LOD's own.
+    const auto keep = [](faces_copy_t& copy, const LLModelLoader::model_list& models)
     {
-        if (mBaseModelFacesCopy.empty())
+        for (const LLPointer<LLModel>& model : models)
         {
-            mBaseModelFacesCopy.reserve(mBaseModel.size());
-            for (LLModelLoader::model_list::iterator it = mBaseModel.begin(), itE = mBaseModel.end(); it != itE; ++it)
+            if (std::none_of(copy.begin(), copy.end(), [&](const faces_copy_t::value_type& kept) { return kept.first == model; }))
             {
                 v_LLVolumeFace_t faces;
-                (*it)->copyFacesTo(faces);
-                mBaseModelFacesCopy.push_back(faces);
+                model->copyFacesTo(faces);
+                copy.emplace_back(model, std::move(faces));
             }
         }
+    };
+    keep(mModelFacesCopy[which_lod], mModel[which_lod]);
+
+    if (which_lod == 3 && !mBaseModel.empty())
+    {
+        keep(mBaseModelFacesCopy, mBaseModel);
 
         for (LLModelLoader::model_list::iterator it = mBaseModel.begin(), itE = mBaseModel.end(); it != itE; ++it)
         {
             (*it)->generateNormals(angle_cutoff);
         }
 
-        mVertexBuffer[5].clear();
-    }
-
-    bool perform_copy = mModelFacesCopy[which_lod].empty();
-    if (perform_copy) {
-        mModelFacesCopy[which_lod].reserve(mModel[which_lod].size());
+        mVertexBuffer[LLModel::NUM_LODS].clear();
     }
 
     for (LLModelLoader::model_list::iterator it = mModel[which_lod].begin(), itE = mModel[which_lod].end(); it != itE; ++it)
     {
-        if (perform_copy)
-        {
-            v_LLVolumeFace_t faces;
-            (*it)->copyFacesTo(faces);
-            mModelFacesCopy[which_lod].push_back(faces);
-        }
-
         (*it)->generateNormals(angle_cutoff);
     }
 
@@ -1325,464 +1384,78 @@ void LLModelPreview::restoreNormals()
         return;
     }
 
-    if (!mBaseModelFacesCopy.empty())
+    // The faces restored here may be the base models', as in
+    // generateNormals.
+    mSimplifiers.clear();
+
+    // Each model takes back its own faces, whatever the LOD's models are now.
+    const auto restore = [](faces_copy_t& copy)
     {
-        llassert(mBaseModelFacesCopy.size() == mBaseModel.size());
-
-        vv_LLVolumeFace_t::const_iterator itF = mBaseModelFacesCopy.begin();
-        for (LLModelLoader::model_list::iterator it = mBaseModel.begin(), itE = mBaseModel.end(); it != itE; ++it, ++itF)
+        for (const faces_copy_t::value_type& kept : copy)
         {
-            (*it)->copyFacesFrom((*itF));
+            kept.first->copyFacesFrom(kept.second);
         }
-
-        mBaseModelFacesCopy.clear();
-    }
-
-    if (!mModelFacesCopy[which_lod].empty())
-    {
-        vv_LLVolumeFace_t::const_iterator itF = mModelFacesCopy[which_lod].begin();
-        for (LLModelLoader::model_list::iterator it = mModel[which_lod].begin(), itE = mModel[which_lod].end(); it != itE; ++it, ++itF)
-        {
-            (*it)->copyFacesFrom((*itF));
-        }
-
-        mModelFacesCopy[which_lod].clear();
-    }
+        copy.clear();
+    };
+    restore(mBaseModelFacesCopy);
+    restore(mModelFacesCopy[which_lod]);
 
     mVertexBuffer[which_lod].clear();
     refresh();
     updateStatusMessages();
 }
 
-// Runs per object, but likely it is a better way to run per model+submodels
-// returns a ratio of base model indices to resulting indices
-// returns -1 in case of failure
-F32 LLModelPreview::genMeshOptimizerPerModel(LLModel *base_model, LLModel *target_model, F32 indices_decimator, F32 error_threshold, eSimplificationMode simplification_mode)
+const ALMeshSimplifier& LLModelPreview::simplifierFor(U32 mdl_idx)
 {
-    // I. Weld faces together
-    // Figure out buffer size
-    S32 size_indices = 0;
-    S32 size_vertices = 0;
-
-    for (U32 face_idx = 0; face_idx < base_model->getNumVolumeFaces(); ++face_idx)
+    // A model's faces change in place where generateNormals and
+    // restoreNormals rewrite them, which drop every simplifier, and where
+    // rebuildUploadData puts them in another model's material order, which
+    // puts the model's material list in that order too.
+    mSimplifiers.resize(mBaseModel.size());
+    BaseSimplifier& kept = mSimplifiers[mdl_idx];
+    LLModel* base = mBaseModel[mdl_idx];
+    if (!kept.mSimplifier || kept.mModel != base || kept.mMaterialList != base->mMaterialList)
     {
-        const LLVolumeFace &face = base_model->getVolumeFace(face_idx);
-        size_indices += face.mNumIndices;
-        size_vertices += face.mNumVertices;
+        kept.mSimplifier.reset();
+        kept.mModel = base;
+        kept.mMaterialList = base->mMaterialList;
+        kept.mSimplifier = std::make_unique<const ALMeshSimplifier>(*base);
     }
-
-    if (size_indices < 3)
-    {
-        return -1;
-    }
-
-    // Allocate buffers, note that we are using U32 buffer instead of U16
-    U32* combined_indices = (U32*)ll_aligned_malloc_32(size_indices * sizeof(U32));
-    U32* output_indices = (U32*)ll_aligned_malloc_32(size_indices * sizeof(U32));
-
-    // extra space for normals and text coords
-    S32 tc_bytes_size = ((size_vertices * sizeof(LLVector2)) + 0xF) & ~0xF;
-    LLVector4a* combined_positions = (LLVector4a*)ll_aligned_malloc<64>(sizeof(LLVector4a) * 3 * size_vertices + tc_bytes_size);
-    LLVector4a* combined_normals = combined_positions + size_vertices;
-    LLVector2* combined_tex_coords = (LLVector2*)(combined_normals + size_vertices);
-
-    // copy indices and vertices into new buffers
-    S32 combined_positions_shift = 0;
-    S32 indices_idx_shift = 0;
-    S32 combined_indices_shift = 0;
-    for (U32 face_idx = 0; face_idx < base_model->getNumVolumeFaces(); ++face_idx)
-    {
-        const LLVolumeFace &face = base_model->getVolumeFace(face_idx);
-
-        // Vertices
-        S32 copy_bytes = face.mNumVertices * sizeof(LLVector4a);
-        LLVector4a::memcpyNonAliased16((F32*)(combined_positions + combined_positions_shift), (F32*)face.mPositions, copy_bytes);
-
-        // Normals
-        LLVector4a::memcpyNonAliased16((F32*)(combined_normals + combined_positions_shift), (F32*)face.mNormals, copy_bytes);
-
-        // Tex coords
-        copy_bytes = face.mNumVertices * sizeof(LLVector2);
-        memcpy((void*)(combined_tex_coords + combined_positions_shift), (void*)face.mTexCoords, copy_bytes);
-
-        combined_positions_shift += face.mNumVertices;
-
-        // Indices
-        // Sadly can't do dumb memcpy for indices, need to adjust each value
-        for (S32 i = 0; i < face.mNumIndices; ++i)
-        {
-            U16 idx = face.mIndices[i];
-
-            combined_indices[combined_indices_shift] = idx + indices_idx_shift;
-            combined_indices_shift++;
-        }
-        indices_idx_shift += face.mNumVertices;
-    }
-
-    // II. Generate a shadow buffer if nessesary.
-    // Welds together vertices if possible
-
-    U32* shadow_indices = NULL;
-    // if MESH_OPTIMIZER_FULL, just leave as is, since generateShadowIndexBufferU32
-    // won't do anything new, model was remaped on a per face basis.
-    // Similar for MESH_OPTIMIZER_NO_TOPOLOGY, it's pointless
-    // since 'simplifySloppy' ignores all topology, including normals and uvs.
-    // Note: simplifySloppy can affect UVs significantly.
-    if (simplification_mode == MESH_OPTIMIZER_NO_NORMALS)
-    {
-        // strip normals, reflections should restore relatively correctly
-        shadow_indices = (U32*)ll_aligned_malloc_32(size_indices * sizeof(U32));
-        LLMeshOptimizer::generateShadowIndexBufferU32(shadow_indices, combined_indices, size_indices, combined_positions, NULL, combined_tex_coords, size_vertices);
-    }
-    if (simplification_mode == MESH_OPTIMIZER_NO_UVS)
-    {
-        // strip uvs, can heavily affect textures
-        shadow_indices = (U32*)ll_aligned_malloc_32(size_indices * sizeof(U32));
-        LLMeshOptimizer::generateShadowIndexBufferU32(shadow_indices, combined_indices, size_indices, combined_positions, NULL, NULL, size_vertices);
-    }
-
-    U32* source_indices = NULL;
-    if (shadow_indices)
-    {
-        source_indices = shadow_indices;
-    }
-    else
-    {
-        source_indices = combined_indices;
-    }
-
-    // III. Simplify
-    S32 target_indices = 0;
-    F32 result_error = 0; // how far from original the model is, 1 == 100%
-    S32 size_new_indices = 0;
-
-    if (indices_decimator > 0)
-    {
-        target_indices = llclamp(llfloor(size_indices / indices_decimator), 3, (S32)size_indices); // leave at least one triangle
-    }
-    else // indices_decimator can be zero for error_threshold based calculations
-    {
-        target_indices = 3;
-    }
-
-    size_new_indices = LLMeshOptimizer::simplifyU32(
-        output_indices,
-        source_indices,
-        size_indices,
-        combined_positions,
-        size_vertices,
-        LLVertexBuffer::sTypeSize[LLVertexBuffer::TYPE_VERTEX],
-        target_indices,
-        error_threshold,
-        simplification_mode == MESH_OPTIMIZER_NO_TOPOLOGY,
-        &result_error);
-
-    if (result_error < 0)
-    {
-        LL_WARNS() << "Negative result error from meshoptimizer for model " << target_model->mLabel
-            << " target Indices: " << target_indices
-            << " new Indices: " << size_new_indices
-            << " original count: " << size_indices << LL_ENDL;
-    }
-
-    // free unused buffers
-    ll_aligned_free_32(combined_indices);
-    ll_aligned_free_32(shadow_indices);
-    combined_indices = NULL;
-    shadow_indices = NULL;
-
-    if (size_new_indices < 3)
-    {
-        // Model should have at least one visible triangle
-        ll_aligned_free<64>(combined_positions);
-        ll_aligned_free_32(output_indices);
-
-        return -1;
-    }
-
-    // IV. Repack back into individual faces
-
-    LLVector4a* buffer_positions = (LLVector4a*)ll_aligned_malloc<64>(sizeof(LLVector4a) * 3 * size_vertices + tc_bytes_size);
-    LLVector4a* buffer_normals = buffer_positions + size_vertices;
-    LLVector2* buffer_tex_coords = (LLVector2*)(buffer_normals + size_vertices);
-    S32 buffer_idx_size = (size_indices * sizeof(U16) + 0xF) & ~0xF;
-    U16* buffer_indices = (U16*)ll_aligned_malloc_16(buffer_idx_size);
-    S32* old_to_new_positions_map = new S32[size_vertices];
-
-    S32 buf_positions_copied = 0;
-    S32 buf_indices_copied = 0;
-    indices_idx_shift = 0;
-    S32 valid_faces = 0;
-
-    // Crude method to copy indices back into face
-    for (U32 face_idx = 0; face_idx < base_model->getNumVolumeFaces(); ++face_idx)
-    {
-        const LLVolumeFace &face = base_model->getVolumeFace(face_idx);
-
-        // reset data for new run
-        buf_positions_copied = 0;
-        buf_indices_copied = 0;
-        bool copy_triangle = false;
-        S32 range = indices_idx_shift + face.mNumVertices;
-
-        for (S32 i = 0; i < size_vertices; i++)
-        {
-            old_to_new_positions_map[i] = -1;
-        }
-
-        // Copy relevant indices and vertices
-        for (S32 i = 0; i < size_new_indices; ++i)
-        {
-            U32 idx = output_indices[i];
-
-            if ((i % 3) == 0)
-            {
-                copy_triangle = idx >= indices_idx_shift && idx < range;
-            }
-
-            if (copy_triangle)
-            {
-                if (old_to_new_positions_map[idx] == -1)
-                {
-                    // New position, need to copy it
-                    // Validate size
-                    if (buf_positions_copied >= U16_MAX)
-                    {
-                        // Normally this shouldn't happen since the whole point is to reduce amount of vertices
-                        // but it might happen if user tries to run optimization with too large triangle or error value
-                        // so fallback to 'per face' mode or verify requested limits and copy base model as is.
-                        LL_WARNS() << "Over triangle limit. Failed to optimize in 'per object' mode, falling back to per face variant for"
-                            << " model " << target_model->mLabel
-                            << " target Indices: " << target_indices
-                            << " new Indices: " << size_new_indices
-                            << " original count: " << size_indices
-                            << " error treshold: " << error_threshold
-                            << LL_ENDL;
-
-                        // U16 vertices overflow shouldn't happen, but just in case
-                        size_new_indices = 0;
-                        valid_faces = 0;
-                        for (U32 face_idx = 0; face_idx < base_model->getNumVolumeFaces(); ++face_idx)
-                        {
-                            genMeshOptimizerPerFace(base_model, target_model, face_idx, indices_decimator, error_threshold, simplification_mode);
-                            const LLVolumeFace &face = target_model->getVolumeFace(face_idx);
-                            size_new_indices += face.mNumIndices;
-                            if (face.mNumIndices >= 3)
-                            {
-                                valid_faces++;
-                            }
-                        }
-                        if (valid_faces)
-                        {
-                            return (F32)size_indices / (F32)size_new_indices;
-                        }
-                        else
-                        {
-                            return -1;
-                        }
-                    }
-
-                    // Copy vertice, normals, tcs
-                    buffer_positions[buf_positions_copied] = combined_positions[idx];
-                    buffer_normals[buf_positions_copied] = combined_normals[idx];
-                    buffer_tex_coords[buf_positions_copied] = combined_tex_coords[idx];
-
-                    old_to_new_positions_map[idx] = buf_positions_copied;
-
-                    buffer_indices[buf_indices_copied] = (U16)buf_positions_copied;
-                    buf_positions_copied++;
-                }
-                else
-                {
-                    // existing position
-                    buffer_indices[buf_indices_copied] = (U16)old_to_new_positions_map[idx];
-                }
-                buf_indices_copied++;
-            }
-        }
-
-        if (buf_positions_copied >= U16_MAX)
-        {
-            break;
-        }
-
-        LLVolumeFace &new_face = target_model->getVolumeFace(face_idx);
-        //new_face = face; //temp
-
-        if (buf_indices_copied < 3)
-        {
-            // face was optimized away
-            new_face.resizeIndices(3);
-            new_face.resizeVertices(1);
-            memset(new_face.mIndices, 0, sizeof(U16) * 3);
-            new_face.mPositions[0].clear(); // set first vertice to 0
-            new_face.mNormals[0].clear();
-            new_face.mTexCoords[0].setZero();
-        }
-        else
-        {
-            new_face.resizeIndices(buf_indices_copied);
-            new_face.resizeVertices(buf_positions_copied);
-            new_face.allocateTangents(buf_positions_copied);
-            S32 idx_size = (buf_indices_copied * sizeof(U16) + 0xF) & ~0xF;
-            LLVector4a::memcpyNonAliased16((F32*)new_face.mIndices, (F32*)buffer_indices, idx_size);
-
-            LLVector4a::memcpyNonAliased16((F32*)new_face.mPositions, (F32*)buffer_positions, buf_positions_copied * sizeof(LLVector4a));
-            LLVector4a::memcpyNonAliased16((F32*)new_face.mNormals, (F32*)buffer_normals, buf_positions_copied * sizeof(LLVector4a));
-
-            U32 tex_size = (buf_positions_copied * sizeof(LLVector2) + 0xF)&~0xF;
-            LLVector4a::memcpyNonAliased16((F32*)new_face.mTexCoords, (F32*)buffer_tex_coords, tex_size);
-
-            valid_faces++;
-        }
-
-        indices_idx_shift += face.mNumVertices;
-    }
-
-    delete[]old_to_new_positions_map;
-    ll_aligned_free<64>(combined_positions);
-    ll_aligned_free<64>(buffer_positions);
-    ll_aligned_free_32(output_indices);
-    ll_aligned_free_16(buffer_indices);
-
-    if (size_new_indices < 3 || valid_faces == 0)
-    {
-        // Model should have at least one visible triangle
-        return -1;
-    }
-
-    return (F32)size_indices / (F32)size_new_indices;
+    return *kept.mSimplifier;
 }
 
-F32 LLModelPreview::genMeshOptimizerPerFace(LLModel *base_model, LLModel *target_model, U32 face_idx, F32 indices_decimator, F32 error_threshold, eSimplificationMode simplification_mode)
+void LLModelPreview::dropFacesCopiesOfLostModels()
 {
-    const LLVolumeFace &face = base_model->getVolumeFace(face_idx);
-    S32 size_indices = face.mNumIndices;
-    if (size_indices < 3)
+    const auto held = [this](const LLPointer<LLModel>& model)
     {
-        return -1;
-    }
-
-    S32 size = (size_indices * sizeof(U16) + 0xF) & ~0xF;
-    U16* output_indices = (U16*)ll_aligned_malloc_16(size);
-
-    U16* shadow_indices = NULL;
-    // if MESH_OPTIMIZER_FULL, just leave as is, since generateShadowIndexBufferU32
-    // won't do anything new, model was remaped on a per face basis.
-    // Similar for MESH_OPTIMIZER_NO_TOPOLOGY, it's pointless
-    // since 'simplifySloppy' ignores all topology, including normals and uvs.
-    if (simplification_mode == MESH_OPTIMIZER_NO_NORMALS)
-    {
-        U16* shadow_indices = (U16*)ll_aligned_malloc_16(size);
-        LLMeshOptimizer::generateShadowIndexBufferU16(shadow_indices, face.mIndices, size_indices, face.mPositions, NULL, face.mTexCoords, face.mNumVertices);
-    }
-    if (simplification_mode == MESH_OPTIMIZER_NO_UVS)
-    {
-        U16* shadow_indices = (U16*)ll_aligned_malloc_16(size);
-        LLMeshOptimizer::generateShadowIndexBufferU16(shadow_indices, face.mIndices, size_indices, face.mPositions, NULL, NULL, face.mNumVertices);
-    }
-    // Don't run ShadowIndexBuffer for MESH_OPTIMIZER_NO_TOPOLOGY, it's pointless
-
-    U16* source_indices = NULL;
-    if (shadow_indices)
-    {
-        source_indices = shadow_indices;
-    }
-    else
-    {
-        source_indices = face.mIndices;
-    }
-
-    S32 target_indices = 0;
-    F32 result_error = 0; // how far from original the model is, 1 == 100%
-    S32 size_new_indices = 0;
-
-    if (indices_decimator > 0)
-    {
-        target_indices = llclamp(llfloor(size_indices / indices_decimator), 3, (S32)size_indices); // leave at least one triangle
-    }
-    else
-    {
-        target_indices = 3;
-    }
-
-    size_new_indices = LLMeshOptimizer::simplify(
-        output_indices,
-        source_indices,
-        size_indices,
-        face.mPositions,
-        face.mNumVertices,
-        LLVertexBuffer::sTypeSize[LLVertexBuffer::TYPE_VERTEX],
-        target_indices,
-        error_threshold,
-        simplification_mode == MESH_OPTIMIZER_NO_TOPOLOGY,
-        &result_error);
-
-    if (result_error < 0)
-    {
-        LL_WARNS() << "Negative result error from meshoptimizer for face " << face_idx
-            << " of model " << target_model->mLabel
-            << " target Indices: " << target_indices
-            << " new Indices: " << size_new_indices
-            << " original count: " << size_indices
-            << " error treshold: " << error_threshold
-            << LL_ENDL;
-    }
-
-    LLVolumeFace &new_face = target_model->getVolumeFace(face_idx);
-
-    // Copy old values
-    new_face = face;
-
-    if (size_new_indices < 3)
-    {
-        if (simplification_mode != MESH_OPTIMIZER_NO_TOPOLOGY)
+        if (std::find(mBaseModel.begin(), mBaseModel.end(), model) != mBaseModel.end())
         {
-            // meshopt_optimizeSloppy() can optimize triangles away even if target_indices is > 2,
-            // but optimize() isn't supposed to
-            LL_INFOS() << "No indices generated by meshoptimizer for face " << face_idx
-                << " of model " << target_model->mLabel
-                << " target Indices: " << target_indices
-                << " original count: " << size_indices
-                << " error treshold: " << error_threshold
-                << LL_ENDL;
+            return true;
         }
-
-        // Face got optimized away
-        // Generate empty triangle
-        new_face.resizeIndices(3);
-        new_face.resizeVertices(1);
-        memset(new_face.mIndices, 0, sizeof(U16) * 3);
-        new_face.mPositions[0].clear(); // set first vertice to 0
-        new_face.mNormals[0].clear();
-        new_face.mTexCoords[0].setZero();
-    }
-    else
+        for (const LLModelLoader::model_list& models : mModel)
+        {
+            if (std::find(models.begin(), models.end(), model) != models.end())
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto drop = [&](faces_copy_t& copy)
     {
-        // Assign new values
-        new_face.resizeIndices(size_new_indices); // will wipe out mIndices, so new_face can't substitute output
-        S32 idx_size = (size_new_indices * sizeof(U16) + 0xF) & ~0xF;
-        LLVector4a::memcpyNonAliased16((F32*)new_face.mIndices, (F32*)output_indices, idx_size);
-
-        // Clear unused values
-        new_face.optimize();
-    }
-
-    ll_aligned_free_16(output_indices);
-    ll_aligned_free_16(shadow_indices);
-
-    if (size_new_indices < 3)
+        copy.erase(std::remove_if(copy.begin(), copy.end(), [&](const faces_copy_t::value_type& kept) { return !held(kept.first); }),
+                   copy.end());
+    };
+    drop(mBaseModelFacesCopy);
+    for (faces_copy_t& copy : mModelFacesCopy)
     {
-        // At least one triangle is needed
-        return -1;
+        drop(copy);
     }
-
-    return (F32)size_indices / (F32)size_new_indices;
 }
 
 void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 decimation, bool enforce_tri_limit)
 {
-    LL_INFOS() << "Generating lod " << which_lod << " using meshoptimizer" << LL_ENDL;
+    LL_DEBUGS("Upload") << "Generating lod " << which_lod << " using meshoptimizer" << LL_ENDL;
     // Allow LoD from -1 to LLModel::LOD_PHYSICS
     if (which_lod < -1 || which_lod > LLModel::NUM_LODS - 1)
     {
@@ -1827,7 +1500,7 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
         {
             if (!enforce_tri_limit)
             {
-                triangle_limit = base_triangle_count;
+                triangle_limit = (F32)base_triangle_count;
                 // reset to default value for this lod
                 F32 pw = pow((F32)decimation, (F32)(LLModel::LOD_HIGH - which_lod));
 
@@ -1837,7 +1510,7 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
             {
 
                 // UI spacifies limit for all models of single lod
-                triangle_limit = mFMP->childGetValue("lod_triangle_limit_" + lod_name[which_lod]).asInteger();
+                triangle_limit = (F32)mFMP->childGetValue("lod_triangle_limit_" + lod_name[which_lod]).asReal();
 
             }
             // meshoptimizer doesn't use triangle limit, it uses indices limit, so convert it to aproximate ratio
@@ -1847,17 +1520,23 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
         else
         {
             // UI shows 0 to 100%, but meshoptimizer works with 0 to 1
-            lod_error_threshold = mFMP->childGetValue("lod_error_threshold_" + lod_name[which_lod]).asReal() / 100.f;
+            lod_error_threshold = (F32)mFMP->childGetValue("lod_error_threshold_" + lod_name[which_lod]).asReal() / 100.f;
         }
     }
     else
     {
         // we are genrating all lods and each lod will get own indices_decimator
         indices_decimator = 1;
-        triangle_limit = base_triangle_count;
+        triangle_limit = (F32)base_triangle_count;
     }
 
     mMaxTriangleLimit = base_triangle_count;
+
+    // For logging purposes
+    S32 meshes_processed = 0;
+    S32 meshes_simplified = 0;
+    S32 meshes_sloppy_simplified = 0;
+    S32 meshes_fail_count = 0;
 
     // Build models
 
@@ -1868,7 +1547,7 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
     {
         start = which_lod;
         end = which_lod;
-    }
+    };
 
     for (S32 lod = start; lod >= end; --lod)
     {
@@ -1882,7 +1561,7 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
             }
         }
 
-        mRequestedTriangleCount[lod] = triangle_limit;
+        mRequestedTriangleCount[lod] = (S32)triangle_limit;
         mRequestedErrorThreshold[lod] = lod_error_threshold * 100;
         mRequestedLoDMode[lod] = lod_mode;
 
@@ -1908,7 +1587,7 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
             LLModel* target_model = mModel[lod][mdl_idx];
 
             // carry over normalized transform into simplified model
-            for (int i = 0; i < base->getNumVolumeFaces(); ++i)
+            for (S32 i = 0; i < base->getNumVolumeFaces(); ++i)
             {
                 LLVolumeFace& src = base->getVolumeFace(i);
                 LLVolumeFace& dst = target_model->getVolumeFace(i);
@@ -1917,20 +1596,41 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
 
             S32 model_meshopt_mode = meshopt_mode;
 
+            ALMeshSimplifier::Target goal;
+            goal.decimator = indices_decimator;
+            goal.error = lod_error_threshold;
+            goal.distant = lod <= LLModel::LOD_LOW;
+            const ALMeshSimplifier& simplifier = simplifierFor(mdl_idx);
+            auto simplify_model = [&](F32 decimator, ALMeshSimplifier::Seams seams)
+            {
+                ALMeshSimplifier::Target at = goal;
+                at.decimator = decimator;
+                return simplifier.simplifyModel(*target_model, at, seams);
+            };
+            auto simplify_face = [&](S32 face_idx, ALMeshSimplifier::Seams seams)
+            {
+                return simplifier.simplifyFace(face_idx, target_model->getVolumeFace(face_idx), goal, seams);
+            };
+
             // Ideally this should run not per model,
             // but combine all submodels with origin model as well
             if (model_meshopt_mode == MESH_OPTIMIZER_PRECISE)
             {
                 // Run meshoptimizer for each face
-                for (U32 face_idx = 0; face_idx < base->getNumVolumeFaces(); ++face_idx)
+                for (S32 face_idx = 0; face_idx < base->getNumVolumeFaces(); ++face_idx)
                 {
-                    F32 res = genMeshOptimizerPerFace(base, target_model, face_idx, indices_decimator, lod_error_threshold, MESH_OPTIMIZER_FULL);
+                    F32 res = simplify_face(face_idx, ALMeshSimplifier::Seams::ALL);
                     if (res < 0)
                     {
                         // Mesh optimizer failed and returned an invalid model
                         const LLVolumeFace &face = base->getVolumeFace(face_idx);
                         LLVolumeFace &new_face = target_model->getVolumeFace(face_idx);
                         new_face = face;
+                        meshes_fail_count++;
+                    }
+                    else
+                    {
+                        meshes_simplified++;
                     }
                 }
             }
@@ -1938,30 +1638,59 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
             if (model_meshopt_mode == MESH_OPTIMIZER_SLOPPY)
             {
                 // Run meshoptimizer for each face
-                for (U32 face_idx = 0; face_idx < base->getNumVolumeFaces(); ++face_idx)
+                for (S32 face_idx = 0; face_idx < base->getNumVolumeFaces(); ++face_idx)
                 {
-                    if (genMeshOptimizerPerFace(base, target_model, face_idx, indices_decimator, lod_error_threshold, MESH_OPTIMIZER_NO_TOPOLOGY) < 0)
+                    if (simplify_face(face_idx, ALMeshSimplifier::Seams::SLOPPY) < 0)
                     {
                         // Sloppy failed and returned an invalid model
-                        genMeshOptimizerPerFace(base, target_model, face_idx, indices_decimator, lod_error_threshold, MESH_OPTIMIZER_FULL);
+                        if (simplify_face(face_idx, ALMeshSimplifier::Seams::ALL) < 0)
+                        {
+                            meshes_fail_count++;
+                        }
+                        else
+                        {
+                            meshes_simplified++;
+                        }
+                    }
+                    else
+                    {
+                        meshes_sloppy_simplified++;
                     }
                 }
             }
 
             if (model_meshopt_mode == MESH_OPTIMIZER_AUTO)
             {
-                // Remove progressively more data if we can't reach the target.
+                // Remove progressively more data if we can't reach the target,
+                // keeping the closest a mode came: target_model holds the
+                // last mode's, and closest a copy of the faces of the closest
+                // that fell short, as the passes after it replace them.
                 F32 allowed_ratio_drift = 1.8f;
-                F32 precise_ratio = genMeshOptimizerPerModel(base, target_model, indices_decimator, lod_error_threshold, MESH_OPTIMIZER_FULL);
-
-                if (precise_ratio < 0 || (precise_ratio * allowed_ratio_drift < indices_decimator))
+                using Seams = ALMeshSimplifier::Seams;
+                F32 precise_ratio = -1.f;
+                std::vector<LLVolumeFace> closest;
+                for (Seams seams : { Seams::ALL, Seams::UV, Seams::NONE })
                 {
-                    precise_ratio = genMeshOptimizerPerModel(base, target_model, indices_decimator, lod_error_threshold, MESH_OPTIMIZER_NO_NORMALS);
-                }
-
-                if (precise_ratio < 0 || (precise_ratio * allowed_ratio_drift < indices_decimator))
-                {
-                    precise_ratio = genMeshOptimizerPerModel(base, target_model, indices_decimator, lod_error_threshold, MESH_OPTIMIZER_NO_UVS);
+                    // NONE simplifies as UV, which fell short, where it
+                    // holds the same seams.
+                    if (seams == Seams::NONE && simplifier.same(Seams::UV, Seams::NONE))
+                    {
+                        break;
+                    }
+                    const F32 ratio = simplify_model(indices_decimator, seams);
+                    const bool closer = ratio > precise_ratio;
+                    if (closer)
+                    {
+                        precise_ratio = ratio;
+                    }
+                    if (ratio >= 0 && ratio * allowed_ratio_drift >= indices_decimator)
+                    {
+                        break;
+                    }
+                    if (closer)
+                    {
+                        target_model->copyFacesTo(closest);
+                    }
                 }
 
                 if (precise_ratio < 0 || (precise_ratio * allowed_ratio_drift < indices_decimator))
@@ -1974,7 +1703,7 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
                     F32 last_working_decimator = 0.f;
                     F32 last_working_ratio = F32_MAX;
 
-                    F32 sloppy_ratio = genMeshOptimizerPerModel(base, target_model, indices_decimator, lod_error_threshold, MESH_OPTIMIZER_NO_TOPOLOGY);
+                    F32 sloppy_ratio = simplify_model(indices_decimator, ALMeshSimplifier::Seams::SLOPPY);
 
                     if (sloppy_ratio > 0)
                     {
@@ -1986,10 +1715,10 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
                     }
 
                     // Sloppy has a tendecy to error into lower side, so a request for 100
-                    // triangles turns into ~70, so check for significant difference from target decimation
+                    // triangles turns into ~70, so check for significant difference from target decimation.
+                    // A sloppy pass that failed has no ratio to correct by; smaller decimators are tried below.
                     F32 sloppy_ratio_drift = 1.4f;
-                    if (lod_mode == LIMIT_TRIANGLES
-                        && (sloppy_ratio > indices_decimator * sloppy_ratio_drift || sloppy_ratio < 0))
+                    if (lod_mode == LIMIT_TRIANGLES && sloppy_ratio > indices_decimator * sloppy_ratio_drift)
                     {
                         // Apply a correction to compensate.
 
@@ -1997,13 +1726,16 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
                         // side due to overal lack of precision, and we don't need an ideal result, which
                         // likely does not exist, just a better one, so a partial correction is enough.
                         F32 sloppy_decimator = indices_decimator * (indices_decimator / sloppy_ratio + 1) / 2;
-                        sloppy_ratio = genMeshOptimizerPerModel(base, target_model, sloppy_decimator, lod_error_threshold, MESH_OPTIMIZER_NO_TOPOLOGY);
+                        sloppy_ratio = simplify_model(sloppy_decimator, ALMeshSimplifier::Seams::SLOPPY);
                     }
 
-                    if (last_working_decimator > 0 && sloppy_ratio < last_working_ratio)
+                    // A correction that failed, or came out further from the
+                    // target than the first pass, goes back to the first.
+                    if (last_working_decimator > 0 &&
+                        (sloppy_ratio < 0 || fabs(sloppy_ratio - indices_decimator) > fabs(last_working_ratio - indices_decimator)))
                     {
                         // Compensation didn't work, return back to previous decimator
-                        sloppy_ratio = genMeshOptimizerPerModel(base, target_model, indices_decimator, lod_error_threshold, MESH_OPTIMIZER_NO_TOPOLOGY);
+                        sloppy_ratio = simplify_model(indices_decimator, ALMeshSimplifier::Seams::SLOPPY);
                     }
 
                     if (sloppy_ratio < 0)
@@ -2020,7 +1752,7 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
                                 && sloppy_decimator > 1 // precise_ratio isn't supposed to be below 1, but check just in case
                                 && end_time > LLTimer::getTotalTime())
                             {
-                                sloppy_ratio = genMeshOptimizerPerModel(base, target_model, sloppy_decimator, lod_error_threshold, MESH_OPTIMIZER_NO_TOPOLOGY);
+                                sloppy_ratio = simplify_model(sloppy_decimator, ALMeshSimplifier::Seams::SLOPPY);
                                 sloppy_decimator = sloppy_decimator / sloppy_decimation_step;
                             }
                         }
@@ -2039,29 +1771,36 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
                         }
                         else
                         {
-                            // Fallback to normal method
-                            precise_ratio = genMeshOptimizerPerModel(base, target_model, indices_decimator, lod_error_threshold, MESH_OPTIMIZER_FULL);
+                            // Fallback to normal method: the faces of the mode that came closest
+                            llassert(closest.size() == (size_t)target_model->getNumVolumeFaces());
+                            for (S32 face_idx = 0; face_idx < (S32)closest.size(); ++face_idx)
+                            {
+                                target_model->getVolumeFace(face_idx) = closest[face_idx];
+                            }
                         }
 
-                        LL_INFOS() << "Model " << target_model->getName()
+                        LL_DEBUGS("Upload") << "Model " << target_model->getName()
                             << " lod " << which_lod
                             << " resulting ratio " << precise_ratio
                             << " simplified using per model method." << LL_ENDL;
+                        meshes_simplified++;
                     }
                     else
                     {
-                        LL_INFOS() << "Model " << target_model->getName()
+                        LL_DEBUGS("Upload") << "Model " << target_model->getName()
                             << " lod " << which_lod
                             << " resulting ratio " << sloppy_ratio
                             << " sloppily simplified using per model method." << LL_ENDL;
+                        meshes_sloppy_simplified++;
                     }
                 }
                 else
                 {
-                    LL_INFOS() << "Model " << target_model->getName()
+                    LL_DEBUGS("Upload") << "Model " << target_model->getName()
                         << " lod " << which_lod
                         << " resulting ratio " << precise_ratio
                         << " simplified using per model method." << LL_ENDL;
+                    meshes_simplified++;
                 }
             }
 
@@ -2074,6 +1813,8 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
 
             //copy material list
             target_model->mMaterialList = base->mMaterialList;
+
+            meshes_processed++;
 
             if (!validate_model(target_model))
             {
@@ -2104,7 +1845,136 @@ void LLModelPreview::genMeshOptimizerLODs(S32 which_lod, S32 meshopt_mode, U32 d
             }
         }
     }
+
+    dropFacesCopiesOfLostModels();
+
+    LL_INFOS("Upload") << "LOD " << which_lod << ", Mesh optimizer processed meshes : " << meshes_processed
+        <<" simplified: " << meshes_simplified
+        << ", slopily simplified: " << meshes_sloppy_simplified
+        << ", failures: " << meshes_fail_count << LL_ENDL;
 }
+
+// <SK:Nexii> Mesh uploader pivot
+void LLModelPreview::setPivotMode(EPivotMode mode)
+{
+    if (mode == PIVOT_CUSTOM && mPivotMode != PIVOT_CUSTOM && isSingleModel())
+    {
+        mCustomPivot = getWantedPivot(mUploadData[0].mModel);
+    }
+    mPivotMode = mode;
+}
+
+// static
+LLVector3 LLModelPreview::getFileOriginPivot(const LLModel* model)
+{
+    if (!model)
+    {
+        return LLVector3::zero;
+    }
+    // The loader centred the model on its box; the file's origin is where it moved the centre from.
+    LLVector3 size, centre;
+    model->getNormalizedScaleTranslation(size, centre);
+    LLVector3 pivot;
+    for (S32 i = 0; i < 3; ++i)
+    {
+        pivot.mV[i] = size.mV[i] > 0.f ? -2.f * centre.mV[i] / size.mV[i] : 0.f;
+        // An origin outside the box is a scene's, from a file that placed its vertices in the scene: centre it.
+        if (fabsf(pivot.mV[i]) > 1.001f)
+        {
+            return LLVector3::zero;
+        }
+        pivot.mV[i] = llclamp(pivot.mV[i], -1.f, 1.f);
+    }
+    return pivot;
+}
+
+LLVector3 LLModelPreview::getWantedPivot(const LLModel* model) const
+{
+    switch (mPivotMode)
+    {
+    case PIVOT_FILE:
+        return getFileOriginPivot(model);
+    case PIVOT_CUSTOM:
+        return isSingleModel() ? mCustomPivot : LLVector3::zero;
+    default:
+        return LLVector3::zero;
+    }
+}
+
+bool LLModelPreview::uploadsRigged(const LLModelInstance& instance) const
+{
+    // The upload takes its skin from the High model, which may carry weights its base does not.
+    if (!mFMP || !mFMP->childGetValue("upload_skin").asBoolean())
+    {
+        return false;
+    }
+    const LLModel* high = instance.mLOD[LLModel::LOD_HIGH];
+    return (instance.mModel && !instance.mModel->mSkinWeights.empty()) || (high && !high->mSkinWeights.empty());
+}
+
+bool LLModelPreview::isSingleModel() const
+{
+    // A model with more than eight materials uploads as a root and its submodels, sharing one transform.
+    return std::count_if(mUploadData.begin(), mUploadData.end(),
+                         [](const LLModelInstance& instance) { return instance.mModel && !instance.mModel->mSubmodelID; }) == 1;
+}
+
+LLMeshUploadThread::position_offsets_t LLModelPreview::getUploadPositionOffsets() const
+{
+    LLMeshUploadThread::position_offsets_t offsets;
+    for (const LLModelInstance& instance : mUploadData)
+    {
+        // Rigged mesh is placed by its skeleton and keeps the default position domain, whatever the pivot.
+        offsets[instance.mModel.get()] = uploadsRigged(instance) ? LLVector3::zero : getUploadPivot(instance.mModel) * -0.5f;
+    }
+    return offsets;
+}
+
+void LLModelPreview::updatePivotHold()
+{
+    // The sim keeps analyzed hulls where the pivot puts them but fits any other physics shape to the box,
+    // so a pivot needs analyzed physics or none at all. Each part is judged on its own, so one rigged or
+    // unanalyzed part holds only itself at the centre.
+    mPivotAnyRigged = false;
+    mPivotAnyUnanalyzed = false;
+    mPivotWithoutPhysics = false;
+    mPivotHeld.clear();
+    for (const LLModelInstance& instance : mUploadData)
+    {
+        const LLModel* model = instance.mModel;
+        if (!model)
+        {
+            continue;
+        }
+        // Skin weights left out of the upload make a static mesh, which can take a pivot.
+        const bool rigged = uploadsRigged(instance);
+        // The hulls uploaded are the physics model's, or the base model's without one.
+        const LLModel* physics = instance.mLOD[LLModel::LOD_PHYSICS];
+        bool instance_physics = false;
+        bool unanalyzed = false;
+        if (physics && physics->getNumVolumeFaces() > 0)
+        {
+            instance_physics = true;
+            unanalyzed = physics->mPhysics.mHull.empty();
+        }
+        else if (!physics && !model->mPhysics.mHull.empty())
+        {
+            instance_physics = true;
+        }
+        if (rigged || unanalyzed)
+        {
+            mPivotHeld.insert(model);
+        }
+        mPivotAnyRigged |= rigged;
+        mPivotAnyUnanalyzed |= unanalyzed && !rigged;
+        mPivotWithoutPhysics |= !rigged && !instance_physics && !getWantedPivot(model).isExactlyZero();
+    }
+
+    // Some instance must be free of the hold: several instances of one held model are all held.
+    mUploadPivotAllowed = std::any_of(mUploadData.begin(), mUploadData.end(), [this](const LLModelInstance& instance)
+                                      { return instance.mModel && !mPivotHeld.count(instance.mModel); });
+}
+// </SK:Nexii>
 
 void LLModelPreview::updateStatusMessages()
 {
@@ -2132,14 +2002,14 @@ void LLModelPreview::updateStatusMessages()
     S32 total_verts[LLModel::NUM_LODS];
     S32 total_submeshes[LLModel::NUM_LODS];
 
-    for (U32 i = 0; i < LLModel::NUM_LODS - 1; i++)
+    for (U32 i = 0; i < LLModel::NUM_LODS; i++)
     {
         total_tris[i] = 0;
         total_verts[i] = 0;
         total_submeshes[i] = 0;
     }
 
-    for (LLMeshUploadThread::instance_list::iterator iter = mUploadData.begin(); iter != mUploadData.end(); ++iter)
+    for (LLMeshUploadThread::instance_list_t::iterator iter = mUploadData.begin(); iter != mUploadData.end(); ++iter)
     {
         LLModelInstance& instance = *iter;
 
@@ -2285,7 +2155,7 @@ void LLModelPreview::updateStatusMessages()
     mModelNoErrors = true;
 
     const U32 lod_high = LLModel::LOD_HIGH;
-    U32 high_submodel_count = mModel[lod_high].size() - countRootModels(mModel[lod_high]);
+    U32 high_submodel_count = static_cast<U32>(mModel[lod_high].size()) - countRootModels(mModel[lod_high]);
 
     for (S32 lod = 0; lod <= lod_high; ++lod)
     {
@@ -2382,7 +2252,7 @@ void LLModelPreview::updateStatusMessages()
 
 
     //warn if hulls have more than 256 points in them
-    BOOL physExceededVertexLimit = FALSE;
+    bool physExceededVertexLimit = false;
     for (U32 i = 0; mModelNoErrors && i < mModel[LLModel::LOD_PHYSICS].size(); ++i)
     {
         LLModel* mdl = mModel[LLModel::LOD_PHYSICS][i];
@@ -2393,7 +2263,7 @@ void LLModelPreview::updateStatusMessages()
             {
                 if (mdl->mPhysics.mHull[j].size() > 256)
                 {
-                    physExceededVertexLimit = TRUE;
+                    physExceededVertexLimit = true;
                     LL_INFOS() << "Physical model " << mdl->mLabel << " exceeds vertex per hull limitations." << LL_ENDL;
                     break;
                 }
@@ -2436,14 +2306,51 @@ void LLModelPreview::updateStatusMessages()
         }
     }
 
-    if (mModelNoErrors && mModelLoader)
+    if (mModelNoErrors)
     {
-        if (!mModelLoader->areTexturesReady() && mFMP->childGetValue("upload_textures").asBoolean())
+        LLMutexLock lock(this);
+        if (mModelLoader)
         {
-            // Some textures are still loading, prevent upload until they are done
-            mModelNoErrors = false;
+            if (!areTexturesReady() && mFMP->childGetValue("upload_textures").asBoolean())
+            {
+                // Some textures are still loading, prevent upload until they are done
+                mModelNoErrors = false;
+            }
         }
     }
+
+    // <SK:Nexii> Mesh uploader pivot: the hold is settled again here too, since the skin option and
+    // an analysis change it without rebuilding the upload data.
+    {
+        updatePivotHold();
+        // Every reason that applies is shown, since each concerns different parts.
+        std::string pivot_status;
+        auto add_status = [&](const char* name)
+        {
+            pivot_status += (pivot_status.empty() ? "" : " ") + mFMP->getString(name);
+        };
+        if (mPivotAnyRigged)
+        {
+            add_status("pivot_status_rigged");
+        }
+        if (mPivotAnyUnanalyzed)
+        {
+            add_status("pivot_status_analyze");
+        }
+        if (mPivotWithoutPhysics)
+        {
+            add_status("pivot_status_no_physics");
+        }
+
+        const bool custom = mFMP->childGetValue("pivot_mode").asString() == "custom";
+        for (const char* axis : { "pivot_x", "pivot_y", "pivot_z" })
+        {
+            mFMP->childSetEnabled(axis, mUploadPivotAllowed && custom);
+        }
+        mFMP->childSetEnabled("pivot_mode", mUploadPivotAllowed);
+        mFMP->childSetValue("pivot_status", pivot_status);
+    }
+    // </SK:Nexii>
 
     if (!mModelNoErrors || mHasDegenerate)
     {
@@ -2469,6 +2376,7 @@ void LLModelPreview::updateStatusMessages()
     S32 phys_tris = 0;
     S32 phys_hulls = 0;
     S32 phys_points = 0;
+    bool physics_from_file = false;
 
     //get the triangle count for the whole scene
     for (LLModelLoader::scene::iterator iter = mScene[LLModel::LOD_PHYSICS].begin(), endIter = mScene[LLModel::LOD_PHYSICS].end(); iter != endIter; ++iter)
@@ -2484,10 +2392,10 @@ void LLModelPreview::updateStatusMessages()
 
                 if (!decomp.empty())
                 {
-                    phys_hulls += decomp.size();
+                    phys_hulls += static_cast<S32>(decomp.size());
                     for (U32 i = 0; i < decomp.size(); ++i)
                     {
-                        phys_points += decomp[i].size();
+                        phys_points += static_cast<S32>(decomp[i].size());
                     }
                 }
                 else
@@ -2550,7 +2458,16 @@ void LLModelPreview::updateStatusMessages()
         //enable = enable && !use_hull && fmp->childGetValue("physics_optimize").asBoolean();
 
         //enable/disable "analysis" UI
-        LLPanel* panel = fmp->getChild<LLPanel>("physics analysis");
+#if LL_HAVOK
+        LLPanel* panel = fmp->getChild<LLPanel>("physics simplification");
+        panel->setVisible(true);
+
+        panel = fmp->getChild<LLPanel>("physics analysis havok");
+        panel->setVisible(true);
+#else
+        LLPanel* panel = fmp->getChild<LLPanel>("physics analysis vhacd");
+        panel->setVisible(true);
+#endif
         LLView* child = panel->getFirstChild();
         while (child)
         {
@@ -2574,6 +2491,8 @@ void LLModelPreview::updateStatusMessages()
             fmp->childSetVisible("simplify_cancel", false);
             fmp->childSetVisible("Decompose", true);
             fmp->childSetVisible("decompose_cancel", false);
+            fmp->childSetVisible("Analyze", true);
+            fmp->childSetVisible("analyze_cancel", false);
 
             if (phys_hulls > 0)
             {
@@ -2583,6 +2502,7 @@ void LLModelPreview::updateStatusMessages()
             if (phys_tris || phys_hulls > 0)
             {
                 fmp->childEnable("Decompose");
+                fmp->childEnable("Analyze");
             }
         }
         else
@@ -2590,19 +2510,12 @@ void LLModelPreview::updateStatusMessages()
             fmp->childEnable("simplify_cancel");
             fmp->childEnable("decompose_cancel");
         }
+
+        physics_from_file = fmp->childGetValue("physics_lod_combo").asString() == "file";
     }
 
 
-    LLCtrlSelectionInterface* iface = fmp->childGetSelectionInterface("physics_lod_combo");
-    S32 which_mode = 0;
-    S32 file_mode = 1;
-    if (iface)
-    {
-        which_mode = iface->getFirstSelectedIndex();
-        file_mode = iface->getItemCount() - 1;
-    }
-
-    if (which_mode == file_mode)
+    if (physics_from_file)
     {
         mFMP->childEnable("physics_file");
         mFMP->childEnable("physics_browse");
@@ -2695,6 +2608,7 @@ void LLModelPreview::updateLodControls(S32 lod)
             mModel[lod] = mModel[lod + 1];
             mScene[lod] = mScene[lod + 1];
             mVertexBuffer[lod].clear();
+            dropFacesCopiesOfLostModels();
 
             // Also update lower LoD
             if (lod > LLModel::LOD_IMPOSTOR)
@@ -2724,7 +2638,7 @@ void LLModelPreview::updateLodControls(S32 lod)
         LLSpinCtrl* threshold = mFMP->getChild<LLSpinCtrl>("lod_error_threshold_" + lod_name[lod]);
         LLSpinCtrl* limit = mFMP->getChild<LLSpinCtrl>("lod_triangle_limit_" + lod_name[lod]);
 
-        limit->setMaxValue(mMaxTriangleLimit);
+        limit->setMaxValue((F32)mMaxTriangleLimit);
         limit->forceSetValue(mRequestedTriangleCount[lod]);
 
         threshold->forceSetValue(mRequestedErrorThreshold[lod]);
@@ -2736,8 +2650,8 @@ void LLModelPreview::updateLodControls(S32 lod)
             limit->setVisible(true);
             threshold->setVisible(false);
 
-            limit->setMaxValue(mMaxTriangleLimit);
-            limit->setIncrement(llmax((U32)1, mMaxTriangleLimit / 32));
+            limit->setMaxValue((F32)mMaxTriangleLimit);
+            limit->setIncrement((F32)llmax((U32)1, mMaxTriangleLimit / 32));
         }
         else
         {
@@ -2770,10 +2684,10 @@ void LLModelPreview::genBuffers(S32 lod, bool include_skin_weights)
 {
     LLModelLoader::model_list* model = NULL;
 
-    if (lod < 0 || lod > 4)
+    if (lod < 0 || lod >= LLModel::NUM_LODS)
     {
         model = &mBaseModel;
-        lod = 5;
+        lod = LLModel::NUM_LODS;
     }
     else
     {
@@ -2804,14 +2718,14 @@ void LLModelPreview::genBuffers(S32 lod, bool include_skin_weights)
         LLMatrix4a mat_normal;
         if (skinned)
         {
-            glh::matrix4f m((F32*)mdl->mSkinInfo.mBindShapeMatrix.getF32ptr());
-            m = m.inverse().transpose();
-            mat_normal.loadu(m.m);
+            mat_normal.setNormalMatrix(mdl->mSkinInfo.mBindShapeMatrix);
         }
-        else
-        {
-            mat_normal.setIdentity();
-        }
+
+        // O(1) per-vertex weight lookup for the skin-weight buffer fill below;
+        // without it the per-vertex getJointInfluences() scan is O(V^2) and stalls
+        // the preview on dense rigged meshes. Built once per model (empty/cheap
+        // when unskinned).
+        LLModel::JointWeightCache weight_cache(*mdl);
 
         S32 num_faces = mdl->getNumVolumeFaces();
         for (S32 i = 0; i < num_faces; ++i)
@@ -2853,7 +2767,7 @@ void LLModelPreview::genBuffers(S32 lod, bool include_skin_weights)
             LLStrider<LLVector3> normal_strider;
             LLStrider<LLVector2> tc_strider;
             LLStrider<U16> index_strider;
-            LLStrider<LLVector4a> weights_strider;
+            LLStrider<LLVector4> weights_strider;
 
             vb->getVertexStrider(vertex_strider);
             vb->getIndexStrider(index_strider);
@@ -2912,7 +2826,7 @@ void LLModelPreview::genBuffers(S32 lod, bool include_skin_weights)
                     //find closest weight to vf.mVertices[i].mPosition
                     LLVector3 pos(vf.mPositions[i].getF32ptr());
 
-                    const LLModel::weight_list& weight_list = mdl->getJointInfluences(pos);
+                    const LLModel::weight_list& weight_list = weight_cache.influences(pos);
                     llassert(weight_list.size()>0 && weight_list.size() <= 4); // LLModel::loadModel() should guarantee this
 
                     LLVector4 w(0, 0, 0, 0);
@@ -2926,7 +2840,7 @@ void LLModelPreview::genBuffers(S32 lod, bool include_skin_weights)
                         //should not cause floating point precision issues.
                     }
 
-                    (*(weights_strider++)).loadua(w.mV);
+                    *(weights_strider++) = w;
                 }
             }
 
@@ -2957,6 +2871,9 @@ void LLModelPreview::update()
             // adding all lods into query for generation
             mLodsQuery.push_back(lod);
         }
+
+        // What the fee was quoted for is being made again.
+        mModelUpdatedSignal(true);
 
         if (subscribe_for_generation)
         {
@@ -3014,8 +2931,12 @@ void LLModelPreview::loadedCallback(
     S32 lod,
     void* opaque)
 {
-    LLModelPreview* pPreview = static_cast< LLModelPreview* >(opaque);
-    if (pPreview && !LLModelPreview::sIgnoreLoadedCallback)
+    if(LLModelPreview::sIgnoreLoadedCallback)
+        return;
+
+    LLModelPreview* pPreview = static_cast<LLModelPreview*>(opaque);
+    LLMutexLock lock(pPreview);
+    if (pPreview && pPreview->mModelLoader)
     {
         // Load loader's warnings into floater's log tab
         const LLSD out = pPreview->mModelLoader->logOut();
@@ -3036,7 +2957,9 @@ void LLModelPreview::loadedCallback(
         }
 
         const LLVOAvatar* avatarp = pPreview->getPreviewAvatar();
-        if (avatarp) { // set up ground plane for possible rendering
+        if (avatarp && avatarp->mRoot && avatarp->mDrawable)
+        {
+            // set up ground plane for possible rendering
             const LLVector3 root_pos = avatarp->mRoot->getPosition();
             const LLVector4a* ext = avatarp->mDrawable->getSpatialExtents();
             const LLVector4a min = ext[0], max = ext[1];
@@ -3062,25 +2985,52 @@ void LLModelPreview::lookupLODModelFiles(S32 lod)
     S32 next_lod = (lod - 1 >= LLModel::LOD_IMPOSTOR) ? lod - 1 : LLModel::LOD_PHYSICS;
 
     std::string lod_filename = mLODFile[LLModel::LOD_HIGH];
-    std::string ext = ".dae";
     std::string lod_filename_lower(lod_filename);
     LLStringUtil::toLower(lod_filename_lower);
-    std::string::size_type i = lod_filename_lower.rfind(ext);
-    if (i != std::string::npos)
+
+    // Check for each supported file extension
+    std::vector<std::string> supported_exts = { ".dae", ".gltf", ".glb" };
+    std::string found_ext;
+    std::string::size_type ext_pos = std::string::npos;
+
+    for (const auto& ext : supported_exts)
     {
-        lod_filename.replace(i, lod_filename.size() - ext.size(), getLodSuffix(next_lod) + ext);
-    }
-    if (gDirUtilp->fileExists(lod_filename))
-    {
-        LLFloaterModelPreview* fmp = LLFloaterModelPreview::sInstance;
-        if (fmp)
+        std::string::size_type i = lod_filename_lower.rfind(ext);
+        if (i != std::string::npos)
         {
-            fmp->setCtrlLoadFromFile(next_lod);
+            ext_pos = i;
+            found_ext = ext;
+            break;
         }
-        loadModel(lod_filename, next_lod);
+    }
+
+    if (ext_pos != std::string::npos)
+    {
+        // Replace extension with LOD suffix + original extension. The offset
+        // was found in the lowercased copy, and lowercasing is not
+        // length-preserving, so carry it back before it indexes the name the
+        // file is actually called.
+        const size_t ext_at = utf8str_bytes_from_cased_bytes(lod_filename, ext_pos, false);
+        std::string lod_file_to_check = lod_filename;
+        lod_file_to_check.replace(ext_at, found_ext.size(), getLodSuffix(next_lod) + found_ext);
+
+        if (gDirUtilp->fileExists(lod_file_to_check))
+        {
+            LLFloaterModelPreview* fmp = LLFloaterModelPreview::sInstance;
+            if (fmp)
+            {
+                fmp->setCtrlLoadFromFile(next_lod);
+            }
+            loadModel(lod_file_to_check, next_lod);
+        }
+        else
+        {
+            lookupLODModelFiles(next_lod);
+        }
     }
     else
     {
+        // No recognized extension found, continue with next LOD
         lookupLODModelFiles(next_lod);
     }
 }
@@ -3097,26 +3047,31 @@ void LLModelPreview::stateChangedCallback(U32 state, void* opaque)
 LLJoint* LLModelPreview::lookupJointByName(const std::string& str, void* opaque)
 {
     LLModelPreview* pPreview = static_cast< LLModelPreview* >(opaque);
-    if (pPreview && pPreview->getPreviewAvatar())
+    if (pPreview)
     {
         return pPreview->getPreviewAvatar()->getJoint(str);
     }
     return NULL;
 }
 
-U32 LLModelPreview::loadTextures(LLImportMaterial& material, void* opaque)
+U32 LLModelPreview::loadTextures(LLImportMaterial& material, LLHandle<LLModelPreview> handle)
 {
-    (void)opaque;
-
-    if (material.mDiffuseMapFilename.size())
+    if (material.mDiffuseMapFilename.size() && !handle.isDead())
     {
         material.mOpaqueData = new LLPointer< LLViewerFetchedTexture >;
         LLPointer< LLViewerFetchedTexture >& tex = (*reinterpret_cast< LLPointer< LLViewerFetchedTexture > * >(material.mOpaqueData));
 
-        tex = LLViewerTextureManager::getFetchedTextureFromUrl("file://" + LLURI::unescape(material.mDiffuseMapFilename), FTT_LOCAL_FILE, TRUE, LLGLTexture::BOOST_PREVIEW);
-        tex->setLoadedCallback(LLModelPreview::textureLoadedCallback, 0, TRUE, FALSE, opaque, NULL, FALSE);
+        tex = LLViewerTextureManager::getFetchedTextureFromUrl("file://" + LLURI::unescape(material.mDiffuseMapFilename), FTT_LOCAL_FILE, true, LLGLTexture::BOOST_PREVIEW);
+        if (tex->getDiscardLevel() < tex->getMaxDiscardLevel())
+        {
+            // file was loaded previosly, reload image to get potential changes
+            tex->clearFetchedResults();
+        }
+        LLModelPreview* preview = (LLModelPreview*)handle.get();
+        tex->setLoadedCallback(LLModelPreview::textureLoadedCallback, 0, true, false, new LLHandle<LLModelPreview>(handle), &preview->mCallbackTextureList, false);
         tex->forceToSaveRawImage(0, F32_MAX);
         material.setDiffuseMap(tex->getID()); // record tex ID
+        preview->mNumOfFetchingTextures++;
         return 1;
     }
 
@@ -3166,19 +3121,19 @@ void LLModelPreview::addEmptyFace(LLModel* pTarget)
 //-----------------------------------------------------------------------------
 // Todo: we shouldn't be setting all those UI elements on render.
 // Note: Render happens each frame with skinned avatars
-BOOL LLModelPreview::render()
+bool LLModelPreview::render()
 {
     assert_main_thread();
 
     LLMutexLock lock(this);
-    mNeedsUpdate = FALSE;
+    mNeedsUpdate = false;
 
-    bool edges = mViewOption["show_edges"];
-    bool joint_overrides = mViewOption["show_joint_overrides"];
-    bool joint_positions = mViewOption["show_joint_positions"];
-    bool skin_weight = mViewOption["show_skin_weight"];
-    bool textures = mViewOption["show_textures"];
-    bool physics = mViewOption["show_physics"];
+    bool show_edges = mViewOption["show_edges"];
+    bool show_joint_overrides = mViewOption["show_joint_overrides"];
+    bool show_joint_positions = mViewOption["show_joint_positions"];
+    bool show_skin_weight = mViewOption["show_skin_weight"];
+    bool show_textures = mViewOption["show_textures"];
+    bool show_physics = mViewOption["show_physics"];
 
     S32 width = getWidth();
     S32 height = getHeight();
@@ -3195,7 +3150,7 @@ BOOL LLModelPreview::render()
         gGL.matrixMode(LLRender::MM_PROJECTION);
         gGL.pushMatrix();
         gGL.loadIdentity();
-        gGL.ortho(0.0f, width, 0.0f, height, -1.0f, 1.0f);
+        gGL.ortho(0.0f, (F32)width, 0.0f, (F32)height, -1.0f, 1.0f);
 
         gGL.matrixMode(LLRender::MM_MODELVIEW);
         gGL.pushMatrix();
@@ -3255,15 +3210,15 @@ BOOL LLModelPreview::render()
                     fmp->childSetValue("upload_skin", true);
                     mFirstSkinUpdate = false;
                     upload_skin = true;
-                    skin_weight = true;
+                    show_skin_weight = true;
                     mViewOption["show_skin_weight"] = true;
                 }
 
                 fmp->enableViewOption("show_skin_weight");
-                fmp->setViewOptionEnabled("show_joint_overrides", skin_weight);
-                fmp->setViewOptionEnabled("show_joint_positions", skin_weight);
+                fmp->setViewOptionEnabled("show_joint_overrides", show_skin_weight);
+                fmp->setViewOptionEnabled("show_joint_positions", show_skin_weight);
                 mFMP->childEnable("upload_skin");
-                mFMP->childSetValue("show_skin_weight", skin_weight);
+                mFMP->childSetValue("show_skin_weight", show_skin_weight);
 
             }
             else if ((flags & LEGACY_RIG_FLAG_TOO_MANY_JOINTS) > 0)
@@ -3286,9 +3241,9 @@ BOOL LLModelPreview::render()
             fmp->disableViewOption("show_joint_overrides");
             fmp->disableViewOption("show_joint_positions");
 
-            skin_weight = false;
+            show_skin_weight = false;
             mFMP->childSetValue("show_skin_weight", false);
-            fmp->setViewOptionEnabled("show_skin_weight", skin_weight);
+            fmp->setViewOptionEnabled("show_skin_weight", show_skin_weight);
         }
     }
 
@@ -3333,7 +3288,7 @@ BOOL LLModelPreview::render()
         mFMP->childSetEnabled("upload_joints", upload_skin);
     }
 
-    F32 explode = mFMP->childGetValue("physics_explode").asReal();
+    F32 physics_explode = (F32)mFMP->childGetValue("physics_explode").asReal();
 
     LLGLDepthTest gls_depth(GL_TRUE); // SL-12781 re-enable z-buffer for 3D model preview
 
@@ -3345,7 +3300,7 @@ BOOL LLModelPreview::render()
 
     LLViewerCamera::getInstance()->setAspect(aspect);
 
-    LLViewerCamera::getInstance()->setView(LLViewerCamera::getInstance()->getDefaultFOV() / mCameraZoom);
+    LLViewerCamera::getInstance()->setViewNoBroadcast(LLViewerCamera::getInstance()->getDefaultFOV() / mCameraZoom);
 
     LLVector3 offset = mCameraOffset;
     LLVector3 target_pos = mPreviewTarget + offset;
@@ -3353,7 +3308,7 @@ BOOL LLModelPreview::render()
     F32 z_near = 0.001f;
     F32 z_far = mCameraDistance*10.0f + mPreviewScale.magVec() + mCameraOffset.magVec();
 
-    if (skin_weight)
+    if (show_skin_weight)
     {
         target_pos = getPreviewAvatar()->getPositionAgent() + offset;
         z_near = 0.01f;
@@ -3363,7 +3318,7 @@ BOOL LLModelPreview::render()
         refresh();
     }
 
-    gObjectPreviewProgram.bind(skin_weight);
+    gObjectPreviewProgram.bind(show_skin_weight);
 
     gGL.loadIdentity();
     gPipeline.enableLightsPreview();
@@ -3372,25 +3327,25 @@ BOOL LLModelPreview::render()
         LLQuaternion(mCameraYaw, LLVector3::z_axis);
 
     LLQuaternion av_rot = camera_rot;
-    F32 camera_distance = skin_weight ? SKIN_WEIGHT_CAMERA_DISTANCE : mCameraDistance;
-    LLViewerCamera::getInstance()->setOriginAndLookAt(
+    F32 camera_distance = show_skin_weight ? SKIN_WEIGHT_CAMERA_DISTANCE : mCameraDistance;
+    LLViewerCamera::getInstance()->lookAt(
         target_pos + ((LLVector3(camera_distance, 0.f, 0.f) + offset) * av_rot),        // camera
-        LLVector3::z_axis,                                                                  // up
-        target_pos);                                            // point of interest
+        target_pos,                                                                         // point of interest
+        LLVector3::z_axis);                                                                 // up
 
 
     z_near = llclamp(z_far * 0.001f, 0.001f, 0.1f);
 
-    LLViewerCamera::getInstance()->setPerspective(FALSE, mOrigin.mX, mOrigin.mY, width, height, FALSE, z_near, z_far);
+    LLViewerCamera::getInstance()->setPerspective(false, mOrigin.mX, mOrigin.mY, width, height, false, z_near, z_far);
 
     stop_glerror();
 
     gGL.pushMatrix();
     gGL.color4fv(PREVIEW_EDGE_COL.mV);
 
-    if (!mBaseModel.empty() && mVertexBuffer[5].empty())
+    if (!mBaseModel.empty() && mVertexBuffer[LLModel::NUM_LODS].empty())
     {
-        genBuffers(-1, skin_weight);
+        genBuffers(-1, show_skin_weight);
         //genBuffers(3);
     }
 
@@ -3405,28 +3360,28 @@ BOOL LLModelPreview::render()
             if (!vb_vec.empty())
             {
                 const LLVertexBuffer* buff = vb_vec[0];
-                regen = buff->hasDataType(LLVertexBuffer::TYPE_WEIGHT4) != skin_weight;
+                regen = buff->hasDataType(LLVertexBuffer::TYPE_WEIGHT4) != show_skin_weight;
             }
             else
             {
                 LL_INFOS() << "Vertex Buffer[" << mPreviewLOD << "]" << " is EMPTY!!!" << LL_ENDL;
-                regen = TRUE;
+                regen = true;
             }
         }
 
         if (regen)
         {
-            genBuffers(mPreviewLOD, skin_weight);
+            genBuffers(mPreviewLOD, show_skin_weight);
         }
 
-        if (physics && mVertexBuffer[LLModel::LOD_PHYSICS].empty())
+        if (show_physics && mVertexBuffer[LLModel::LOD_PHYSICS].empty())
         {
             genBuffers(LLModel::LOD_PHYSICS, false);
         }
 
-        if (!skin_weight)
+        if (!show_skin_weight)
         {
-            for (LLMeshUploadThread::instance_list::iterator iter = mUploadData.begin(); iter != mUploadData.end(); ++iter)
+            for (LLMeshUploadThread::instance_list_t::iterator iter = mUploadData.begin(); iter != mUploadData.end(); ++iter)
             {
                 LLModelInstance& instance = *iter;
 
@@ -3443,16 +3398,12 @@ BOOL LLModelPreview::render()
 
                 gGL.multMatrix((GLfloat*)mat.mMatrix);
 
-                U32 num_models = mVertexBuffer[mPreviewLOD][model].size();
-                for (U32 i = 0; i < num_models; ++i)
+                auto num_models = mVertexBuffer[mPreviewLOD][model].size();
+                for (size_t i = 0; i < num_models; ++i)
                 {
-                    LLVertexBuffer* buffer = mVertexBuffer[mPreviewLOD][model][i];
-
-                    buffer->setBuffer();
-
-                    if (textures)
+                    if (show_textures)
                     {
-                        int materialCnt = instance.mModel->mMaterialList.size();
+                        auto materialCnt = instance.mModel->mMaterialList.size();
                         if (i < materialCnt)
                         {
                             const std::string& binding = instance.mModel->mMaterialList[i];
@@ -3474,15 +3425,21 @@ BOOL LLModelPreview::render()
                         gGL.diffuseColor4fv(PREVIEW_BASE_COL.mV);
                     }
 
+                    // Zero this variable for an obligatory buffer initialization
+                    // See https://github.com/secondlife/viewer/issues/912
+                    LLVertexBuffer::sGLRenderBuffer = 0;
+                    LLVertexBuffer* buffer = mVertexBuffer[mPreviewLOD][model][i];
+                    buffer->setBuffer();
                     buffer->drawRange(LLRender::TRIANGLES, 0, buffer->getNumVerts() - 1, buffer->getNumIndices(), 0);
-                    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+
+                    gGL.getTextureSlot(0)->unbind();
                     gGL.diffuseColor4fv(PREVIEW_EDGE_COL.mV);
-                    if (edges)
+                    if (show_edges)
                     {
                         gGL.setLineWidth(PREVIEW_EDGE_WIDTH);
-                        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                        gGL.setPolygonMode(GL_LINE);
                         buffer->drawRange(LLRender::TRIANGLES, 0, buffer->getNumVerts() - 1, buffer->getNumIndices(), 0);
-                        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                        gGL.setPolygonMode(GL_FILL);
                         gGL.setLineWidth(1.f);
                     }
                     buffer->unmapBuffer();
@@ -3490,9 +3447,9 @@ BOOL LLModelPreview::render()
                 gGL.popMatrix();
             }
 
-            if (physics)
+            if (show_physics)
             {
-                glClear(GL_DEPTH_BUFFER_BIT);
+                gGL.clear(GL_DEPTH_BUFFER_BIT);
 
                 for (U32 pass = 0; pass < 2; pass++)
                 {
@@ -3510,7 +3467,7 @@ BOOL LLModelPreview::render()
 
                     gGL.blendFunc(LLRender::BF_SOURCE_ALPHA, LLRender::BF_ONE_MINUS_SOURCE_ALPHA);
 
-                    for (LLMeshUploadThread::instance_list::iterator iter = mUploadData.begin(); iter != mUploadData.end(); ++iter)
+                    for (LLMeshUploadThread::instance_list_t::iterator iter = mUploadData.begin(); iter != mUploadData.end(); ++iter)
                     {
                         LLModelInstance& instance = *iter;
 
@@ -3531,7 +3488,7 @@ BOOL LLModelPreview::render()
                         LLPhysicsDecomp* decomp = gMeshRepo.mDecompThread;
                         if (decomp)
                         {
-                            LLMutexLock(decomp->mMutex);
+                            LLMutexLock decomp_lock(decomp->mMutex);
 
                             LLModel::Decomposition& physics = model->mPhysics;
 
@@ -3556,12 +3513,12 @@ BOOL LLModelPreview::render()
 
                                     for (U32 i = 0; i < physics.mMesh.size(); ++i)
                                     {
-                                        if (explode > 0.f)
+                                        if (physics_explode > 0.f)
                                         {
                                             gGL.pushMatrix();
 
                                             LLVector3 offset = model->mHullCenter[i] - model->mCenterOfHullCenters;
-                                            offset *= explode;
+                                            offset *= physics_explode;
 
                                             gGL.translatef(offset.mV[0], offset.mV[1], offset.mV[2]);
                                         }
@@ -3570,13 +3527,13 @@ BOOL LLModelPreview::render()
 
                                         if (i + 1 >= hull_colors.size())
                                         {
-                                            hull_colors.push_back(LLColor4U(rand() % 128 + 127, rand() % 128 + 127, rand() % 128 + 127, 128));
+                                            hull_colors.push_back(LLColor4U(ll_rand(128) + 127, ll_rand(128) + 127, ll_rand(128) + 127, 128));
                                         }
 
                                         gGL.diffuseColor4ubv(hull_colors[i].mV);
                                         LLVertexBuffer::drawArrays(LLRender::TRIANGLES, physics.mMesh[i].mPositions);
 
-                                        if (explode > 0.f)
+                                        if (physics_explode > 0.f)
                                         {
                                             gGL.popMatrix();
                                         }
@@ -3590,24 +3547,27 @@ BOOL LLModelPreview::render()
 
                         if (render_mesh)
                         {
-                            U32 num_models = mVertexBuffer[LLModel::LOD_PHYSICS][model].size();
-                            if (pass > 0){
-                                for (U32 i = 0; i < num_models; ++i)
+                            auto num_models = mVertexBuffer[LLModel::LOD_PHYSICS][model].size();
+                            if (pass > 0)
+                            {
+                                for (size_t i = 0; i < num_models; ++i)
                                 {
-                                    LLVertexBuffer* buffer = mVertexBuffer[LLModel::LOD_PHYSICS][model][i];
-
-                                    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+                                    gGL.getTextureSlot(0)->unbind();
                                     gGL.diffuseColor4fv(PREVIEW_PSYH_FILL_COL.mV);
 
+                                    // Zero this variable for an obligatory buffer initialization
+                                    // See https://github.com/secondlife/viewer/issues/912
+                                    LLVertexBuffer::sGLRenderBuffer = 0;
+                                    LLVertexBuffer* buffer = mVertexBuffer[LLModel::LOD_PHYSICS][model][i];
                                     buffer->setBuffer();
                                     buffer->drawRange(LLRender::TRIANGLES, 0, buffer->getNumVerts() - 1, buffer->getNumIndices(), 0);
 
                                     gGL.diffuseColor4fv(PREVIEW_PSYH_EDGE_COL.mV);
                                     gGL.setLineWidth(PREVIEW_PSYH_EDGE_WIDTH);
-                                    glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                                    gGL.setPolygonMode(GL_LINE);
                                     buffer->drawRange(LLRender::TRIANGLES, 0, buffer->getNumVerts() - 1, buffer->getNumIndices(), 0);
 
-                                    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                                    gGL.setPolygonMode(GL_FILL);
                                     gGL.setLineWidth(1.f);
 
                                     buffer->unmapBuffer();
@@ -3621,7 +3581,7 @@ BOOL LLModelPreview::render()
                     if (mHasDegenerate)
                     {
                         gGL.setLineWidth(PREVIEW_DEG_EDGE_WIDTH);
-                        glPointSize(PREVIEW_DEG_POINT_SIZE);
+                        gGL.setPointSize(PREVIEW_DEG_POINT_SIZE);
                         gPipeline.enableLightsFullbright();
                         //show degenerate triangles
                         LLGLDepthTest depth(GL_TRUE, GL_TRUE, GL_ALWAYS);
@@ -3629,7 +3589,7 @@ BOOL LLModelPreview::render()
                         gGL.diffuseColor4f(1.f, 0.f, 0.f, 1.f);
                         const LLVector4a scale(0.5f);
 
-                        for (LLMeshUploadThread::instance_list::iterator iter = mUploadData.begin(); iter != mUploadData.end(); ++iter)
+                        for (LLMeshUploadThread::instance_list_t::iterator iter = mUploadData.begin(); iter != mUploadData.end(); ++iter)
                         {
                             LLModelInstance& instance = *iter;
 
@@ -3649,19 +3609,20 @@ BOOL LLModelPreview::render()
                             LLPhysicsDecomp* decomp = gMeshRepo.mDecompThread;
                             if (decomp)
                             {
-                                LLMutexLock(decomp->mMutex);
+                                LLMutexLock decomp_lock(decomp->mMutex);
 
                                 LLModel::Decomposition& physics = model->mPhysics;
 
                                 if (physics.mHull.empty())
                                 {
-                                    U32 num_models = mVertexBuffer[LLModel::LOD_PHYSICS][model].size();
-                                    for (U32 v = 0; v < num_models; ++v)
+                                    auto num_models = mVertexBuffer[LLModel::LOD_PHYSICS][model].size();
+                                    for (size_t v = 0; v < num_models; ++v)
                                     {
+                                        // Zero this variable for an obligatory buffer initialization
+                                        // See https://github.com/secondlife/viewer/issues/912
+                                        LLVertexBuffer::sGLRenderBuffer = 0;
                                         LLVertexBuffer* buffer = mVertexBuffer[LLModel::LOD_PHYSICS][model][v];
-
                                         buffer->setBuffer();
-
                                         LLStrider<LLVector3> pos_strider;
                                         buffer->getVertexStrider(pos_strider, 0);
                                         LLVector4a* pos = (LLVector4a*)pos_strider.get();
@@ -3690,7 +3651,7 @@ BOOL LLModelPreview::render()
                             gGL.popMatrix();
                         }
                         gGL.setLineWidth(1.f);
-                        glPointSize(1.f);
+                        gGL.setPointSize(1.f);
                         gPipeline.enableLightsPreview();
                         gGL.setSceneBlendType(LLRender::BT_ALPHA);
                     }
@@ -3706,10 +3667,10 @@ BOOL LLModelPreview::render()
             getPreviewAvatar()->addPelvisFixup(mPelvisZOffset, fake_mesh_id);
             bool pelvis_recalc = false;
 
-            LLViewerCamera::getInstance()->setOriginAndLookAt(
+            LLViewerCamera::getInstance()->lookAt(
                 target_pos + ((LLVector3(camera_distance, 0.f, 0.f) + offset) * av_rot),        // camera
-                LLVector3::z_axis,                                                                  // up
-                target_pos);                                            // point of interest
+                target_pos,                                                                         // point of interest
+                LLVector3::z_axis);                                                                 // up
 
             for (LLModelLoader::scene::iterator iter = mScene[mPreviewLOD].begin(); iter != mScene[mPreviewLOD].end(); ++iter)
             {
@@ -3723,9 +3684,9 @@ BOOL LLModelPreview::render()
                         const LLMeshSkinInfo *skin = &model->mSkinInfo;
                         LLSkinningUtil::initJointNums(&model->mSkinInfo, getPreviewAvatar());// inits skin->mJointNums if nessesary
                         U32 joint_count = LLSkinningUtil::getMeshJointCount(skin);
-                        U32 bind_count = skin->mAlternateBindMatrix.size();
+                        auto bind_count = skin->mAlternateBindMatrix.size();
 
-                        if (joint_overrides
+                        if (show_joint_overrides
                             && bind_count > 0
                             && joint_count == bind_count)
                         {
@@ -3768,18 +3729,17 @@ BOOL LLModelPreview::render()
                             }
                         }
 
-                        for (U32 i = 0, e = mVertexBuffer[mPreviewLOD][model].size(); i < e; ++i)
+                        std::size_t size = mVertexBuffer[mPreviewLOD][model].size();
+                        for (U32 i = 0; i < size; ++i)
                         {
-                            LLVertexBuffer* buffer = mVertexBuffer[mPreviewLOD][model][i];
-
                             model->mSkinInfo.updateHash();
                             LLRenderPass::uploadMatrixPalette(mPreviewAvatar, &model->mSkinInfo);
 
-                            gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+                            gGL.getTextureSlot(0)->unbind();
 
-                            if (textures)
+                            if (show_textures)
                             {
-                                int materialCnt = instance.mModel->mMaterialList.size();
+                                auto materialCnt = instance.mModel->mMaterialList.size();
                                 if (i < materialCnt)
                                 {
                                     const std::string& binding = instance.mModel->mMaterialList[i];
@@ -3801,17 +3761,21 @@ BOOL LLModelPreview::render()
                                 gGL.diffuseColor4fv(PREVIEW_BASE_COL.mV);
                             }
 
+                            // Zero this variable for an obligatory buffer initialization
+                            // See https://github.com/secondlife/viewer/issues/912
+                            LLVertexBuffer::sGLRenderBuffer = 0;
+                            LLVertexBuffer* buffer = mVertexBuffer[mPreviewLOD][model][i];
                             buffer->setBuffer();
                             buffer->draw(LLRender::TRIANGLES, buffer->getNumIndices(), 0);
 
-                            if (edges)
+                            if (show_edges)
                             {
-                                gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+                                gGL.getTextureSlot(0)->unbind();
                                 gGL.diffuseColor4fv(PREVIEW_EDGE_COL.mV);
                                 gGL.setLineWidth(PREVIEW_EDGE_WIDTH);
-                                glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                                gGL.setPolygonMode(GL_LINE);
                                 buffer->draw(LLRender::TRIANGLES, buffer->getNumIndices(), 0);
-                                glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+                                gGL.setPolygonMode(GL_FILL);
                                 gGL.setLineWidth(1.f);
                             }
                         }
@@ -3819,7 +3783,7 @@ BOOL LLModelPreview::render()
                 }
             }
 
-            if (joint_positions)
+            if (show_joint_positions)
             {
                 LLGLSLShader* shader = LLGLSLShader::sCurBoundShaderPtr;
                 if (shader)
@@ -3850,11 +3814,87 @@ BOOL LLModelPreview::render()
         }
     }
 
+    // <SK:Nexii> Mesh uploader pivot: the object's origin, drawn through the model
+    if (mViewOption["show_origin"] && !mViewOption["show_skin_weight"]) // rigged mesh is drawn on the avatar
+    {
+        LLGLSLShader* shader = LLGLSLShader::sCurBoundShaderPtr;
+        gUIProgram.bind(); // takes the vertex colours, which gDebugProgram replaces with one uniform
+        gGL.getTextureSlot(0)->unbind();
+        LLGLDepthTest gls_depth(GL_FALSE);
+        LLGLDisable no_cull(GL_CULL_FACE);
+        gGL.setLineWidth(2.f);
+
+        for (const LLModelInstance& instance : mUploadData)
+        {
+            const LLMatrix4& mat = instance.mTransform;
+            const LLVector3 origin = (getUploadPivot(instance.mModel) * 0.5f) * mat;
+
+            LLVector3 axes[3];
+            F32 reach = 0.f;
+            for (S32 i = 0; i < 3; ++i)
+            {
+                axes[i].set(mat.mMatrix[i][0], mat.mMatrix[i][1], mat.mMatrix[i][2]);
+                reach = llmax(reach, axes[i].normalize());
+            }
+            reach *= 0.6f;
+
+            // Arrows as the translate gizmo draws them: a shaft and a solid cone per axis.
+            static const LLColor4 colors[3] = { LLColor4::red, LLColor4::green, LLColor4::blue };
+            const F32 head_length = reach * 0.2f;
+            const F32 head_radius = reach * 0.06f;
+            constexpr S32 HEAD_SEGMENTS = 12;
+
+            gGL.begin(LLRender::LINES);
+            for (S32 i = 0; i < 3; ++i)
+            {
+                gGL.color4fv(colors[i].mV);
+                gGL.vertex3fv(origin.mV);
+                gGL.vertex3fv((origin + axes[i] * (reach - head_length)).mV);
+            }
+            gGL.end();
+
+            gGL.begin(LLRender::TRIANGLES);
+            for (S32 i = 0; i < 3; ++i)
+            {
+                const LLVector3 tip = origin + axes[i] * reach;
+                const LLVector3 base = origin + axes[i] * (reach - head_length);
+                const LLVector3 u = axes[(i + 1) % 3] * head_radius;
+                const LLVector3 v = axes[(i + 2) % 3] * head_radius;
+                for (S32 s = 0; s < HEAD_SEGMENTS; ++s)
+                {
+                    const F32 a0 = F_TWO_PI * s / HEAD_SEGMENTS;
+                    const F32 a1 = F_TWO_PI * (s + 1) / HEAD_SEGMENTS;
+                    const LLVector3 r0 = base + u * cosf(a0) + v * sinf(a0);
+                    const LLVector3 r1 = base + u * cosf(a1) + v * sinf(a1);
+                    // Shade the side by its angle so the cone reads as solid.
+                    const F32 shade = 0.65f + 0.35f * cosf(a0);
+                    gGL.color4f(colors[i].mV[VRED] * shade, colors[i].mV[VGREEN] * shade, colors[i].mV[VBLUE] * shade, 1.f);
+                    gGL.vertex3fv(tip.mV);
+                    gGL.vertex3fv(r0.mV);
+                    gGL.vertex3fv(r1.mV);
+                    gGL.color4f(colors[i].mV[VRED] * 0.5f, colors[i].mV[VGREEN] * 0.5f, colors[i].mV[VBLUE] * 0.5f, 1.f);
+                    gGL.vertex3fv(base.mV);
+                    gGL.vertex3fv(r1.mV);
+                    gGL.vertex3fv(r0.mV);
+                }
+            }
+            gGL.end();
+        }
+        gGL.flush();
+        gGL.setLineWidth(1.f);
+
+        if (shader)
+        {
+            shader->bind();
+        }
+    }
+    // </SK:Nexii>
+
     gObjectPreviewProgram.unbind();
 
     gGL.popMatrix();
 
-    return TRUE;
+    return true;
 }
 
 void LLModelPreview::renderGroundPlane(float z_offset)
@@ -3884,7 +3924,7 @@ void LLModelPreview::renderGroundPlane(float z_offset)
 //-----------------------------------------------------------------------------
 void LLModelPreview::refresh()
 {
-    mNeedsUpdate = TRUE;
+    mNeedsUpdate = true;
 }
 
 //-----------------------------------------------------------------------------
@@ -3951,25 +3991,58 @@ void LLModelPreview::setPreviewLOD(S32 lod)
     updateStatusMessages();
 }
 
+void LLModelPreview::warnTextureScaling()
+{
+    if (areTexturesReady() && mTexturesNeedScaling)
+    {
+        std::ostringstream out;
+        out << "One or more textures in this model were scaled to be within the allowed limits.";
+        LL_INFOS() << out.str() << LL_ENDL;
+        LLSD args;
+        LLFloaterModelPreview::addStringToLog("ModelTextureScaling", args, true, -1);
+    }
+}
+
 //static
 void LLModelPreview::textureLoadedCallback(
-    BOOL success,
+    bool success,
     LLViewerFetchedTexture *src_vi,
     LLImageRaw* src,
     LLImageRaw* src_aux,
     S32 discard_level,
-    BOOL final,
+    bool final,
     void* userdata)
 {
-    LLModelPreview* preview = (LLModelPreview*)userdata;
-    preview->refresh();
+    if (!userdata)
+        return;
 
-    if (final && preview->mModelLoader)
+    LLHandle<LLModelPreview>* handle = (LLHandle<LLModelPreview>*)userdata;
+
+    if (!handle->isDead())
     {
-        if (preview->mModelLoader->mNumOfFetchingTextures > 0)
+        LLModelPreview* preview = static_cast<LLModelPreview*>(handle->get());
+        preview->refresh();
+
+        if (final)
         {
-            preview->mModelLoader->mNumOfFetchingTextures--;
+            if (src_vi
+                && (src_vi->getOriginalWidth() > LLViewerFetchedTexture::MAX_IMAGE_SIZE_DEFAULT
+                    || src_vi->getOriginalHeight() > LLViewerFetchedTexture::MAX_IMAGE_SIZE_DEFAULT))
+            {
+                preview->mTexturesNeedScaling = true;
+            }
+
+            if (preview->mNumOfFetchingTextures > 0)
+            {
+                preview->mNumOfFetchingTextures--;
+                preview->warnTextureScaling();
+            }
         }
+    }
+
+    if (final || !success)
+    {
+        delete handle;
     }
 }
 

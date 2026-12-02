@@ -27,23 +27,10 @@
 #ifndef LL_SIMD_MATH_H
 #define LL_SIMD_MATH_H
 
-#ifndef LLMATH_H
-#error "Please include llmath.h before this file."
-#endif
-
-#if ( ( LL_DARWIN || LL_LINUX ) && !(__SSE2__) ) || ( LL_WINDOWS && ( _M_IX86_FP < 2 && ADDRESS_SIZE == 32 ) )
-#error SSE2 not enabled. LLVector4a and related class will not compile.
-#endif
-
-#if !LL_WINDOWS
-#include <stdint.h>
-#endif
-
-#include <immintrin.h>
-#include <xmmintrin.h>
-#include <emmintrin.h>
-
+#include "llmath.h"
+#include "alsimd.h"
 #include "llmemory.h"
+
 #include "llsimdtypes.h"
 #include "llsimdtypes.inl"
 

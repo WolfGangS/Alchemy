@@ -3,10 +3,9 @@
 	<text name="Graphic Presets">
 		グラフィックのプリセット
 	</text>
-	<scroll_list name="preset_list"/>
-	<view_border name="horiz_separator"/>
+	<button name="open_prefs_btn" label="グラフィック初期設定" tool_tip="グラフィック設定を呼び出します。"/>
 	<text name="QualitySpeed">
-		品質と速度
+		品質と速さ：
 	</text>
 	<text name="ShadersPrefText">
 		低
@@ -20,39 +19,15 @@
 	<text name="ShadersPrefText4">
 		最高
 	</text>
-	<icon name="LowGraphicsDivet"/>
-	<icon name="LowMidGraphicsDivet"/>
-	<icon name="MidGraphicsDivet"/>
-	<icon name="MidHighGraphicsDivet"/>
-	<icon name="HighGraphicsDivet"/>
-	<icon name="HighUltraGraphicsDivet"/>
-	<icon name="UltraGraphicsDivet"/>
-	<slider name="QualityPerformanceSelection"/>
-	<text value="描画距離：" name="draw_distance_label"/>
-	<slider_bar name="draw_dist_slider_bar"/>
-	<spinner name="draw_dist_spinner"/>
-	<text value="オブジェクトのＬｏＤ：" name="lod_label"/>
-	<slider_bar name="lod_slider_bar"/>
-	<spinner name="lod_spinner"/>
-	<text value="パーティクル数：" name="max_particles_label"/>
-	<slider_bar name="max_particles_slider_bar"/>
-	<spinner name="max_particles_spinner"/>
-	<text value="アバター数：" name="max_avatars_label"/>
-	<slider_bar name="max_avatar_slider_bar"/>
-	<spinner name="max_avatar_spinner"/>
-	<text value="複雑度：" name="complexity_label"/>
-	<slider_bar name="complexity_slider_bar"/>
-	<spinner name="complexity_spinner"/>
-	<!--Max Local Lights-->
-	<text value="ローカル光源：" name="lights_label"/>
-	<slider_bar name="local_light_slider_bar"/>
-	<spinner name="local_light_spinner"/>
-	<!--Global Light Scale-->
-	<text value="光の強度：" name="light_intensity_label"/>
-	<slider_bar name="light_intensity_slider_bar"/>
-	<spinner name="light_intensity_spinner"/>
-	<text value="解像度スケール：" name="res_scale_label"/>
-	<slider_bar name="res_scale_slider_bar" tool_tip="（デフォルト：1.0）［危険］内部レンダリング解像度スケールです。"/>
-	<spinner name="res_scale_spinner" tool_tip="（デフォルト：1.0）［危険］内部レンダリング解像度スケールです。"/>
-	<button name="open_prefs_btn" label="グラフィック初期設定" tool_tip="グラフィック設定を呼び出します。"/>
+	<text name="draw_distance_label" value="描画距離："/>
+	<text name="lod_label" value="オブジェクトのLoD："/>
+	<text name="max_particles_label" value="パーティクル："/>
+	<text name="max_avatars_label" value="アバター："/>
+	<text name="complexity_label" value="複雑度："/>
+	<text name="lights_label" value="ローカル光源："/>
+	<text name="light_intensity_label" value="光の強さ："/>
+	<text name="res_scale_label" value="解像度スケール："/>
+	<button name="open_lightbox_btn" tool_tip="ライトボックスを開きます：露光とカラーグレーディング、レンズ効果、描画品質、空"/>
+	<slider_bar name="res_scale_slider_bar" tool_tip="（デフォルト：1.0）[DANGEROUS] 内部のレンダリング解像度の倍率。"/>
+	<spinner name="res_scale_spinner" tool_tip="（デフォルト：1.0）[DANGEROUS] 内部のレンダリング解像度の倍率。"/>
 </panel>

@@ -29,6 +29,8 @@
 
 #include "llassettype.h"
 
+#include <string_view>
+
 //~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // Class LLInventoryType
 //
@@ -66,7 +68,9 @@ public:
         IT_PERSON = 24,
         IT_SETTINGS = 25,
         IT_MATERIAL = 26,
-        IT_COUNT = 27,
+        IT_GLTF = 27,
+        IT_GLTF_BIN = 28,
+        IT_COUNT = 29,
 
         IT_UNKNOWN = 255,
         IT_NONE = -1
@@ -121,6 +125,8 @@ public:
 
         ICONNAME_MATERIAL,
 
+        ICONNAME_SCRIPT_LUAU,
+
         ICONNAME_INVALID,
         ICONNAME_UNKNOWN,
         ICONNAME_COUNT,
@@ -128,11 +134,11 @@ public:
     };
 
 
-    // machine transation between type and strings
-    static EType lookup(const std::string_view name);
-    static const std::string &lookup(EType type);
+    // machine translation between type and strings
+    static EType lookup(std::string_view name);   // IT_NONE when no type has the name
+    static std::string_view lookup(EType type);   // empty when the type has no entry
     // translation from a type to a human readable form.
-    static const std::string &lookupHumanReadable(EType type);
+    static std::string_view lookupHumanReadable(EType type);
 
     // return the default inventory for the given asset type.
     static EType defaultForAssetType(LLAssetType::EType asset_type);
@@ -142,9 +148,17 @@ public:
 
     static bool showInWorldPermissions(EType type);
 
+private:
     // don't instantiate or derive one of these objects
-    LLInventoryType( void ) = delete;
-    ~LLInventoryType( void ) = delete;
+    LLInventoryType( void );
+    ~LLInventoryType( void );
+};
+
+// Subtypes for scripts, (inventory type IT_LSL).
+enum ScriptSubtype_t
+{
+    SST_LSL = 0,
+    SST_LUA = 1
 };
 
 // helper function that returns true if inventory type and asset type

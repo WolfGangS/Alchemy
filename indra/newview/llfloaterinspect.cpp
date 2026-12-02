@@ -28,6 +28,7 @@
 
 #include "llfloaterinspect.h"
 
+#include "alobjectproperties.h"
 #include "llfloaterreg.h"
 #include "llfloatertools.h"
 #include "llavataractions.h"
@@ -59,9 +60,30 @@
 
 //LLFloaterInspect* LLFloaterInspect::sInstance = NULL;
 
+// Opt-in scene-builder metric column bits. Defined once here and reused both in
+// mColumnBits and METRIC_COLUMNS_MASK so the two cannot silently drift apart.
+namespace
+{
+    constexpr U32 COL_LAND_IMPACT = 1u << 10;
+    constexpr U32 COL_RENDERCOST  = 1u << 11;
+    constexpr U32 COL_PHYSICSCOST = 1u << 12;
+    constexpr U32 COL_STREAMCOST  = 1u << 13;
+    constexpr U32 COL_PRIMCOUNT   = 1u << 14;
+    constexpr U32 COL_DISTANCE    = 1u << 15;
+    constexpr U32 COL_SCRIPTS     = 1u << 16;
+    constexpr U32 COL_LIGHTGLOW   = 1u << 17;
+    constexpr U32 COL_MEDIA       = 1u << 18;
+    constexpr U32 COL_ALPHAPBR    = 1u << 19;
+}
+
+// Union of the opt-in scene-builder metric column bits (see mColumnBits).
+static constexpr U32 METRIC_COLUMNS_MASK =
+    COL_LAND_IMPACT | COL_RENDERCOST | COL_PHYSICSCOST | COL_STREAMCOST | COL_PRIMCOUNT |
+    COL_DISTANCE | COL_SCRIPTS | COL_LIGHTGLOW | COL_MEDIA | COL_ALPHAPBR;
+
 LLFloaterInspect::LLFloaterInspect(const LLSD& key)
   : LLFloater(key),
-    mDirty(FALSE),
+    mDirty(false),
     mOwnerNameCacheConnection(),
     mCreatorNameCacheConnection(),
     mOptionsButton(NULL),
@@ -85,9 +107,21 @@ LLFloaterInspect::LLFloaterInspect(const LLSD& key)
     mColumnBits["tramcount"] = 128;
     mColumnBits["vramcount"] = 256;
     mColumnBits["creation_date"] = 512;
+    // Scene-builder metrics, sourced from ALObjectProperties so this floater
+    // and the Scene Explorer always report the same numbers.
+    mColumnBits["land_impact"] = COL_LAND_IMPACT;
+    mColumnBits["rendercost"] = COL_RENDERCOST;
+    mColumnBits["physicscost"] = COL_PHYSICSCOST;
+    mColumnBits["streamingcost"] = COL_STREAMCOST;
+    mColumnBits["primcount"] = COL_PRIMCOUNT;
+    mColumnBits["distance"] = COL_DISTANCE;
+    mColumnBits["scripts"] = COL_SCRIPTS;
+    mColumnBits["lightglow"] = COL_LIGHTGLOW;
+    mColumnBits["media"] = COL_MEDIA;
+    mColumnBits["alphapbr"] = COL_ALPHAPBR;
 }
 
-BOOL LLFloaterInspect::postBuild()
+bool LLFloaterInspect::postBuild()
 {
     mObjectList = getChild<LLScrollListCtrl>("object_list");
 
@@ -96,7 +130,7 @@ BOOL LLFloaterInspect::postBuild()
 
     refresh();
 
-    return TRUE;
+    return true;
 }
 
 LLFloaterInspect::~LLFloaterInspect(void)
@@ -113,28 +147,32 @@ LLFloaterInspect::~LLFloaterInspect(void)
     {
         mInspectColumnConfigConnection.disconnect();
     }
-    if(!LLFloaterReg::instanceVisible("build"))
+    if (!LLApp::isExiting())
     {
-        if(LLToolMgr::getInstance()->getBaseTool() == LLToolCompInspect::getInstance())
+        if (!LLFloaterReg::instanceVisible("build"))
         {
-            LLToolMgr::getInstance()->clearTransientTool();
+            if (LLToolMgr::getInstance()->getBaseTool() == LLToolCompInspect::getInstance())
+            {
+                LLToolMgr::getInstance()->clearTransientTool();
+            }
+            // Switch back to basic toolset
+            LLToolMgr::getInstance()->setCurrentToolset(gBasicToolset);
         }
-        // Switch back to basic toolset
-        LLToolMgr::getInstance()->setCurrentToolset(gBasicToolset);
-    }
-    else
-    {
-        LLFloaterReg::showInstance("build", LLSD(), TRUE);
+        else
+        {
+            LLFloaterReg::showInstance("build", LLSD(), true);
+        }
     }
 }
 
 void LLFloaterInspect::onOpen(const LLSD& key)
 {
-    BOOL forcesel = LLSelectMgr::getInstance()->setForceSelection(TRUE);
+    bool forcesel = LLSelectMgr::getInstance()->setForceSelection(true);
     LLToolMgr::getInstance()->setTransientTool(LLToolCompInspect::getInstance());
     LLSelectMgr::getInstance()->setForceSelection(forcesel);    // restore previouis value
     mObjectSelection = LLSelectMgr::getInstance()->getSelection();
     refresh();
+    mDirty = false;
 }
 
 // [RLVa:KB] - Checked: RLVa-2.0.1
@@ -164,38 +202,38 @@ const LLSelectNode* LLFloaterInspect::getSelectedNode() /*const*/
 
 void LLFloaterInspect::onClickCreatorProfile()
 {
-        const LLSelectNode* node = getSelectedNode();
-        if(node)
+    const LLSelectNode* node = getSelectedNode();
+    if(node)
+    {
+        // Only anonymize the creator if they're also the owner or if they're a nearby avie
+        const LLUUID& idCreator = node->mPermissions->getCreator();
+        if ( (!RlvActions::canShowName(RlvActions::SNC_DEFAULT, idCreator)) && ((node->mPermissions->getOwner() == idCreator) || (RlvUtil::isNearbyAgent(idCreator))) )
         {
-            // Only anonymize the creator if they're also the owner or if they're a nearby avie
-            const LLUUID& idCreator = node->mPermissions->getCreator();
-            if ( (!RlvActions::canShowName(RlvActions::SNC_DEFAULT, idCreator)) && ((node->mPermissions->getOwner() == idCreator) || (RlvUtil::isNearbyAgent(idCreator))) )
-            {
-                return;
-            }
-            LLAvatarActions::showProfile(idCreator);
+            return;
         }
+        LLAvatarActions::showProfile(idCreator);
+    }
 }
 
 void LLFloaterInspect::onClickOwnerProfile()
 {
-        const LLSelectNode* node = getSelectedNode();
-        if(node)
+    const LLSelectNode* node = getSelectedNode();
+    if(node)
+    {
+        if(node->mPermissions->isGroupOwned())
         {
-            if(node->mPermissions->isGroupOwned())
-            {
-                const LLUUID& idGroup = node->mPermissions->getGroup();
-                LLGroupActions::show(idGroup);
-            }
-            else
-            {
-                const LLUUID& owner_id = node->mPermissions->getOwner();
-                if (!RlvActions::canShowName(RlvActions::SNC_DEFAULT, owner_id))
-                    return;
-                LLAvatarActions::showProfile(owner_id);
-            }
-
+            const LLUUID& idGroup = node->mPermissions->getGroup();
+            LLGroupActions::show(idGroup);
         }
+        else
+        {
+            const LLUUID& owner_id = node->mPermissions->getOwner();
+            if (!RlvActions::canShowName(RlvActions::SNC_DEFAULT, owner_id))
+                return;
+            LLAvatarActions::showProfile(owner_id);
+        }
+
+    }
 }
 
 void LLFloaterInspect::onSelectObject()
@@ -325,6 +363,7 @@ void LLFloaterInspect::refresh()
     mTextureMemory = 0;
     mTextureVRAMMemory = 0;
     std::string format_res_string;
+    const U32 column_config = gSavedSettings.getU32("ALInspectColumnConfig");
     static LLCachedControl<F32> max_complexity_setting(gSavedSettings, "MaxAttachmentComplexity");
     F32 max_attachment_complexity = max_complexity_setting;
     max_attachment_complexity = llmax(max_attachment_complexity, 1.0e6f);
@@ -358,7 +397,8 @@ void LLFloaterInspect::refresh()
         }
 
         time_t timestamp = (time_t) (obj->mCreationDate/1000000);
-        std::string timeStr = getString("timeStamp");
+        static bool use_24h = gSavedSettings.getBOOL("Use24HourClock");
+        std::string timeStr = use_24h ? getString("timeStamp") : getString("timeStampAMPM");
         LLSD substitution;
         substitution["datetime"] = (S32) timestamp;
         LLStringUtil::format (timeStr, substitution);
@@ -506,6 +546,65 @@ void LLFloaterInspect::refresh()
         row["columns"][15]["type"] = "text";
         row["columns"][15]["value"] = LLSD::Integer(vram_memory / 1024);
 
+        // Scene-builder metric columns (opt-in). Only computed while one is
+        // visible: fromObject() walks faces and triggers the async cost fetch,
+        // which must stay demand-driven.
+        if (column_config & METRIC_COLUMNS_MASK)
+        {
+            const ALObjectProperties::Record metrics = ALObjectProperties::fromObject(vobj);
+            const bool is_link_root = vobj->isRoot() || vobj->isRootEdit();
+
+            S32 col = 16;
+            auto add_cell = [&row, &col](const char* name, const LLSD& value)
+            {
+                row["columns"][col]["column"] = name;
+                row["columns"][col]["type"] = "text";
+                row["columns"][col]["value"] = value;
+                ++col;
+            };
+
+            // Roots show the linkset total; child rows show their own
+            // contribution, so the heavy prim in a linkset stands out.
+            const F32 li = is_link_root ? metrics.mLandImpact : metrics.mObjectCost;
+            add_cell("land_impact", li > 0.f ? llformat("%.0f", li) : std::string("-"));
+            add_cell("land_impact_sort", LLSD::Integer(ll_round(li)));
+
+            add_cell("rendercost", llformat("%.0f", metrics.mRenderCost));
+            add_cell("rendercost_sort", LLSD::Integer(ll_round(metrics.mRenderCost)));
+
+            add_cell("physicscost", metrics.mPhysicsCost > 0.f ? llformat("%.1f", metrics.mPhysicsCost) : std::string("-"));
+            // One-decimal floats sort wrong as strings ("9.5" vs "9.12"), so
+            // sort companions carry the value scaled to an integer.
+            add_cell("physicscost_sort", LLSD::Integer(ll_round(metrics.mPhysicsCost * 10.f)));
+
+            add_cell("streamingcost", metrics.mStreamingCost > 0.f ? llformat("%.1f", metrics.mStreamingCost) : std::string("-"));
+            add_cell("streamingcost_sort", LLSD::Integer(ll_round(metrics.mStreamingCost * 10.f)));
+
+            add_cell("primcount", is_link_root ? llformat("%d", metrics.mPrimCount) : std::string());
+            add_cell("primcount_sort", LLSD::Integer(is_link_root ? metrics.mPrimCount : 0));
+
+            add_cell("distance", llformat("%.1f", metrics.mDistance));
+            add_cell("distance_sort", LLSD::Integer(ll_round(metrics.mDistance * 10.f)));
+
+            add_cell("scripts", metrics.hasFlag(ALObjectProperties::FLAG_SCRIPTED) ? std::string("Yes") : std::string());
+
+            std::string light_glow;
+            if (metrics.hasFlag(ALObjectProperties::FLAG_LIGHT))
+                light_glow = "Light";
+            if (metrics.hasFlag(ALObjectProperties::FLAG_GLOW))
+                light_glow += light_glow.empty() ? "Glow" : "+Glow";
+            add_cell("lightglow", light_glow);
+
+            add_cell("media", metrics.hasFlag(ALObjectProperties::FLAG_MEDIA) ? std::string("Yes") : std::string());
+
+            std::string alpha_pbr;
+            if (metrics.hasFlag(ALObjectProperties::FLAG_ALPHA))
+                alpha_pbr = "Alpha";
+            if (metrics.hasFlag(ALObjectProperties::FLAG_PBR_MATERIAL))
+                alpha_pbr += alpha_pbr.empty() ? "PBR" : "+PBR";
+            add_cell("alphapbr", alpha_pbr);
+        }
+
         primcount = sel_mgr.getSelection()->getObjectCount();
         objcount = sel_mgr.getSelection()->getRootObjectCount();
         fcount += vobj->getNumFaces();
@@ -581,7 +680,7 @@ void LLFloaterInspect::refresh()
     args["NUM_VERTICES"] = format_res_string;
     res_mgr.getIntegerString(format_res_string, tcount);
     args["NUM_TRIANGLES"] = format_res_string;
-    res_mgr.getIntegerString(format_res_string, mTextureList.size());
+    res_mgr.getIntegerString(format_res_string, narrow(mTextureList.size()));
     args["NUM_TEXTURES"] = format_res_string;
     res_mgr.getIntegerString(format_res_string, mTextureMemory / 1024);
     args["TEXTURE_MEMORY"] = format_res_string;
@@ -702,7 +801,7 @@ void LLFloaterInspect::draw()
     if (mDirty)
     {
         refresh();
-        mDirty = FALSE;
+        mDirty = false;
     }
 
     LLFloater::draw();
@@ -720,7 +819,7 @@ void LLFloaterInspect::onColumnDisplayModeChanged()
     getResizeLimits(&min_width, &min_height);
 
     std::string current_sort_col = mObjectList->getSortColumnName();
-    BOOL current_sort_asc = mObjectList->getSortAscending();
+    bool current_sort_asc = mObjectList->getSortAscending();
 
     mObjectList->clearRows();
     mObjectList->clearColumns();

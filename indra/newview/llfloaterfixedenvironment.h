@@ -47,10 +47,12 @@ class LLFloaterFixedEnvironment : public LLFloaterEditEnvironmentBase
 {
     LOG_CLASS(LLFloaterFixedEnvironment);
 public:
+    AL_VIEW_TYPE(LLFloaterFixedEnvironment, LLFloaterEditEnvironmentBase);
+
                             LLFloaterFixedEnvironment(const LLSD &key);
                             ~LLFloaterFixedEnvironment();
 
-    virtual BOOL            postBuild()                 override;
+    virtual bool            postBuild()                 override;
     virtual void            onOpen(const LLSD& key)     override;
     virtual void            onClose(bool app_quitting)  override;
 
@@ -99,9 +101,11 @@ class LLFloaterFixedEnvironmentWater final : public LLFloaterFixedEnvironment
     LOG_CLASS(LLFloaterFixedEnvironmentWater);
 
 public:
+    AL_VIEW_TYPE(LLFloaterFixedEnvironmentWater, LLFloaterFixedEnvironment);
+
     LLFloaterFixedEnvironmentWater(const LLSD &key);
 
-    BOOL                    postBuild()                 override;
+    bool                    postBuild()                 override;
 
     virtual void            onOpen(const LLSD& key)     override;
 
@@ -119,9 +123,11 @@ class LLFloaterFixedEnvironmentSky final : public LLFloaterFixedEnvironment
     LOG_CLASS(LLFloaterFixedEnvironmentSky);
 
 public:
+    AL_VIEW_TYPE(LLFloaterFixedEnvironmentSky, LLFloaterFixedEnvironment);
+
     LLFloaterFixedEnvironmentSky(const LLSD &key);
 
-    BOOL                    postBuild()                 override;
+    bool                    postBuild()                 override;
 
     virtual void            onOpen(const LLSD& key)     override;
     virtual void            onClose(bool app_quitting)  override;

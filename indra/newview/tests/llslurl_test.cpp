@@ -27,12 +27,11 @@
  */
 #include "../llviewerprecompiledheaders.h"
 #include "../llviewernetwork.h"
-#include "../test/lltut.h"
+#include <catch2/catch_test_macros.hpp>
 #include "../llslurl.h"
-#include "llxmlnode.h"
-#include "llcontrol.h"
-#include "llnotificationsutil.h"
+#include "../../llxml/llcontrol.h"
 #include "llsdserialize.h"
+#include "lluri.h"
 
 namespace
 {
@@ -49,23 +48,18 @@ class LLTrans
 {
 public:
     static std::string getString(std::string_view xml_desc, const LLStringUtil::format_map_t& args, bool def_string = false);
-    static void setDefaultArg(const std::string& name, std::string value);
 };
 
-std::string LLTrans::getString(const std::string_view xml_desc, const LLStringUtil::format_map_t& args, bool def_string)
+std::string LLTrans::getString(std::string_view xml_desc, const LLStringUtil::format_map_t& args, bool def_string)
 {
     return std::string();
-}
-
-void LLTrans::setDefaultArg(const std::string& name, std::string value)
-{
 }
 
 // [RLVa:KB] - Checked: 2010-11-12 (RLVa-1.2.2a) | Added: RLVa-1.2.2a
 // Stub implementation to get the test to compile properly
 #include "../rlvhandler.h"
 
-const std::string& RlvStrings::getString(const std::string_view strStringName)
+const std::string& RlvStrings::getString(std::string_view strStringName)
 {
     static const std::string strMissing = "(Missing RLVa string)";
     return strMissing;
@@ -76,7 +70,7 @@ bool RlvUtil::isNearbyRegion(const std::string& strRegion)
     return false;
 }
 
-RlvHandler::RlvHandler() : m_pGCTimer(NULL)
+RlvHandler::RlvHandler() : m_pGCTimer(nullptr)
 {
     // Array auto-initialization to 0 is non-standard? (Compiler warning in VC-8.0)
     memset(m_Behaviours, 0, sizeof(S16) * RLV_BHVR_COUNT);
@@ -100,11 +94,6 @@ RlvHandler gRlvHandler;
 //----------------------------------------------------------------------------
 // Mock objects for the dependencies of the code we're testing
 
-bool LLXMLNode::parseBuffer(U8* buffer, U32 length, LLXMLNodePtr& node, LLXMLNode* defaults) { return false; }
-std::string LLXMLNode::getTextContents() const { return {}; }
-LLXMLNodePtr LLXMLNode::getFirstChild() const { return {}; }
-LLXMLNodePtr LLXMLNode::getNextSibling() const { return {}; }
-
 LLControlGroup::LLControlGroup(const std::string& name)
 : LLInstanceTracker<LLControlGroup, std::string>(name) {}
 LLControlGroup::~LLControlGroup() {}
@@ -112,15 +101,14 @@ LLControlVariable* LLControlGroup::declareString(const std::string& name,
                                    const std::string& initial_val,
                                    const std::string& comment,
                                    LLControlVariable::ePersist persist) {return NULL;}
-void LLControlGroup::setString(const std::string_view name, const std::string& val){}
-LLNotificationPtr LLNotificationsUtil::add(const std::string& name, const LLSD& substitutions) { return NULL; }
+void LLControlGroup::setString(std::string_view name, const std::string& val){}
 
-std::string gCmdLineLoginURI;
-std::string gCmdLineGridChoice;
-std::string gCmdLineHelperURI;
-std::string gLoginPage;
-std::string gCurrentGrid;
-std::string LLControlGroup::getString(const std::string_view name)
+static std::string gCmdLineLoginURI;
+static std::string gCmdLineGridChoice;
+static std::string gCmdLineHelperURI;
+static std::string gLoginPage;
+static std::string gCurrentGrid;
+std::string LLControlGroup::getString(std::string_view name)
 {
     if (name == "CmdLineGridChoice")
         return gCmdLineGridChoice;
@@ -133,7 +121,7 @@ std::string LLControlGroup::getString(const std::string_view name)
     return "";
 }
 
-LLSD LLControlGroup::getLLSD(const std::string_view name)
+LLSD LLControlGroup::getLLSD(std::string_view name)
 {
     if (name == "CmdLineLoginURI")
     {
@@ -145,14 +133,14 @@ LLSD LLControlGroup::getLLSD(const std::string_view name)
     return LLSD();
 }
 
-LLPointer<LLControlVariable> LLControlGroup::getControl(const std::string_view name)
+LLPointer<LLControlVariable> LLControlGroup::getControl(std::string_view name)
 {
-    ctrl_name_table_t::iterator iter = mNameTable.find(name);
+    ctrl_name_table_t::iterator iter = mNameTable.find(name.data());
     return iter == mNameTable.end() ? LLPointer<LLControlVariable>() : iter->second;
 }
 
-LLControlGroup gSavedSettings("test");
-const char *gSampleGridFile =
+LLControlGroup gSavedSettings("llslurl");
+static const char *gSampleGridFile =
     "<?xml version=\"1.0\"?>"
     "<llsd>"
     "  <map>"
@@ -182,51 +170,33 @@ const char *gSampleGridFile =
     "      <key>credential_type</key><string>agent</string>"
     "      <key>grid_login_id</key><string>MyGrid</string>"
     "    </map>"
-    "    <key>my.stupidgrid.com:8002</key>"
-    "    <map>"
-    "      <key>helper_uri</key><string>https://my.stupidgrid.com/helpers/</string>"
-    "      <key>label</key><string>My Stupid Grid</string>"
-    "      <key>login_page</key><string>my.stupidgrid.com/loginpage</string>"
-    "      <key>login_uri</key>"
-    "      <array>"
-    "        <string>my.stupidgrid.com:8002/</string>"
-    "      </array>"
-    "      <key>keyname</key><string>my.stupidgrid.com:8002</string>"
-    "      <key>credential_type</key><string>agent</string>"
-    "      <key>grid_login_id</key><string>My Stupid Grid</string>"
-    "    </map>"
     "  </map>"
     "</llsd>"
     ;
 
 // -------------------------------------------------------------------------------------------
-// TUT
+// Tests
 // -------------------------------------------------------------------------------------------
-namespace tut
+namespace
 {
     // Test wrapper declaration : wrapping nothing for the moment
     struct slurlTest
     {
         slurlTest()
         {
+            LLGridManager::createInstance();
             LLGridManager::getInstance()->initialize(std::string(""));
         }
         ~slurlTest()
         {
+            LLGridManager::deleteSingleton();
         }
     };
-
-    // Tut templating thingamagic: test group, object and test instance
-    typedef test_group<slurlTest> slurlTestFactory;
-    typedef slurlTestFactory::object slurlTestObject;
-    tut::slurlTestFactory tut_test("LLSlurl");
 
     // ---------------------------------------------------------------------------------------
     // Test functions
     // ---------------------------------------------------------------------------------------
-    // construction from slurl string
-    template<> template<>
-    void slurlTestObject::test<1>()
+    TEST_CASE_METHOD(slurlTest, "LLSlurl: construction from each form of SLURL string", "[LLSlurl]")
     {
         llofstream gridfile(TEST_FILENAME);
         gridfile << gSampleGridFile;
@@ -237,120 +207,292 @@ namespace tut
         LLGridManager::getInstance()->setGridChoice("util.agni.lindenlab.com");
 
         LLSLURL slurl = LLSLURL("");
-        ensure_equals("null slurl", (int)slurl.getType(), LLSLURL::LAST_LOCATION);
+        UNSCOPED_INFO("null slurl");
+        CHECK((int)slurl.getType() == LLSLURL::LAST_LOCATION);
 
-        slurl = LLSLURL("http://slurl.com/secondlife/myregion");
-        ensure_equals("slurl.com slurl, region only - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("slurl.com slurl, region only", slurl.getSLURLString(),
-                      "http://maps.secondlife.com/secondlife/myregion/128/128/0");
+        slurl = LLSLURL("https://slurl.com/secondlife/myregion");
+        {
+            INFO("slurl.com slurl, region only");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://maps.secondlife.com/secondlife/myregion/128/128/0");
+        }
 
-        slurl = LLSLURL("http://maps.secondlife.com/secondlife/myregion/1/2/3");
-        ensure_equals("maps.secondlife.com slurl, region + coords - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("maps.secondlife.com slurl, region + coords", slurl.getSLURLString(),
-                      "http://maps.secondlife.com/secondlife/myregion/1/2/3");
+        slurl = LLSLURL("https://maps.secondlife.com/secondlife/myregion/1/2/3");
+        {
+            INFO("maps.secondlife.com slurl, region + coords");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://maps.secondlife.com/secondlife/myregion/1/2/3");
+        }
 
         slurl = LLSLURL("secondlife://");
-        ensure_equals("secondlife: slurl, empty - type", slurl.getType(), LLSLURL::EMPTY);
+        UNSCOPED_INFO("secondlife: slurl, empty");
+        CHECK(slurl.getType() == LLSLURL::EMPTY);
 
         slurl = LLSLURL("secondlife:///");
-        ensure_equals("secondlife: slurl, root - type", slurl.getType(), LLSLURL::EMPTY);
+        UNSCOPED_INFO("secondlife: slurl, root");
+        CHECK(slurl.getType() == LLSLURL::EMPTY);
 
         slurl = LLSLURL("secondlife://myregion");
-        ensure_equals("secondlife: slurl, region only - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("secondlife: slurl, region only", slurl.getSLURLString(),
-                      "http://maps.secondlife.com/secondlife/myregion/128/128/0");
+        {
+            INFO("secondlife: slurl, region only");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://maps.secondlife.com/secondlife/myregion/128/128/0");
+        }
 
         slurl = LLSLURL("secondlife://myregion/1/2/3");
-        ensure_equals("secondlife: slurl, region + coords - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("secondlife slurl, region + coords", slurl.getSLURLString(),
-                      "http://maps.secondlife.com/secondlife/myregion/1/2/3");
+        {
+            INFO("secondlife: slurl, region + coords");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://maps.secondlife.com/secondlife/myregion/1/2/3");
+        }
 
         slurl = LLSLURL("/myregion");
-        ensure_equals("/region slurl, region- type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("/region slurl, region ", slurl.getSLURLString(),
-                      "http://maps.secondlife.com/secondlife/myregion/128/128/0");
+        {
+            INFO("/region slurl, region only");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://maps.secondlife.com/secondlife/myregion/128/128/0");
+        }
 
         slurl = LLSLURL("/myregion/1/2/3");
-        ensure_equals("/: slurl, region + coords - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("/ slurl, region + coords", slurl.getSLURLString(),
-                      "http://maps.secondlife.com/secondlife/myregion/1/2/3");
+        {
+            INFO("/region slurl, region + coords");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://maps.secondlife.com/secondlife/myregion/1/2/3");
+        }
 
         slurl = LLSLURL("my region/1/2/3");
-        ensure_equals(" slurl, region + coords - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals(" slurl, region + coords", slurl.getSLURLString(),
-                      "http://maps.secondlife.com/secondlife/my%20region/1/2/3");
+        {
+            INFO("bare slurl, region with a space + coords");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://maps.secondlife.com/secondlife/my%20region/1/2/3");
+        }
 
-#ifndef LL_HAVOK
         LLGridManager::getInstance()->setGridChoice("my.grid.com");
-        slurl = LLSLURL("x-grid-info://my.grid.com/region/my%20region/1/2/3");
-        ensure_equals("grid slurl, region + coords - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("grid slurl, region + coords", slurl.getSLURLString(),
-                      "x-grid-info://my.grid.com/region/my%20region/1/2/3");
+        slurl = LLSLURL("https://my.grid.com/region/my%20region/1/2/3");
+        {
+            INFO("grid slurl, region + coords");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://my.grid.com/region/my%20region/1/2/3");
+        }
 
-        slurl = LLSLURL("x-grid-info://my.grid.com/region/my region");
-        ensure_equals("grid slurl, region + coords - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("grid slurl, region + coords", slurl.getSLURLString(),
-                      "x-grid-info://my.grid.com/region/my%20region/128/128/0");
+        slurl = LLSLURL("https://my.grid.com/region/my region");
+        {
+            INFO("grid slurl, region only with an unescaped space");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://my.grid.com/region/my%20region/128/128/0");
+        }
 
         LLGridManager::getInstance()->setGridChoice("foo.bar.com");
         slurl = LLSLURL("/myregion/1/2/3");
-        ensure_equals("/: slurl, region + coords - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("/ slurl, region + coords", slurl.getSLURLString(),
-                      "x-grid-info://foo.bar.com/region/myregion/1/2/3");
+        {
+            INFO("/region slurl on foo.bar.com, region + coords");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://foo.bar.com/region/myregion/1/2/3");
+        }
 
         slurl = LLSLURL("myregion/1/2/3");
-        ensure_equals(": slurl, region + coords - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals(" slurl, region + coords", slurl.getSLURLString(),
-                      "x-grid-info://foo.bar.com/region/myregion/1/2/3");
+        {
+            INFO("bare slurl on foo.bar.com, region + coords");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://foo.bar.com/region/myregion/1/2/3");
+        }
 
         slurl = LLSLURL(LLSLURL::SIM_LOCATION_HOME);
-        ensure_equals("home", slurl.getType(), LLSLURL::HOME_LOCATION);
+        CHECK(slurl.getType() == LLSLURL::HOME_LOCATION);
 
         slurl = LLSLURL(LLSLURL::SIM_LOCATION_LAST);
-        ensure_equals("last", slurl.getType(), LLSLURL::LAST_LOCATION);
+        CHECK(slurl.getType() == LLSLURL::LAST_LOCATION);
 
         slurl = LLSLURL("secondlife:///app/foo/bar?12345");
-        ensure_equals("app", slurl.getType(), LLSLURL::APP);
-        ensure_equals("appcmd", slurl.getAppCmd(), "foo");
-        ensure_equals("apppath", slurl.getAppPath().size(), 1);
-        ensure_equals("apppath2", slurl.getAppPath()[0].asString(), "bar");
-        ensure_equals("appquery", slurl.getAppQuery(), "12345");
-        ensure_equals("grid1", slurl.getGrid(), "FooBar");
+        {
+            INFO("app slurl naming no grid");
+            CHECK(slurl.getType() == LLSLURL::APP);
+            CHECK(slurl.getAppCmd() == "foo");
+            REQUIRE(slurl.getAppPath().size() == 1);
+            CHECK(slurl.getAppPath()[0].asString() == "bar");
+            CHECK(slurl.getAppQuery() == "12345");
+            CHECK(slurl.getGrid() == "FooBar");
+        }
 
         slurl = LLSLURL("secondlife://Aditi/app/foo/bar?12345");
-        ensure_equals("app", slurl.getType(), LLSLURL::APP);
-        ensure_equals("appcmd", slurl.getAppCmd(), "foo");
-        ensure_equals("apppath", slurl.getAppPath().size(), 1);
-        ensure_equals("apppath2", slurl.getAppPath()[0].asString(), "bar");
-        ensure_equals("appquery", slurl.getAppQuery(), "12345");
-        ensure_equals("grid2",  slurl.getGrid(), "Aditi");
+        {
+            INFO("app slurl naming Aditi");
+            CHECK(slurl.getType() == LLSLURL::APP);
+            CHECK(slurl.getAppCmd() == "foo");
+            REQUIRE(slurl.getAppPath().size() == 1);
+            CHECK(slurl.getAppPath()[0].asString() == "bar");
+            CHECK(slurl.getAppQuery() == "12345");
+            CHECK(slurl.getGrid() == "Aditi");
+        }
 
         LLGridManager::getInstance()->setGridChoice("foo.bar.com");
         slurl = LLSLURL("secondlife:///secondlife/myregion/1/2/3");
-        ensure_equals("/: slurl, region + coords - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("location", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("region" , "myregion", slurl.getRegion());
-        ensure_equals("grid3", slurl.getGrid(), "util.agni.lindenlab.com");
+        {
+            INFO("secondlife:///secondlife/ slurl naming no grid");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK("myregion" == slurl.getRegion());
+            CHECK(slurl.getPosition() == LLVector3(1, 2, 3));
+            CHECK(slurl.getGrid() == "util.agni.lindenlab.com");
+        }
 
         slurl = LLSLURL("secondlife://Aditi/secondlife/myregion/1/2/3");
-        ensure_equals("/: slurl, region + coords - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("location", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("region" , "myregion", slurl.getRegion());
-        ensure_equals("grid4", slurl.getGrid(), "Aditi" );
+        {
+            INFO("secondlife://Aditi/secondlife/ slurl");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK("myregion" == slurl.getRegion());
+            CHECK(slurl.getPosition() == LLVector3(1, 2, 3));
+            CHECK(slurl.getGrid() == "Aditi");
+        }
 
         LLGridManager::getInstance()->setGridChoice("my.grid.com");
-        slurl = LLSLURL("x-grid-info://my.grid.com/app/foo/bar?12345");
-        ensure_equals("app", slurl.getType(), LLSLURL::APP);
-        ensure_equals("appcmd", slurl.getAppCmd(), "foo");
-        ensure_equals("apppath", slurl.getAppPath().size(), 1);
-        ensure_equals("apppath2", slurl.getAppPath()[0].asString(), "bar");
-        ensure_equals("appquery", slurl.getAppQuery(), "12345");
-#endif
+        slurl = LLSLURL("https://my.grid.com/app/foo/bar?12345");
+        {
+            INFO("app slurl on my.grid.com");
+            CHECK(slurl.getType() == LLSLURL::APP);
+            CHECK(slurl.getAppCmd() == "foo");
+            REQUIRE(slurl.getAppPath().size() == 1);
+            CHECK(slurl.getAppPath()[0].asString() == "bar");
+            CHECK(slurl.getAppQuery() == "12345");
+        }
+
     }
 
-    // construction from grid/region/vector combos
-    template<> template<>
-    void slurlTestObject::test<2>()
+    // Such a start location once asked the login for uri:&0&0&0. Invalid,
+    // the login goes to the last location instead.
+    TEST_CASE_METHOD(slurlTest, "LLSlurl: a location with nothing after its specifier is invalid", "[LLSlurl]")
+    {
+        llofstream gridfile(TEST_FILENAME);
+        gridfile << gSampleGridFile;
+        gridfile.close();
+
+        LLGridManager::getInstance()->initialize(TEST_FILENAME);
+
+        LLGridManager::getInstance()->setGridChoice("util.agni.lindenlab.com");
+        for (const char* text : { "secondlife:///secondlife", "secondlife:///secondlife/",
+                                  "secondlife://Aditi/secondlife", "https://maps.secondlife.com/secondlife",
+                                  "https://maps.secondlife.com/secondlife/", "/", "secondlife://%01/1/2/3" })
+        {
+            CAPTURE(text);
+            const LLSLURL slurl(text);
+            CHECK(slurl.getType() == LLSLURL::INVALID);
+            CHECK_FALSE(slurl.isValid());
+        }
+
+        LLGridManager::getInstance()->setGridChoice("my.grid.com");
+        for (const char* text : { "https://my.grid.com/region", "https://my.grid.com/region/", "/" })
+        {
+            CAPTURE(text);
+            const LLSLURL slurl(text);
+            CHECK(slurl.getType() == LLSLURL::INVALID);
+        }
+    }
+
+    TEST_CASE_METHOD(slurlTest, "LLSlurl: a secondlife SLURL with no host takes its region from the path", "[LLSlurl]")
+    {
+        llofstream gridfile(TEST_FILENAME);
+        gridfile << gSampleGridFile;
+        gridfile.close();
+
+        LLGridManager::getInstance()->initialize(TEST_FILENAME);
+
+        LLGridManager::getInstance()->setGridChoice("foo.bar.com");
+        LLSLURL slurl("secondlife:///myregion/1/2/3");
+        CHECK(slurl.getType() == LLSLURL::LOCATION);
+        CHECK(slurl.getRegion() == "myregion");
+        CHECK(slurl.getPosition() == LLVector3(1, 2, 3));
+        CHECK(slurl.getGrid() == "util.agni.lindenlab.com");
+
+        slurl = LLSLURL("secondlife:///myregion");
+        CHECK(slurl.getType() == LLSLURL::LOCATION);
+        CHECK(slurl.getRegion() == "myregion");
+        CHECK(slurl.getPosition() == LLVector3(128, 128, 0));
+    }
+
+    TEST_CASE_METHOD(slurlTest, "LLSlurl: a region is unescaped once from the host or the path", "[LLSlurl]")
+    {
+        llofstream gridfile(TEST_FILENAME);
+        gridfile << gSampleGridFile;
+        gridfile.close();
+
+        LLGridManager::getInstance()->initialize(TEST_FILENAME);
+
+        LLGridManager::getInstance()->setGridChoice("util.agni.lindenlab.com");
+        LLSLURL slurl("secondlife://my%2520region/1/2/3");
+        CHECK(slurl.getType() == LLSLURL::LOCATION);
+        CHECK(slurl.getRegion() == "my%20region");
+
+        slurl = LLSLURL("secondlife://my%20region/1/2/3");
+        CHECK(slurl.getRegion() == "my region");
+
+        slurl = LLSLURL("secondlife:///secondlife/my%2520region/1/2/3");
+        CHECK(slurl.getRegion() == "my%20region");
+
+        slurl = LLSLURL("https://maps.secondlife.com/secondlife/my%2520region/1/2/3");
+        CHECK(slurl.getRegion() == "my%20region");
+    }
+
+    TEST_CASE_METHOD(slurlTest, "LLSlurl: a position that is not a number is invalid", "[LLSlurl]")
+    {
+        llofstream gridfile(TEST_FILENAME);
+        gridfile << gSampleGridFile;
+        gridfile.close();
+
+        LLGridManager::getInstance()->initialize(TEST_FILENAME);
+
+        LLGridManager::getInstance()->setGridChoice("util.agni.lindenlab.com");
+        for (const char* text : { "secondlife://myregion/nan/1/2", "https://maps.secondlife.com/secondlife/myregion/1/nan/3",
+                                  "/myregion/1/2/nan" })
+        {
+            CAPTURE(text);
+            const LLSLURL slurl(text);
+            CHECK(slurl.getType() == LLSLURL::INVALID);
+        }
+
+        const LLSLURL slurl("/myregion/1/2/3");
+        CHECK(slurl.getType() == LLSLURL::LOCATION);
+    }
+
+    // The dispatcher reads an app SLURL's keys and values out of its query,
+    // as LLURI::queryMap reads them, unescaping each.
+    TEST_CASE_METHOD(slurlTest, "LLSlurl: an app SLURL's query is unescaped once", "[LLSlurl]")
+    {
+        llofstream gridfile(TEST_FILENAME);
+        gridfile << gSampleGridFile;
+        gridfile.close();
+
+        LLGridManager::getInstance()->initialize(TEST_FILENAME);
+
+        LLGridManager::getInstance()->setGridChoice("util.agni.lindenlab.com");
+        const LLSLURL slurl("secondlife:///app/foo/bar?name=a%26b%20c&pct=%2525");
+        REQUIRE(slurl.getType() == LLSLURL::APP);
+        CHECK(slurl.getAppQuery() == "name=a%26b%20c&pct=%2525");
+
+        const LLSD query = LLURI::queryMap(slurl.getAppQuery());
+        CHECK(query.size() == 2);
+        CHECK(query["name"].asString() == "a&b c");
+        CHECK(query["pct"].asString() == "%25");
+        CHECK(slurl.getAppQueryMap()["name"].asString() == "a&b c");
+        CHECK(slurl.getAppQueryMap()["pct"].asString() == "%25");
+
+        UNSCOPED_INFO("and its string has the query as the link wrote it");
+        const std::string written = slurl.getSLURLString();
+        const std::string::size_type path = written.find("/foo/bar");
+        REQUIRE(path != std::string::npos);
+        CHECK(written.substr(path) == "/foo/bar?name=a%26b%20c&pct=%2525");
+    }
+
+    TEST_CASE_METHOD(slurlTest, "LLSlurl: construction from grid/region/vector combos", "[LLSlurl]")
     {
         llofstream gridfile(TEST_FILENAME);
         gridfile << gSampleGridFile;
@@ -359,34 +501,42 @@ namespace tut
         LLGridManager::getInstance()->initialize(TEST_FILENAME);
 
         LLSLURL slurl = LLSLURL("my.grid.com", "my region");
-        ensure_equals("grid/region - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals("grid/region", slurl.getSLURLString(),
-                      "x-grid-info://my.grid.com/region/my%20region/128/128/0");
+        {
+            INFO("grid/region");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://my.grid.com/region/my%20region/128/128/0");
+        }
 
         slurl = LLSLURL("my.grid.com", "my region", LLVector3(1,2,3));
-        ensure_equals("grid/region/vector - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals(" grid/region/vector", slurl.getSLURLString(),
-                      "x-grid-info://my.grid.com/region/my%20region/1/2/3");
+        {
+            INFO("grid/region/vector");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://my.grid.com/region/my%20region/1/2/3");
+        }
 
         LLGridManager::getInstance()->setGridChoice("util.agni.lindenlab.com");
         slurl = LLSLURL("my region", LLVector3(1,2,3));
-        ensure_equals("default grid/region/vector - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals(" default grid/region/vector", slurl.getSLURLString(),
-                      "http://maps.secondlife.com/secondlife/my%20region/1/2/3");
+        {
+            INFO("region/vector on the agni grid");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://maps.secondlife.com/secondlife/my%20region/1/2/3");
+        }
 
-#ifndef LL_HAVOK
         LLGridManager::getInstance()->setGridChoice("MyGrid");
         slurl = LLSLURL("my region", LLVector3(1,2,3));
-        ensure_equals("default grid/region/vector - type", slurl.getType(), LLSLURL::LOCATION);
-        ensure_equals(" default grid/region/vector", slurl.getSLURLString(),
-                      "x-grid-info://my.grid.com/region/my%20region/1/2/3");
-#endif
+        {
+            INFO("region/vector on the grid chosen by its login id");
+            CHECK(slurl.getType() == LLSLURL::LOCATION);
+            CHECK(slurl.getSLURLString() ==
+                          "https://my.grid.com/region/my%20region/1/2/3");
+        }
+
     }
 
-#ifndef LL_HAVOK
-    // x-grid-location-info
-    template<> template<>
-    void slurlTestObject::test<3>()
+    TEST_CASE_METHOD(slurlTest, "LLSlurl: the accessors give the login and location strings and the parts", "[LLSlurl]")
     {
         llofstream gridfile(TEST_FILENAME);
         gridfile << gSampleGridFile;
@@ -395,36 +545,12 @@ namespace tut
         LLGridManager::getInstance()->initialize(TEST_FILENAME);
 
         LLGridManager::getInstance()->setGridChoice("my.grid.com");
-        LLSLURL slurl = LLSLURL("x-grid-info://my.grid.com/app/foo/bar?12345");
-        ensure_equals("app", slurl.getType(), LLSLURL::APP);
-        ensure_equals("appcmd", slurl.getAppCmd(), "foo");
-        ensure_equals("apppath", slurl.getAppPath().size(), 1);
-        ensure_equals("apppath2", slurl.getAppPath()[0].asString(), "bar");
-        ensure_equals("appquery", slurl.getAppQuery(), "12345");
-        ensure_equals("grid1", slurl.getGrid(), "my.grid.com");
-        slurl = LLSLURL("x-grid-info://lincoln.lindenlab.com/app/agent/0e346d8b-4433-4d66-a6b0-fd37083abc4c/about");
-        ensure_equals("app", slurl.getType(), LLSLURL::APP);
-        ensure_equals("appcmd", slurl.getAppCmd(), "agent");
-        ensure_equals("apppath", slurl.getAppPath().size(), 2);
-        ensure_equals("apppath2", slurl.getAppPath()[0].asString(), "0e346d8b-4433-4d66-a6b0-fd37083abc4c");
-        ensure_equals("apppath3", slurl.getAppPath()[1].asString(), "about");
-        ensure_equals("grid1", slurl.getGrid(), "lincoln.lindenlab.com");
-        LLGridManager::getInstance()->setGridChoice("my.stupidgrid.com:8002");
-        slurl = LLSLURL("x-grid-info://my.stupidgrid.com:8002/app/foo/bar/baz?12345");
-        ensure_equals("app", slurl.getType(), LLSLURL::APP);
-        ensure_equals("appcmd", slurl.getAppCmd(), "foo");
-        ensure_equals("apppath", slurl.getAppPath().size(), 2);
-        ensure_equals("apppath2", slurl.getAppPath()[0].asString(), "bar");
-        ensure_equals("apppath3", slurl.getAppPath()[1].asString(), "baz");
-        ensure_equals("appquery", slurl.getAppQuery(), "12345");
-        ensure_equals("grid1", slurl.getGrid(), "my.stupidgrid.com:8002");
-        slurl = LLSLURL("x-grid-info://my.stupidgrid.com:8002/region/my%20region/1/2/3");
-        ensure_equals("login string", slurl.getLoginString(), "uri:my region&amp;1&amp;2&amp;3");
-        ensure_equals("location string", slurl.getLocationString(), "my region/1/2/3");
-        ensure_equals("grid", slurl.getGrid(), "my.stupidgrid.com:8002");
-        ensure_equals("region", slurl.getRegion(), "my region");
-        ensure_equals("position", slurl.getPosition(), LLVector3(1, 2, 3));
+        LLSLURL slurl = LLSLURL("https://my.grid.com/region/my%20region/1/2/3");
+        CHECK(slurl.getLoginString() == "uri:my region&amp;1&amp;2&amp;3");
+        CHECK(slurl.getLocationString() == "my region/1/2/3");
+        CHECK(slurl.getGrid() == "my.grid.com");
+        CHECK(slurl.getRegion() == "my region");
+        CHECK(slurl.getPosition() == LLVector3(1, 2, 3));
 
     }
-#endif
 }

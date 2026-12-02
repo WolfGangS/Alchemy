@@ -31,7 +31,6 @@
 
 #include "pipeline.h"
 
-#include "alcinematicmode.h"
 #include "llagentaccess.h"
 #include "llagentbenefits.h"
 #include "llagentcamera.h"
@@ -45,6 +44,7 @@
 #include "llchicletbar.h"
 #include "llconsole.h"
 #include "lldonotdisturbnotificationstorage.h"
+#include "llenvironment.h"
 #include "llfirstuse.h"
 #include "llfloatercamera.h"
 #include "llfloaterimcontainer.h"
@@ -54,12 +54,10 @@
 #include "llfloatersnapshot.h"
 #include "llfloatertools.h"
 #include "llgroupactions.h"
-// [SL:KB] - Patch: Chat-GroupOptions | Checked: 2012-06-21 (Catznip-3.3)
-#include "llgroupoptions.h"
-// [/SL:KB]
 #include "llgroupmgr.h"
 #include "llhudmanager.h"
 #include "lljoystickbutton.h"
+#include "lllandmarkactions.h"
 #include "llmorphview.h"
 #include "llmoveview.h"
 #include "llnavigationbar.h" // to show/hide navigation bar when changing mouse look state
@@ -71,7 +69,6 @@
 #include "llrendersphere.h"
 #include "llscriptruntimeperms.h"
 #include "llsdutil.h"
-#include "llsky.h"
 #include "llslurl.h"
 #include "llsmoothstep.h"
 #include "llstartup.h"
@@ -86,10 +83,8 @@
 #include "llurlentry.h"
 #include "llviewercontrol.h"
 #include "llviewerdisplay.h"
-#include "llviewerjoystick.h"
 #include "llviewermediafocus.h"
 #include "llviewermenu.h"
-#include "llviewernetwork.h"
 #include "llviewerobjectlist.h"
 #include "llviewerparcelmgr.h"
 #include "llviewerregion.h"
@@ -112,7 +107,7 @@ using namespace LLAvatarAppearanceDefines;
 
 extern LLMenuBarGL* gMenuBarView;
 
-const BOOL ANIMATE = TRUE;
+const bool ANIMATE = true;
 const U8 AGENT_STATE_TYPING =   0x04;
 const U8 AGENT_STATE_EDITING =  0x10;
 
@@ -122,6 +117,11 @@ const F32 AUTOPILOT_MIN_TARGET_HEIGHT_OFF_GROUND = 1.f; // meters
 const F32 AUTOPILOT_MAX_TIME_NO_PROGRESS_WALK = 1.5f;       // seconds
 const F32 AUTOPILOT_MAX_TIME_NO_PROGRESS_FLY = 2.5f;        // seconds. Flying is less presize, needs a bit more time
 
+// Game-control ground-sit requests made while flying have no target position
+// to check against, so refuse them outright when the ground below the agent
+// is farther than this away, rather than snapping the agent down onto distant terrain.
+const F32 MAX_SIT_ON_GROUND_DISTANCE = 30.f;                // meters
+
 const F32 MAX_VELOCITY_AUTO_LAND_SQUARED = 4.f * 4.f;
 const F64 CHAT_AGE_FAST_RATE = 3.0;
 
@@ -130,8 +130,8 @@ const F32 MIN_FIDGET_TIME = 8.f; // seconds
 const F32 MAX_FIDGET_TIME = 20.f; // seconds
 
 const S32 UI_FEATURE_VERSION = 1;
-// For version 1: 1 - inventory, 2 - gltf
-const S32 UI_FEATURE_FLAGS = 3;
+// For version 1, flag holds: 1 - inventory thumbnails, 2 - gltf, 4 - inventory favorites
+const S32 UI_FEATURE_FLAGS = 7;
 
 // The agent instance.
 LLAgent gAgent;
@@ -176,7 +176,7 @@ std::map<S32, std::string> LLTeleportRequest::sTeleportStatusName = { { kPending
 class LLTeleportRequestViaLandmark : public LLTeleportRequest
 {
 public:
-    LLTeleportRequestViaLandmark(const LLUUID &pLandmarkId);
+    LLTeleportRequestViaLandmark(const LLUUID &pLandmarkId, bool log = true);
     virtual ~LLTeleportRequestViaLandmark();
 
     virtual void toOstream(std::ostream& os) const;
@@ -188,6 +188,7 @@ public:
 
 protected:
     inline const LLUUID &getLandmarkId() const {return mLandmarkId;};
+    bool mLogOnDestruction = true;
 
 private:
     LLUUID mLandmarkId;
@@ -196,7 +197,7 @@ private:
 class LLTeleportRequestViaLure : public LLTeleportRequestViaLandmark
 {
 public:
-    LLTeleportRequestViaLure(const LLUUID &pLureId, BOOL pIsLureGodLike);
+    LLTeleportRequestViaLure(const LLUUID &pLureId, bool pIsLureGodLike);
     virtual ~LLTeleportRequestViaLure();
 
     virtual void toOstream(std::ostream& os) const;
@@ -206,10 +207,10 @@ public:
     virtual void startTeleport();
 
 protected:
-    inline BOOL isLureGodLike() const {return mIsLureGodLike;};
+    inline bool isLureGodLike() const {return mIsLureGodLike;};
 
 private:
-    BOOL mIsLureGodLike;
+    bool mIsLureGodLike;
 };
 
 class LLTeleportRequestViaLocation : public LLTeleportRequest
@@ -231,7 +232,6 @@ protected:
 private:
     LLVector3d mPosGlobal;
 };
-
 
 class LLTeleportRequestViaLocationLookAt : public LLTeleportRequestViaLocation
 {
@@ -391,7 +391,7 @@ bool LLAgent::isMicrophoneOn(const LLSD& sdname)
 //-----------------------------------------------------------------------------
 LLAgent::LLAgent() :
     mGroupPowers(0),
-    mHideGroupTitle(FALSE),
+    mHideGroupTitle(false),
     mGroupID(),
 
     mInitialized(false),
@@ -418,15 +418,11 @@ LLAgent::LLAgent() :
     mTPNeedsNeabyChatSeparator(false),
     mMaturityRatingChange(0U),
     mIsDoSendMaturityPreferenceToServer(false),
-    mMaturityPreferenceRequestId(0U),
-    mMaturityPreferenceResponseId(0U),
-    mMaturityPreferenceNumRetries(0U),
-    mLastKnownRequestMaturity(SIM_ACCESS_MIN),
-    mLastKnownResponseMaturity(SIM_ACCESS_MIN),
+    mMaturityPreference(SIM_ACCESS_MIN),
     mHttpPolicy(LLCore::HttpRequest::DEFAULT_POLICY_ID),
     mTeleportState(TELEPORT_NONE),
     mRegionp(NULL),
-    mInterestListMode(LLViewerRegion::IL_MODE_DEFAULT),
+    mInterestListMode(IL_MODE_DEFAULT),
 
     mAgentOriginGlobal(),
     mPositionGlobal(),
@@ -438,55 +434,50 @@ LLAgent::LLAgent() :
     mRenderState(0),
     mTypingTimer(),
 
-    mViewsPushed(FALSE),
+    mViewsPushed(false),
 
-    mCustomAnim(FALSE),
-    mShowAvatar(TRUE),
+    mCustomAnim(false),
+    mShowAvatar(true),
     mFrameAgent(),
 
-    mIsAutoRespond(false),
-    mIsAutoRespondNonFriends(false),
-    
     mIsDoNotDisturb(false),
-    mIsRejectTeleportOffers(false),
-    mIgnorePrejump(FALSE),
+    mIgnorePrejump(false),
 
     mControlFlags(0x00000000),
-    mbFlagsDirty(FALSE),
-    mbFlagsNeedReset(FALSE),
+    mLastJumpInputTime(0.0),
 
-    mAutoPilot(FALSE),
-    mAutoPilotFlyOnStop(FALSE),
-    mAutoPilotAllowFlying(TRUE),
+    mAutoPilot(false),
+    mAutoPilotFlyOnStop(false),
+    mAutoPilotAllowFlying(true),
     mAutoPilotTargetGlobal(),
     mAutoPilotStopDistance(1.f),
-    mAutoPilotUseRotation(FALSE),
+    mAutoPilotUseRotation(false),
     mAutoPilotTargetFacing(LLVector3::zero),
     mAutoPilotTargetDist(0.f),
-    mAutoPilotNoProgressFrameCount(0),
+    mAutoPilotNoProgressTime(0.f),
     mAutoPilotRotationThreshold(0.f),
-    mAutoPilotFinishedCallback(NULL),
-    mAutoPilotCallbackData(NULL),
+    mAutoPilotFinishedCallback(nullptr),
+    mAutoPilotCallbackData(nullptr),
 
-    mMovementKeysLocked(FALSE),
+    mMovementKeysLocked(false),
 
     mMovementResetCamera(true),
 
     mEffectColor(new LLUIColor(LLColor4(0.f, 1.f, 1.f, 1.f))),
 
-    mHaveHomePosition(FALSE),
+    mHaveHomePosition(false),
     mHomeRegionHandle( 0 ),
     mNearChatRadius(CHAT_NORMAL_RADIUS / 2.f),
 
     mNextFidgetTime(0.f),
     mCurrentFidget(0),
     mFirstLogin(false),
-    mOutfitChosen(FALSE),
+    mOutfitChosen(false),
     mCrouch(false),
     mVoiceConnected(false),
 
-    mMouselookModeInSignal(NULL),
-    mMouselookModeOutSignal(NULL)
+    mMouselookModeInSignal(nullptr),
+    mMouselookModeOutSignal(nullptr)
 {
     for (U32 i = 0; i < TOTAL_CONTROLS; i++)
     {
@@ -494,7 +485,7 @@ LLAgent::LLAgent() :
         mControlsTakenPassedOnCount[i] = 0;
     }
 
-    mListener.reset(new LLAgentListener(*this));
+    mListener = std::make_shared<LLAgentListener>(*this);
 
     addParcelChangedCallback(&setCanEditParcel);
 
@@ -509,7 +500,7 @@ void LLAgent::init()
 {
     mMoveTimer.start();
 
-    gSavedSettings.declareBOOL("SlowMotionAnimation", FALSE, "Declared in code", LLControlVariable::PERSIST_NO);
+    gSavedSettings.declareBOOL("SlowMotionAnimation", false, "Declared in code", LLControlVariable::PERSIST_NO);
     gSavedSettings.getControl("SlowMotionAnimation")->getSignal()->connect(boost::bind(&handleSlowMotionAnimation, _2));
 
     // *Note: this is where LLViewerCamera::getInstance() used to be constructed.
@@ -524,21 +515,15 @@ void LLAgent::init()
 
     gSavedSettings.getControl("PreferredMaturity")->getValidateSignal()->connect(boost::bind(&LLAgent::validateMaturity, this, _2));
     gSavedSettings.getControl("PreferredMaturity")->getSignal()->connect(boost::bind(&LLAgent::handleMaturity, this, _2));
-    mLastKnownResponseMaturity = static_cast<U8>(gSavedSettings.getU32("PreferredMaturity"));
-    mLastKnownRequestMaturity = mLastKnownResponseMaturity;
+    mMaturityPreference = ALMaturityPreference(static_cast<U8>(gSavedSettings.getU32("PreferredMaturity")));
     mIsDoSendMaturityPreferenceToServer = true;
 
     mIgnorePrejump = gSavedSettings.getBOOL("AlchemyNimble");
-    gSavedSettings.getControl("AlchemyNimble")->getSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD&) { mIgnorePrejump = new_val.asBoolean(); });
+    gSavedSettings.getControl("AlchemyNimble")->getSignal()->connect([this](LLControlVariable* control, const LLSD& new_val, const LLSD&) { if(isAgentAvatarValid()) mIgnorePrejump = new_val.asBoolean(); });
 
     auto controlp = gSavedSettings.getControl("AlchemyMotionResetsCamera");
-    controlp->getSignal()->connect([&](LLControlVariable* control, const LLSD& new_val, const LLSD&) { mMovementResetCamera = new_val.asBoolean(); });
+    controlp->getSignal()->connect([&](LLControlVariable* control, const LLSD& new_val, const LLSD&) { if(isAgentAvatarValid()) mMovementResetCamera = new_val.asBoolean(); });
     mMovementResetCamera = controlp->getValue().asBoolean();
-
-    selectRejectFriendshipRequests(gSavedPerAccountSettings.getBOOL("ALRejectFriendshipRequestsMode"));
-    setRejectTeleportOffers(gSavedPerAccountSettings.getBOOL("ALRejectTeleportOffersMode"));
-    setAutoRespond(gSavedPerAccountSettings.getBOOL("AutoRespondModeSet"));
-    setAutoRespondNonFriends(gSavedPerAccountSettings.getBOOL("AutoRespondNonFriendsModeSet"));
 
 
     if (!mTeleportFinishedSlot.connected())
@@ -620,6 +605,9 @@ void LLAgent::setFirstLogin(bool b)
         {
             setFeatureVersion(UI_FEATURE_VERSION, UI_FEATURE_FLAGS);
         }
+
+        // Shared environment on teleport should only be enabled by default for new users;
+        gSavedSettings.setBOOL("SwitchToSharedEnvAfterTeleport", true);
     }
 }
 
@@ -647,7 +635,7 @@ void LLAgent::getFeatureVersionAndFlags(S32& version, S32& flags)
     if (feature_version.isInteger())
     {
         version = feature_version.asInteger();
-        flags = 1; // inventory flag
+        flags = 3; // show 'favorites' notification
     }
     else if (feature_version.isMap())
     {
@@ -673,13 +661,8 @@ void LLAgent::showLatestFeatureNotification(const std::string key)
 
         if (key == "inventory")
         {
-            // Notify user about new thumbnail support
-            flag = 1;
-        }
-
-        if (key == "gltf")
-        {
-            flag = 2;
+            // Notify user about new favorites support
+            flag = 4;
         }
 
         if ((flags & flag) == 0)
@@ -699,10 +682,17 @@ void LLAgent::showLatestFeatureNotification(const std::string key)
 
 void LLAgent::ageChat()
 {
+    // Every movement key held this frame asks, and the frame is one dt however many there are.
+    if (mChatAgedFrame == LLFrameTimer::getFrameCount())
+    {
+        return;
+    }
+    mChatAgedFrame = LLFrameTimer::getFrameCount();
+
     if (isAgentAvatarValid())
     {
         // get amount of time since I last chatted
-        F64 elapsed_time = (F64)gAgentAvatarp->mChatTimer.getElapsedTimeF32();
+        F64 elapsed_time = gAgentAvatarp->mChatTimer.getElapsedTimeF64();
         // add in frame time * 3 (so it ages 4x)
         gAgentAvatarp->mChatTimer.setAge(elapsed_time + (F64)gFrameDTClamped * (CHAT_AGE_FAST_RATE - 1.0));
     }
@@ -833,6 +823,10 @@ void LLAgent::moveUp(S32 direction)
 
     if (direction > 0)
     {
+        if (!getFlying())
+        {
+            mLastJumpInputTime = LLTimer::getTotalSeconds();
+        }
         setControlFlags(AGENT_CONTROL_UP_POS | AGENT_CONTROL_FAST_UP);
         mCrouch = false;
     }
@@ -842,7 +836,9 @@ void LLAgent::moveUp(S32 direction)
     }
 
     if (!mCrouch)
+    {
         gAgentCamera.resetView(mMovementResetCamera);
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -899,34 +895,32 @@ bool LLAgent::isCrouching() const
 }
 
 // Does this parcel allow you to fly?
-BOOL LLAgent::canFly()
+bool LLAgent::canFly()
 {
 // [RLVa:KB] - Checked: RLVa-1.0
     if (!RlvActions::canFly())
     {
-        return FALSE;
+        return false;
     }
 // [/RLVa:KB]
-
-    // Allow gods and estate managers to always fly
-    if (isGodlike() || canManageEstate()) return TRUE;
+    if (isGodlike() || canManageEstate()) return true;
 
     LLViewerRegion* regionp = getRegion();
-    if (regionp && regionp->getBlockFly()) return FALSE;
+    if (regionp && regionp->getBlockFly()) return false;
 
     LLParcel* parcel = LLViewerParcelMgr::getInstance()->getAgentParcel();
-    if (!parcel) return FALSE;
+    if (!parcel) return false;
 
     // Allow owners to fly on their own land.
     if (LLViewerParcelMgr::isParcelOwnedByAgent(parcel, GP_LAND_ALLOW_FLY))
     {
-        return TRUE;
+        return true;
     }
 
     return parcel->getAllowFly();
 }
 
-BOOL LLAgent::getFlying() const
+bool LLAgent::getFlying() const
 {
     return mControlFlags & AGENT_CONTROL_FLY;
 }
@@ -934,7 +928,7 @@ BOOL LLAgent::getFlying() const
 //-----------------------------------------------------------------------------
 // setFlying()
 //-----------------------------------------------------------------------------
-void LLAgent::setFlying(BOOL fly, BOOL fail_sound)
+void LLAgent::setFlying(bool fly, bool fail_sound)
 {
     if (isAgentAvatarValid())
     {
@@ -964,7 +958,7 @@ void LLAgent::setFlying(BOOL fly, BOOL fail_sound)
         }
 // [/RLVa:KB]
 
-        BOOL was_flying = getFlying();
+        bool was_flying = getFlying();
         if (!canFly() && !was_flying)
         {
             // parcel doesn't let you start fly
@@ -991,10 +985,7 @@ void LLAgent::setFlying(BOOL fly, BOOL fail_sound)
 
     // Update Movement Controls according to Fly mode
     LLFloaterMove::setFlyingMode(fly);
-
-    mbFlagsDirty = TRUE;
 }
-
 
 // UI based mechanism of setting fly state
 //-----------------------------------------------------------------------------
@@ -1008,7 +999,7 @@ void LLAgent::toggleFlying()
         LLToolPie::instance().stopClickToWalk();
     }
 
-    BOOL fly = !gAgent.getFlying();
+    bool fly = !gAgent.getFlying();
 
     gAgent.mMoveTimer.reset();
     LLFirstUse::notMoving(false);
@@ -1020,7 +1011,7 @@ void LLAgent::toggleFlying()
 // static
 bool LLAgent::enableFlying()
 {
-    BOOL sitting = FALSE;
+    bool sitting = false;
     if (isAgentAvatarValid())
     {
         sitting = gAgentAvatarp->isSitting();
@@ -1031,7 +1022,7 @@ bool LLAgent::enableFlying()
 // static
 bool LLAgent::isSitting()
 {
-    BOOL sitting = FALSE;
+    bool sitting = false;
     if (isAgentAvatarValid())
     {
         sitting = gAgentAvatarp->isSitting();
@@ -1074,13 +1065,12 @@ void LLAgent::capabilityReceivedCallback(const LLUUID &region_id, LLViewerRegion
             LLAppViewer::instance()->updateNameLookupUrl(regionp);
         }
 
-        if (gAgent.getInterestListMode() == LLViewerRegion::IL_MODE_360)
+        if (gAgent.getInterestListMode() == IL_MODE_360)
         {
-            gAgent.changeInterestListMode(LLViewerRegion::IL_MODE_360);
+            gAgent.changeInterestListMode(IL_MODE_360);
         }
     }
 }
-
 
 //-----------------------------------------------------------------------------
 // setRegion()
@@ -1114,13 +1104,6 @@ void LLAgent::setRegion(LLViewerRegion *regionp)
             // Update all of the regions.
             LLWorld::getInstance()->updateAgentOffset(agent_offset_global);
 
-            // Hack to keep sky in the agent's region, otherwise it may get deleted - DJS 08/02/02
-            // *TODO: possibly refactor into gSky->setAgentRegion(regionp)? -Brad
-            if (gSky.mVOSkyp)
-            {
-                gSky.mVOSkyp->setRegion(regionp);
-            }
-
             if (regionp->capabilitiesReceived())
             {
                 regionp->requestSimulatorFeatures();
@@ -1130,7 +1113,6 @@ void LLAgent::setRegion(LLViewerRegion *regionp)
             {
                 regionp->setCapabilitiesReceivedCallback(LLAgent::capabilityReceivedCallback);
             }
-
         }
         else
         {
@@ -1170,10 +1152,6 @@ void LLAgent::setRegion(LLViewerRegion *regionp)
     // with a server request.
     LLUrlEntryParcel::setRegionHost(getRegionHost());
 
-    // Must shift hole-covering water object locations because local
-    // coordinate frame changed.
-    LLWorld::getInstance()->updateWaterObjects();
-
     // keep a list of regions we've been too
     // this is just an interesting stat, logged at the dataserver
     // we could trake this at the dataserver side, but that's harder
@@ -1191,7 +1169,6 @@ void LLAgent::setRegion(LLViewerRegion *regionp)
     mRegionChangedSignal();
 }
 
-
 //-----------------------------------------------------------------------------
 // getRegion()
 //-----------------------------------------------------------------------------
@@ -1199,7 +1176,6 @@ LLViewerRegion *LLAgent::getRegion() const
 {
     return mRegionp;
 }
-
 
 LLHost LLAgent::getRegionHost() const
 {
@@ -1226,26 +1202,24 @@ void LLAgent::removeRegionChangedCallback(boost::signals2::connection callback)
 //-----------------------------------------------------------------------------
 // inPrelude()
 //-----------------------------------------------------------------------------
-BOOL LLAgent::inPrelude()
+bool LLAgent::inPrelude()
 {
     return mRegionp && mRegionp->isPrelude();
 }
 
-
-const std::string& LLAgent::getRegionCapability(std::string_view name) const
+std::string LLAgent::getRegionCapability(std::string_view name)
 {
     if (!mRegionp)
-        return LLStringUtil::null;
+        return std::string();
 
     return mRegionp->getCapability(name);
 }
-
 
 //-----------------------------------------------------------------------------
 // canManageEstate()
 //-----------------------------------------------------------------------------
 
-BOOL LLAgent::canManageEstate() const
+bool LLAgent::canManageEstate() const
 {
     return mRegionp && mRegionp->canManageEstate();
 }
@@ -1268,7 +1242,6 @@ void LLAgent::sendMessage()
     gMessageSystem->sendMessage(mRegionp->getHost());
 }
 
-
 //-----------------------------------------------------------------------------
 // sendReliableMessage()
 //-----------------------------------------------------------------------------
@@ -1288,6 +1261,38 @@ void LLAgent::sendReliableMessage()
 }
 
 //-----------------------------------------------------------------------------
+// setHealth()
+//-----------------------------------------------------------------------------
+void LLAgent::setHealth(S32 health)
+{
+    if (health == mHealth)
+    {
+        return;
+    }
+
+    // A big enough drop is worth hearing. Read before the value moves, since
+    // the sound is about the size of the change.
+    if (mHealth > health)
+    {
+        static LLCachedControl<F32> reduction_threshold(gSavedSettings, "UISndHealthReductionThreshold");
+        if (mHealth > (health + reduction_threshold) && isAgentAvatarValid())
+        {
+            make_ui_sound(gAgentAvatarp->getSex() == SEX_FEMALE
+                              ? "UISndHealthReductionF"
+                              : "UISndHealthReductionM");
+        }
+    }
+
+    mHealth = health;
+    mHealthChangedSignal(mHealth);
+}
+
+boost::signals2::connection LLAgent::addHealthChangedCallback(const health_changed_signal_t::slot_type& cb)
+{
+    return mHealthChangedSignal.connect(cb);
+}
+
+//-----------------------------------------------------------------------------
 // getVelocity()
 //-----------------------------------------------------------------------------
 LLVector3 LLAgent::getVelocity() const
@@ -1301,7 +1306,6 @@ LLVector3 LLAgent::getVelocity() const
         return LLVector3::zero;
     }
 }
-
 
 //-----------------------------------------------------------------------------
 // setPositionAgent()
@@ -1376,7 +1380,6 @@ const LLVector3 &LLAgent::getPositionAgent()
     }
     }
 
-
     return mFrameAgent.getOrigin();
 }
 
@@ -1385,13 +1388,12 @@ boost::signals2::connection LLAgent::whenPositionChanged(position_signal_t::slot
     return mOnPositionChanged.connect(fn);
 }
 
-
 //-----------------------------------------------------------------------------
 // getRegionsVisited()
 //-----------------------------------------------------------------------------
 S32 LLAgent::getRegionsVisited() const
 {
-    return mRegionsVisited.size();
+    return static_cast<S32>(mRegionsVisited.size());
 }
 
 //-----------------------------------------------------------------------------
@@ -1401,7 +1403,6 @@ F64 LLAgent::getDistanceTraveled() const
 {
     return mDistanceTraveled;
 }
-
 
 //-----------------------------------------------------------------------------
 // getPosAgentFromGlobal()
@@ -1413,7 +1414,6 @@ LLVector3 LLAgent::getPosAgentFromGlobal(const LLVector3d &pos_global) const
     return pos_agent;
 }
 
-
 //-----------------------------------------------------------------------------
 // getPosGlobalFromAgent()
 //-----------------------------------------------------------------------------
@@ -1424,6 +1424,17 @@ LLVector3d LLAgent::getPosGlobalFromAgent(const LLVector3 &pos_agent) const
     return pos_agent_d + mAgentOriginGlobal;
 }
 
+static void finish_sit_on_ground(bool success, void*)
+{
+    // A restriction on sitting may have come during the walk or flight.
+    if (success && RlvActions::canGroundSit())
+    {
+        gAgent.setFlying(false);
+        gAgent.clearControlFlags(AGENT_CONTROL_STAND_UP); // might have been set by autopilot
+        gAgent.setControlFlags(AGENT_CONTROL_SIT_ON_GROUND);
+    }
+}
+
 void LLAgent::sitDown()
 {
 // [RLVa:KB] - Checked: RLVa-1.2.1
@@ -1431,9 +1442,39 @@ void LLAgent::sitDown()
         return;
 // [/RLVa:KB]
 
+    // An autopilot still running would go on steering the avatar once it sits.
+    stopAutoPilot(true);
     setControlFlags(AGENT_CONTROL_SIT_ON_GROUND);
 }
 
+void LLAgent::sitDownNearby()
+{
+    // The walk or flight to the spot ends in the sit itself, past sitDown()'s check.
+    if (!RlvActions::canGroundSit())
+        return;
+
+    // When standing on a surface, send the request immediately.
+    if (!getFlying() && isAgentAvatarValid() && !gAgentAvatarp->mInAir)
+    {
+        sitDown();
+        return;
+    }
+
+    // Sit on the ground directly beneath (or above) the agent's current position.
+    // Refuse if that spot is too far away, and otherwise walk/fly there first,
+    // rather than snapping straight down onto it (e.g. terrain far below a flying
+    // agent) as AGENT_CONTROL_SIT_ON_GROUND would do if sent immediately.
+    LLVector3d pos_global = getPositionGlobal();
+    LLVector3d sit_spot_global = pos_global;
+    sit_spot_global.mdV[VZ] = LLWorld::getInstance()->resolveLandHeightGlobal(pos_global);
+
+    if (dist_vec(pos_global, sit_spot_global) > MAX_SIT_ON_GROUND_DISTANCE)
+    {
+        return;
+    }
+
+    startAutoPilotGlobal(sit_spot_global, "Sit", NULL, finish_sit_on_ground, NULL, 0.7f);
+}
 
 //-----------------------------------------------------------------------------
 // resetAxes()
@@ -1443,8 +1484,7 @@ void LLAgent::resetAxes()
     mFrameAgent.resetAxes();
 }
 
-
-// Copied from LLCamera::setOriginAndLookAt
+// Copied from LLCoordFrame::lookAt
 // Look_at must be unit vector
 //-----------------------------------------------------------------------------
 // resetAxes()
@@ -1472,7 +1512,6 @@ void LLAgent::resetAxes(const LLVector3 &look_at)
     mFrameAgent.setAxes(look_at, left, up);
 }
 
-
 //-----------------------------------------------------------------------------
 // rotate()
 //-----------------------------------------------------------------------------
@@ -1480,7 +1519,6 @@ void LLAgent::rotate(F32 angle, const LLVector3 &axis)
 {
     mFrameAgent.rotate(angle, axis);
 }
-
 
 //-----------------------------------------------------------------------------
 // rotate()
@@ -1490,7 +1528,6 @@ void LLAgent::rotate(F32 angle, F32 x, F32 y, F32 z)
     mFrameAgent.rotate(angle, x, y, z);
 }
 
-
 //-----------------------------------------------------------------------------
 // rotate()
 //-----------------------------------------------------------------------------
@@ -1499,7 +1536,6 @@ void LLAgent::rotate(const LLMatrix3 &matrix)
     mFrameAgent.rotate(matrix);
 }
 
-
 //-----------------------------------------------------------------------------
 // rotate()
 //-----------------------------------------------------------------------------
@@ -1507,7 +1543,6 @@ void LLAgent::rotate(const LLQuaternion &quaternion)
 {
     mFrameAgent.rotate(quaternion);
 }
-
 
 //-----------------------------------------------------------------------------
 // getReferenceUpVector()
@@ -1537,8 +1572,7 @@ LLVector3 LLAgent::getReferenceUpVector()
     return up_vector;
 }
 
-
-// Radians, positive is forward into ground
+// Radians, positive is downward toward ground
 //-----------------------------------------------------------------------------
 // pitch()
 //-----------------------------------------------------------------------------
@@ -1584,7 +1618,6 @@ void LLAgent::pitch(F32 angle)
     }
 }
 
-
 //-----------------------------------------------------------------------------
 // roll()
 //-----------------------------------------------------------------------------
@@ -1592,7 +1625,6 @@ void LLAgent::roll(F32 angle)
 {
     mFrameAgent.roll(angle);
 }
-
 
 //-----------------------------------------------------------------------------
 // yaw()
@@ -1604,7 +1636,6 @@ void LLAgent::yaw(F32 angle)
         mFrameAgent.rotate(angle, getReferenceUpVector());
     }
 }
-
 
 // Returns a quat that represents the rotation of the agent in the absolute frame
 //-----------------------------------------------------------------------------
@@ -1636,37 +1667,14 @@ U32 LLAgent::getControlFlags()
 void LLAgent::setControlFlags(U32 mask)
 {
     mControlFlags |= mask;
-    mbFlagsDirty = TRUE;
 }
-
 
 //-----------------------------------------------------------------------------
 // clearControlFlags()
 //-----------------------------------------------------------------------------
 void LLAgent::clearControlFlags(U32 mask)
 {
-    U32 old_flags = mControlFlags;
     mControlFlags &= ~mask;
-    if (old_flags != mControlFlags)
-    {
-        mbFlagsDirty = TRUE;
-    }
-}
-
-//-----------------------------------------------------------------------------
-// controlFlagsDirty()
-//-----------------------------------------------------------------------------
-BOOL LLAgent::controlFlagsDirty() const
-{
-    return mbFlagsDirty;
-}
-
-//-----------------------------------------------------------------------------
-// enableControlFlagReset()
-//-----------------------------------------------------------------------------
-void LLAgent::enableControlFlagReset()
-{
-    mbFlagsNeedReset = TRUE;
 }
 
 //-----------------------------------------------------------------------------
@@ -1674,14 +1682,9 @@ void LLAgent::enableControlFlagReset()
 //-----------------------------------------------------------------------------
 void LLAgent::resetControlFlags()
 {
-    if (mbFlagsNeedReset)
-    {
-        mbFlagsNeedReset = FALSE;
-        mbFlagsDirty = FALSE;
-        // reset all of the ephemeral flags
-        // some flags are managed elsewhere
-        mControlFlags &= AGENT_CONTROL_AWAY | AGENT_CONTROL_FLY | AGENT_CONTROL_MOUSELOOK;
-    }
+    // reset all of the ephemeral flags
+    // some flags are managed elsewhere
+    mControlFlags &= AGENT_CONTROL_AWAY | AGENT_CONTROL_FLY | AGENT_CONTROL_MOUSELOOK;
 }
 
 //-----------------------------------------------------------------------------
@@ -1724,7 +1727,7 @@ void LLAgent::clearAFK()
 //-----------------------------------------------------------------------------
 // getAFK()
 //-----------------------------------------------------------------------------
-BOOL LLAgent::getAFK() const
+bool LLAgent::getAFK() const
 {
     return (mControlFlags & AGENT_CONTROL_AWAY) != 0;
 }
@@ -1754,105 +1757,17 @@ bool LLAgent::isDoNotDisturb() const
 }
 
 //-----------------------------------------------------------------------------
-// setRejectTeleportOffers()
-//-----------------------------------------------------------------------------
-void LLAgent::setRejectTeleportOffers(bool pIsRejectTeleportOffers)
-{
-    LL_INFOS() << "Setting rejecting teleport offers mode to " << pIsRejectTeleportOffers << LL_ENDL;
-    mIsRejectTeleportOffers = pIsRejectTeleportOffers;
-    gSavedPerAccountSettings.setBOOL("ALRejectTeleportOffersMode", pIsRejectTeleportOffers);
-}
-
-//-----------------------------------------------------------------------------
-// isRejectTeleportOffers()
-//-----------------------------------------------------------------------------
-bool LLAgent::isRejectTeleportOffers() const
-{
-    return mIsRejectTeleportOffers;
-}
-
-//-----------------------------------------------------------------------------
-// setRejectFriendshipRequests()
-//-----------------------------------------------------------------------------
-void LLAgent::setRejectFriendshipRequests()
-{
-    selectRejectFriendshipRequests(TRUE);
-}
-
-//-----------------------------------------------------------------------------
-// clearRejectFriendshipRequests()
-//-----------------------------------------------------------------------------
-void LLAgent::clearRejectFriendshipRequests()
-{
-    selectRejectFriendshipRequests(FALSE);
-}
-
-//-----------------------------------------------------------------------------
-// selectRejectFriendshipRequests()
-//-----------------------------------------------------------------------------
-void LLAgent::selectRejectFriendshipRequests(BOOL selected)
-{
-    LL_INFOS() << "Setting rejecting friendship requests mode to " << selected << LL_ENDL;
-    mIsRejectFriendshipRequests = selected;
-    gSavedPerAccountSettings.setBOOL("ALRejectFriendshipRequestsMode", selected);
-}
-
-//-----------------------------------------------------------------------------
-// getRejectFriendshipRequests()
-//-----------------------------------------------------------------------------
-BOOL LLAgent::getRejectFriendshipRequests() const
-{
-    return mIsRejectFriendshipRequests;
-}
-
-//-----------------------------------------------------------------------------
-// setAutoRespond()
-//-----------------------------------------------------------------------------
-void LLAgent::setAutoRespond(bool pIsAutoRespond)
-{
-    LL_INFOS() << "Setting autorespond mode to " << pIsAutoRespond << LL_ENDL;
-    mIsAutoRespond = pIsAutoRespond;
-    gSavedPerAccountSettings.setBOOL("AlchemyAutoresponseEnable", pIsAutoRespond);
-}
-
-//-----------------------------------------------------------------------------
-// getAutoRespond()
-//-----------------------------------------------------------------------------
-bool LLAgent::getAutoRespond() const
-{
-    return mIsAutoRespond;
-}
-
-//-----------------------------------------------------------------------------
-// setAutoRespondNonFriends()
-//-----------------------------------------------------------------------------
-void LLAgent::setAutoRespondNonFriends(bool pIsAutoRespondNonFriends)
-{
-    LL_INFOS() << "Setting AutoRespondingNonFriends mode to " << pIsAutoRespondNonFriends << LL_ENDL;
-    mIsAutoRespondNonFriends = pIsAutoRespondNonFriends;
-    gSavedPerAccountSettings.setBOOL("AlchemyAutoresponseNotFriendEnable", pIsAutoRespondNonFriends);
-}
-
-//-----------------------------------------------------------------------------
-// getAutoRespondNonFriends()
-//-----------------------------------------------------------------------------
-bool LLAgent::getAutoRespondNonFriends() const
-{
-    return mIsAutoRespondNonFriends;
-}
-
-//-----------------------------------------------------------------------------
 // startAutoPilotGlobal()
 //-----------------------------------------------------------------------------
 void LLAgent::startAutoPilotGlobal(
     const LLVector3d &target_global,
     const std::string& behavior_name,
     const LLQuaternion *target_rotation,
-    void (*finish_callback)(BOOL, void *),
+    void (*finish_callback)(bool, void *),
     void *callback_data,
     F32 stop_distance,
     F32 rot_threshold,
-    BOOL allow_flying)
+    bool allow_flying)
 {
     if (!isAgentAvatarValid())
     {
@@ -1909,43 +1824,42 @@ void LLAgent::startAutoPilotGlobal(
     }
     else
     {
-        mAutoPilotFlyOnStop = FALSE;
+        mAutoPilotFlyOnStop = false;
     }
 
     if (distance > 30.0 && mAutoPilotAllowFlying)
     {
-        setFlying(TRUE);
+        setFlying(true);
     }
 
     if ( distance > 1.f &&
         mAutoPilotAllowFlying &&
         heightDelta > (sqrtf(mAutoPilotStopDistance) + 1.f))
     {
-        setFlying(TRUE);
+        setFlying(true);
         // Do not force flying for "Sit" behavior to prevent flying after pressing "Stand"
         // from an object. See EXT-1655.
         if ("Sit" != mAutoPilotBehaviorName)
-            mAutoPilotFlyOnStop = TRUE;
+            mAutoPilotFlyOnStop = true;
     }
 
-    mAutoPilot = TRUE;
+    mAutoPilot = true;
     setAutoPilotTargetGlobal(target_global);
 
     if (target_rotation)
     {
-        mAutoPilotUseRotation = TRUE;
+        mAutoPilotUseRotation = true;
         mAutoPilotTargetFacing = LLVector3::x_axis * *target_rotation;
         mAutoPilotTargetFacing.mV[VZ] = 0.f;
         mAutoPilotTargetFacing.normalize();
     }
     else
     {
-        mAutoPilotUseRotation = FALSE;
+        mAutoPilotUseRotation = false;
     }
 
-    mAutoPilotNoProgressFrameCount = 0;
+    mAutoPilotNoProgressTime = 0.f;
 }
-
 
 //-----------------------------------------------------------------------------
 // setAutoPilotTargetGlobal
@@ -1978,7 +1892,7 @@ void LLAgent::setAutoPilotTargetGlobal(const LLVector3d &target_global)
 //-----------------------------------------------------------------------------
 // startFollowPilot()
 //-----------------------------------------------------------------------------
-void LLAgent::startFollowPilot(const LLUUID &leader_id, BOOL allow_flying, F32 stop_distance)
+void LLAgent::startFollowPilot(const LLUUID &leader_id, bool allow_flying, F32 stop_distance)
 {
     mLeaderID = leader_id;
     if ( mLeaderID.isNull() ) return;
@@ -2000,15 +1914,14 @@ void LLAgent::startFollowPilot(const LLUUID &leader_id, BOOL allow_flying, F32 s
                          allow_flying);
 }
 
-
 //-----------------------------------------------------------------------------
 // stopAutoPilot()
 //-----------------------------------------------------------------------------
-void LLAgent::stopAutoPilot(BOOL user_cancel)
+void LLAgent::stopAutoPilot(bool user_cancel)
 {
     if (mAutoPilot)
     {
-        mAutoPilot = FALSE;
+        mAutoPilot = false;
         if (mAutoPilotUseRotation && !user_cancel)
         {
             resetAxes(mAutoPilotTargetFacing);
@@ -2042,7 +1955,6 @@ void LLAgent::stopAutoPilot(BOOL user_cancel)
     }
 }
 
-
 // Returns necessary agent pitch and yaw changes, radians.
 //-----------------------------------------------------------------------------
 // autoPilot()
@@ -2066,7 +1978,7 @@ void LLAgent::autoPilot(F32 *delta_yaw)
 
         if (gAgentAvatarp->mInAir && mAutoPilotAllowFlying)
         {
-            setFlying(TRUE);
+            setFlying(true);
         }
 
         LLVector3 at;
@@ -2078,15 +1990,15 @@ void LLAgent::autoPilot(F32 *delta_yaw)
 
         if (target_dist >= mAutoPilotTargetDist)
         {
-            mAutoPilotNoProgressFrameCount++;
+            mAutoPilotNoProgressTime += gFrameDTClamped;
             bool out_of_time = false;
             if (getFlying())
             {
-                out_of_time = mAutoPilotNoProgressFrameCount > AUTOPILOT_MAX_TIME_NO_PROGRESS_FLY * gFPSClamped;
+                out_of_time = mAutoPilotNoProgressTime > AUTOPILOT_MAX_TIME_NO_PROGRESS_FLY;
             }
             else
             {
-                out_of_time = mAutoPilotNoProgressFrameCount > AUTOPILOT_MAX_TIME_NO_PROGRESS_WALK * gFPSClamped;
+                out_of_time = mAutoPilotNoProgressTime > AUTOPILOT_MAX_TIME_NO_PROGRESS_WALK;
             }
             if (out_of_time)
             {
@@ -2116,7 +2028,7 @@ void LLAgent::autoPilot(F32 *delta_yaw)
             direction = mAutoPilotTargetFacing;
         }
 
-        yaw = 4.f * yaw / gFPSClamped;
+        yaw = 4.f * yaw * gFrameDTClamped;
 
         // figure out which direction to turn
         LLVector3 scratch(at % direction);
@@ -2231,7 +2143,6 @@ void LLAgent::autoPilot(F32 *delta_yaw)
     }
 }
 
-
 //-----------------------------------------------------------------------------
 // propagate()
 //-----------------------------------------------------------------------------
@@ -2252,26 +2163,35 @@ void LLAgent::propagate(const F32 dt)
     }
 
     // handle rotation based on keyboard levels
-    const F32 YAW_RATE = 90.f * DEG_TO_RAD;             // radians per second
-    yaw(YAW_RATE * gAgentCamera.getYawKey() * dt);
+    if (fabs(dt) > 1e-6)
+    {
+        if (fabs(gAgentCamera.getYawKey()) > 1e-6)
+        {
+            static const F32 YAW_RATE = 90.f * DEG_TO_RAD;   // radians per second
+            yaw(YAW_RATE * gAgentCamera.getYawKey() * dt);
+        }
 
-    const F32 PITCH_RATE = 90.f * DEG_TO_RAD;           // radians per second
-    pitch(PITCH_RATE * gAgentCamera.getPitchKey() * dt);
+        if (fabs(gAgentCamera.getPitchKey()) > 1e-6)
+        {
+            static const F32 PITCH_RATE = 90.f * DEG_TO_RAD; // radians per second
+            pitch(PITCH_RATE * gAgentCamera.getPitchKey() * dt);
+        }
+    }
 
     // handle auto-land behavior
     if (isAgentAvatarValid())
     {
-        BOOL in_air = gAgentAvatarp->mInAir;
+        bool in_air = gAgentAvatarp->mInAir;
         LLVector3 land_vel = getVelocity();
         land_vel.mV[VZ] = 0.f;
 
         if (!in_air
             && gAgentCamera.getUpKey() < 0
             && land_vel.magVecSquared() < MAX_VELOCITY_AUTO_LAND_SQUARED
-            && ALControlCache::AutomaticFly)
+            && gSavedSettings.getBOOL("AutomaticFly"))
         {
             // land automatically
-            setFlying(FALSE);
+            setFlying(false);
         }
     }
 
@@ -2283,7 +2203,9 @@ void LLAgent::propagate(const F32 dt)
 //-----------------------------------------------------------------------------
 void LLAgent::updateAgentPosition(const F32 dt, const F32 yaw_radians, const S32 mouse_x, const S32 mouse_y)
 {
-    static const LLCachedControl<F32> hint_timeout(gSavedSettings, "NotMovingHintTimeout");
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWABLE;
+
+    static LLCachedControl<F32> hint_timeout(gSavedSettings, "NotMovingHintTimeout");
     if (mMoveTimer.getStarted() && mMoveTimer.getElapsedTimeF32() > hint_timeout)
     {
         LLFirstUse::notMoving();
@@ -2335,31 +2257,31 @@ std::ostream& operator<<(std::ostream &s, const LLAgent &agent)
     return s;
 }
 
-// TRUE if your own avatar needs to be rendered.  Usually only
+// true if your own avatar needs to be rendered.  Usually only
 // in third person and build.
 //-----------------------------------------------------------------------------
 // needsRenderAvatar()
 //-----------------------------------------------------------------------------
-BOOL LLAgent::needsRenderAvatar()
+bool LLAgent::needsRenderAvatar()
 {
 //  if (gAgentCamera.cameraMouselook() && !LLVOAvatar::sVisibleInFirstPerson)
 // [RLVa:KB] - Checked: RLVa-2.0.2
-    if ( (gAgentCamera.cameraMouselook() && !LLVOAvatar::sVisibleInFirstPerson) || (gRlvHandler.hasBehaviour(RLV_BHVR_SHOWSELF)) )
+    if ( (gAgentCamera.isHidingAvatarForFirstPerson() && !LLVOAvatar::sVisibleInFirstPerson) || (gRlvHandler.hasBehaviour(RLV_BHVR_SHOWSELF)) )
 // [/RLVa:KB]
     {
-        return FALSE;
+        return false;
     }
 
     return mShowAvatar && mOutfitChosen;
 }
 
-// TRUE if we need to render your own avatar's head.
-BOOL LLAgent::needsRenderHead()
+// true if we need to render your own avatar's head.
+bool LLAgent::needsRenderHead()
 {
 // [RLVa:KB] - Checked: RLVa-2.0.2
-    return ((LLVOAvatar::sVisibleInFirstPerson && LLPipeline::sReflectionRender) || (mShowAvatar && !gAgentCamera.cameraMouselook())) && (!gRlvHandler.hasBehaviour(RLV_BHVR_SHOWSELFHEAD));
+    return ((mShowAvatar && !gAgentCamera.isHidingAvatarForFirstPerson())) && (!gRlvHandler.hasBehaviour(RLV_BHVR_SHOWSELFHEAD));
 // [/RLVa:KB]
-//  return (LLVOAvatar::sVisibleInFirstPerson && LLPipeline::sReflectionRender) || (mShowAvatar && !gAgentCamera.cameraMouselook());
+//  return (mShowAvatar && !gAgentCamera.isHidingAvatarForFirstPerson());
 }
 
 //-----------------------------------------------------------------------------
@@ -2396,7 +2318,7 @@ void LLAgent::startTyping()
     {
         sendAnimationRequest(ANIM_AGENT_TYPE, ANIM_REQUEST_START);
     }
-    LLFloaterIMNearbyChat::sendChatFromViewer("", CHAT_TYPE_START, FALSE);
+    LLFloaterIMNearbyChat::sendChatFromViewer("", CHAT_TYPE_START, false);
 }
 
 //-----------------------------------------------------------------------------
@@ -2408,7 +2330,7 @@ void LLAgent::stopTyping()
     {
         clearRenderState(AGENT_STATE_TYPING);
         sendAnimationRequest(ANIM_AGENT_TYPE, ANIM_REQUEST_STOP);
-        LLFloaterIMNearbyChat::sendChatFromViewer("", CHAT_TYPE_STOP, FALSE);
+        LLFloaterIMNearbyChat::sendChatFromViewer("", CHAT_TYPE_STOP, false);
     }
 }
 
@@ -2427,7 +2349,6 @@ void LLAgent::clearRenderState(U8 clearstate)
 {
     mRenderState &= ~clearstate;
 }
-
 
 //-----------------------------------------------------------------------------
 // getRenderState()
@@ -2470,6 +2391,7 @@ void LLAgent::endAnimationUpdateUI()
     {
         return;
     }
+
     if (gAgentCamera.getCameraMode() == gAgentCamera.getLastCameraMode())
     {
         // We're already done endAnimationUpdateUI for this transition.
@@ -2483,15 +2405,15 @@ void LLAgent::endAnimationUpdateUI()
         // show mouse cursor
         gViewerWindow->showCursor();
         // show menus
-        gMenuBarView->setVisible(TRUE);
+        gMenuBarView->setVisible(true);
         LLNavigationBar::getInstance()->setVisible(gSavedSettings.getU32("NavigationBarStyle") == 2);
         gStatusBar->setVisibleForMouselook(true);
 
         LLPanelTopInfoBar::getInstance()->setVisible(gSavedSettings.getU32("NavigationBarStyle") == 1);
 
-        LLChicletBar::getInstance()->setVisible(!ALCinematicMode::isEnabled());
+        LLChicletBar::getInstance()->setVisible(true);
 
-        LLPanelStandStopFlying::getInstance()->setVisible(TRUE);
+        LLPanelStandStopFlying::getInstance()->setVisible(true);
 
         LLToolMgr::getInstance()->setCurrentToolset(gBasicToolset);
 
@@ -2503,7 +2425,7 @@ void LLAgent::endAnimationUpdateUI()
         }
 
         // Only pop if we have pushed...
-        if (TRUE == mViewsPushed)
+        if (true == mViewsPushed)
         {
 #if 0 // Use this once all floaters are registered
             LLFloaterReg::restoreVisibleInstances();
@@ -2525,10 +2447,10 @@ void LLAgent::endAnimationUpdateUI()
             {
                 skip_list.insert(LLFloaterReg::findInstance("stats"));
             }
-            if (LLFloaterReg::findInstance("chatbar"))
-            {
-                skip_list.insert(LLFloaterReg::findInstance("chatbar"));
-            }
+            //if (LLFloaterReg::findInstance("chatbar"))
+            //{
+            //    skip_list.insert(LLFloaterReg::findInstance("chatbar"));
+            //}
             LLFloaterIMContainer* im_box = LLFloaterReg::getTypedInstance<LLFloaterIMContainer>("im_container");
             LLFloaterIMContainer::floater_list_t conversations;
             im_box->getDetachedConversationFloaters(conversations);
@@ -2540,14 +2462,13 @@ void LLAgent::endAnimationUpdateUI()
 
             gFloaterView->popVisibleAll(skip_list);
 #endif
-            mViewsPushed = FALSE;
+            mViewsPushed = false;
         }
-
 
         gAgentCamera.setLookAt(LOOKAT_TARGET_CLEAR);
         if( gMorphView )
         {
-            gMorphView->setVisible( FALSE );
+            gMorphView->setVisible( false );
         }
 
         // Disable mouselook-specific animations
@@ -2586,7 +2507,7 @@ void LLAgent::endAnimationUpdateUI()
 
         if( gMorphView )
         {
-            gMorphView->setVisible( FALSE );
+            gMorphView->setVisible( false );
         }
 
         if (isAgentAvatarValid())
@@ -2596,7 +2517,7 @@ void LLAgent::endAnimationUpdateUI()
                 sendAnimationRequest(ANIM_AGENT_CUSTOMIZE, ANIM_REQUEST_STOP);
                 sendAnimationRequest(ANIM_AGENT_CUSTOMIZE_DONE, ANIM_REQUEST_START);
 
-                mCustomAnim = FALSE ;
+                mCustomAnim = false ;
             }
 
         }
@@ -2612,19 +2533,19 @@ void LLAgent::endAnimationUpdateUI()
     {
         // clean up UI
         // first show anything hidden by UI toggle
-        gViewerWindow->setUIVisibility(TRUE);
+        gViewerWindow->setUIVisibility(true);
 
         // then hide stuff we want hidden for mouselook
         gToolBarView->setToolBarsVisible(false);
-        gMenuBarView->setVisible(FALSE);
-        LLNavigationBar::getInstance()->setVisible(FALSE);
+        gMenuBarView->setVisible(false);
+        LLNavigationBar::getInstance()->setVisible(false);
         gStatusBar->setVisibleForMouselook(false);
 
-        LLPanelTopInfoBar::getInstance()->setVisible(FALSE);
+        LLPanelTopInfoBar::getInstance()->setVisible(false);
 
-        LLChicletBar::getInstance()->setVisible(FALSE);
+        LLChicletBar::getInstance()->setVisible(false);
 
-        LLPanelStandStopFlying::getInstance()->setVisible(FALSE);
+        LLPanelStandStopFlying::getInstance()->setVisible(false);
 
         // clear out camera lag effect
         gAgentCamera.clearCameraLag();
@@ -2634,7 +2555,7 @@ void LLAgent::endAnimationUpdateUI()
 
         LLToolMgr::getInstance()->setCurrentToolset(gMouselookToolset);
 
-        mViewsPushed = TRUE;
+        mViewsPushed = true;
 
         if (mMouselookModeInSignal)
         {
@@ -2653,16 +2574,16 @@ void LLAgent::endAnimationUpdateUI()
         skip_list.insert(LLFloaterReg::findInstance("mini_map"));
         skip_list.insert(LLFloaterReg::findInstance("nearby_chat"));
         skip_list.insert(LLFloaterReg::findInstance("stats")); // <alchemy/>
-        skip_list.insert(LLFloaterReg::findInstance("chatbar")); // <alchemy/>
-        gFloaterView->pushVisibleAll(FALSE, skip_list);
+        //skip_list.insert(LLFloaterReg::findInstance("chatbar")); // <alchemy/>
+        gFloaterView->pushVisibleAll(false, skip_list);
 #endif
 
         if( gMorphView )
         {
-            gMorphView->setVisible(FALSE);
+            gMorphView->setVisible(false);
         }
 
-        gConsole->setVisible( TRUE );
+        gConsole->setVisible( true );
 
         if (isAgentAvatarValid())
         {
@@ -2711,7 +2632,7 @@ void LLAgent::endAnimationUpdateUI()
 
         if( gMorphView )
         {
-            gMorphView->setVisible( TRUE );
+            gMorphView->setVisible( true );
         }
 
         // freeze avatar
@@ -2723,16 +2644,20 @@ void LLAgent::endAnimationUpdateUI()
         LLFloaterCamera::onAvatarEditingAppearance(true);
     }
 
+    // Sync before updating attachment visibility
+    // Don't let this be called more than once if the camera
+    // mode hasn't changed.  --JC
+    gAgentCamera.updateLastCamera();
+
     if (isAgentAvatarValid())
     {
         gAgentAvatarp->updateAttachmentVisibility(gAgentCamera.getCameraMode());
     }
 
-    gFloaterTools->dirty();
-
-    // Don't let this be called more than once if the camera
-    // mode hasn't changed.  --JC
-    gAgentCamera.updateLastCamera();
+    if (gFloaterTools)
+    {
+        gFloaterTools->dirty();
+    }
 }
 
 boost::signals2::connection LLAgent::setMouselookModeInCallback( const camera_signal_t::slot_type& cb )
@@ -2762,10 +2687,7 @@ void LLAgent::heardChat(const LLUUID& id)
     if (ll_rand(2) == 0)
     {
         LLViewerObject *chatter = gObjectList.findObject(mLastChatterID);
-        if (chatter)
-        {
-            gAgentCamera.setLookAt(LOOKAT_TARGET_AUTO_LISTEN, chatter, LLVector3::zero);
-        }
+        gAgentCamera.setLookAt(LOOKAT_TARGET_AUTO_LISTEN, chatter, LLVector3::zero);
     }
 
     mLastChatterID = id;
@@ -2794,7 +2716,7 @@ void LLAgent::setStartPosition( U32 location_id )
 {
     LLViewerObject          *object;
 
-    if (gAgentID.isNull())
+    if (gAgentID == LLUUID::null)
     {
         return;
     }
@@ -2810,7 +2732,7 @@ void LLAgent::setStartPosition( U32 location_id )
     // this simulator.  Clamp it to the region the agent is
     // in, a little bit in on each side.
     const F32 INSET = 0.5f; //meters
-    const F32 REGION_WIDTH = mRegionp->getWidth();
+    const F32 REGION_WIDTH = LLWorld::getInstance()->getRegionWidthInMeters();
 
     LLVector3 agent_pos = getPositionAgent();
 
@@ -2840,29 +2762,7 @@ void LLAgent::setStartPosition( U32 location_id )
 
     if (!requestPostCapability("HomeLocation", body,
             boost::bind(&LLAgent::setStartPositionSuccess, this, _1)))
-    {
-        if(LLGridManager::instance().isInSecondlife())
-        {
-            LL_WARNS() << "Unable to post to HomeLocation capability." << LL_ENDL;
-        }
-        else
-        {
-            LLMessageSystem* msg = gMessageSystem;
-            msg->newMessageFast(_PREHASH_SetStartLocationRequest);
-            msg->nextBlockFast(_PREHASH_AgentData);
-            msg->addUUIDFast(_PREHASH_AgentID, gAgentID);
-            msg->addUUIDFast(_PREHASH_SessionID, gAgentSessionID);
-            msg->nextBlockFast(_PREHASH_StartLocationData);
-            // corrected by sim
-            msg->addStringFast(_PREHASH_SimName, "");
-            msg->addU32Fast(_PREHASH_LocationID, homeLocation["LocationId"].asInteger());
-            msg->addVector3Fast(_PREHASH_LocationPos,
-                ll_vector3_from_sdmap(homeLocation["LocationPos"]));
-            msg->addVector3Fast(_PREHASH_LocationLookAt,
-                ll_vector3_from_sdmap(homeLocation["LocationLookAt"]));
-            gAgent.sendReliableMessage();
-        }
-    }
+        LL_WARNS() << "Unable to post to HomeLocation capability." << LL_ENDL;
 }
 
 void LLAgent::setStartPositionSuccess(const LLSD &result)
@@ -2890,9 +2790,9 @@ void LLAgent::setStartPositionSuccess(const LLSD &result)
                 (!result["HomeLocation"]["LocationPos"].has("Z")))
             break;
 
-        agent_pos.mV[VX] = result["HomeLocation"]["LocationPos"]["X"].asInteger();
-        agent_pos.mV[VY] = result["HomeLocation"]["LocationPos"]["Y"].asInteger();
-        agent_pos.mV[VZ] = result["HomeLocation"]["LocationPos"]["Z"].asInteger();
+        agent_pos.mV[VX] = (F32)result["HomeLocation"]["LocationPos"]["X"].asInteger();
+        agent_pos.mV[VY] = (F32)result["HomeLocation"]["LocationPos"]["Y"].asInteger();
+        agent_pos.mV[VZ] = (F32)result["HomeLocation"]["LocationPos"]["Z"].asInteger();
 
         error = false;
 
@@ -2945,12 +2845,29 @@ void LLAgent::onAnimStop(const LLUUID& id)
         setControlFlags(AGENT_CONTROL_FINISH_ANIM);
 
         // now trigger dusting self off animation
-        if (isAgentAvatarValid() && !gAgentAvatarp->mBelowWater && rand() % 3 == 0)
+        if (isAgentAvatarValid() && !gAgentAvatarp->mBelowWater && ll_rand(3) == 0)
             sendAnimationRequest( ANIM_AGENT_BRUSH, ANIM_REQUEST_START );
     }
     else if (id == ANIM_AGENT_PRE_JUMP || id == ANIM_AGENT_LAND || id == ANIM_AGENT_MEDIUM_LAND)
     {
-        setControlFlags(AGENT_CONTROL_FINISH_ANIM);
+        // FIRE-34049/FIRE-34273/https://github.com/secondlife/viewer/issues/4218
+        // Avoid forcing AGENT_CONTROL_FINISH_ANIM on landing, which can short-circuit the
+        // next pre-jump during rapid successive jumps.
+        // Do not suppress pre-jump finish, otherwise a quick tap from standing can stall.
+        // TODO: a more robust fix would require knowing which specific animation finished,
+        // information that is not currently provided by the simulator.
+        const bool is_landing_anim = (id == ANIM_AGENT_LAND || id == ANIM_AGENT_MEDIUM_LAND);
+        const bool up_pos = (mControlFlags & AGENT_CONTROL_UP_POS) != 0;
+        const F64 now = LLTimer::getTotalSeconds();
+        const F64 elapsed = now - mLastJumpInputTime;
+        static LLCachedControl<F32> recent_jump_threshold_secs(gSavedSettings, "RecentJumpThresholdSecs", 1.0);
+        const bool recent_jump = (mLastJumpInputTime > 0.0) && (elapsed < recent_jump_threshold_secs);
+        const bool suppress_finish = is_landing_anim && recent_jump;
+
+        if (!up_pos && !suppress_finish)
+        {
+            setControlFlags(AGENT_CONTROL_FINISH_ANIM);
+        }
     }
 }
 
@@ -3010,7 +2927,7 @@ bool LLAgent::canAccessMaturityInRegion( U64 region_handle ) const
 
 bool LLAgent::canAccessMaturityAtGlobal( LLVector3d pos_global ) const
 {
-    U64 region_handle = to_region_handle_global( pos_global.mdV[0], pos_global.mdV[1] );
+    U64 region_handle = to_region_handle_global((F32)pos_global.mdV[0], (F32)pos_global.mdV[1]);
     return canAccessMaturityInRegion( region_handle );
 }
 
@@ -3052,66 +2969,47 @@ int LLAgent::convertTextToMaturity(char text)
 
 void LLAgent::handlePreferredMaturityResult(U8 pServerMaturity)
 {
-    // Update the number of responses received
-    ++mMaturityPreferenceResponseId;
-    llassert(mMaturityPreferenceResponseId <= mMaturityPreferenceRequestId);
-
-    // Update the last known server maturity response
-    mLastKnownResponseMaturity = pServerMaturity;
-
-    // Ignore all responses if we know there are more unanswered requests that are expected
-    if (mMaturityPreferenceResponseId == mMaturityPreferenceRequestId)
+    const ALMaturityPreference::Outcome outcome = mMaturityPreference.answered(pServerMaturity);
+    if (outcome == ALMaturityPreference::Outcome::SYNCED)
     {
-        // If we received a response that matches the last known request, then we are good
-        if (mLastKnownRequestMaturity == mLastKnownResponseMaturity)
-        {
-            mMaturityPreferenceNumRetries = 0;
-            reportPreferredMaturitySuccess();
-            llassert(static_cast<U8>(ALControlCache::PreferredMaturity) == mLastKnownResponseMaturity);
-        }
-        // Else, the viewer is out of sync with the server, so let's try to re-sync with the
-        // server by re-sending our last known request.  Cap the re-tries at 3 just to be safe.
-        else if (++mMaturityPreferenceNumRetries <= 3)
-        {
-            LL_INFOS() << "Retrying attempt #" << mMaturityPreferenceNumRetries << " to set viewer preferred maturity to '"
-                << LLViewerRegion::accessToString(mLastKnownRequestMaturity) << "'" << LL_ENDL;
-            sendMaturityPreferenceToServer(mLastKnownRequestMaturity);
-        }
-        // Else, the viewer is style out of sync with the server after 3 retries, so inform the user
-        else
-        {
-            mMaturityPreferenceNumRetries = 0;
-            LL_WARNS() << "Too many retries for maturity preference" << LL_ENDL;
-            reportPreferredMaturityError();
-        }
+        llassert(static_cast<U8>(gSavedSettings.getU32("PreferredMaturity")) == mMaturityPreference.answeredMaturity());
     }
+    else if (outcome == ALMaturityPreference::Outcome::FAILED)
+    {
+        LL_WARNS() << "Too many retries for maturity preference" << LL_ENDL;
+    }
+    handleMaturityPreferenceOutcome(outcome);
 }
 
 void LLAgent::handlePreferredMaturityError()
 {
-    // Update the number of responses received
-    ++mMaturityPreferenceResponseId;
-    llassert(mMaturityPreferenceResponseId <= mMaturityPreferenceRequestId);
-
-    // Ignore all responses if we know there are more unanswered requests that are expected
-    if (mMaturityPreferenceResponseId == mMaturityPreferenceRequestId)
+    const ALMaturityPreference::Outcome outcome = mMaturityPreference.failed();
+    if (outcome == ALMaturityPreference::Outcome::SYNCED)
     {
-        mMaturityPreferenceNumRetries = 0;
+        LL_WARNS() << "Got an error but maturity preference '" << LLViewerRegion::accessToString(mMaturityPreference.requestedMaturity())
+            << "' seems to be in sync with the server" << LL_ENDL;
+    }
+    handleMaturityPreferenceOutcome(outcome);
+}
 
-        // If we received a response that matches the last known request, then we are synced with
-        // the server, but not quite sure why we are
-        if (mLastKnownRequestMaturity == mLastKnownResponseMaturity)
-        {
-            LL_WARNS() << "Got an error but maturity preference '" << LLViewerRegion::accessToString(mLastKnownRequestMaturity)
-                << "' seems to be in sync with the server" << LL_ENDL;
-            reportPreferredMaturitySuccess();
-        }
-        // Else, the more likely case is that the last request does not match the last response,
-        // so inform the user
-        else
-        {
-            reportPreferredMaturityError();
-        }
+void LLAgent::handleMaturityPreferenceOutcome(ALMaturityPreference::Outcome outcome)
+{
+    switch (outcome)
+    {
+    case ALMaturityPreference::Outcome::WAITING:
+        break;
+    case ALMaturityPreference::Outcome::SYNCED:
+        reportPreferredMaturitySuccess();
+        break;
+    case ALMaturityPreference::Outcome::RETRY:
+        // The server answered with another maturity: ask for the last one again.
+        LL_INFOS() << "Retrying attempt #" << mMaturityPreference.retries() << " to set viewer preferred maturity to '"
+            << LLViewerRegion::accessToString(mMaturityPreference.requestedMaturity()) << "'" << LL_ENDL;
+        sendMaturityPreferenceToServer(mMaturityPreference.requestedMaturity());
+        break;
+    case ALMaturityPreference::Outcome::FAILED:
+        reportPreferredMaturityError();
+        break;
     }
 }
 
@@ -3138,11 +3036,12 @@ void LLAgent::reportPreferredMaturityError()
     }
 
     // Get the last known maturity request from the user activity
-    std::string preferredMaturity = LLViewerRegion::accessToString(mLastKnownRequestMaturity);
+    std::string preferredMaturity = LLViewerRegion::accessToString(mMaturityPreference.requestedMaturity());
     LLStringUtil::toLower(preferredMaturity);
 
     // Get the last known maturity response from the server
-    std::string actualMaturity = LLViewerRegion::accessToString(mLastKnownResponseMaturity);
+    const U8 answered_maturity = mMaturityPreference.answeredMaturity();
+    std::string actualMaturity = LLViewerRegion::accessToString(answered_maturity);
     LLStringUtil::toLower(actualMaturity);
 
     // Notify the user
@@ -3153,20 +3052,20 @@ void LLAgent::reportPreferredMaturityError()
 
     // Check the saved settings to ensure that we are consistent.  If we are not consistent, update
     // the viewer, but do not send anything to server
-    U8 localMaturity = static_cast<U8>(ALControlCache::PreferredMaturity);
-    if (localMaturity != mLastKnownResponseMaturity)
+    U8 localMaturity = static_cast<U8>(gSavedSettings.getU32("PreferredMaturity"));
+    if (localMaturity != answered_maturity)
     {
         bool tmpIsDoSendMaturityPreferenceToServer = mIsDoSendMaturityPreferenceToServer;
         mIsDoSendMaturityPreferenceToServer = false;
-        LL_INFOS() << "Setting viewer preferred maturity to '" << LLViewerRegion::accessToString(mLastKnownResponseMaturity) << "'" << LL_ENDL;
-        gSavedSettings.setU32("PreferredMaturity", static_cast<U32>(mLastKnownResponseMaturity));
+        LL_INFOS() << "Setting viewer preferred maturity to '" << LLViewerRegion::accessToString(answered_maturity) << "'" << LL_ENDL;
+        gSavedSettings.setU32("PreferredMaturity", static_cast<U32>(answered_maturity));
         mIsDoSendMaturityPreferenceToServer = tmpIsDoSendMaturityPreferenceToServer;
     }
 }
 
 bool LLAgent::isMaturityPreferenceSyncedWithServer() const
 {
-    return (mMaturityPreferenceRequestId == mMaturityPreferenceResponseId);
+    return mMaturityPreference.synced();
 }
 
 void LLAgent::sendMaturityPreferenceToServer(U8 pPreferredMaturity)
@@ -3174,36 +3073,35 @@ void LLAgent::sendMaturityPreferenceToServer(U8 pPreferredMaturity)
     // Only send maturity preference to the server if enabled
     if (mIsDoSendMaturityPreferenceToServer)
     {
-        // Increment the number of requests.  The handlers manage a separate count of responses.
-        ++mMaturityPreferenceRequestId;
-
-        // Update the last know maturity request
-        mLastKnownRequestMaturity = pPreferredMaturity;
-
-        // If we don't have a region, report it as an error
-        if (getRegion() == NULL)
+        // A change that can't be asked, with no region or a region granting no UpdateAgentInformation, has no
+        // answer to wait for: it fails, and the setting goes back to what the server has.
+        handleMaturityPreferenceOutcome(mMaturityPreference.request(pPreferredMaturity, [&]()
         {
-            LL_WARNS("Agent") << "Region is not defined, can not change Maturity setting." << LL_ENDL;
-            return;
-        }
+            if (getRegion() == NULL)
+            {
+                LL_WARNS("Agent") << "Region is not defined, can not change Maturity setting." << LL_ENDL;
+                return false;
+            }
 
-        LLSD access_prefs = LLSD::emptyMap();
-        access_prefs["max"] = LLViewerRegion::accessToShortString(pPreferredMaturity);
+            LLSD access_prefs = LLSD::emptyMap();
+            access_prefs["max"] = LLViewerRegion::accessToShortString(pPreferredMaturity);
 
-        LLSD postData = LLSD::emptyMap();
-        postData["access_prefs"] = access_prefs;
-        LL_INFOS() << "Sending viewer preferred maturity to '" << LLViewerRegion::accessToString(pPreferredMaturity) << LL_ENDL;
+            LLSD postData = LLSD::emptyMap();
+            postData["access_prefs"] = access_prefs;
+            LL_INFOS() << "Sending viewer preferred maturity to '" << LLViewerRegion::accessToString(pPreferredMaturity) << LL_ENDL;
 
-        if (!requestPostCapability("UpdateAgentInformation", postData,
-            static_cast<httpCallback_t>(boost::bind(&LLAgent::processMaturityPreferenceFromServer, this, _1, pPreferredMaturity)),
-            static_cast<httpCallback_t>(boost::bind(&LLAgent::handlePreferredMaturityError, this))
-            ))
-        {
-            LL_WARNS("Agent") << "Maturity request post failed." << LL_ENDL;
-        }
+            if (!requestPostCapability("UpdateAgentInformation", postData,
+                static_cast<httpCallback_t>(boost::bind(&LLAgent::processMaturityPreferenceFromServer, this, _1, pPreferredMaturity)),
+                static_cast<httpCallback_t>(boost::bind(&LLAgent::handlePreferredMaturityError, this))
+                ))
+            {
+                LL_WARNS("Agent") << "Maturity request post failed." << LL_ENDL;
+                return false;
+            }
+            return true;
+        }));
     }
 }
-
 
 void LLAgent::processMaturityPreferenceFromServer(const LLSD &result, U8 perferredMaturity)
 {
@@ -3227,7 +3125,7 @@ void LLAgent::processMaturityPreferenceFromServer(const LLSD &result, U8 perferr
     if (maturity != perferredMaturity)
     {
         LL_WARNS() << "while attempting to change maturity preference from '"
-            << LLViewerRegion::accessToString(mLastKnownResponseMaturity)
+            << LLViewerRegion::accessToString(mMaturityPreference.answeredMaturity())
             << "' to '" << LLViewerRegion::accessToString(perferredMaturity)
             << "', the server responded with '"
             << LLViewerRegion::accessToString(maturity)
@@ -3274,7 +3172,6 @@ void LLAgent::changeInterestListMode(const std::string &new_mode)
     }
 }
 
-
 bool LLAgent::requestPostCapability(const std::string &capName, LLSD &postData, httpCallback_t cbSuccess, httpCallback_t cbFailure)
 {
     if (getRegion())
@@ -3293,7 +3190,7 @@ bool LLAgent::requestGetCapability(const std::string &capName, httpCallback_t cb
     return false;
 }
 
-BOOL LLAgent::getAdminOverride() const
+bool LLAgent::getAdminOverride() const
 {
     return mAgentAccess->getAdminOverride();
 }
@@ -3303,7 +3200,7 @@ void LLAgent::setMaturity(char text)
     mAgentAccess->setMaturity(text);
 }
 
-void LLAgent::setAdminOverride(BOOL b)
+void LLAgent::setAdminOverride(bool b)
 {
     mAgentAccess->setAdminOverride(b);
 }
@@ -3355,43 +3252,43 @@ void LLAgent::buildFullnameAndTitle(std::string& name) const
     }
 }
 
-BOOL LLAgent::isInGroup(const LLUUID& group_id, BOOL ignore_god_mode /* FALSE */) const
+bool LLAgent::isInGroup(const LLUUID& group_id, bool ignore_god_mode /* false */) const
 {
     if (!ignore_god_mode && isGodlike())
         return true;
 
-    U32 count = mGroups.size();
-    for(U32 i = 0; i < count; ++i)
+    auto count = mGroups.size();
+    for(size_t i = 0; i < count; ++i)
     {
         if(mGroups[i].mID == group_id)
         {
-            return TRUE;
+            return true;
         }
     }
-    return FALSE;
+    return false;
 }
 
 // This implementation should mirror LLAgentInfo::hasPowerInGroup
-BOOL LLAgent::hasPowerInGroup(const LLUUID& group_id, U64 power) const
+bool LLAgent::hasPowerInGroup(const LLUUID& group_id, U64 power) const
 {
     if (isGodlikeWithoutAdminMenuFakery())
         return true;
 
     // GP_NO_POWERS can also mean no power is enough to grant an ability.
-    if (GP_NO_POWERS == power) return FALSE;
+    if (GP_NO_POWERS == power) return false;
 
-    U32 count = mGroups.size();
-    for(U32 i = 0; i < count; ++i)
+    auto count = mGroups.size();
+    for(size_t i = 0; i < count; ++i)
     {
         if(mGroups[i].mID == group_id)
         {
-            return (BOOL)((mGroups[i].mPowers & power) > 0);
+            return (bool)((mGroups[i].mPowers & power) > 0);
         }
     }
-    return FALSE;
+    return false;
 }
 
-BOOL LLAgent::hasPowerInActiveGroup(U64 power) const
+bool LLAgent::hasPowerInActiveGroup(U64 power) const
 {
     return (mGroupID.notNull() && (hasPowerInGroup(mGroupID, power)));
 }
@@ -3401,8 +3298,8 @@ U64 LLAgent::getPowerInGroup(const LLUUID& group_id) const
     if (isGodlike())
         return GP_ALL_POWERS;
 
-    U32 count = mGroups.size();
-    for(U32 i = 0; i < count; ++i)
+    auto count = mGroups.size();
+    for(size_t i = 0; i < count; ++i)
     {
         if(mGroups[i].mID == group_id)
         {
@@ -3413,24 +3310,24 @@ U64 LLAgent::getPowerInGroup(const LLUUID& group_id) const
     return GP_NO_POWERS;
 }
 
-BOOL LLAgent::getGroupData(const LLUUID& group_id, LLGroupData& data) const
+bool LLAgent::getGroupData(const LLUUID& group_id, LLGroupData& data) const
 {
-    S32 count = mGroups.size();
-    for(S32 i = 0; i < count; ++i)
+    auto count = mGroups.size();
+    for(size_t i = 0; i < count; ++i)
     {
         if(mGroups[i].mID == group_id)
         {
             data = mGroups[i];
-            return TRUE;
+            return true;
         }
     }
-    return FALSE;
+    return false;
 }
 
 S32 LLAgent::getGroupContribution(const LLUUID& group_id) const
 {
-    S32 count = mGroups.size();
-    for(S32 i = 0; i < count; ++i)
+    auto count = mGroups.size();
+    for(size_t i = 0; i < count; ++i)
     {
         if(mGroups[i].mID == group_id)
         {
@@ -3441,10 +3338,10 @@ S32 LLAgent::getGroupContribution(const LLUUID& group_id) const
     return 0;
 }
 
-BOOL LLAgent::setGroupContribution(const LLUUID& group_id, S32 contribution)
+bool LLAgent::setGroupContribution(const LLUUID& group_id, S32 contribution)
 {
-    S32 count = mGroups.size();
-    for(S32 i = 0; i < count; ++i)
+    auto count = mGroups.size();
+    for(size_t i = 0; i < count; ++i)
     {
         if(mGroups[i].mID == group_id)
         {
@@ -3458,16 +3355,16 @@ BOOL LLAgent::setGroupContribution(const LLUUID& group_id, S32 contribution)
             msg->addUUIDFast(_PREHASH_GroupID, group_id);
             msg->addS32Fast(_PREHASH_Contribution, contribution);
             sendReliableMessage();
-            return TRUE;
+            return true;
         }
     }
-    return FALSE;
+    return false;
 }
 
-BOOL LLAgent::setUserGroupFlags(const LLUUID& group_id, BOOL accept_notices, BOOL list_in_profile)
+bool LLAgent::setUserGroupFlags(const LLUUID& group_id, bool accept_notices, bool list_in_profile)
 {
-    S32 count = mGroups.size();
-    for(S32 i = 0; i < count; ++i)
+    auto count = mGroups.size();
+    for(size_t i = 0; i < count; ++i)
     {
         if(mGroups[i].mID == group_id)
         {
@@ -3484,15 +3381,15 @@ BOOL LLAgent::setUserGroupFlags(const LLUUID& group_id, BOOL accept_notices, BOO
             msg->nextBlockFast(_PREHASH_NewData);
             msg->addBOOLFast(_PREHASH_ListInProfile, list_in_profile);
             sendReliableMessage();
-            return TRUE;
+            return true;
         }
     }
-    return FALSE;
+    return false;
 }
 
-BOOL LLAgent::canJoinGroups() const
+bool LLAgent::canJoinGroups() const
 {
-    return (S32)mGroups.size() < LLAgentBenefitsMgr::current().getGroupMembershipLimit();
+    return LLAgentBenefitsMgr::current().hasRoomForGroup(mGroups.size());
 }
 
 LLQuaternion LLAgent::getHeadRotation()
@@ -3536,27 +3433,23 @@ void LLAgent::sendAnimationRequests(const std::vector<LLUUID> &anim_ids, EAnimRe
     msg->addUUIDFast(_PREHASH_AgentID, getID());
     msg->addUUIDFast(_PREHASH_SessionID, getSessionID());
 
-    for (S32 i = 0; i < anim_ids.size(); i++)
+    for (const LLUUID& uuid : anim_ids)
     {
-        if (anim_ids[i].isNull())
+        if (uuid.notNull())
         {
-            continue;
+            msg->nextBlockFast(_PREHASH_AnimationList);
+            msg->addUUIDFast(_PREHASH_AnimID, uuid);
+            msg->addBOOLFast(_PREHASH_StartAnim, request == ANIM_REQUEST_START);
+            num_valid_anims++;
         }
-        msg->nextBlockFast(_PREHASH_AnimationList);
-        msg->addUUIDFast(_PREHASH_AnimID, (anim_ids[i]) );
-        msg->addBOOLFast(_PREHASH_StartAnim, (request == ANIM_REQUEST_START) ? TRUE : FALSE);
-        num_valid_anims++;
-    }
-    if (!num_valid_anims)
-    {
-        msg->clearMessage();
-        return;
     }
 
     msg->nextBlockFast(_PREHASH_PhysicalAvatarEventList);
     msg->addBinaryDataFast(_PREHASH_TypeData, NULL, 0);
-
-    sendReliableMessage();
+    if (num_valid_anims)
+    {
+        sendReliableMessage();
+    }
 }
 
 void LLAgent::sendAnimationRequest(const LLUUID &anim_id, EAnimRequest request)
@@ -3573,8 +3466,8 @@ void LLAgent::sendAnimationRequest(const LLUUID &anim_id, EAnimRequest request)
     msg->addUUIDFast(_PREHASH_SessionID, getSessionID());
 
     msg->nextBlockFast(_PREHASH_AnimationList);
-    msg->addUUIDFast(_PREHASH_AnimID, (anim_id) );
-    msg->addBOOLFast(_PREHASH_StartAnim, (request == ANIM_REQUEST_START) ? TRUE : FALSE);
+    msg->addUUIDFast(_PREHASH_AnimID, anim_id);
+    msg->addBOOLFast(_PREHASH_StartAnim, request == ANIM_REQUEST_START);
 
     msg->nextBlockFast(_PREHASH_PhysicalAvatarEventList);
     msg->addBinaryDataFast(_PREHASH_TypeData, NULL, 0);
@@ -3598,13 +3491,12 @@ void LLAgent::sendAnimationStateReset()
 
     msg->nextBlockFast(_PREHASH_AnimationList);
     msg->addUUIDFast(_PREHASH_AnimID, LLUUID::null );
-    msg->addBOOLFast(_PREHASH_StartAnim, FALSE);
+    msg->addBOOLFast(_PREHASH_StartAnim, false);
 
     msg->nextBlockFast(_PREHASH_PhysicalAvatarEventList);
     msg->addBinaryDataFast(_PREHASH_TypeData, NULL, 0);
     sendReliableMessage();
 }
-
 
 // Send a message to the region to revoke sepecified permissions on ALL scripts in the region
 // If the target is an object in the region, permissions in scripts on that object are cleared.
@@ -3624,7 +3516,7 @@ void LLAgent::sendRevokePermissions(const LLUUID & target, U32 permissions)
 
         msg->nextBlockFast(_PREHASH_Data);
         msg->addUUIDFast(_PREHASH_ObjectID, target);        // Must be in the region
-        msg->addU32Fast(_PREHASH_ObjectPermissions, permissions);
+        msg->addS32Fast(_PREHASH_ObjectPermissions, (S32) permissions);
 
         sendReliableMessage();
     }
@@ -3668,9 +3560,9 @@ void LLAgent::sendWalkRun()
         msgsys->nextBlockFast(_PREHASH_AgentData);
         msgsys->addUUIDFast(_PREHASH_AgentID, getID());
         msgsys->addUUIDFast(_PREHASH_SessionID, getSessionID());
-//      msgsys->addBOOLFast(_PREHASH_AlwaysRun, BOOL(running) );
+//      msgsys->addBOOLFast(_PREHASH_AlwaysRun, bool(running) );
 // [RLVa:KB] - Checked: 2011-05-11 (RLVa-1.3.0i) | Added: RLVa-1.3.0i
-        msgsys->addBOOLFast(_PREHASH_AlwaysRun, BOOL(getRunning()) );
+        msgsys->addBOOLFast(_PREHASH_AlwaysRun, bool(getRunning()) );
 // [/RLVa:KB]
         sendReliableMessage();
     }
@@ -3683,23 +3575,23 @@ void LLAgent::friendsChanged()
     mProxyForAgents = collector.mProxy;
 }
 
-BOOL LLAgent::isGrantedProxy(const LLPermissions& perm)
+bool LLAgent::isGrantedProxy(const LLPermissions& perm)
 {
     return (mProxyForAgents.count(perm.getOwner()) > 0);
 }
 
-BOOL LLAgent::allowOperation(PermissionBit op,
+bool LLAgent::allowOperation(PermissionBit op,
                              const LLPermissions& perm,
                              U64 group_proxy_power,
                              U8 god_minimum)
 {
     // Check god level.
-    if (getGodLevel() >= god_minimum) return TRUE;
+    if (getGodLevel() >= god_minimum) return true;
 
-    if (!perm.isOwned()) return FALSE;
+    if (!perm.isOwned()) return false;
 
     // A group member with group_proxy_power can act as owner.
-    BOOL is_group_owned;
+    bool is_group_owned;
     LLUUID owner_id;
     perm.getOwnership(owner_id, is_group_owned);
     LLUUID group_id(perm.getGroup());
@@ -3740,16 +3632,17 @@ BOOL LLAgent::allowOperation(PermissionBit op,
     return perm.allowOperationBy(op, agent_proxy, group_proxy);
 }
 
-const LLColor4 LLAgent::getEffectColor()
+LLColor4 LLAgent::getEffectColor()
 {
     LLColor4 effect_color = *mEffectColor;
 
     //<alchemy> Rainbow Particle Effects
-    static LLCachedControl<bool> AlchemyRainbowEffects(gSavedSettings, "AlchemyRainbowEffects");
+    static LLCachedControl<bool> AlchemyRainbowEffects(gSavedSettings, "AlchemyRainbowEffects", true);
     if(AlchemyRainbowEffects)
     {
         LLColor3 rainbow;
-        rainbow.setHSL(fmodf((F32)LLFrameTimer::getElapsedSeconds()/4.f, 1.f), 1.f, 0.5f);
+        // The hue's fraction taken in F64, before the uptime of a long session rounds it.
+        rainbow.setHSL((F32)fmod(LLFrameTimer::getUptimeSeconds().value() / 4.0, 1.0), 1.f, 0.5f);
         effect_color.set(rainbow, 1.0f);
     }
     return effect_color;
@@ -3765,37 +3658,37 @@ void LLAgent::initOriginGlobal(const LLVector3d &origin_global)
     mAgentOriginGlobal = origin_global;
 }
 
-BOOL LLAgent::leftButtonGrabbed() const
+bool LLAgent::leftButtonGrabbed() const
 {
-    const BOOL camera_mouse_look = gAgentCamera.cameraMouselook();
+    const bool camera_mouse_look = gAgentCamera.cameraMouselook();
     return (!camera_mouse_look && mControlsTakenCount[CONTROL_LBUTTON_DOWN_INDEX] > 0)
         || (camera_mouse_look && mControlsTakenCount[CONTROL_ML_LBUTTON_DOWN_INDEX] > 0)
         || (!camera_mouse_look && mControlsTakenPassedOnCount[CONTROL_LBUTTON_DOWN_INDEX] > 0)
         || (camera_mouse_look && mControlsTakenPassedOnCount[CONTROL_ML_LBUTTON_DOWN_INDEX] > 0);
 }
 
-BOOL LLAgent::rotateGrabbed() const
+bool LLAgent::rotateGrabbed() const
 {
     return (mControlsTakenCount[CONTROL_YAW_POS_INDEX] > 0)
         || (mControlsTakenCount[CONTROL_YAW_NEG_INDEX] > 0);
 }
 
-BOOL LLAgent::forwardGrabbed() const
+bool LLAgent::forwardGrabbed() const
 {
     return (mControlsTakenCount[CONTROL_AT_POS_INDEX] > 0);
 }
 
-BOOL LLAgent::backwardGrabbed() const
+bool LLAgent::backwardGrabbed() const
 {
     return (mControlsTakenCount[CONTROL_AT_NEG_INDEX] > 0);
 }
 
-BOOL LLAgent::upGrabbed() const
+bool LLAgent::upGrabbed() const
 {
     return (mControlsTakenCount[CONTROL_UP_POS_INDEX] > 0);
 }
 
-BOOL LLAgent::downGrabbed() const
+bool LLAgent::downGrabbed() const
 {
     return (mControlsTakenCount[CONTROL_UP_NEG_INDEX] > 0);
 }
@@ -3832,9 +3725,6 @@ void LLAgent::processAgentDropGroup(LLMessageSystem *msg, void **)
     if (found_it != gAgent.mGroups.end())
     {
         gAgent.mGroups.erase(found_it);
-// [SL:KB] - Patch: Chat-GroupOptions | Checked: 2012-06-21 (Catznip-3.3)
-        LLGroupOptionsMgr::instance().clearOptions(group_id);
-// [/SL:KB]
         if (gAgent.getGroupID() == group_id)
         {
             gAgent.mGroupID.setNull();
@@ -3911,9 +3801,6 @@ class LLAgentDropGroupViewerNode : public LLHTTPNode
             if (found_it != gAgent.mGroups.end())
             {
                 gAgent.mGroups.erase(found_it);
-// [SL:KB] - Patch: Chat-GroupOptions | Checked: 2012-06-21 (Catznip-3.3)
-                LLGroupOptionsMgr::instance().clearOptions(group_id);
-// [/SL:KB]
                 if (gAgent.getGroupID() == group_id)
                 {
                     gAgent.mGroupID.setNull();
@@ -4097,9 +3984,9 @@ void LLAgent::processScriptControlChange(LLMessageSystem *msg, void **)
     S32 block_count = msg->getNumberOfBlocksFast(_PREHASH_Data);
     for (S32 block_index = 0; block_index < block_count; block_index++)
     {
-        BOOL take_controls;
+        bool take_controls;
         U32 controls;
-        BOOL passon;
+        bool passon;
         U32 i;
         msg->getBOOLFast(_PREHASH_Data, _PREHASH_TakeControls, take_controls, block_index);
         if (take_controls)
@@ -4221,19 +4108,19 @@ void LLAgent::processControlRelease(LLMessageSystem *msg, void **)
 }
 */
 
-BOOL LLAgent::anyControlGrabbed() const
+bool LLAgent::anyControlGrabbed() const
 {
     for (U32 i = 0; i < TOTAL_CONTROLS; i++)
     {
         if (gAgent.mControlsTakenCount[i] > 0)
-            return TRUE;
+            return true;
         if (gAgent.mControlsTakenPassedOnCount[i] > 0)
-            return TRUE;
+            return true;
     }
-    return FALSE;
+    return false;
 }
 
-BOOL LLAgent::isControlGrabbed(S32 control_index) const
+bool LLAgent::isControlGrabbed(S32 control_index) const
 {
     return mControlsTakenCount[control_index] > 0;
 }
@@ -4249,22 +4136,22 @@ void LLAgent::forceReleaseControls()
 
 void LLAgent::setHomePosRegion( const U64& region_handle, const LLVector3& pos_region)
 {
-    mHaveHomePosition = TRUE;
+    mHaveHomePosition = true;
     mHomeRegionHandle = region_handle;
     mHomePosRegion = pos_region;
 }
 
-BOOL LLAgent::getHomePosGlobal( LLVector3d* pos_global )
+bool LLAgent::getHomePosGlobal( LLVector3d* pos_global )
 {
     if(!mHaveHomePosition)
     {
-        return FALSE;
+        return false;
     }
     F32 x = 0;
     F32 y = 0;
     from_region_handle( mHomeRegionHandle, &x, &y);
     pos_global->setVec( x + mHomePosRegion.mV[VX], y + mHomePosRegion.mV[VY], mHomePosRegion.mV[VZ] );
-    return TRUE;
+    return true;
 }
 
 bool LLAgent::isInHomeRegion()
@@ -4347,7 +4234,7 @@ bool LLAgent::teleportCore(bool is_local)
 
     // Close all pie menus, deselect land, etc.
     // Don't change the camera until we know teleport succeeded. JC
-    gAgentCamera.resetView(FALSE);
+    gAgentCamera.resetView(false);
 
     // local logic
     add(LLStatViewer::TELEPORT, 1);
@@ -4355,14 +4242,19 @@ bool LLAgent::teleportCore(bool is_local)
     {
         LL_INFOS("Teleport") << "Setting teleport state to TELEPORT_LOCAL" << LL_ENDL;
         gAgent.setTeleportState( LLAgent::TELEPORT_LOCAL );
+        gTeleportDisplayTimer.reset();
     }
     else
     {
-        gTeleportDisplay = TRUE;
+        gTeleportDisplay = true;
         LL_INFOS("Teleport") << "Non-local, setting teleport state to TELEPORT_START" << LL_ENDL;
         gAgent.setTeleportState( LLAgent::TELEPORT_START );
     }
-    make_ui_sound("UISndTeleportOut");
+
+    if (gSavedSettings.getBOOL("AlchemyPlayTeleportSound"))
+    {
+        make_ui_sound("UISndTeleportOut");
+    }
 
     return true;
 }
@@ -4387,7 +4279,7 @@ void LLAgent::clearTeleportRequest()
 {
     if(LLVoiceClient::instanceExists())
     {
-        LLVoiceClient::getInstance()->setHidden(FALSE);
+        LLVoiceClient::getInstance()->setHidden(false);
     }
     mTeleportRequest.reset();
     mTPNeedsNeabyChatSeparator = false;
@@ -4414,17 +4306,17 @@ bool LLAgent::hasPendingTeleportRequest()
 
 void LLAgent::startTeleportRequest()
 {
-    LL_INFOS("Teleport") << "Agent handling start teleport request." << LL_ENDL;
+    LL_INFOS("Telport") << "Agent handling start teleport request." << LL_ENDL;
     if(LLVoiceClient::instanceExists())
     {
-        LLVoiceClient::getInstance()->setHidden(TRUE);
+        LLVoiceClient::getInstance()->setHidden(true);
     }
     if (hasPendingTeleportRequest())
     {
         mTeleportCanceled.reset();
         if  (!isMaturityPreferenceSyncedWithServer())
         {
-            gTeleportDisplay = TRUE;
+            gTeleportDisplay = true;
             LL_INFOS("Teleport") << "Maturity preference not synced yet, setting teleport state to TELEPORT_PENDING" << LL_ENDL;
             setTeleportState(TELEPORT_PENDING);
         }
@@ -4460,6 +4352,7 @@ void LLAgent::handleTeleportFinished()
     }
     clearTeleportRequest();
     mTeleportCanceled.reset();
+    LLVOAvatar::resetEarlyAppearanceList();
     if (mIsMaturityRatingChangingDuringTeleport)
     {
         // notify user that the maturity preference has been changed
@@ -4491,6 +4384,11 @@ void LLAgent::handleTeleportFinished()
             mRegionp->setCapabilitiesReceivedCallback(boost::bind(&LLAgent::onCapabilitiesReceivedAfterTeleport));
         }
     }
+    static LLCachedControl<bool> shared_env_on_teleport(gSavedSettings, "SwitchToSharedEnvAfterTeleport", true);
+    if (shared_env_on_teleport)
+    {
+        LLEnvironment::instance().setSharedEnvironment();
+    }
     LLPerfStats::tunables.autoTuneTimeout = true;
 }
 
@@ -4499,13 +4397,13 @@ void LLAgent::handleTeleportFailed()
     LL_WARNS("Teleport") << "Agent handling teleport failure!" << LL_ENDL;
     if(LLVoiceClient::instanceExists())
     {
-        LLVoiceClient::getInstance()->setHidden(FALSE);
+        LLVoiceClient::getInstance()->setHidden(false);
     }
 
     setTeleportState(LLAgent::TELEPORT_NONE);
     // Unlock the UI if the progress bar has been shown.
-//     gViewerWindow->setShowProgress(FALSE);
-//     gTeleportDisplay = FALSE;
+//     gViewerWindow->setShowProgress(false);
+//     gTeleportDisplay = false;
 
     if (mTeleportRequest)
     {
@@ -4551,14 +4449,14 @@ void LLAgent::addTPNearbyChatSeparator()
 
         LLChat chat;
         chat.mFromName = location_name;
-        chat.mMuted = FALSE;
+        chat.mMuted = false;
         chat.mFromID = LLUUID::null;
         chat.mSourceType = CHAT_SOURCE_TELEPORT;
         chat.mChatStyle = CHAT_STYLE_TELEPORT_SEP;
         chat.mText = "";
 
         LLSD args;
-        args["do_not_log"] = TRUE;
+        args["do_not_log"] = true;
         nearby_chat->addMessage(chat, true, args);
     }
 }
@@ -4582,48 +4480,16 @@ void LLAgent::onCapabilitiesReceivedAfterTeleport()
     check_merchant_status();
 }
 
-
 //void LLAgent::teleportRequest(
 //  const U64& region_handle,
 //  const LLVector3& pos_local,
 //  bool look_at_from_camera)
 // [RLVa:KB] - Checked: RLVa-2.0.0
-void LLAgent::teleportRequest(const LLVector3d& pos_global, const LLVector3& look_at)
+void LLAgent::teleportRequest(const U64& region_handle, const LLVector3& pos_local, const LLVector3& look_at)
 // [/RLVa:KB]
 {
     LLViewerRegion* regionp = getRegion();
-    if (!regionp) return;
-
-    LLVector3 pos_local;
-    U64 region_handle;
-    if (regionp->pointInRegionGlobal(pos_global))
-    {
-        pos_local = regionp->getPosRegionFromGlobal(pos_global);
-        region_handle = regionp->getHandle();
-    }
-    else if (LLViewerRegion* other_regionp = LLWorld::instance().getRegionFromPosGlobal(pos_global))
-    {
-        pos_local = LLVector3(pos_global - other_regionp->getOriginGlobal());
-        region_handle = other_regionp->getHandle();
-    }
-    else if (LLSimInfo* sim_info = LLWorldMap::getInstance()->simInfoFromPosGlobal(pos_global))
-    {
-        pos_local = sim_info->getLocalPos(pos_global);
-        region_handle = sim_info->getHandle();
-    }
-    else
-    {
-        region_handle = to_region_handle(pos_global);
-        // determine non-local region location as best we can using global coords
-        // In SL we have uniform region size. This is normal.
-        // In opensim the handle will resolve to a 256m quantised world tile which the server maps back to a region
-        // it "should" also compensate for the local coords. Handle has been "correctly" determined already so we use global % 256
-        pos_local.set(fmod((F32)pos_global.mdV[VX], REGION_WIDTH_METERS),
-            fmod((F32)pos_global.mdV[VY], REGION_WIDTH_METERS),
-            (F32)pos_global.mdV[VZ]);
-    }
-
-    if (teleportCore(region_handle == regionp->getHandle()))
+    if (regionp && teleportCore(region_handle == regionp->getHandle()))
     {
         LL_INFOS("Teleport") << "Sending TeleportLocationRequest: '" << region_handle << "':"
                              << pos_local << LL_ENDL;
@@ -4664,15 +4530,28 @@ void LLAgent::teleportViaLandmark(const LLUUID& landmark_asset_id)
     {
         gAgentCamera.resetView();
     }
-
-    mTeleportRequest = std::make_shared<LLTeleportRequestViaLandmark>(landmark_asset_id);
+    mTeleportRequest = LLTeleportRequestPtr(new LLTeleportRequestViaLandmark(landmark_asset_id));
     startTeleportRequest();
 }
 
 void LLAgent::doTeleportViaLandmark(const LLUUID& landmark_asset_id)
 {
-    LLViewerRegion *regionp = getRegion();
-    if(regionp && teleportCore())
+    LLViewerRegion* regionp = getRegion();
+    if (!regionp)
+    {
+        LL_WARNS("Teleport") << "called when agent region is null" << LL_ENDL;
+        return;
+    }
+
+    bool is_local(false);
+    if (LLLandmark* landmark = gLandmarkList.getAsset(landmark_asset_id, NULL))
+    {
+        LLVector3d pos_global;
+        landmark->getGlobalPos(pos_global);
+        is_local = (regionp->getHandle() == to_region_handle_global((F32)pos_global.mdV[VX], (F32)pos_global.mdV[VY]));
+    }
+
+    if(regionp && teleportCore(is_local))
     {
         LL_INFOS("Teleport") << "Sending TeleportLandmarkRequest. Current region handle " << regionp->getHandle()
                              << " region id " << regionp->getRegionID()
@@ -4689,13 +4568,13 @@ void LLAgent::doTeleportViaLandmark(const LLUUID& landmark_asset_id)
     }
 }
 
-void LLAgent::teleportViaLure(const LLUUID& lure_id, BOOL godlike)
+void LLAgent::teleportViaLure(const LLUUID& lure_id, bool godlike)
 {
-    mTeleportRequest = std::make_shared<LLTeleportRequestViaLure>(lure_id, godlike);
+    mTeleportRequest = LLTeleportRequestPtr(new LLTeleportRequestViaLure(lure_id, godlike));
     startTeleportRequest();
 }
 
-void LLAgent::doTeleportViaLure(const LLUUID& lure_id, BOOL godlike)
+void LLAgent::doTeleportViaLure(const LLUUID& lure_id, bool godlike)
 {
     LLViewerRegion* regionp = getRegion();
     if(regionp && teleportCore())
@@ -4729,7 +4608,6 @@ void LLAgent::doTeleportViaLure(const LLUUID& lure_id, BOOL godlike)
     }
 }
 
-
 // James Cook, July 28, 2005
 void LLAgent::teleportCancel()
 {
@@ -4762,7 +4640,7 @@ void LLAgent::restoreCanceledTeleportRequest()
         gAgent.setTeleportState( LLAgent::TELEPORT_REQUESTED );
         mTeleportRequest = mTeleportCanceled;
         mTeleportCanceled.reset();
-        gTeleportDisplay = TRUE;
+        gTeleportDisplay = true;
         gTeleportDisplayTimer.reset();
     }
 }
@@ -4772,11 +4650,6 @@ void LLAgent::teleportViaLocation(const LLVector3d& pos_global)
 // [RLVa:KB] - Checked: RLVa-2.0.0
     if ( (RlvActions::isRlvEnabled()) && (!RlvUtil::isForceTp()) )
     {
-        if (LLStartUp::getStartupState() < STATE_STARTED)
-        {
-            return;
-        }
-
         if ( (RlvActions::isLocalTp(pos_global)) ? !RlvActions::canTeleportToLocal(pos_global) : !RlvActions::canTeleportToLocation() )
         {
             RlvUtil::notifyBlocked(RlvStringKeys::Blocked::Teleport);
@@ -4790,7 +4663,7 @@ void LLAgent::teleportViaLocation(const LLVector3d& pos_global)
     }
 // [/RLVa:KB]
 
-    mTeleportRequest = std::make_shared<LLTeleportRequestViaLocation>(pos_global);
+    mTeleportRequest = LLTeleportRequestPtr(new LLTeleportRequestViaLocation(pos_global));
     startTeleportRequest();
 }
 
@@ -4803,38 +4676,19 @@ void LLAgent::doTeleportViaLocation(const LLVector3d& pos_global)
         return;
     }
 
-    LLVector3 pos_local;
-    U64 handle;
-    bool is_local = false;
-    if (regionp->pointInRegionGlobal(pos_global))
+    U64 handle = to_region_handle(pos_global);
+    LLSimInfo* info = LLWorldMap::getInstance()->simInfoFromHandle(handle);
+    if(regionp && info)
     {
-        pos_local = regionp->getPosRegionFromGlobal(pos_global);
-        handle = regionp->getHandle();
-        is_local = true;
+        LLVector3d region_origin = info->getGlobalOrigin();
+        LLVector3 pos_local(
+            (F32)(pos_global.mdV[VX] - region_origin.mdV[VX]),
+            (F32)(pos_global.mdV[VY] - region_origin.mdV[VY]),
+            (F32)(pos_global.mdV[VZ]));
+        teleportRequest(handle, pos_local);
     }
-    else if (LLViewerRegion* other_regionp = LLWorld::instance().getRegionFromPosGlobal(pos_global))
-    {
-        pos_local = LLVector3(pos_global - other_regionp->getOriginGlobal());
-        handle = other_regionp->getHandle();
-    }
-    else if (LLSimInfo* sim_info = LLWorldMap::getInstance()->simInfoFromPosGlobal(pos_global))
-    {
-        pos_local = sim_info->getLocalPos(pos_global);
-        handle = sim_info->getHandle();
-    }
-    else
-    {
-        handle = to_region_handle(pos_global);
-        // determine non-local region location as best we can using global coords
-        // In SL we have uniform region size. This is normal.
-        // In opensim the handle will resolve to a 256m quantised world tile which the server maps back to a region
-        // it "should" also compensate for the local coords. Handle has been "correctly" determined already so we use global % 256
-        pos_local.set(fmod((F32)pos_global.mdV[VX], REGION_WIDTH_METERS),
-            fmod((F32)pos_global.mdV[VY], REGION_WIDTH_METERS),
-            (F32)pos_global.mdV[VZ]);
-    }
-
-    if(teleportCore(is_local)) // Rather a pointless if as teleportCore currently always returns true
+    else if(regionp &&
+        teleportCore(regionp->getHandle() == to_region_handle_global((F32)pos_global.mdV[VX], (F32)pos_global.mdV[VY])))
     {
         // send the message
         LLMessageSystem* msg = gMessageSystem;
@@ -4844,20 +4698,26 @@ void LLAgent::doTeleportViaLocation(const LLVector3d& pos_global)
         msg->addUUIDFast(_PREHASH_SessionID, getSessionID());
 
         msg->nextBlockFast(_PREHASH_Info);
-        msg->addU64Fast(_PREHASH_RegionHandle, handle);
-        msg->addVector3Fast(_PREHASH_Position, pos_local);
-        pos_local.mV[VX] += 1;
-        msg->addVector3Fast(_PREHASH_LookAt, pos_local);
+        F32 width = regionp->getWidth();
+        LLVector3 pos(fmod((F32)pos_global.mdV[VX], width),
+                      fmod((F32)pos_global.mdV[VY], width),
+                      (F32)pos_global.mdV[VZ]);
+        F32 region_x = (F32)(pos_global.mdV[VX]);
+        F32 region_y = (F32)(pos_global.mdV[VY]);
+        U64 region_handle = to_region_handle_global(region_x, region_y);
+        msg->addU64Fast(_PREHASH_RegionHandle, region_handle);
+        msg->addVector3Fast(_PREHASH_Position, pos);
+        pos.mV[VX] += 1;
+        msg->addVector3Fast(_PREHASH_LookAt, pos);
 
-        sendReliableMessage();
-        LL_INFOS("Teleport") << "Sending deprecated TeleportLocationRequest."
+        LL_WARNS("Teleport") << "Sending deprecated(?) TeleportLocationRequest."
                              << " pos_global " << pos_global
-                             << " region coord (" << (pos_global.mdV[VX] - pos_local.mV[VX])
-                             << "," << (pos_global.mdV[VY] - pos_local.mV[VY])
-                             << " pos_local " << pos_local
-                             << ") region_handle " << handle
+                             << " region_x " << region_x
+                             << " region_y " << region_y
+                             << " region_handle " << region_handle
                              << LL_ENDL;
 
+        sendReliableMessage();
     }
 }
 
@@ -4879,7 +4739,7 @@ void LLAgent::teleportViaLocationLookAt(const LLVector3d& pos_global, const LLVe
         }
     }
 
-    mTeleportRequest = std::make_shared<LLTeleportRequestViaLocationLookAt>(pos_global, (look_at.isExactlyZero()) ? LLViewerCamera::getInstance()->getAtAxis() : look_at);
+    mTeleportRequest = LLTeleportRequestPtr(new LLTeleportRequestViaLocationLookAt(pos_global, (look_at.isExactlyZero()) ? LLViewerCamera::getInstance()->getAtAxis() : look_at));
     startTeleportRequest();
 }
 // [/RLVa:KB]
@@ -4896,10 +4756,12 @@ void LLAgent::doTeleportViaLocationLookAt(const LLVector3d& pos_global, const LL
 
     if(!gAgentCamera.isfollowCamLocked())
     {
-        gAgentCamera.setFocusOnAvatar(FALSE, ANIMATE);  // detach camera form avatar, so it keeps direction
+        gAgentCamera.setFocusOnAvatar(false, ANIMATE);  // detach camera form avatar, so it keeps direction
     }
 
-    teleportRequest(pos_global, look_at);
+    U64 region_handle = to_region_handle(pos_global);
+    LLVector3 pos_local = (LLVector3)(pos_global - from_region_handle(region_handle));
+    teleportRequest(region_handle, pos_local, look_at);
 }
 // [/RLVa:KB]
 //void LLAgent::doTeleportViaLocationLookAt(const LLVector3d& pos_global, const LLVector3& look_at)
@@ -4908,7 +4770,7 @@ void LLAgent::doTeleportViaLocationLookAt(const LLVector3d& pos_global, const LL
 //
 //  if(!gAgentCamera.isfollowCamLocked())
 //  {
-//      gAgentCamera.setFocusOnAvatar(FALSE, ANIMATE);  // detach camera form avatar, so it keeps direction
+//      gAgentCamera.setFocusOnAvatar(false, ANIMATE);  // detach camera form avatar, so it keeps direction
 //  }
 //
 //  U64 region_handle = to_region_handle(pos_global);
@@ -4922,7 +4784,6 @@ LLAgent::ETeleportState LLAgent::getTeleportState() const
     return (mTeleportRequest && (mTeleportRequest->getStatus() == LLTeleportRequest::kFailed)) ?
         TELEPORT_NONE : mTeleportState;
 }
-
 
 void LLAgent::setTeleportState(ETeleportState state)
 {
@@ -4939,7 +4800,7 @@ void LLAgent::setTeleportState(ETeleportState state)
                           << teleportStateName(mTeleportState) << "(" << mTeleportState << ")"
                           << LL_ENDL;
     mTeleportState = state;
-    if (mTeleportState > TELEPORT_NONE && LLPipeline::FreezeTime)
+    if (mTeleportState > TELEPORT_NONE && gSavedSettings.getBOOL("FreezeTime"))
     {
         LLFloaterReg::hideInstance("snapshot");
     }
@@ -4968,7 +4829,6 @@ void LLAgent::setTeleportState(ETeleportState state)
     }
 }
 
-
 void LLAgent::stopCurrentAnimations()
 {
     LL_DEBUGS("Avatar") << "Stopping current animations" << LL_ENDL;
@@ -4979,17 +4839,11 @@ void LLAgent::stopCurrentAnimations()
     {
         std::vector<LLUUID> anim_ids;
 
-        bool restore_stand_animation = true;
         for ( LLVOAvatar::AnimIterator anim_it =
                   gAgentAvatarp->mPlayingAnimations.begin();
               anim_it != gAgentAvatarp->mPlayingAnimations.end();
               anim_it++)
         {
-            if (anim_it->first == ANIM_AGENT_SIT_GROUND_CONSTRAINED)
-            {
-                restore_stand_animation = false;
-            }
-
             if ((anim_it->first == ANIM_AGENT_DO_NOT_DISTURB)||
                 (anim_it->first == ANIM_AGENT_SIT_GROUND_CONSTRAINED))
             {
@@ -5001,7 +4855,7 @@ void LLAgent::stopCurrentAnimations()
             else
             {
                 // stop this animation locally
-                gAgentAvatarp->stopMotion(anim_it->first, TRUE);
+                gAgentAvatarp->stopMotion(anim_it->first, true);
                 // ...and tell the server to tell everyone.
                 anim_ids.push_back(anim_it->first);
             }
@@ -5026,10 +4880,7 @@ void LLAgent::stopCurrentAnimations()
 
         // re-assert at least the default standing animation, because
         // viewers get confused by avs with no associated anims.
-        if (restore_stand_animation)
-        {
-            sendAnimationRequest(ANIM_AGENT_STAND, ANIM_REQUEST_START);
-        }
+        sendAnimationRequest(ANIM_AGENT_STAND, ANIM_REQUEST_START);
     }
 }
 
@@ -5037,7 +4888,7 @@ void LLAgent::fidget()
 {
     if (!getAFK())
     {
-        F32 curTime = mFidgetTimer.getElapsedTimeF32();
+        const F64 curTime = mFidgetTimer.getElapsedTimeF64();
         if (curTime > mNextFidgetTime)
         {
             // pick a random fidget anim here
@@ -5092,7 +4943,6 @@ void LLAgent::stopFidget()
     gAgent.sendAnimationRequests(anims, ANIM_REQUEST_STOP);
 }
 
-
 void LLAgent::requestEnterGodMode()
 {
     LLMessageSystem* msg = gMessageSystem;
@@ -5101,7 +4951,7 @@ void LLAgent::requestEnterGodMode()
     msg->addUUIDFast(_PREHASH_AgentID, gAgent.getID());
     msg->addUUIDFast(_PREHASH_SessionID, gAgent.getSessionID());
     msg->nextBlockFast(_PREHASH_RequestBlock);
-    msg->addBOOLFast(_PREHASH_Godlike, TRUE);
+    msg->addBOOLFast(_PREHASH_Godlike, true);
     msg->addUUIDFast(_PREHASH_Token, LLUUID::null);
 
     // simulators need to know about your request
@@ -5116,7 +4966,7 @@ void LLAgent::requestLeaveGodMode()
     msg->addUUIDFast(_PREHASH_AgentID, gAgent.getID());
     msg->addUUIDFast(_PREHASH_SessionID, gAgent.getSessionID());
     msg->nextBlockFast(_PREHASH_RequestBlock);
-    msg->addBOOLFast(_PREHASH_Godlike, FALSE);
+    msg->addBOOLFast(_PREHASH_Godlike, false);
     msg->addUUIDFast(_PREHASH_Token, LLUUID::null);
 
     // simulator needs to know about your request
@@ -5157,13 +5007,14 @@ void LLAgent::requestAgentUserInfoCoro(std::string capurl)
 {
     LLCore::HttpRequest::policy_t httpPolicy(LLCore::HttpRequest::DEFAULT_POLICY_ID);
     LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t
-        httpAdapter(std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("requestAgentUserInfoCoro", httpPolicy));
-    LLCore::HttpRequest::ptr_t httpRequest(std::make_shared<LLCore::HttpRequest>());
-    LLCore::HttpOptions::ptr_t httpOpts(std::make_shared<LLCore::HttpOptions>());
+        httpAdapter = std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("requestAgentUserInfoCoro", httpPolicy);
+    LLCore::HttpRequest::ptr_t httpRequest = std::make_shared<LLCore::HttpRequest>();
+    LLCore::HttpOptions::ptr_t httpOpts = std::make_shared<LLCore::HttpOptions>();
+    LLCore::HttpHeaders::ptr_t httpHeaders;
 
     httpOpts->setFollowRedirects(true);
 
-    LLSD result = httpAdapter->getAndSuspend(httpRequest, capurl, httpOpts);
+    LLSD result = httpAdapter->getAndSuspend(httpRequest, capurl, httpOpts, httpHeaders);
 
     LLSD httpResults = result[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS];
     LLCore::HttpStatus status = LLCoreHttpUtil::HttpCoroutineAdapter::getStatusFromLLSD(httpResults);
@@ -5179,35 +5030,19 @@ void LLAgent::requestAgentUserInfoCoro(std::string capurl)
         return;
     }
 
-    if (result.size() == 0 || !result.isMap())
-    {
-        LL_WARNS("UserInfo") << "Failed to get user information." << LL_ENDL;
-        return;
-    }
-
-    bool im_via_email = false;
-    bool is_verified_email = false;
     std::string email;
     std::string dir_visibility;
 
-    if(result.has("im_via_email"))
-        im_via_email = result["im_via_email"].asBoolean();
-
-    if (result.has("is_verified"))
-        is_verified_email = result["is_verified"].asBoolean();
-
-    if (result.has("email"))
-        email = result["email"].asString();
-
+    email = result["email"].asString();
     dir_visibility = result["directory_visibility"].asString();
 
     // TODO: This should probably be changed.  I'm not entirely comfortable
     // having LLAgent interact directly with the UI in this way.
-    LLFloaterPreference::updateUserInfo(dir_visibility, im_via_email, is_verified_email, email);
+    LLFloaterPreference::updateUserInfo(dir_visibility);
     LLFloaterSnapshot::setAgentEmail(email);
 }
 
-void LLAgent::sendAgentUpdateUserInfo(bool im_via_email, const std::string& directory_visibility)
+void LLAgent::sendAgentUpdateUserInfo(const std::string& directory_visibility)
 {
     std::string cap;
 
@@ -5220,37 +5055,27 @@ void LLAgent::sendAgentUpdateUserInfo(bool im_via_email, const std::string& dire
     if (!cap.empty())
     {
         LLCoros::instance().launch("updateAgentUserInfoCoro",
-            boost::bind(&LLAgent::updateAgentUserInfoCoro, this, cap, im_via_email, directory_visibility));
+            boost::bind(&LLAgent::updateAgentUserInfoCoro, this, cap, directory_visibility));
     }
     else
     {
-        sendAgentUpdateUserInfoMessage(im_via_email, directory_visibility);
+        sendAgentUpdateUserInfoMessage(directory_visibility);
     }
 }
 
-
-void LLAgent::updateAgentUserInfoCoro(std::string capurl, bool im_via_email, std::string directory_visibility)
+void LLAgent::updateAgentUserInfoCoro(std::string capurl, std::string directory_visibility)
 {
     LLCore::HttpRequest::policy_t httpPolicy(LLCore::HttpRequest::DEFAULT_POLICY_ID);
     LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t
-        httpAdapter(std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("requestAgentUserInfoCoro", httpPolicy));
-    LLCore::HttpRequest::ptr_t httpRequest(std::make_shared<LLCore::HttpRequest>());
-    LLCore::HttpOptions::ptr_t httpOpts(std::make_shared<LLCore::HttpOptions>());
+        httpAdapter = std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("requestAgentUserInfoCoro", httpPolicy);
+    LLCore::HttpRequest::ptr_t httpRequest = std::make_shared<LLCore::HttpRequest>();
+    LLCore::HttpOptions::ptr_t httpOpts = std::make_shared<LLCore::HttpOptions>();
     LLCore::HttpHeaders::ptr_t httpHeaders;
 
     httpOpts->setFollowRedirects(true);
-    LLSD body;
-    if (LLGridManager::instance().isInSecondlife())
-    {
-        body = LLSDMap
-        ("dir_visibility", LLSD::String(directory_visibility));
-    }
-    else
-    {
-        body = LLSDMap
-        ("dir_visibility", LLSD::String(directory_visibility))
-            ("im_via_email", LLSD::Boolean(im_via_email));
-    }
+    LLSD body(LLSDMap
+        ("dir_visibility",  LLSD::String(directory_visibility)));
+
 
     LLSD result = httpAdapter->postAndSuspend(httpRequest, capurl, body, httpOpts, httpHeaders);
 
@@ -5278,14 +5103,13 @@ void LLAgent::sendAgentUserInfoRequestMessage()
     sendReliableMessage();
 }
 
-void LLAgent::sendAgentUpdateUserInfoMessage(bool im_via_email, const std::string& directory_visibility)
+void LLAgent::sendAgentUpdateUserInfoMessage(const std::string& directory_visibility)
 {
     gMessageSystem->newMessageFast(_PREHASH_UpdateUserInfo);
     gMessageSystem->nextBlockFast(_PREHASH_AgentData);
     gMessageSystem->addUUIDFast(_PREHASH_AgentID, getID());
     gMessageSystem->addUUIDFast(_PREHASH_SessionID, getSessionID());
     gMessageSystem->nextBlockFast(_PREHASH_UserData);
-    gMessageSystem->addBOOLFast(_PREHASH_IMViaEMail, im_via_email);
     gMessageSystem->addStringFast(_PREHASH_DirectoryVisibility, directory_visibility);
     gAgent.sendReliableMessage();
 
@@ -5333,13 +5157,24 @@ const std::string& LLAgent::getTeleportStateName() const
 
 void LLAgent::parseTeleportMessages(const std::string& xml_filename)
 {
-    LLXMLNodePtr root;
-    BOOL success = LLUICtrlFactory::getLayeredXMLNode(xml_filename, root);
+    LL_PROFILE_ZONE_SCOPED;
 
-    if (!success || !root || !root->hasName( "teleport_messages" ))
+    LLXMLNodePtr root;
+    bool success = LLUICtrlFactory::getLayeredXMLNode(xml_filename, root);
+
+    if (!success)
     {
+        LLError::LLUserWarningMsg::showMissingFiles();
         LL_ERRS() << "Problem reading teleport string XML file: "
-               << xml_filename << LL_ENDL;
+            << xml_filename << LL_ENDL;
+        return;
+    }
+
+    if (!root || !root->hasName("teleport_messages"))
+    {
+        LLError::LLUserWarningMsg::showMissingFiles();
+        LL_ERRS() << "Invalid teleport string XML file: "
+            << xml_filename << LL_ENDL;
         return;
     }
 
@@ -5410,7 +5245,7 @@ void LLAgent::renderAutoPilotTarget()
         gGL.pushMatrix();
 
         // not textured
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+        gGL.getTextureSlot(0)->unbind();
 
         // lovely green
         gGL.color4f(0.f, 1.f, 1.f, 1.f);
@@ -5427,6 +5262,447 @@ void LLAgent::renderAutoPilotTarget()
 
         gGL.popMatrix();
     }
+}
+
+static U64 g_lastUpdateTime { 0 };
+static F32 g_deltaTime { 0.0f };
+static S32 g_lastUpdateFrame { 0 };
+static S32 g_deltaFrame { 0 };
+
+void LLAgent::updateGameControlMode()
+{
+    // Auto-derive the active mode from avatar/camera state.  Cursor mode takes
+    // precedence over Flycam: toggling the mouse cursor on while Flycam is engaged
+    // reports CONTROL_MODE_CURSOR (so the left stick drives the on-screen cursor)
+    // while isUsingFlycam() stays true underneath -- LLAgent::updateFlycam() keeps
+    // driving the camera every frame regardless of the reported mode (it is gated
+    // on LLAgentCamera's own flycam state directly, not on AgentControlMode), and
+    // LLGameControl::setFlycamEngaged() below tells the input-mapping lookup to
+    // let Flycam's own axis/button config (Pan/Tilt/Boom/...) keep driving
+    // whatever physical inputs Cursor mode's own mouse-cursor actions don't claim.
+    // This is how a single Cursor mode ends up with two flavors -- "other axes"
+    // control the avatar/camera depending on whether Flycam is concurrently
+    // engaged -- without needing a distinct mode of its own.
+    // Next: mouselook (the camera mode can be entered while sitting too, so it is
+    // checked ahead of Captive), then sitting/controls-taken maps to Captive,
+    // otherwise the normal Avatar mode.
+    LLGameControl::AgentControlMode mode;
+    if (mUsingMouseCursor)
+    {
+        mode = LLGameControl::CONTROL_MODE_CURSOR;
+    }
+    else if (isUsingFlycam())
+    {
+        mode = LLGameControl::CONTROL_MODE_FLYCAM;
+    }
+    else if (gAgentCamera.cameraMouselook())
+    {
+        mode = LLGameControl::CONTROL_MODE_MOUSELOOK;
+    }
+    else if (isSitting())
+    {
+        mode = LLGameControl::CONTROL_MODE_CAPTIVE;
+    }
+    else
+    {
+        mode = LLGameControl::CONTROL_MODE_AVATAR;
+    }
+    LLGameControl::setFlycamEngaged(isUsingFlycam());
+    LLGameControl::setAgentControlMode(mode);
+    gAgentCamera.updateFlycamCursorVisibility(mode);
+}
+
+void LLAgent::applyExternalActions(const LLGameControl::AgentActions& actions)
+{
+    llassert(LLCoros::on_main_thread_main_coro());
+    // Valid whenever game control is driving avatar or flycam: in FlyCam mode this
+    // only services the flycam on/off toggle (movement bits are ignored below).
+    assert(LLGameControl::isEnabled()
+        && (LLGameControl::willControlAvatar() || LLGameControl::willControlFlycam()));
+
+    // Process the non-flag actions first (see AgentActions comment in
+    // llgamecontrol.h).  Each bit in mMiscActionBits is already edge-triggered
+    // by LLGameControllerManager::computeAgentActions() (set only on the
+    // frame the bound button transitions from not-pressed to pressed), so no
+    // further debouncing is needed here -- just react to the bit directly.
+    const U32 misc_actions = actions.mMiscActionBits;
+
+    if (misc_actions & LLGameControl::AVATAR_ACTION_TOGGLE_FLY)
+    {
+        setFlying(!getFlying());
+    }
+
+    if (misc_actions & LLGameControl::AVATAR_ACTION_TOGGLE_FLYCAM)
+    {
+        toggleFlycam();
+    }
+
+    if (misc_actions & LLGameControl::AVATAR_ACTION_TOGGLE_SIT)
+    {
+        if (isSitting())
+        {
+            standUp();
+        }
+        else if (LLViewerObject* seat = find_nearby_seat())
+        {
+            handle_object_sit(seat, LLVector3::zero);
+        }
+        else
+        {
+            sitDownNearby();
+        }
+    }
+
+    if (misc_actions & LLGameControl::AVATAR_ACTION_TOGGLE_SPEAK)
+    {
+        LLVoiceClient::getInstance()->toggleUserPTTState();
+    }
+
+    if (misc_actions & LLGameControl::AVATAR_ACTION_TOGGLE_MOUSELOOK)
+    {
+        // Mirrors LLViewMouselook's "View.Mouselook" toggle.
+        if (!gAgentCamera.cameraMouselook())
+        {
+            gAgentCamera.changeCameraToMouselook();
+        }
+        else
+        {
+            gAgentCamera.changeCameraToDefault();
+        }
+    }
+
+    if (misc_actions & LLGameControl::AVATAR_ACTION_TOGGLE_MOUSE_CURSOR)
+    {
+        toggleMouseCursorMode();
+    }
+
+    if (misc_actions & LLGameControl::AVATAR_ACTION_ESCAPE)
+    {
+        resetToAvatarMode();
+    }
+
+    // CONTROL_MODE_CURSOR: drive the actual on-screen cursor from
+    // actions.mMouseCursorDX/DY (the analog deflection of whatever's bound to "Mouse
+    // left/right"/"Mouse up/down") BEFORE the click dispatch below, so a synthesized
+    // click lands wherever the stick just moved the cursor to, in the same frame.
+    if (LLGameControl::getAgentControlMode() == LLGameControl::CONTROL_MODE_CURSOR)
+    {
+        constexpr F32 MOUSE_CURSOR_PIXELS_PER_SEC = 1200.f;
+        U64 mouse_cursor_now = LLFrameTimer::getTotalTime();
+        F32 mouse_cursor_dt = (mLastMouseCursorUpdate == 0)
+            ? 0.f : F32(mouse_cursor_now - mLastMouseCursorUpdate) / (F32)(USEC_PER_SEC);
+        mLastMouseCursorUpdate = mouse_cursor_now;
+
+        if (actions.mMouseCursorDX != 0.f || actions.mMouseCursorDY != 0.f)
+        {
+            LLCoordGL cursor_pos = gViewerWindow->getCurrentMouse();
+            S32 new_x = cursor_pos.mX + ll_round(actions.mMouseCursorDX * MOUSE_CURSOR_PIXELS_PER_SEC * mouse_cursor_dt);
+            // LLCoordGL's Y increases upward, but mMouseCursorDY is in screen-frame
+            // (Y increases downward, same as CURSOR_DY/CURSOR_PY on the wire), so it
+            // subtracts here rather than adds.
+            S32 new_y = cursor_pos.mY - ll_round(actions.mMouseCursorDY * MOUSE_CURSOR_PIXELS_PER_SEC * mouse_cursor_dt);
+            gViewerWindow->moveCursorTo(new_x, new_y);
+        }
+    }
+    else
+    {
+        mLastMouseCursorUpdate = 0;
+    }
+
+    // Simulated mouse buttons (see llgamecontrol.h's AvatarMouseButton) are
+    // level-triggered: actions.mMouseButtonBits reflects which buttons are
+    // currently held, so the press/release edges are found here by diffing
+    // against last frame's value. Each edge is dispatched through
+    // LLViewerWindow exactly like a real mouse click, at the current cursor
+    // position, so it drives hover/pick/pie-menu/tool-manager the same way a
+    // hardware click would (e.g. touching/grabbing objects, walk-to-clicked,
+    // pie menu on right click).
+    U32 mouse_pressed_edges  = actions.mMouseButtonBits & ~mPrevMouseButtonBits;
+    U32 mouse_released_edges = ~actions.mMouseButtonBits & mPrevMouseButtonBits;
+    mPrevMouseButtonBits = actions.mMouseButtonBits;
+
+    if (mouse_pressed_edges || mouse_released_edges)
+    {
+        // getCurrentMouse() is in scaled UI coords, but the click handlers
+        // expect raw window coords (as LLWindow delivers for a hardware click)
+        // and divide by the display scale themselves, so convert back first.
+        const LLVector2& display_scale = gViewerWindow->getDisplayScale();
+        LLCoordGL cursor_pos = gViewerWindow->getCurrentMouse();
+        LLCoordGL raw_pos(ll_round((F32)cursor_pos.mX * display_scale.mV[VX]),
+                          ll_round((F32)cursor_pos.mY * display_scale.mV[VY]));
+
+        if (mouse_pressed_edges & LLGameControl::AVATAR_MOUSE_BUTTON_LEFT)
+        {
+            gViewerWindow->handleMouseDown(gViewerWindow->getWindow(), raw_pos, MASK_NONE);
+        }
+        if (mouse_released_edges & LLGameControl::AVATAR_MOUSE_BUTTON_LEFT)
+        {
+            gViewerWindow->handleMouseUp(gViewerWindow->getWindow(), raw_pos, MASK_NONE);
+        }
+        if (mouse_pressed_edges & LLGameControl::AVATAR_MOUSE_BUTTON_RIGHT)
+        {
+            gViewerWindow->handleRightMouseDown(gViewerWindow->getWindow(), raw_pos, MASK_NONE);
+        }
+        if (mouse_released_edges & LLGameControl::AVATAR_MOUSE_BUTTON_RIGHT)
+        {
+            gViewerWindow->handleRightMouseUp(gViewerWindow->getWindow(), raw_pos, MASK_NONE);
+        }
+    }
+
+    // actions.mIsRunning is derived purely from how hard the controller's own
+    // movement axes are pushed (see computeAgentActions()'s analog hysteresis).
+    // Only let it drive the agent's running state while the controller is
+    // actually supplying movement this frame -- otherwise an idle-but-connected
+    // controller would fight the keyboard (e.g. clobbering double-tap-to-run)
+    // every frame even though the player is moving with the keyboard instead.
+    constexpr U32 CONTROLLER_MOVEMENT_FLAGS = AGENT_CONTROL_AT_POS | AGENT_CONTROL_AT_NEG
+                                             | AGENT_CONTROL_LEFT_POS | AGENT_CONTROL_LEFT_NEG;
+    // The controller only ever starts or stops a temporary run: always-run is
+    // the player's own setting, and each change sends the server a message.
+    if (actions.mControlFlags & CONTROLLER_MOVEMENT_FLAGS)
+    {
+        if (actions.mIsRunning && !getRunning())
+        {
+            setTempRun();
+        }
+        else if (!actions.mIsRunning && getTempRun())
+        {
+            clearTempRun();
+        }
+    }
+
+    mExternalActionFlags = actions.mControlFlags;
+
+    // measure delta time and frame
+    // Note: it is possible for the deltas to be very large
+    // and it is the duty of the code that uses them to clamp as necessary
+    U64 now = LLFrameTimer::getTotalTime();
+    g_deltaTime = F32(now - g_lastUpdateTime) / (F32)(USEC_PER_SEC);
+    g_lastUpdateTime = now;
+
+    S32 frame_count = LLFrameTimer::getFrameCount();
+    g_deltaFrame = frame_count - g_lastUpdateFrame;
+    g_lastUpdateFrame = frame_count;
+
+    if (isUsingFlycam())
+    {
+        // Flycam will be updated later by exernal context
+        return;
+    }
+
+    S32 direction = (S32)(mExternalActionFlags & AGENT_CONTROL_AT_POS)
+        - (S32)((mExternalActionFlags & AGENT_CONTROL_AT_NEG) >> 1);
+    if (direction != 0)
+    {
+        moveAt(direction);
+    }
+
+    static U32 last_non_fly_frame = 0;
+    static U64 last_non_fly_time = 0;
+    direction = (S32)(mExternalActionFlags & AGENT_CONTROL_UP_POS)
+        - (S32)((mExternalActionFlags & AGENT_CONTROL_UP_NEG) >> 1);
+    if (direction != 0)
+    {
+        // HACK: this auto-fly logic based on original code still extant in llviewerinput.cpp::agent_jump()
+        // but has been cleaned up.
+        // TODO?: DRY this logic
+        if (direction > 0)
+        {
+            if (!getFlying()
+                && !upGrabbed()
+                && gSavedSettings.getBOOL("AutomaticFly"))
+            {
+                constexpr F32 FLY_TIME = 0.5f;
+                constexpr U32 FLY_FRAMES = 4;
+                F32 delta_time = (F32)(now - last_non_fly_time) / (F32)(USEC_PER_SEC);
+                U32 delta_frames = frame_count - last_non_fly_frame;
+                if( delta_time > FLY_TIME
+                    && delta_frames > FLY_FRAMES)
+                {
+                    setFlying(TRUE);
+                }
+            }
+        }
+        else
+        {
+            last_non_fly_frame = frame_count;
+            last_non_fly_time = now;
+        }
+
+        moveUp(direction);
+    }
+    else if (!getFlying())
+    {
+        last_non_fly_frame = frame_count;
+        last_non_fly_time = now;
+    }
+
+    direction = (S32)(mExternalActionFlags & AGENT_CONTROL_LEFT_POS)
+        - (S32)((mExternalActionFlags & AGENT_CONTROL_LEFT_NEG) >> 1);
+    if (direction != 0)
+    {
+        moveLeft(direction);
+    }
+
+    direction = (S32)(mExternalActionFlags & AGENT_CONTROL_YAW_POS)
+        - (S32)((mExternalActionFlags & AGENT_CONTROL_YAW_NEG) >> 1);
+    // The "Slow".."Fast" preferences slider scales Mouselook's turn/look speed
+    // and Avatar's turn speed.
+    F32 turn_speed_factor = 1.0f;
+    F32 look_speed_factor = 1.0f;
+    LLGameControl::AgentControlMode control_mode = LLGameControl::getAgentControlMode();
+    if (control_mode == LLGameControl::CONTROL_MODE_MOUSELOOK)
+    {
+        turn_speed_factor = LLGameControl::getSpeedFactor(LLGameControl::getModeName(control_mode));
+        look_speed_factor = turn_speed_factor;
+    }
+    else if (control_mode == LLGameControl::CONTROL_MODE_AVATAR)
+    {
+        turn_speed_factor = LLGameControl::getSpeedFactor(LLGameControl::getModeName(control_mode));
+    }
+
+    if (direction != 0)
+    {
+        F32 sign = (direction < 0 ? -1.0f : 1.0f);
+        // actions.mYawAmplitude is the analog stick deflection ([-1, 1]) that
+        // set this flag; use its magnitude to modulate turn speed instead of
+        // always snapping to full rate
+        moveYaw(sign * fabs(actions.mYawAmplitude) * turn_speed_factor);
+    }
+
+    {
+        F32 pitch_sign = ((mExternalActionFlags & AGENT_CONTROL_PITCH_POS) > 0 ? 1.0f : 0.0f)
+            - ((mExternalActionFlags & AGENT_CONTROL_PITCH_NEG) > 0 ? 1.0f : 0.0f);
+        // Same analog modulation as yaw above, via actions.mPitchAmplitude.
+        movePitch(pitch_sign * fabs(actions.mPitchAmplitude) * look_speed_factor);
+    }
+
+    // actions.mZoomAmplitude ([-1, 1], from "Zoom +/-"/"Zoom +"/"Zoom -") drives the
+    // camera's field-of-view zoom. Positive amplitude zooms in (narrows the FOV);
+    if (actions.mZoomAmplitude != 0.f)
+    {
+        constexpr F32 FOV_ZOOM_RATE = 1.2f;
+        F32 fov_scale = powf(FOV_ZOOM_RATE, -actions.mZoomAmplitude * g_deltaTime);
+        LLViewerCamera* camera = LLViewerCamera::getInstance();
+        camera->setDefaultFOV(camera->getDefaultFOV() * fov_scale);
+        gSavedSettings.setF32("CameraAngle", camera->getView());
+    }
+
+    // actions.mScrollAmplitude ([-1, 1], from "Scroll +/-"/"Scroll +"/"Scroll -")
+    // moves the camera toward/away from the avatar the same way the mousewheel does,
+    // so the third-person/follow-cam distance persists once the avatar moves (unlike
+    // the keyboard's camera in/out keys, which unlock the view from the avatar).
+    // Positive amplitude scrolls in (camera moves closer); scrollCamera()'s clicks
+    // are positive-out like the mousewheel's.
+    if (actions.mScrollAmplitude != 0.f)
+    {
+        constexpr F32 SCROLL_CLICKS_PER_SECOND = 8.f;
+        gAgentCamera.scrollCamera(-actions.mScrollAmplitude * SCROLL_CLICKS_PER_SECOND * g_deltaTime);
+    }
+
+    if (mExternalActionFlags & AGENT_CONTROL_STOP)
+    {
+        setControlFlags(AGENT_CONTROL_STOP);
+    }
+
+    // HACK: AGENT_CONTROL_NUDGE_AT_POS is used to toggle running
+    if ((mExternalActionFlags & AGENT_CONTROL_NUDGE_AT_POS) > 0)
+    {
+        if (mToggleRun)
+        {
+            if (getRunning())
+            {
+                clearTempRun();
+                clearAlwaysRun();
+            }
+            else
+            {
+                setTempRun();
+            }
+        }
+        mToggleRun = false;
+    }
+    else
+    {
+        mToggleRun = true;
+    }
+
+    if ((mExternalActionFlags & AGENT_CONTROL_SIT_ON_GROUND) > 0
+        && isAgentAvatarValid() && !isSitting() && !getFlying() && !gAgentAvatarp->mInAir)
+    {
+        // "Sit": only sit if currently standing; a no-op otherwise
+        // (already sitting, flying, or airborne).
+        sitDownNearby();
+    }
+    else if ((mExternalActionFlags & AGENT_CONTROL_STAND_UP) > 0 && isSitting())
+    {
+        // "Stand up": only stand if currently sitting.
+        standUp();
+    }
+}
+
+bool LLAgent::isUsingFlycam() const
+{
+    return gAgentCamera.isUsingFlycam();
+}
+
+void LLAgent::toggleFlycam()
+{
+    gAgentCamera.toggleFlycam();
+}
+
+void LLAgent::setFlycamKeyInput(U8 channel, F32 value)
+{
+    gAgentCamera.setFlycamKeyInput(channel, value);
+}
+
+void LLAgent::setFlycamKeyUnroll(bool unroll)
+{
+    gAgentCamera.setFlycamKeyUnroll(unroll);
+}
+
+bool LLAgent::isCameraExternallyDriven() const
+{
+    // Both flycam input sources now share one toggle state on LLAgentCamera --
+    // LLViewerJoystick::getOverrideCamera() forwards to the same flag.
+    return gAgentCamera.isUsingFlycam();
+}
+
+void LLAgent::toggleMouseCursorMode()
+{
+    mUsingMouseCursor = !mUsingMouseCursor;
+    mLastMouseCursorUpdate = 0; // avoid a jump from a stale delta-time baseline
+}
+
+void LLAgent::resetToAvatarMode()
+{
+    if (mUsingMouseCursor)
+    {
+        toggleMouseCursorMode();
+    }
+    if (isUsingFlycam())
+    {
+        toggleFlycam();
+    }
+    if (gAgentCamera.cameraMouselook())
+    {
+        gAgentCamera.changeCameraToDefault();
+    }
+}
+
+void LLAgent::pressGameControlButton(U8 button_index)
+{
+    mGameControlButtonsFromKeys |= (1U << button_index);
+}
+
+void LLAgent::releaseGameControlButton(U8 button_index)
+{
+    mGameControlButtonsFromKeys &= ~(1U << button_index);
+}
+
+void LLAgent::updateFlycam()
+{
+    gAgentCamera.updateFlycam(g_deltaTime);
 }
 
 /********************************************************************************/
@@ -5483,15 +5759,25 @@ void LLTeleportRequest::toOstream(std::ostream& os) const
 //-----------------------------------------------------------------------------
 // LLTeleportRequestViaLandmark
 //-----------------------------------------------------------------------------
-LLTeleportRequestViaLandmark::LLTeleportRequestViaLandmark(const LLUUID &pLandmarkId)
-    : LLTeleportRequest(),
-    mLandmarkId(pLandmarkId)
+LLTeleportRequestViaLandmark::LLTeleportRequestViaLandmark(const LLUUID &pLandmarkId, bool log)
+    : LLTeleportRequest()
+    , mLandmarkId(pLandmarkId)
+    , mLogOnDestruction(true)
 {
-    LL_INFOS("Teleport") << "LLTeleportRequestViaLandmark created, " << *this << LL_ENDL;
+    if (log)
+    {
+        // Workaround to not log twice for LLTeleportRequestViaLure, besides this wouldn't have logged fully.
+        LL_INFOS("Teleport") << "LLTeleportRequestViaLandmark created, " << *this << LL_ENDL;
+    }
 }
 
 LLTeleportRequestViaLandmark::~LLTeleportRequestViaLandmark()
 {
+    if (mLogOnDestruction)
+    {
+        // Workaround to not crash on toOstream for derived classes and to not log twice.
+        LL_INFOS("Teleport") << "~LLTeleportRequestViaLandmark, " << *this << LL_ENDL;
+    }
 }
 
 void LLTeleportRequestViaLandmark::toOstream(std::ostream& os) const
@@ -5521,15 +5807,20 @@ void LLTeleportRequestViaLandmark::restartTeleport()
 // LLTeleportRequestViaLure
 //-----------------------------------------------------------------------------
 
-LLTeleportRequestViaLure::LLTeleportRequestViaLure(const LLUUID &pLureId, BOOL pIsLureGodLike)
-    : LLTeleportRequestViaLandmark(pLureId),
+LLTeleportRequestViaLure::LLTeleportRequestViaLure(const LLUUID& pLureId, bool pIsLureGodLike)
+    : LLTeleportRequestViaLandmark(pLureId, false),
     mIsLureGodLike(pIsLureGodLike)
 {
-    LL_INFOS("Teleport") << "LLTeleportRequestViaLure created" << LL_ENDL;
+    LL_INFOS("Teleport") << "LLTeleportRequestViaLure created: " << *this << LL_ENDL;
 }
 
 LLTeleportRequestViaLure::~LLTeleportRequestViaLure()
 {
+    if (mLogOnDestruction)
+    {
+        LL_INFOS("Teleport") << "~LLTeleportRequestViaLure: " << *this << LL_ENDL;
+        mLogOnDestruction = false;
+    }
 }
 
 void LLTeleportRequestViaLure::toOstream(std::ostream& os) const
@@ -5575,6 +5866,7 @@ LLTeleportRequestViaLocation::LLTeleportRequestViaLocation(const LLVector3d &pPo
 
 LLTeleportRequestViaLocation::~LLTeleportRequestViaLocation()
 {
+    LL_INFOS("Teleport") << "~LLTeleportRequestViaLocation" << LL_ENDL;
 }
 
 void LLTeleportRequestViaLocation::toOstream(std::ostream& os) const
@@ -5620,6 +5912,7 @@ LLTeleportRequestViaLocationLookAt::LLTeleportRequestViaLocationLookAt(const LLV
 
 LLTeleportRequestViaLocationLookAt::~LLTeleportRequestViaLocationLookAt()
 {
+    LL_INFOS("Teleport") << "~LLTeleportRequestViaLocationLookAt" << LL_ENDL;
 }
 
 void LLTeleportRequestViaLocationLookAt::toOstream(std::ostream& os) const

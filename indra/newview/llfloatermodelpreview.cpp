@@ -31,6 +31,8 @@
 
 #include "llfloatermodelpreview.h"
 
+#include "llradiogroup.h" // <SK:Nexii> Mesh uploader pivot
+
 #include "llfilepicker.h"
 #include "llimagebmp.h"
 #include "llimagetga.h"
@@ -64,6 +66,7 @@
 #include "llcallbacklist.h"
 #include "llviewertexteditor.h"
 #include "llviewernetwork.h"
+#include "llmaterialeditor.h"
 
 
 //static
@@ -75,17 +78,17 @@ LLFloaterModelPreview* LLFloaterModelPreview::sInstance = NULL;
 // should be represented by Retain spinner with values from 1 to 100 by 1.
 // To achieve this, RETAIN_COEFFICIENT is used while creating spinner
 // and when value is requested from spinner.
-const double RETAIN_COEFFICIENT = 100;
+constexpr double RETAIN_COEFFICIENT = 100;
 
 // "Cosine%" decomp parameter has values from 0.9 to 1 by 0.001
 // But according to the UI spec for upload model floater, this parameter
 // should be represented by Smooth combobox with only 10 values.
 // So this const is used as a size of Smooth combobox list.
-const S32 SMOOTH_VALUES_NUMBER = 10;
-const S32 PREVIEW_RENDER_SIZE = 1024;
-const F32 PREVIEW_CAMERA_DISTANCE = 16.f;
+constexpr S32 SMOOTH_VALUES_NUMBER = 10;
+constexpr S32 PREVIEW_RENDER_SIZE = 1024;
+constexpr F32 PREVIEW_CAMERA_DISTANCE = 16.f;
 
-class LLMeshFilePicker final : public LLFilePickerThread
+class LLMeshFilePicker : public LLFilePickerThread
 {
 public:
     LLMeshFilePicker(LLModelPreview* mp, S32 lod);
@@ -135,7 +138,7 @@ mAvatarTabIndex(0)
     sInstance = this;
     mLastMouseX = 0;
     mLastMouseY = 0;
-    mStatusLock = std::make_unique<LLMutex>();
+    mStatusLock = new LLMutex();
     mModelPreview = NULL;
 
     mLODMode[LLModel::LOD_HIGH] = LLModelPreview::LOD_FROM_FILE;
@@ -148,11 +151,11 @@ mAvatarTabIndex(0)
 //-----------------------------------------------------------------------------
 // postBuild()
 //-----------------------------------------------------------------------------
-BOOL LLFloaterModelPreview::postBuild()
+bool LLFloaterModelPreview::postBuild()
 {
     if (!LLFloater::postBuild())
     {
-        return FALSE;
+        return false;
     }
 
     childSetCommitCallback("cancel_btn", onCancel, this);
@@ -179,6 +182,21 @@ BOOL LLFloaterModelPreview::postBuild()
     childSetCommitCallback("lock_scale_if_joint_position", boost::bind(&LLFloaterModelPreview::onUploadOptionChecked, this, _1), NULL);
     childSetCommitCallback("upload_textures", boost::bind(&LLFloaterModelPreview::onUploadOptionChecked, this, _1), NULL);
 
+    // The packing and the weights' rounding change the LOD blocks the fee is
+    // charged for, so changing either drops the fee, whether the floater or
+    // anything else sets them. Standard packing rounds nothing.
+    auto packing_changed = [this](LLControlVariable*, const LLSD&, const LLSD&)
+    {
+        childSetEnabled("upload_round_weights", gSavedSettings.getU32("AlchemyMeshUploadPacking") != LLModel::PACK_PLAIN);
+        if (mModelPreview)
+        {
+            modelUpdated(true);
+        }
+    };
+    mPackingConnection = gSavedSettings.getControl("AlchemyMeshUploadPacking")->getSignal()->connect(packing_changed);
+    mRoundWeightsConnection = gSavedSettings.getControl("AlchemyMeshUploadRoundWeights")->getSignal()->connect(packing_changed);
+    childSetEnabled("upload_round_weights", gSavedSettings.getU32("AlchemyMeshUploadPacking") != LLModel::PACK_PLAIN);
+
     childSetTextArg("status", "[STATUS]", getString("status_idle"));
 
     childSetAction("ok_btn", onUpload, this);
@@ -190,6 +208,16 @@ BOOL LLFloaterModelPreview::postBuild()
 
     childSetCommitCallback("import_scale", onImportScaleCommit, this);
     childSetCommitCallback("pelvis_offset", onPelvisOffsetCommit, this);
+    // <SK:Nexii> Mesh uploader pivot
+    for (const char* axis : { "pivot_x", "pivot_y", "pivot_z" })
+    {
+        getChild<LLUICtrl>(axis)->setCommitCallback(boost::bind(&LLFloaterModelPreview::onPivotCommit, this));
+    }
+    childSetValue("pivot_units", "percent");
+    getChild<LLUICtrl>("pivot_units")->setCommitCallback(boost::bind(&LLFloaterModelPreview::onPivotUnitsCommit, this));
+    childSetValue("pivot_mode", "centre");
+    getChild<LLUICtrl>("pivot_mode")->setCommitCallback(boost::bind(&LLFloaterModelPreview::onPivotModeCommit, this));
+    // </SK:Nexii>
 
     getChild<LLLineEditor>("description_form")->setKeystrokeCallback(boost::bind(&LLFloaterModelPreview::onDescriptionKeystroke, this, _1), NULL);
 
@@ -199,6 +227,7 @@ BOOL LLFloaterModelPreview::postBuild()
     getChild<LLCheckBoxCtrl>("show_skin_weight")->setCommitCallback(boost::bind(&LLFloaterModelPreview::onShowSkinWeightChecked, this, _1));
     getChild<LLCheckBoxCtrl>("show_joint_overrides")->setCommitCallback(boost::bind(&LLFloaterModelPreview::onViewOptionChecked, this, _1));
     getChild<LLCheckBoxCtrl>("show_joint_positions")->setCommitCallback(boost::bind(&LLFloaterModelPreview::onViewOptionChecked, this, _1));
+    getChild<LLCheckBoxCtrl>("show_origin")->setCommitCallback(boost::bind(&LLFloaterModelPreview::onViewOptionChecked, this, _1)); // <SK:Nexii> Mesh uploader pivot
 
     childDisable("upload_skin");
     childDisable("upload_joints");
@@ -283,14 +312,14 @@ BOOL LLFloaterModelPreview::postBuild()
         mCalculateBtn->setEnabled(false);
     }
 
-    return TRUE;
+    return true;
 }
 
 //-----------------------------------------------------------------------------
 // reshape()
 //-----------------------------------------------------------------------------
 
-void LLFloaterModelPreview::reshape(S32 width, S32 height, BOOL called_from_parent)
+void LLFloaterModelPreview::reshape(S32 width, S32 height, bool called_from_parent)
 {
     LLFloaterModelUploadBase::reshape(width, height, called_from_parent);
 
@@ -316,7 +345,8 @@ LLFloaterModelPreview::~LLFloaterModelPreview()
         delete mModelPreview;
     }
 
-    mStatusLock.reset();
+    delete mStatusLock;
+    mStatusLock = NULL;
 }
 
 void LLFloaterModelPreview::initModelPreview()
@@ -348,14 +378,14 @@ void LLFloaterModelPreview::initModelPreview()
 }
 
 //static
-bool LLFloaterModelPreview::showModelPreview()
+void LLFloaterModelPreview::showModelPreview(const LLUUID& dest_folder)
 {
     LLFloaterModelPreview* fmp = (LLFloaterModelPreview*)LLFloaterReg::getInstance("upload_model");
     if (fmp && !fmp->isModelLoading())
     {
+        fmp->setUploadDestination(dest_folder);
         fmp->loadHighLodModel();
     }
-    return true;
 }
 
 void LLFloaterModelPreview::onUploadOptionChecked(LLUICtrl* ctrl)
@@ -500,12 +530,18 @@ void LLFloaterModelPreview::onClickCalculateBtn()
 
     mUploadModelUrl.clear();
     mModelPhysicsFee.clear();
+    mFeeAssets.reset();
 
-    gMeshRepo.uploadModel(mModelPreview->mUploadData, mModelPreview->mPreviewScale,
+    lod_sources_map_t lod_sources;
+    fillLODSourceStatistics(lod_sources);
+
+    gMeshRepo.uploadModel(mModelPreview->mUploadData, lod_sources, mModelPreview->mPreviewScale,
                           childGetValue("upload_textures").asBoolean(),
                           upload_skinweights, upload_joint_positions, lock_scale_if_joint_position,
-                          mUploadModelUrl, false,
-                          getWholeModelFeeObserverHandle());
+                          mUploadModelUrl, mDestinationFolderId, false,
+                          getWholeModelFeeObserverHandle(),
+                          LLHandle<LLWholeModelUploadObserver>(), nullptr,
+                          mModelPreview->getUploadPositionOffsets()); // <SK:Nexii> Mesh uploader pivot
 
     toggleCalculateButton(false);
     mUploadBtn->setEnabled(false);
@@ -618,11 +654,9 @@ void LLFloaterModelPreview::onJointListSelection()
     LLPanel *panel = mTabContainer->getPanelByName("rigging_panel");
     LLScrollListCtrl *joints_list = panel->getChild<LLScrollListCtrl>("joints_list");
     LLScrollListCtrl *joints_pos = panel->getChild<LLScrollListCtrl>("pos_overrides_list");
-    LLScrollListCtrl *joints_scale = panel->getChild<LLScrollListCtrl>("scale_overrides_list");
     LLTextBox *joint_pos_descr = panel->getChild<LLTextBox>("pos_overrides_descr");
 
     joints_pos->deleteAllItems();
-    joints_scale->deleteAllItems();
 
     LLScrollListItem *selected = joints_list->getFirstSelected();
     if (selected)
@@ -672,6 +706,120 @@ void LLFloaterModelPreview::onImportScaleCommit(LLUICtrl*,void* userdata)
 
     fp->mModelPreview->refresh();
 }
+
+// <SK:Nexii> Mesh uploader pivot
+static const char* const PIVOT_AXES[3] = { "pivot_x", "pivot_y", "pivot_z" };
+
+LLVector3 LLFloaterModelPreview::getPivotHalfExtents() const
+{
+    if (!mModelPreview)
+    {
+        return LLVector3::zero;
+    }
+    if (mModelPreview->isSingleModel())
+    {
+        // The pivot moves along the mesh's own axes, so a rotated instance measures along them.
+        // The transform carries the import scale it was built with; a scale changed since is applied here.
+        const LLMatrix4& mat = mModelPreview->mUploadData[0].mTransform;
+        const F32 built = mModelPreview->mPivotScale;
+        const F32 rescale = built > 0.f ? (F32)childGetValue("import_scale").asReal() / built : 1.f;
+        LLVector3 half;
+        for (S32 i = 0; i < 3; ++i)
+        {
+            half.mV[i] = LLVector3(mat.mMatrix[i][0], mat.mMatrix[i][1], mat.mMatrix[i][2]).length() * 0.5f * rescale;
+        }
+        return half;
+    }
+    return mModelPreview->mPreviewScale * (F32)childGetValue("import_scale").asReal();
+}
+
+void LLFloaterModelPreview::onPivotCommit()
+{
+    if (!mModelPreview)
+    {
+        return;
+    }
+
+    const bool metres = childGetValue("pivot_units").asString() == "metres";
+    const LLVector3 half = getPivotHalfExtents();
+    LLVector3 pivot;
+    for (S32 i = 0; i < 3; ++i)
+    {
+        const F32 shown = (F32)childGetValue(PIVOT_AXES[i]).asReal();
+        if (half.mV[i] <= 0.f)
+        {
+            pivot.mV[i] = 0.f; // a flat axis has nowhere to put it
+        }
+        else
+        {
+            pivot.mV[i] = metres ? shown / half.mV[i] : shown / 100.f;
+        }
+        pivot.mV[i] = llclamp(pivot.mV[i], -1.f, 1.f);
+    }
+
+    mModelPreview->setCustomPivot(pivot);
+    mModelPreview->updateStatusMessages();
+    toggleCalculateButton(true);
+    mModelPreview->refresh();
+}
+
+void LLFloaterModelPreview::onPivotUnitsCommit()
+{
+    updatePivotControls();
+}
+
+void LLFloaterModelPreview::onPivotModeCommit()
+{
+    if (!mModelPreview)
+    {
+        return;
+    }
+    const std::string mode = childGetValue("pivot_mode").asString();
+    mModelPreview->setPivotMode(mode == "custom" ? LLModelPreview::PIVOT_CUSTOM
+                                : mode == "centre" ? LLModelPreview::PIVOT_CENTRE
+                                                   : LLModelPreview::PIVOT_FILE);
+    updatePivotControls();
+    mModelPreview->updateStatusMessages();
+    toggleCalculateButton(true);
+    mModelPreview->refresh();
+}
+
+void LLFloaterModelPreview::updatePivotControls()
+{
+    if (!mModelPreview)
+    {
+        return;
+    }
+
+    // Custom is for one model: several each take their own origin from the file, or the centre.
+    const bool single = mModelPreview->isSingleModel();
+    if (LLRadioGroup* modes = getChild<LLRadioGroup>("pivot_mode"))
+    {
+        if (!single && mModelPreview->getPivotMode() == LLModelPreview::PIVOT_CUSTOM)
+        {
+            mModelPreview->setPivotMode(LLModelPreview::PIVOT_CENTRE);
+        }
+        modes->setIndexEnabled(2, single);
+        const LLModelPreview::EPivotMode mode = mModelPreview->getPivotMode();
+        modes->setValue(mode == LLModelPreview::PIVOT_CUSTOM ? "custom" : mode == LLModelPreview::PIVOT_CENTRE ? "centre" : "file");
+    }
+
+    const bool metres = childGetValue("pivot_units").asString() == "metres";
+    const LLVector3 half = getPivotHalfExtents();
+    const LLVector3 pivot = single ? mModelPreview->getWantedPivot(mModelPreview->mUploadData[0].mModel) : LLVector3::zero;
+    for (S32 i = 0; i < 3; ++i)
+    {
+        LLSpinCtrl* spinner = getChild<LLSpinCtrl>(PIVOT_AXES[i]);
+        const F32 range = metres ? half.mV[i] : 100.f;
+        spinner->setMinValue(-range);
+        spinner->setMaxValue(range);
+        spinner->setIncrement(metres ? 0.01f : 50.f);
+        spinner->setPrecision(metres ? 3 : 1);
+        spinner->setValue(pivot.mV[i] * range);
+    }
+}
+// </SK:Nexii>
+
 //static
 void LLFloaterModelPreview::onPelvisOffsetCommit( LLUICtrl*, void* userdata )
 {
@@ -779,26 +927,27 @@ void LLFloaterModelPreview::draw3dPreview()
 {
     gGL.color3f(1.f, 1.f, 1.f);
 
-    gGL.getTexUnit(0)->bind(mModelPreview);
+    gGL.getTextureSlot(0)->bindSampled(mModelPreview, ALSamplers::AnisoWrap);
 
     gGL.begin(LLRender::TRIANGLES);
     {
         gGL.texCoord2f(0.f, 1.f);
-        gGL.vertex2i(mPreviewRect.mLeft+1, mPreviewRect.mTop-1);
+        gGL.vertex2i(mPreviewRect.mLeft + 1, mPreviewRect.mTop - 1);
         gGL.texCoord2f(0.f, 0.f);
-        gGL.vertex2i(mPreviewRect.mLeft+1, mPreviewRect.mBottom+1);
+        gGL.vertex2i(mPreviewRect.mLeft + 1, mPreviewRect.mBottom + 1);
         gGL.texCoord2f(1.f, 0.f);
-        gGL.vertex2i(mPreviewRect.mRight-1, mPreviewRect.mBottom+1);
+        gGL.vertex2i(mPreviewRect.mRight - 1, mPreviewRect.mBottom + 1);
+
         gGL.texCoord2f(1.f, 0.f);
         gGL.vertex2i(mPreviewRect.mRight - 1, mPreviewRect.mBottom + 1);
         gGL.texCoord2f(1.f, 1.f);
-        gGL.vertex2i(mPreviewRect.mRight-1, mPreviewRect.mTop-1);
+        gGL.vertex2i(mPreviewRect.mRight - 1, mPreviewRect.mTop - 1);
         gGL.texCoord2f(0.f, 1.f);
         gGL.vertex2i(mPreviewRect.mLeft + 1, mPreviewRect.mTop - 1);
     }
     gGL.end();
 
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    gGL.getTextureSlot(0)->unbind();
 }
 
 //-----------------------------------------------------------------------------
@@ -852,7 +1001,7 @@ void LLFloaterModelPreview::draw()
 //-----------------------------------------------------------------------------
 // handleMouseDown()
 //-----------------------------------------------------------------------------
-BOOL LLFloaterModelPreview::handleMouseDown(S32 x, S32 y, MASK mask)
+bool LLFloaterModelPreview::handleMouseDown(S32 x, S32 y, MASK mask)
 {
     if (mPreviewRect.pointInRect(x, y))
     {
@@ -861,7 +1010,7 @@ BOOL LLFloaterModelPreview::handleMouseDown(S32 x, S32 y, MASK mask)
         gViewerWindow->hideCursor();
         mLastMouseX = x;
         mLastMouseY = y;
-        return TRUE;
+        return true;
     }
 
     return LLFloater::handleMouseDown(x, y, mask);
@@ -870,9 +1019,9 @@ BOOL LLFloaterModelPreview::handleMouseDown(S32 x, S32 y, MASK mask)
 //-----------------------------------------------------------------------------
 // handleMouseUp()
 //-----------------------------------------------------------------------------
-BOOL LLFloaterModelPreview::handleMouseUp(S32 x, S32 y, MASK mask)
+bool LLFloaterModelPreview::handleMouseUp(S32 x, S32 y, MASK mask)
 {
-    gFocusMgr.setMouseCapture(FALSE);
+    gFocusMgr.setMouseCapture(nullptr);
     gViewerWindow->showCursor();
     return LLFloater::handleMouseUp(x, y, mask);
 }
@@ -880,7 +1029,7 @@ BOOL LLFloaterModelPreview::handleMouseUp(S32 x, S32 y, MASK mask)
 //-----------------------------------------------------------------------------
 // handleHover()
 //-----------------------------------------------------------------------------
-BOOL LLFloaterModelPreview::handleHover (S32 x, S32 y, MASK mask)
+bool LLFloaterModelPreview::handleHover (S32 x, S32 y, MASK mask)
 {
     MASK local_mask = mask & ~MASK_ALT;
 
@@ -911,7 +1060,7 @@ BOOL LLFloaterModelPreview::handleHover (S32 x, S32 y, MASK mask)
 
         mModelPreview->refresh();
 
-        LLUI::setMousePositionLocal(this, mLastMouseX, mLastMouseY);
+        LLUI::getInstance()->setMousePositionLocal(this, mLastMouseX, mLastMouseY);
     }
 
     if (!mPreviewRect.pointInRect(x, y) || !mModelPreview)
@@ -931,24 +1080,24 @@ BOOL LLFloaterModelPreview::handleHover (S32 x, S32 y, MASK mask)
         gViewerWindow->setCursor(UI_CURSOR_TOOLZOOMIN);
     }
 
-    return TRUE;
+    return true;
 }
 
 //-----------------------------------------------------------------------------
 // handleScrollWheel()
 //-----------------------------------------------------------------------------
-BOOL LLFloaterModelPreview::handleScrollWheel(S32 x, S32 y, S32 clicks)
+bool LLFloaterModelPreview::handleScrollWheel(S32 x, S32 y, LLScrollDelta delta)
 {
     if (mPreviewRect.pointInRect(x, y) && mModelPreview)
     {
-        mModelPreview->zoom((F32)clicks * -0.2f);
+        mModelPreview->zoom((F32)delta.mPrecise * -0.2f);
         mModelPreview->refresh();
     }
     else
     {
-        LLFloaterModelUploadBase::handleScrollWheel(x, y, clicks);
+        LLFloaterModelUploadBase::handleScrollWheel(x, y, delta);
     }
-    return TRUE;
+    return true;
 }
 
 /*virtual*/
@@ -1031,8 +1180,13 @@ void LLFloaterModelPreview::onPhysicsStageExecute(LLUICtrl* ctrl, void* data)
                 gMeshRepo.mDecompThread->submitRequest(request);
             }
         }
-
-        if (stage == "Decompose")
+        if (stage == "Analyze")
+        {
+            sInstance->setStatusMessage(sInstance->getString("decomposing"));
+            sInstance->childSetVisible("Analyze", false);
+            sInstance->childSetVisible("analyze_cancel", true);
+        }
+        else if (stage == "Decompose")
         {
             sInstance->setStatusMessage(sInstance->getString("decomposing"));
             sInstance->childSetVisible("Decompose", false);
@@ -1058,37 +1212,21 @@ void LLFloaterModelPreview::onPhysicsBrowse(LLUICtrl* ctrl, void* userdata)
 //static
 void LLFloaterModelPreview::onPhysicsUseLOD(LLUICtrl* ctrl, void* userdata)
 {
-    S32 num_lods = 4;
-    S32 which_mode;
-
-    LLCtrlSelectionInterface* iface = sInstance->childGetSelectionInterface("physics_lod_combo");
-    if (iface)
+    const std::string source = ctrl->getValue().asString();
+    if (source == "bounding_box")
     {
-        which_mode = iface->getFirstSelectedIndex();
+        sInstance->loadModel(LLModel::LOD_PHYSICS, getBoundingBoxCubePath());
     }
     else
     {
-        LL_WARNS() << "no iface" << LL_ENDL;
-        return;
-    }
-
-    if (which_mode <= 0)
-    {
-        LL_WARNS() << "which_mode out of range, " << which_mode << LL_ENDL;
-    }
-
-    S32 file_mode = iface->getItemCount() - 1;
-    S32 cube_mode = file_mode - 1;
-    if (which_mode < cube_mode)
-    {
-        S32 which_lod = num_lods - which_mode;
-        sInstance->mModelPreview->setPhysicsFromLOD(which_lod);
-    }
-    else if (which_mode == cube_mode)
-    {
-
-        std::string path = gDirUtilp->getExpandedFilename(LL_PATH_APP_SETTINGS, "cube.dae");
-        sInstance->loadModel(LLModel::LOD_PHYSICS, path);
+        for (S32 lod = 0; lod < NUM_LOD; ++lod)
+        {
+            if (source == lod_name[lod])
+            {
+                sInstance->mModelPreview->setPhysicsFromLOD(lod);
+                break;
+            }
+        }
     }
 
     LLModelPreview *model_preview = sInstance->mModelPreview;
@@ -1135,7 +1273,9 @@ void LLFloaterModelPreview::initDecompControls()
 
     childSetCommitCallback("simplify_cancel", onPhysicsStageCancel, NULL);
     childSetCommitCallback("decompose_cancel", onPhysicsStageCancel, NULL);
+    childSetCommitCallback("analyze_cancel", onPhysicsStageCancel, NULL);
 
+    childSetValue("physics_lod_combo", "none");
     childSetCommitCallback("physics_lod_combo", onPhysicsUseLOD, NULL);
     childSetCommitCallback("physics_browse", onPhysicsBrowse, NULL);
 
@@ -1190,7 +1330,7 @@ void LLFloaterModelPreview::initDecompControls()
 
 
                 LLUICtrl* ctrl = getChild<LLUICtrl>(name);
-                if (LLSliderCtrl* slider = dynamic_cast<LLSliderCtrl*>(ctrl))
+                if (LLSliderCtrl* slider = ALViewType::as<LLSliderCtrl>(ctrl))
                 {
                     slider->setMinValue(param[i].mDetails.mRange.mLow.mFloat);
                     slider->setMaxValue(param[i].mDetails.mRange.mHigh.mFloat);
@@ -1198,10 +1338,10 @@ void LLFloaterModelPreview::initDecompControls()
                     slider->setValue(param[i].mDefault.mFloat);
                     slider->setCommitCallback(onPhysicsParamCommit, (void*) &param[i]);
                 }
-                else if (LLSpinCtrl* spinner = dynamic_cast<LLSpinCtrl*>(ctrl))
+                else if (LLSpinCtrl* spinner = ALViewType::as<LLSpinCtrl>(ctrl))
                 {
                     bool is_retain_ctrl = "Retain%" == name;
-                    double coefficient = is_retain_ctrl ? RETAIN_COEFFICIENT : 1.f;
+                    float coefficient = is_retain_ctrl ? (F32)RETAIN_COEFFICIENT : 1.f;
 
                     spinner->setMinValue(param[i].mDetails.mRange.mLow.mFloat * coefficient);
                     spinner->setMaxValue(param[i].mDetails.mRange.mHigh.mFloat * coefficient);
@@ -1209,7 +1349,7 @@ void LLFloaterModelPreview::initDecompControls()
                     spinner->setValue(param[i].mDefault.mFloat * coefficient);
                     spinner->setCommitCallback(onPhysicsParamCommit, (void*) &param[i]);
                 }
-                else if (LLComboBox* combo_box = dynamic_cast<LLComboBox*>(ctrl))
+                else if (LLComboBox* combo_box = ALViewType::as<LLComboBox>(ctrl))
                 {
                     float min = param[i].mDetails.mRange.mLow.mFloat;
                     float max = param[i].mDetails.mRange.mHigh.mFloat;
@@ -1239,15 +1379,15 @@ void LLFloaterModelPreview::initDecompControls()
 
 
                 LLUICtrl* ctrl = getChild<LLUICtrl>(name);
-                if (LLSliderCtrl* slider = dynamic_cast<LLSliderCtrl*>(ctrl))
+                if (LLSliderCtrl* slider = ALViewType::as<LLSliderCtrl>(ctrl))
                 {
-                    slider->setMinValue(param[i].mDetails.mRange.mLow.mIntOrEnumValue);
-                    slider->setMaxValue(param[i].mDetails.mRange.mHigh.mIntOrEnumValue);
-                    slider->setIncrement(param[i].mDetails.mRange.mDelta.mIntOrEnumValue);
-                    slider->setValue(param[i].mDefault.mIntOrEnumValue);
+                    slider->setMinValue((F32)param[i].mDetails.mRange.mLow.mIntOrEnumValue);
+                    slider->setMaxValue((F32)param[i].mDetails.mRange.mHigh.mIntOrEnumValue);
+                    slider->setIncrement((F32)param[i].mDetails.mRange.mDelta.mIntOrEnumValue);
+                    slider->setValue((F32)param[i].mDefault.mIntOrEnumValue);
                     slider->setCommitCallback(onPhysicsParamCommit, (void*) &param[i]);
                 }
-                else if (LLComboBox* combo_box = dynamic_cast<LLComboBox*>(ctrl))
+                else if (LLComboBox* combo_box = ALViewType::as<LLComboBox>(ctrl))
                 {
                     for(int k = param[i].mDetails.mRange.mLow.mIntOrEnumValue; k<=param[i].mDetails.mRange.mHigh.mIntOrEnumValue; k+=param[i].mDetails.mRange.mDelta.mIntOrEnumValue)
                     {
@@ -1316,8 +1456,91 @@ void LLFloaterModelPreview::createSmoothComboBox(LLComboBox* combo_box, float mi
         std::string label = (++ilabel == SMOOTH_VALUES_NUMBER) ? "10 (max)" : llformat("%.1d", ilabel);
         combo_box->add(label, value, ADD_BOTTOM, true);
     }
+}
 
+std::string get_source_file_format(const std::string& filename)
+{
+    const std::string extension = gDirUtilp->getExtension(filename);
+    if (extension == "gltf"
+        || extension == "glb")
+    {
+        return "gltf";
+    }
+    else if (extension == "dae")
+    {
+        return "dae";
+    }
+    else if (extension == "slm")
+    {
+        return "slm";
+    }
+    else
+    {
+        return "unknown file";
+    }
+}
 
+std::string LLFloaterModelPreview::getBoundingBoxCubePath()
+{
+    std::string path = gDirUtilp->getAppRODataDir();
+    gDirUtilp->append(path, "cube.dae");
+    return path;
+}
+
+void LLFloaterModelPreview::fillLODSourceStatistics(LLFloaterModelPreview::lod_sources_map_t& lod_sources) const
+{
+    lod_sources.clear();
+
+    // This doesn't nessesarily reflect the actual source of meshes, just user choices,
+    // some meshes could have been matched from different lods, but should be good
+    // enough for statistics.
+    for (S32 lod = 0; lod <= LLModel::LOD_HIGH; ++lod)
+    {
+        const std::string &lod_string = lod_name[lod];
+        if (mLODMode[lod] == LLModelPreview::USE_LOD_ABOVE)
+        {
+            lod_sources[lod_string] = "lod above";
+        }
+        else if (mLODMode[lod] == LLModelPreview::MESH_OPTIMIZER_AUTO
+            || mLODMode[lod] == LLModelPreview::MESH_OPTIMIZER_PRECISE
+            || mLODMode[lod] == LLModelPreview::MESH_OPTIMIZER_SLOPPY)
+        {
+            lod_sources[lod_string] = "generated";
+        }
+        else if (mLODMode[lod] == LLModelPreview::LOD_FROM_FILE)
+        {
+            const std::string& file = mModelPreview->mLODFile[lod];
+            lod_sources[lod_string] = get_source_file_format(file);
+        }
+        else
+        {
+            lod_sources[lod_string] = "unknown source";
+        }
+    }
+    if (mModelPreview->mLODFile[LLModel::LOD_PHYSICS].empty())
+    {
+        if (mModelPreview->mPhysicsSearchLOD >= 0 && mModelPreview->mPhysicsSearchLOD <= 3)
+        {
+            lod_sources["physics"] = lod_name[mModelPreview->mPhysicsSearchLOD];
+        }
+        else
+        {
+            lod_sources["physics"] = "none";
+        }
+    }
+    else
+    {
+        const std::string& file = mModelPreview->mLODFile[LLModel::LOD_PHYSICS];
+        const std::string cube = getBoundingBoxCubePath();
+        if (cube != file) // check for "cube.dae"
+        {
+            lod_sources["physics"] = get_source_file_format(file);
+        }
+        else
+        {
+            lod_sources["physics"] = "bounding box";
+        }
+    }
 }
 
 //-----------------------------------------------------------------------------
@@ -1339,26 +1562,26 @@ void LLFloaterModelPreview::addStringToLog(const std::string& message, const LLS
     {
         std::string str;
         switch (lod)
-{
+        {
         case LLModel::LOD_IMPOSTOR: str = "LOD0 "; break;
         case LLModel::LOD_LOW:      str = "LOD1 "; break;
         case LLModel::LOD_MEDIUM:   str = "LOD2 "; break;
         case LLModel::LOD_PHYSICS:  str = "PHYS "; break;
         case LLModel::LOD_HIGH:     str = "LOD3 ";   break;
         default: break;
-}
+        }
 
         LLStringUtil::format_map_t args_msg;
         LLSD::map_const_iterator iter = args.beginMap();
         LLSD::map_const_iterator end = args.endMap();
         for (; iter != end; ++iter)
-{
+        {
             args_msg[iter->first] = iter->second.asString();
         }
         str += sInstance->getString(message, args_msg);
         sInstance->addStringToLogTab(str, flash);
     }
-    }
+}
 
 // static
 void LLFloaterModelPreview::addStringToLog(const std::string& str, bool flash)
@@ -1423,7 +1646,7 @@ void LLFloaterModelPreview::updateAvatarTab(bool highlight_overrides)
                 LLModel* model = instance.mModel;
                 const LLMeshSkinInfo *skin = &model->mSkinInfo;
                 U32 joint_count = LLSkinningUtil::getMeshJointCount(skin);
-                U32 bind_count = highlight_overrides ? skin->mAlternateBindMatrix.size() : 0; // simply do not include overrides if data is not needed
+                U32 bind_count = highlight_overrides ? static_cast<U32>(skin->mAlternateBindMatrix.size()) : 0; // simply do not include overrides if data is not needed
                 if (bind_count > 0 && bind_count != joint_count)
                 {
                     std::ostringstream out;
@@ -1486,7 +1709,7 @@ void LLFloaterModelPreview::updateAvatarTab(bool highlight_overrides)
     {
         // Populate table
 
-        std::map<std::string, std::string> joint_alias_map;
+        std::map<std::string, std::string, std::less<>> joint_alias_map;
         mModelPreview->getJointAliases(joint_alias_map);
 
         S32 conflicts = 0;
@@ -1546,8 +1769,7 @@ void LLFloaterModelPreview::addStringToLogTab(const std::string& str, bool flash
         return;
     }
 
-    LLWString text = utf8str_to_wstring(str);
-    S32 add_text_len = text.length() + 1; // newline
+    S32 add_text_len = static_cast<S32>(str.length()) + 1; // newline
     S32 editor_max_len = mUploadLogText->getMaxTextLength();
     if (add_text_len > editor_max_len)
         {
@@ -1555,7 +1777,7 @@ void LLFloaterModelPreview::addStringToLogTab(const std::string& str, bool flash
     }
 
     // Make sure we have space for new string
-    S32 editor_text_len = mUploadLogText->getLength();
+    S32 editor_text_len = mUploadLogText->getLengthBytes();
     if (editor_max_len < (editor_text_len + add_text_len)
         && mUploadLogText->getLineCount() <= 0)
     {
@@ -1655,11 +1877,17 @@ void LLFloaterModelPreview::onUpload(void* user_data)
         mp->mModelPreview->saveUploadData(upload_skinweights, upload_joint_positions, lock_scale_if_joint_position);
     }
 
-    gMeshRepo.uploadModel(mp->mModelPreview->mUploadData, mp->mModelPreview->mPreviewScale,
+    lod_sources_map_t lod_sources;
+    mp->fillLODSourceStatistics(lod_sources);
+
+    gMeshRepo.uploadModel(mp->mModelPreview->mUploadData, lod_sources, mp->mModelPreview->mPreviewScale,
                           mp->childGetValue("upload_textures").asBoolean(),
                           upload_skinweights, upload_joint_positions, lock_scale_if_joint_position,
-                          mp->mUploadModelUrl,
-                          true, LLHandle<LLWholeModelFeeObserver>(), mp->getWholeModelUploadObserverHandle());
+                          mp->mUploadModelUrl, mp->mDestinationFolderId,
+                          true, LLHandle<LLWholeModelFeeObserver>(), mp->getWholeModelUploadObserverHandle(),
+                          std::move(mp->mFeeAssets),
+                          mp->mModelPreview->getUploadPositionOffsets()); // <SK:Nexii> Mesh uploader pivot
+    mp->mFeeAssets.reset();
 }
 
 
@@ -1688,7 +1916,7 @@ void LLFloaterModelPreview::setCtrlLoadFromFile(S32 lod)
         LLComboBox* lod_combo = findChild<LLComboBox>("physics_lod_combo");
         if (lod_combo)
         {
-            lod_combo->setCurrentByIndex(lod_combo->getItemCount() - 1);
+            lod_combo->setValue("file");
         }
     }
     else
@@ -1703,7 +1931,7 @@ void LLFloaterModelPreview::setCtrlLoadFromFile(S32 lod)
 
 void LLFloaterModelPreview::setStatusMessage(const std::string& msg)
 {
-    LLMutexLock lock(mStatusLock.get());
+    LLMutexLock lock(mStatusLock);
     mStatusMessage = msg;
 }
 
@@ -1715,11 +1943,17 @@ void LLFloaterModelPreview::toggleCalculateButton()
 void LLFloaterModelPreview::modelUpdated(bool calculate_visible)
 {
     mModelPhysicsFee.clear();
+    mFeeAssets.reset();
     toggleCalculateButton(calculate_visible);
 }
 
 void LLFloaterModelPreview::toggleCalculateButton(bool visible)
 {
+    if (visible)
+    {
+        // The fee no longer stands, nor what it was quoted for.
+        mFeeAssets.reset();
+    }
     mCalculateBtn->setVisible(visible);
 
     bool uploadingSkin           = childGetValue("upload_skin").asBoolean();
@@ -1793,6 +2027,15 @@ void LLFloaterModelPreview::resetDisplayOptions()
 void LLFloaterModelPreview::resetUploadOptions()
 {
     childSetValue("import_scale", 1);
+    // <SK:Nexii> Mesh uploader pivot
+    childSetValue("pivot_units", "percent");
+    if (mModelPreview)
+    {
+        mModelPreview->setPivotMode(LLModelPreview::PIVOT_CENTRE);
+        mModelPreview->setCustomPivot(LLVector3::zero);
+    }
+    updatePivotControls();
+    // </SK:Nexii>
     childSetValue("pelvis_offset", 0);
     childSetValue("physics_explode", 0);
     childSetValue("physics_file", "");
@@ -1817,7 +2060,7 @@ void LLFloaterModelPreview::resetUploadOptions()
             ctrl->setValue(p.second);
         }
     }
-    getChild<LLComboBox>("physics_lod_combo")->setCurrentByIndex(0);
+    childSetValue("physics_lod_combo", "none");
     getChild<LLComboBox>("Cosine%")->setCurrentByIndex(0);
 }
 
@@ -1826,6 +2069,11 @@ void LLFloaterModelPreview::clearLogTab()
     mUploadLogText->clear();
     LLPanel* panel = mTabContainer->getPanelByName("logs_panel");
     mTabContainer->setTabPanelFlashing(panel, false);
+}
+
+void LLFloaterModelPreview::onModelAssetsWritten(const std::shared_ptr<const ALMeshUploadAssets>& assets)
+{
+    mFeeAssets = assets;
 }
 
 void LLFloaterModelPreview::onModelPhysicsFeeReceived(const LLSD& result, std::string upload_url)
@@ -1908,6 +2156,9 @@ bool LLFloaterModelPreview::isModelUploadAllowed()
     if (mModelPreview)
     {
         allow_upload &= mModelPreview->mModelNoErrors;
+        // Levels of detail still being made are not what the fee was quoted
+        // for; their end drops the fee.
+        allow_upload &= !mModelPreview->isGeneratingLODs();
     }
     return allow_upload;
 }
@@ -1930,7 +2181,7 @@ void LLFloaterModelPreview::DecompRequest::completed()
 { //called from the main thread
     if (mContinue)
     {
-        mModel->setConvexHullDecomposition(mHull);
+        mModel->setConvexHullDecomposition(mHull, mHullMesh);
 
         if (sInstance)
         {

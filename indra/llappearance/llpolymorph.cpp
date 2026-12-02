@@ -27,6 +27,7 @@
 //-----------------------------------------------------------------------------
 // Header Files
 //-----------------------------------------------------------------------------
+#include "linden_common.h"
 
 #include "llpolymorph.h"
 #include "llavatarappearance.h"
@@ -35,7 +36,7 @@
 #include "llxmltree.h"
 #include "llendianswizzle.h"
 #include "llpolymesh.h"
-#include "llfasttimer.h"
+#include "alsimdkernels.h"
 
 //#include "../tools/imdebug/imdebug.h"
 
@@ -104,17 +105,17 @@ LLPolyMorphData::~LLPolyMorphData()
 //-----------------------------------------------------------------------------
 // loadBinary()
 //-----------------------------------------------------------------------------
-BOOL LLPolyMorphData::loadBinary(LLFILE *fp, LLPolyMeshSharedData *mesh)
+bool LLPolyMorphData::loadBinary(LLFILE *fp, LLPolyMeshSharedData *mesh)
 {
     S32 numVertices;
-    S32 numRead;
+    size_t numRead;
 
     numRead = fread(&numVertices, sizeof(S32), 1, fp);
     llendianswizzle(&numVertices, sizeof(S32), 1);
     if (numRead != 1)
     {
         LL_WARNS() << "Can't read number of morph target vertices" << LL_ENDL;
-        return FALSE;
+        return false;
     }
 
     //-------------------------------------------------------------------------
@@ -151,14 +152,14 @@ BOOL LLPolyMorphData::loadBinary(LLFILE *fp, LLPolyMeshSharedData *mesh)
         if (numRead != 1)
         {
             LL_WARNS() << "Can't read morph target vertex number" << LL_ENDL;
-            return FALSE;
+            return false;
         }
 
         if (mVertexIndices[v] > 10000)
         {
             // Bad install? These are usually .llm files from 'character' fodler
             LL_WARNS() << "Bad morph index " << v << ": " << mVertexIndices[v] << LL_ENDL;
-            return FALSE;
+            return false;
         }
 
 
@@ -167,7 +168,7 @@ BOOL LLPolyMorphData::loadBinary(LLFILE *fp, LLPolyMeshSharedData *mesh)
         if (numRead != 3)
         {
             LL_WARNS() << "Can't read morph target vertex coordinates" << LL_ENDL;
-            return FALSE;
+            return false;
         }
 
         F32 magnitude = mCoords[v].getLength3().getF32();
@@ -187,7 +188,7 @@ BOOL LLPolyMorphData::loadBinary(LLFILE *fp, LLPolyMeshSharedData *mesh)
         if (numRead != 3)
         {
             LL_WARNS() << "Can't read morph target normal" << LL_ENDL;
-            return FALSE;
+            return false;
         }
 
         numRead = fread(&mBinormals[v], sizeof(F32), 3, fp);
@@ -195,7 +196,7 @@ BOOL LLPolyMorphData::loadBinary(LLFILE *fp, LLPolyMeshSharedData *mesh)
         if (numRead != 3)
         {
             LL_WARNS() << "Can't read morph target binormal" << LL_ENDL;
-            return FALSE;
+            return false;
         }
 
 
@@ -204,7 +205,7 @@ BOOL LLPolyMorphData::loadBinary(LLFILE *fp, LLPolyMeshSharedData *mesh)
         if (numRead != 2)
         {
             LL_WARNS() << "Can't read morph target uv" << LL_ENDL;
-            return FALSE;
+            return false;
         }
 
         mNumIndices++;
@@ -213,7 +214,7 @@ BOOL LLPolyMorphData::loadBinary(LLFILE *fp, LLPolyMeshSharedData *mesh)
     mAvgDistortion.mul(1.f/(F32)mNumIndices);
     mAvgDistortion.normalize3fast();
 
-    return TRUE;
+    return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -256,23 +257,23 @@ void LLPolyMorphData::freeData()
 // LLPolyMorphTargetInfo()
 //-----------------------------------------------------------------------------
 LLPolyMorphTargetInfo::LLPolyMorphTargetInfo()
-    : mIsClothingMorph(FALSE)
+    : mIsClothingMorph(false)
 {
 }
 
-BOOL LLPolyMorphTargetInfo::parseXml(LLXmlTreeNode* node)
+bool LLPolyMorphTargetInfo::parseXml(LLXmlTreeNode* node)
 {
     llassert( node->hasName( "param" ) && node->getChildByName( "param_morph" ) );
 
     if (!LLViewerVisualParamInfo::parseXml(node))
-        return FALSE;
+        return false;
 
     // Get mixed-case name
     static LLStdStringHandle name_string = LLXmlTree::addAttributeString("name");
     if( !node->getFastAttributeString( name_string, mMorphName ) )
     {
         LL_WARNS() << "Avatar file: <param> is missing name attribute" << LL_ENDL;
-        return FALSE;  // Continue, ignoring this tag
+        return false;  // Continue, ignoring this tag
     }
 
     static LLStdStringHandle clothing_morph_string = LLXmlTree::addAttributeString("clothing_morph");
@@ -284,7 +285,7 @@ BOOL LLPolyMorphTargetInfo::parseXml(LLXmlTreeNode* node)
         {
                 LL_WARNS() << "Failed to getChildByName(\"param_morph\")"
                         << LL_ENDL;
-                return FALSE;
+                return false;
         }
 
     for (LLXmlTreeNode* child_node = paramNode->getFirstChild();
@@ -305,12 +306,12 @@ BOOL LLPolyMorphTargetInfo::parseXml(LLXmlTreeNode* node)
                 static LLStdStringHandle pos_string = LLXmlTree::addAttributeString("pos");
                 child_node->getFastAttributeVector3(pos_string, pos);
 
-                mVolumeInfoList.emplace_back(LLPolyVolumeMorphInfo(volume_name,scale,pos));
+                mVolumeInfoList.push_back(LLPolyVolumeMorphInfo(volume_name,scale,pos));
             }
         }
     }
 
-    return TRUE;
+    return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -353,11 +354,11 @@ LLPolyMorphTarget::~LLPolyMorphTarget()
 //-----------------------------------------------------------------------------
 // setInfo()
 //-----------------------------------------------------------------------------
-BOOL LLPolyMorphTarget::setInfo(LLPolyMorphTargetInfo* info)
+bool LLPolyMorphTarget::setInfo(LLPolyMorphTargetInfo* info)
 {
     llassert(mInfo == NULL);
     if (info->mID < 0)
-        return FALSE;
+        return false;
     mInfo = info;
     mID = info->mID;
     setWeight(getDefaultWeight());
@@ -369,7 +370,7 @@ BOOL LLPolyMorphTarget::setInfo(LLPolyMorphTargetInfo* info)
         {
             if (avatarp->mCollisionVolumes[i].getName() == volume_info.mName)
             {
-                mVolumeMorphs.emplace_back(
+                mVolumeMorphs.push_back(
                     LLPolyVolumeMorph(&avatarp->mCollisionVolumes[i],
                                                           volume_info.mScale,
                                                           volume_info.mPos));
@@ -378,13 +379,13 @@ BOOL LLPolyMorphTarget::setInfo(LLPolyMorphTargetInfo* info)
         }
     }
 
-    std::string_view morph_param_name = getInfo()->mMorphName;
+    std::string morph_param_name = getInfo()->mMorphName;
 
     mMorphData = mMesh->getMorphData(morph_param_name);
     if (!mMorphData)
     {
         const std::string driven_tag = "_Driven";
-        size_t pos = morph_param_name.find(driven_tag);
+        auto pos = morph_param_name.find(driven_tag);
         if (pos != std::string::npos && pos > 0)
         {
             morph_param_name = morph_param_name.substr(0,pos);
@@ -394,9 +395,9 @@ BOOL LLPolyMorphTarget::setInfo(LLPolyMorphTargetInfo* info)
     if (!mMorphData)
     {
         LL_WARNS() << "No morph target named " << morph_param_name << " found in mesh." << LL_ENDL;
-        return FALSE;  // Continue, ignoring this tag
+        return false;  // Continue, ignoring this tag
     }
-    return TRUE;
+    return true;
 }
 
 /*virtual*/ LLViewerVisualParam* LLPolyMorphTarget::cloneParam(LLWearable* wearable) const
@@ -408,7 +409,7 @@ BOOL LLPolyMorphTarget::setInfo(LLPolyMorphTargetInfo* info)
 //-----------------------------------------------------------------------------
 // parseData()
 //-----------------------------------------------------------------------------
-BOOL LLPolyMorphTarget::parseData(LLXmlTreeNode* node)
+bool LLPolyMorphTarget::parseData(LLXmlTreeNode* node)
 {
     LLPolyMorphTargetInfo* info = new LLPolyMorphTargetInfo;
 
@@ -416,9 +417,9 @@ BOOL LLPolyMorphTarget::parseData(LLXmlTreeNode* node)
     if (!setInfo(info))
     {
         delete info;
-        return FALSE;
+        return false;
     }
-    return TRUE;
+    return true;
 }
 #endif
 
@@ -445,8 +446,7 @@ LLVector4a LLPolyMorphTarget::getVertexDistortion(S32 requested_index, LLPolyMes
 //-----------------------------------------------------------------------------
 const LLVector4a *LLPolyMorphTarget::getFirstDistortion(U32 *index, LLPolyMesh **poly_mesh)
 {
-    static LLVector4a zero = LLVector4a::getZero();
-    if (!mMorphData) return &zero;
+    if (!mMorphData) return &LLVector4a::getZero();
 
     LLVector4a* resultVec;
     mMorphData->mCurrentIndex = 0;
@@ -472,8 +472,7 @@ const LLVector4a *LLPolyMorphTarget::getFirstDistortion(U32 *index, LLPolyMesh *
 //-----------------------------------------------------------------------------
 const LLVector4a *LLPolyMorphTarget::getNextDistortion(U32 *index, LLPolyMesh **poly_mesh)
 {
-    static LLVector4a zero = LLVector4a::getZero();
-    if (!mMorphData) return &zero;
+    if (!mMorphData) return &LLVector4a::getZero();
 
     LLVector4a* resultVec;
     mMorphData->mCurrentIndex++;
@@ -519,8 +518,7 @@ const LLVector4a& LLPolyMorphTarget::getAvgDistortion()
     }
     else
     {
-        static LLVector4a zero = LLVector4a::getZero();
-        return zero;
+        return LLVector4a::getZero();
     }
 }
 
@@ -553,14 +551,14 @@ void LLPolyMorphTarget::apply( ESex avatar_sex )
 
     mLastSex = avatar_sex;
 
-    // Check for NaN condition (NaN is detected if a variable doesn't equal itself.
-    if (mCurWeight != mCurWeight)
+    // Check for NaN condition
+    if (llisnan(mCurWeight))
     {
-        mCurWeight = 0.0f;
+        mCurWeight = 0.f;
     }
-    if (mLastWeight != mLastWeight)
+    if (llisnan(mLastWeight))
     {
-        mLastWeight = mCurWeight+0.001f;
+        mLastWeight = mCurWeight+.001f;
     }
 
     // perform differential update of morph
@@ -582,64 +580,24 @@ void LLPolyMorphTarget::apply( ESex avatar_sex )
         LLVector4a *clothing_weights = mMesh->getWritableClothingWeights();
         LLVector2 *tex_coords = mMesh->getWritableTexCoords();
 
-        F32 *maskWeightArray = (mVertMask) ? mVertMask->getMorphMaskWeights() : NULL;
-
-        for(U32 vert_index_morph = 0; vert_index_morph < mMorphData->mNumIndices; vert_index_morph++)
-        {
-            S32 vert_index_mesh = mMorphData->mVertexIndices[vert_index_morph];
-
-            F32 maskWeight = 1.f;
-            if (maskWeightArray)
-            {
-                maskWeight = maskWeightArray[vert_index_morph];
-            }
-
-
-            LLVector4a pos = mMorphData->mCoords[vert_index_morph];
-            pos.mul(delta_weight*maskWeight);
-            coords[vert_index_mesh].add(pos);
-
-            if (getInfo()->mIsClothingMorph && clothing_weights)
-            {
-                LLVector4a clothing_offset = mMorphData->mCoords[vert_index_morph];
-                clothing_offset.mul(delta_weight * maskWeight);
-                LLVector4a* clothing_weight = &clothing_weights[vert_index_mesh];
-                clothing_weight->add(clothing_offset);
-                clothing_weight->getF32ptr()[VW] = maskWeight;
-            }
-
-            // calculate new normals based on half angles
-            LLVector4a norm = mMorphData->mNormals[vert_index_morph];
-            norm.mul(delta_weight*maskWeight*NORMAL_SOFTEN_FACTOR);
-            scaled_normals[vert_index_mesh].add(norm);
-            norm = scaled_normals[vert_index_mesh];
-
-            // guard against degenerate input data before we create NaNs below!
-            //
-            norm.normalize3fast();
-            normals[vert_index_mesh] = norm;
-
-            // calculate new binormals
-            LLVector4a binorm = mMorphData->mBinormals[vert_index_morph];
-
-            // guard against degenerate input data before we create NaNs below!
-            //
-            if (!binorm.isFinite3() || (binorm.dot3(binorm).getF32() <= F_APPROXIMATELY_ZERO))
-            {
-                binorm.set(1,0,0,1);
-            }
-
-            binorm.mul(delta_weight*maskWeight*NORMAL_SOFTEN_FACTOR);
-            scaled_binormals[vert_index_mesh].add(binorm);
-            LLVector4a tangent;
-            tangent.setCross3(scaled_binormals[vert_index_mesh], norm);
-            LLVector4a& normalized_binormal = binormals[vert_index_mesh];
-
-            normalized_binormal.setCross3(norm, tangent);
-            normalized_binormal.normalize3fast();
-
-            tex_coords[vert_index_mesh] += mMorphData->mTexCoords[vert_index_morph] * delta_weight * maskWeight;
-        }
+        alsimd::MorphApply apply;
+        apply.count = mMorphData->mNumIndices;
+        apply.index = mMorphData->mVertexIndices;
+        apply.mask = mVertMask ? mVertMask->getMorphMaskWeights() : nullptr;
+        apply.weight = delta_weight;
+        apply.soften = NORMAL_SOFTEN_FACTOR;
+        apply.coord_delta = mMorphData->mCoords;
+        apply.normal_delta = mMorphData->mNormals;
+        apply.binormal_delta = mMorphData->mBinormals;
+        apply.tex_delta = mMorphData->mTexCoords;
+        apply.coords = coords;
+        apply.scaled_normals = scaled_normals;
+        apply.normals = normals;
+        apply.scaled_binormals = scaled_binormals;
+        apply.binormals = binormals;
+        apply.clothing_weights = getInfo()->mIsClothingMorph ? clothing_weights : nullptr;
+        apply.tex_coords = tex_coords;
+        alsimd::morph_apply(apply);
 
         // now apply volume changes
         for(LLPolyVolumeMorph& volume_morph : mVolumeMorphs)
@@ -662,7 +620,7 @@ void LLPolyMorphTarget::apply( ESex avatar_sex )
 //-----------------------------------------------------------------------------
 // applyMask()
 //-----------------------------------------------------------------------------
-void    LLPolyMorphTarget::applyMask(U8 *maskTextureData, S32 width, S32 height, S32 num_components, BOOL invert)
+void    LLPolyMorphTarget::applyMask(const U8 *maskTextureData, S32 width, S32 height, S32 num_components, bool invert)
 {
     LLVector4a *clothing_weights = getInfo()->mIsClothingMorph ? mMesh->getWritableClothingWeights() : NULL;
 
@@ -752,7 +710,7 @@ void LLPolyMorphTarget::applyVolumeChanges(F32 delta_weight)
 LLPolyVertexMask::LLPolyVertexMask(LLPolyMorphData* morph_data)
     : mWeights(new F32[morph_data->mNumIndices]),
     mMorphData(morph_data),
-    mWeightsGenerated(FALSE)
+    mWeightsGenerated(false)
 {
     llassert(mMorphData != NULL);
     llassert(mMorphData->mNumIndices > 0);
@@ -783,10 +741,10 @@ LLPolyVertexMask::~LLPolyVertexMask()
 //-----------------------------------------------------------------------------
 // generateMask()
 //-----------------------------------------------------------------------------
-void LLPolyVertexMask::generateMask(U8 *maskTextureData, S32 width, S32 height, S32 num_components, BOOL invert, LLVector4a *clothing_weights)
+void LLPolyVertexMask::generateMask(const U8 *maskTextureData, S32 width, S32 height, S32 num_components, bool invert, LLVector4a *clothing_weights)
 {
 // RN debug output that uses Image Debugger (http://www.cs.unc.edu/~baxter/projects/imdebug/)
-//  BOOL debugImg = FALSE;
+//  bool debugImg = false;
 //  if (debugImg)
 //  {
 //      if (invert)
@@ -830,7 +788,7 @@ void LLPolyVertexMask::generateMask(U8 *maskTextureData, S32 width, S32 height, 
             clothing_weights[vertIndex].getF32ptr()[VW] = mWeights[index];
         }
     }
-    mWeightsGenerated = TRUE;
+    mWeightsGenerated = true;
 }
 
 //-----------------------------------------------------------------------------

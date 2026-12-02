@@ -35,6 +35,9 @@
  */
 class LLPanelOnlineStatus final : public LLPanelTipToast
 {
+public:
+    AL_VIEW_TYPE(LLPanelOnlineStatus, LLPanelTipToast);
+private:
     // disallow instantiation of this class
 private:
     // grant privileges to instantiate this class to LLToastPanel

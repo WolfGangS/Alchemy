@@ -28,29 +28,27 @@
 
 #include "lltimer.h"
 
+#include "alprecisewaiter.h"
+#include "llthread.h"
 #include "u64.h"
 
 #include <chrono>
-#include <thread>
 
 #if LL_WINDOWS
-#   include "llwin32headerslean.h"
+#   include "llwin32headers.h"
 #elif LL_LINUX || LL_DARWIN
-#   include <errno.h>
-#   include <sys/time.h>
+#   include <time.h>
+#   if LL_DARWIN
+#       include <mach/mach_time.h>
+#   endif
 #else
 #   error "architecture not supported"
 #endif
 
-#include <chrono>
-#include <thread>
-
 //
 // Locally used constants
 //
-#if LL_LINUX || LL_DARWIN || LL_SOLARIS
 const U64 SEC_TO_MICROSEC_U64 = 1000000;
-#endif
 
 //---------------------------------------------------------------------------
 // Globals and statics
@@ -68,160 +66,33 @@ LLTimer* LLTimer::sTimer = NULL;
 //---------------------------------------------------------------------------
 // Implementation
 //---------------------------------------------------------------------------
-#if LL_LINUX || LL_DARWIN // Alchemy
 
-void ms_sleep(U32 ms)
+// Both sleep to a deadline on the native counter, on the high-resolution
+// timer where the system has one (ALPreciseWaiter::sleepFor()): the system
+// timer's tick does not round them, and a signal that cuts one short loses
+// nothing when it sleeps again. A sleep of nothing is a yield, which a caller
+// asking for 0 ms counts on.
+void micro_sleep(U64 us)
 {
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    LL_PROFILE_ZONE_SCOPED;
+    if (us == 0)
+    {
+        LLThread::yield();
+        return;
+    }
+    ALPreciseWaiter::sleepFor(F64(us) * 1.0e-6);
 }
-
-U32 micro_sleep(U64 us, U32 max_yields)
-{
-    // max_yields is unused; just fiddle with it to avoid warnings.
-    max_yields = 0;
-    std::this_thread::sleep_for(std::chrono::microseconds(us));
-    return 0;
-}
-
-#elif LL_WINDOWS
-
-
-#if 0
 
 void ms_sleep(U32 ms)
 {
     LL_PROFILE_ZONE_SCOPED;
-    using TimePoint = std::chrono::steady_clock::time_point;
-    auto resume_time = TimePoint::clock::now() + std::chrono::milliseconds(ms);
-    while (TimePoint::clock::now() < resume_time)
+    if (ms == 0)
     {
-        std::this_thread::yield(); //note: don't use LLThread::yield here to avoid yielding for too long
+        LLThread::yield();
+        return;
     }
+    ALPreciseWaiter::sleepFor(F64(ms) * 1.0e-3);
 }
-
-U32 micro_sleep(U64 us, U32 max_yields)
-{
-    // max_yields is unused; just fiddle with it to avoid warnings.
-    max_yields = 0;
-    ms_sleep((U32)(us / 1000));
-    return 0;
-}
-
-#else
-
-U32 micro_sleep(U64 us, U32 max_yields)
-{
-    LL_PROFILE_ZONE_SCOPED
-#if 0
-    LARGE_INTEGER ft;
-    ft.QuadPart = -static_cast<S64>(us * 10);  // '-' using relative time
-
-    HANDLE timer = CreateWaitableTimer(NULL, TRUE, NULL);
-    SetWaitableTimer(timer, &ft, 0, NULL, NULL, 0);
-    WaitForSingleObject(timer, INFINITE);
-    CloseHandle(timer);
-#else
-    Sleep(us / 1000);
-#endif
-
-    return 0;
-}
-
-void ms_sleep(U32 ms)
-{
-    LL_PROFILE_ZONE_SCOPED
-    micro_sleep(ms * 1000, 0);
-}
-
-#endif
-
-#elif LL_LINUX || LL_DARWIN
-static void _sleep_loop(struct timespec& thiswait)
-{
-    struct timespec nextwait;
-    bool sleep_more = false;
-
-    do {
-        int result = nanosleep(&thiswait, &nextwait);
-
-        // check if sleep was interrupted by a signal; unslept
-        // remainder was written back into 't' and we just nanosleep
-        // again.
-        sleep_more = (result == -1 && EINTR == errno);
-
-        if (sleep_more)
-        {
-            if ( nextwait.tv_sec > thiswait.tv_sec ||
-                 (nextwait.tv_sec == thiswait.tv_sec &&
-                  nextwait.tv_nsec >= thiswait.tv_nsec) )
-            {
-                // if the remaining time isn't actually going
-                // down then we're being shafted by low clock
-                // resolution - manually massage the sleep time
-                // downward.
-                if (nextwait.tv_nsec > 1000000) {
-                    // lose 1ms
-                    nextwait.tv_nsec -= 1000000;
-                } else {
-                    if (nextwait.tv_sec == 0) {
-                        // already so close to finished
-                        sleep_more = false;
-                    } else {
-                        // lose up to 1ms
-                        nextwait.tv_nsec = 0;
-                    }
-                }
-            }
-            thiswait = nextwait;
-        }
-    } while (sleep_more);
-}
-
-U32 micro_sleep(U64 us, U32 max_yields)
-{
-    U64 start = get_clock_count();
-    // This is kernel dependent.  Currently, our kernel generates software clock
-    // interrupts at 250 Hz (every 4,000 microseconds).
-    const S64 KERNEL_SLEEP_INTERVAL_US = 4000;
-
-    // Use signed arithmetic to discover whether a sleep is even necessary. If
-    // either 'us' or KERNEL_SLEEP_INTERVAL_US is unsigned, the compiler
-    // promotes the difference to unsigned. If 'us' is less than half
-    // KERNEL_SLEEP_INTERVAL_US, the unsigned difference will be hugely
-    // positive, resulting in a crazy long wait.
-    auto num_sleep_intervals = (S64(us) - (KERNEL_SLEEP_INTERVAL_US >> 1)) / KERNEL_SLEEP_INTERVAL_US;
-    if (num_sleep_intervals > 0)
-    {
-        U64 sleep_time = (num_sleep_intervals * KERNEL_SLEEP_INTERVAL_US) - (KERNEL_SLEEP_INTERVAL_US >> 1);
-        struct timespec thiswait;
-        thiswait.tv_sec = sleep_time / 1000000;
-        thiswait.tv_nsec = (sleep_time % 1000000) * 1000l;
-        _sleep_loop(thiswait);
-    }
-
-    U64 current_clock = get_clock_count();
-    U32 yields = 0;
-    while (    (yields < max_yields)
-            && (current_clock - start < us) )
-    {
-        sched_yield();
-        ++yields;
-        current_clock = get_clock_count();
-    }
-    return yields;
-}
-
-void ms_sleep(U32 ms)
-{
-    long mslong = ms; // tv_nsec is a long
-    struct timespec thiswait;
-    thiswait.tv_sec = ms / 1000;
-    thiswait.tv_nsec = (mslong % 1000) * 1000000l;
-    _sleep_loop(thiswait);
-}
-#else
-# error "architecture not supported"
-#endif
 
 //
 // CPU clock/other clock frequency and count functions
@@ -230,56 +101,80 @@ void ms_sleep(U32 ms)
 #if LL_WINDOWS
 U64 get_clock_count()
 {
-    static bool firstTime = true;
-    static U64 offset;
-        // ensures that callers to this function never have to deal with wrap
+    // Counted from the first read, so callers never deal with wrap; a
+    // function-local static, so two threads reading first agree on it.
+    static const LONGLONG offset = []
+    {
+        LARGE_INTEGER first;
+        QueryPerformanceCounter(&first);
+        return first.QuadPart;
+    }();
 
     // QueryPerformanceCounter implementation
     LARGE_INTEGER clock_count;
     QueryPerformanceCounter(&clock_count);
-    if (firstTime) {
-        offset = clock_count.QuadPart;
-        firstTime = false;
-    }
     return clock_count.QuadPart - offset;
 }
 
 F64 calc_clock_frequency()
 {
-    static F64 clock_freq = 0.0;
-    if (clock_freq == 0.0)
-    {
-        __int64 freq;
-        QueryPerformanceFrequency((LARGE_INTEGER*)&freq);
-        clock_freq = (F64)freq;
-    }
-    return clock_freq;
+    __int64 freq;
+    QueryPerformanceFrequency((LARGE_INTEGER *) &freq);
+    return (F64)freq;
 }
 #endif // LL_WINDOWS
 
 
-#if LL_LINUX || LL_DARWIN
-// Both Linux and Mac use gettimeofday for accurate time
+#if LL_DARWIN
 F64 calc_clock_frequency()
 {
-    return 1000000.0; // microseconds, so 1 MHz.
+    // A mach tick is numer/denom nanoseconds: 125/3 on Apple silicon, whose
+    // counter runs at 24 MHz, and 1/1 on Intel.
+    static const F64 frequency = []
+    {
+        mach_timebase_info_data_t timebase;
+        mach_timebase_info(&timebase);
+        return 1000000000.0 * timebase.denom / timebase.numer;
+    }();
+    return frequency;
 }
 
 U64 get_clock_count()
 {
-    // Linux clocks are in microseconds
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return tv.tv_sec*SEC_TO_MICROSEC_U64 + tv.tv_usec;
+    // The counter itself, unconverted. It stops while the system sleeps, as
+    // CLOCK_MONOTONIC does on Linux, and it is the tick mach_wait_until and
+    // kqueue's NOTE_MACHTIME take. Not std::chrono::steady_clock: libc++ reads
+    // CLOCK_MONOTONIC_RAW for it, which counts on through sleep, so the two
+    // drift apart by however long the system has slept.
+    return mach_absolute_time();
+}
+#endif
+
+#if LL_LINUX
+F64 calc_clock_frequency()
+{
+    return 1000000000.0; // nanoseconds, so 1 GHz.
+}
+
+U64 get_clock_count()
+{
+    // Read directly rather than through std::chrono::steady_clock, whose now()
+    // lives in whichever C++ runtime is loaded. It stops while the system is
+    // suspended, and a change to the system clock never moves it.
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (U64)now.tv_sec * 1000000000ULL + (U64)now.tv_nsec;
 }
 #endif
 
 
 TimerInfo::TimerInfo()
-:   mClockFrequency(0.0),
-    mTotalTimeClockCount(0),
-    mLastTotalTimeClockCount(0)
-{}
+:   mClockFrequency(0.0)
+{
+    // Known from the first read, so a timer constructed during static initialisation, before
+    // anything else has touched the clock, never scales by a frequency of 0.
+    update();
+}
 
 void TimerInfo::update()
 {
@@ -296,47 +191,35 @@ TimerInfo& get_timer_info()
 
 ///////////////////////////////////////////////////////////////////////////////
 
-// returns a U64 number that represents the number of
-// microseconds since the Unix epoch - Jan 1, 1970
+// Microseconds since the Unix epoch, as the calendar read at the first call,
+// carried forward by the monotonic clock. It reads as a time of day but
+// counts on its own after the first call, so it drifts from the calendar over
+// a session and never steps; LLDate::now() is the calendar.
 U64MicrosecondsImplicit totalTime()
 {
-    U64 current_clock_count = get_clock_count();
-    if (!get_timer_info().mTotalTimeClockCount || get_timer_info().mClocksToMicroseconds.value() == 0)
+    struct Anchor
     {
-        get_timer_info().update();
-        get_timer_info().mTotalTimeClockCount = current_clock_count;
-
-#if LL_WINDOWS
-        // Sync us up with local time (even though we PROBABLY don't need to, this is how it was implemented)
-        // Unix platforms use gettimeofday so they are synced, although this probably isn't a good assumption to
-        // make in the future.
-
-        get_timer_info().mTotalTimeClockCount = (U64)(time(NULL) * get_timer_info().mClockFrequency);
-#endif
-
-        // Update the last clock count
-        get_timer_info().mLastTotalTimeClockCount = current_clock_count;
-    }
-    else
+        U64 clock;          // get_clock_count() at the anchor
+        U64 epochMicros;    // the calendar at the same moment
+        U64 frequency;      // clock ticks a second
+    };
+    // A function-local static, so it is made once and every thread reads it
+    // without a lock.
+    static const Anchor anchor = []
     {
-        if (current_clock_count >= get_timer_info().mLastTotalTimeClockCount)
-        {
-            // No wrapping, we're all okay.
-            get_timer_info().mTotalTimeClockCount += current_clock_count - get_timer_info().mLastTotalTimeClockCount;
-        }
-        else
-        {
-            // We've wrapped.  Compensate correctly
-            get_timer_info().mTotalTimeClockCount += (0xFFFFFFFFFFFFFFFFULL - get_timer_info().mLastTotalTimeClockCount) + current_clock_count;
-        }
+        Anchor made;
+        made.clock = get_clock_count();
+        const auto calendar = std::chrono::system_clock::now().time_since_epoch();
+        made.epochMicros = (U64)std::chrono::duration_cast<std::chrono::microseconds>(calendar).count();
+        made.frequency = (U64)calc_clock_frequency();
+        return made;
+    }();
 
-        // Update the last clock count
-        get_timer_info().mLastTotalTimeClockCount = current_clock_count;
-    }
-
-    // Return the total clock tick count in microseconds.
-    U64Microseconds time(get_timer_info().mTotalTimeClockCount*get_timer_info().mClocksToMicroseconds);
-    return time;
+    const U64 ticks = get_clock_count() - anchor.clock;
+    // Split so the multiply cannot overflow at any frequency a counter runs at.
+    const U64 micros = (ticks / anchor.frequency) * SEC_TO_MICROSEC_U64
+                     + (ticks % anchor.frequency) * SEC_TO_MICROSEC_U64 / anchor.frequency;
+    return U64Microseconds(anchor.epochMicros + micros);
 }
 
 
@@ -344,14 +227,12 @@ U64MicrosecondsImplicit totalTime()
 
 LLTimer::LLTimer()
 {
-    if (!get_timer_info().mClockFrequency)
-    {
-        get_timer_info().update();
-    }
-
-    mStarted = TRUE;
+    mStarted = true;
     reset();
 }
+
+LLTimer::~LLTimer()
+{}
 
 // static
 void LLTimer::initClass()
@@ -446,10 +327,16 @@ F32SecondsImplicit LLTimer::getElapsedTimeAndResetF32()
 
 ///////////////////////////////////////////////////////////////////////////////
 
-void  LLTimer::setTimerExpirySec(F32SecondsImplicit expiration)
+// An expiry as clock ticks: in F64, so a long expiry keeps its precision, and
+// never negative, which as a U64 would be undefined.
+static U64 expiry_ticks(F64 seconds)
 {
-    mExpirationTicks = get_clock_count()
-        + (U64)((F32)(expiration * get_timer_info().mClockFrequency.value()));
+    return (U64)(llmax(seconds, 0.0) * get_timer_info().mClockFrequency.value());
+}
+
+void LLTimer::setTimerExpirySec(F32SecondsImplicit expiration)
+{
+    mExpirationTicks = get_clock_count() + expiry_ticks(expiration.value());
 }
 
 F32SecondsImplicit LLTimer::getRemainingTimeF32() const
@@ -463,31 +350,29 @@ F32SecondsImplicit LLTimer::getRemainingTimeF32() const
 }
 
 
-BOOL  LLTimer::checkExpirationAndReset(F32 expiration)
+bool LLTimer::checkExpirationAndReset(F32 expiration)
 {
     U64 cur_ticks = get_clock_count();
     if (cur_ticks < mExpirationTicks)
     {
-        return FALSE;
+        return false;
     }
 
-    mExpirationTicks = cur_ticks
-        + (U64)((F32)(expiration * get_timer_info().mClockFrequency));
-    return TRUE;
+    mExpirationTicks = cur_ticks + expiry_ticks(expiration);
+    return true;
 }
 
 
-BOOL  LLTimer::hasExpired() const
+bool LLTimer::hasExpired() const
 {
-    return (get_clock_count() >= mExpirationTicks)
-        ? TRUE : FALSE;
+    return get_clock_count() >= mExpirationTicks;
 }
 
 ///////////////////////////////////////////////////////////////////////////////
 
-BOOL LLTimer::knownBadTimer()
+bool LLTimer::knownBadTimer()
 {
-    BOOL failed = FALSE;
+    bool failed = false;
 
 #if LL_WINDOWS
     WCHAR bad_pci_list[][10] = {L"1039:0530",
@@ -529,7 +414,7 @@ BOOL LLTimer::knownBadTimer()
                 if (!wcscmp(pci_id, bad_pci_list[check]))
                 {
 //                  LL_WARNS() << "unreliable PCI chipset found!! " << pci_id << endl;
-                    failed = TRUE;
+                    failed = true;
                     break;
                 }
             }
@@ -555,21 +440,27 @@ time_t time_corrected()
 
 // Is the current computer (in its current time zone)
 // observing daylight savings time?
-BOOL is_daylight_savings()
+bool is_daylight_savings()
 {
     time_t now = time(NULL);
 
-    // Internal buffer to local server time
-    struct tm* internal_time = localtime(&now);
+    // Local server time, in a buffer of this call's own: localtime() shares libc's one
+    // buffer with every thread's gmtime(), the log's among them.
+    struct tm internal_time;
+#if LL_WINDOWS
+    localtime_s(&internal_time, &now);
+#else
+    localtime_r(&now, &internal_time);
+#endif
 
     // tm_isdst > 0  =>  daylight savings
     // tm_isdst = 0  =>  not daylight savings
     // tm_isdst < 0  =>  can't tell
-    return (internal_time->tm_isdst > 0);
+    return (internal_time.tm_isdst > 0);
 }
 
 
-struct tm* utc_to_pacific_time(time_t utc_time, BOOL pacific_daylight_time)
+struct tm* utc_to_pacific_time(time_t utc_time, bool pacific_daylight_time)
 {
     S32Hours pacific_offset_hours;
     if (pacific_daylight_time)
@@ -586,8 +477,15 @@ struct tm* utc_to_pacific_time(time_t utc_time, BOOL pacific_daylight_time)
     // for 5 AM UTC -> 10 PM PDT of the previous day.
     utc_time -= S32SecondsImplicit(pacific_offset_hours);
 
-    // Internal buffer to PST/PDT (see above)
-    struct tm* internal_time = gmtime(&utc_time);
+    // PST/PDT (see above), in a buffer of this thread's own rather than gmtime()'s, which
+    // every thread's gmtime() and localtime() share.
+    static thread_local struct tm pacific_time;
+#if LL_WINDOWS
+    gmtime_s(&pacific_time, &utc_time);
+#else
+    gmtime_r(&utc_time, &pacific_time);
+#endif
+    struct tm* internal_time = &pacific_time;
 
     /*
     // Don't do this, this won't correctly tell you if daylight savings is active in CA or not.

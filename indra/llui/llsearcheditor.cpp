@@ -61,8 +61,6 @@ LLSearchEditor::LLSearchEditor(const LLSearchEditor::Params& p)
     // Set up line editor.
     LLLineEditor::Params line_editor_params(p);
     line_editor_params.name("filter edit box");
-    line_editor_params.background_image(p.background_image);
-    line_editor_params.background_image_focused(p.background_image_focused);
     line_editor_params.rect(getLocalRect());
     line_editor_params.follows.flags(FOLLOWS_ALL);
     line_editor_params.text_pad_left(text_pad_left);
@@ -72,7 +70,7 @@ LLSearchEditor::LLSearchEditor(const LLSearchEditor::Params& p)
     line_editor_params.keystroke_callback(boost::bind(&LLSearchEditor::handleKeystroke, this));
 
     mSearchEditor = LLUICtrlFactory::create<LLLineEditor>(line_editor_params);
-    mSearchEditor->setPassDelete(TRUE);
+    mSearchEditor->setPassDelete(true);
     addChild(mSearchEditor);
 
     if (p.search_button_visible)
@@ -106,8 +104,12 @@ LLSearchEditor::LLSearchEditor(const LLSearchEditor::Params& p)
 
 LLSearchEditor::~LLSearchEditor()
 {
-    mSearchButton = NULL;
-    mClearButton = NULL;
+    mKeystrokeCallback   = nullptr;
+    mTextChangedCallback = nullptr;
+    setCommitOnFocusLost(false);
+
+    mSearchButton = nullptr;
+    mClearButton  = nullptr;
     mSearchEditor->deleteAllChildren();
     deleteAllChildren();
 }
@@ -116,11 +118,11 @@ LLSearchEditor::~LLSearchEditor()
 void LLSearchEditor::draw()
 {
     if (mClearButton)
-        mClearButton->setVisible(!mSearchEditor->getWText().empty());
+        mClearButton->setVisible(!mSearchEditor->getText().empty());
 
     if (mHighlightTextField)
     {
-        if (!mSearchEditor->getWText().empty())
+        if (!mSearchEditor->getText().empty())
         {
             mSearchEditor->setBgImage(mEditorSearchImage);
             mSearchEditor->setBgImageFocused(mEditorSearchImage);
@@ -148,13 +150,13 @@ LLSD LLSearchEditor::getValue() const
 }
 
 //virtual
-BOOL LLSearchEditor::setTextArg( const std::string& key, const LLStringExplicit& text )
+bool LLSearchEditor::setTextArg( const std::string& key, const LLStringExplicit& text )
 {
     return mSearchEditor->setTextArg(key, text);
 }
 
 //virtual
-BOOL LLSearchEditor::setLabelArg( const std::string& key, const LLStringExplicit& text )
+bool LLSearchEditor::setLabelArg( const std::string& key, const LLStringExplicit& text )
 {
     return mSearchEditor->setLabelArg(key, text);
 }
@@ -175,7 +177,7 @@ void LLSearchEditor::clear()
 }
 
 //virtual
-void LLSearchEditor::setFocus( BOOL b )
+void LLSearchEditor::setFocus( bool b )
 {
     if (mSearchEditor)
     {

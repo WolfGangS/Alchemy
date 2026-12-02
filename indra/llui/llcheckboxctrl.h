@@ -36,8 +36,8 @@
 // Constants
 //
 
-const BOOL  RADIO_STYLE = TRUE;
-const BOOL  CHECK_STYLE = FALSE;
+constexpr bool RADIO_STYLE = true;
+constexpr bool CHECK_STYLE = false;
 
 //
 // Classes
@@ -50,6 +50,7 @@ class LLCheckBoxCtrl
 , public ll::ui::SearchableControl
 {
 public:
+    AL_VIEW_TYPE(LLCheckBoxCtrl, LLUICtrl);
 
     enum EWordWrap
     {
@@ -80,6 +81,7 @@ public:
 
     virtual ~LLCheckBoxCtrl();
 
+
 protected:
     LLCheckBoxCtrl(const Params&);
     friend class LLUICtrlFactory;
@@ -87,50 +89,55 @@ protected:
 public:
     // LLView interface
 
-    virtual void        setEnabled( BOOL b );
+    virtual void        setEnabled( bool b ) override;
 
-    virtual void        reshape(S32 width, S32 height, BOOL called_from_parent = TRUE);
+    virtual void        reshape(S32 width, S32 height, bool called_from_parent = true) override;
 
     // LLUICtrl interface
-    virtual void        setValue(const LLSD& value );
-    virtual LLSD        getValue() const;
-            BOOL        get() { return (BOOL)getValue().asBoolean(); }
-            void        set(BOOL value) { setValue(value); }
+    virtual void        setValue(const LLSD& value ) override;
+    virtual LLSD        getValue() const override;
+            bool        get() const { return (bool)getValue().asBoolean(); }
+            void        set(bool value) { setValue(value); }
 
-    virtual void        setTentative(BOOL b);
-    virtual BOOL        getTentative() const;
+    virtual void        setTentative(bool b) override;
+    virtual bool        getTentative() const override;
 
-    virtual BOOL        setLabelArg( const std::string& key, const LLStringExplicit& text );
+    virtual bool        setLabelArg( const std::string& key, const LLStringExplicit& text ) override;
 
-    virtual void        clear();
-    virtual void        onCommit();
+    virtual void        clear() override;
+    virtual void        onCommit() override;
 
     // LLCheckBoxCtrl interface
-    virtual BOOL        toggle()                { return mButton->toggleState(); }      // returns new state
+    virtual bool        toggle() { return mButton->toggleState(); }      // returns new state
 
-    void                setBtnFocus() { mButton->setFocus(TRUE); }
+    void                setBtnFocus() { mButton->setFocus(true); }
 
-    void                setEnabledColor( const LLColor4 &color ) { mTextEnabledColor = color; }
-    void                setDisabledColor( const LLColor4 &color ) { mTextDisabledColor = color; }
+    void                setEnabledColor( const LLUIColor&color ) { mTextEnabledColor = color; }
+    void                setDisabledColor( const LLUIColor&color ) { mTextDisabledColor = color; }
 
     void                setLabel( const LLStringExplicit& label );
     std::string         getLabel() const;
 
     void                setFont( const LLFontGL* font ) { mFont = font; }
-    const LLFontGL*     getFont() const { return mFont; }
+    const LLFontGL*     getFont() const override { return mFont; }
 
-    virtual void        setControlName(std::string_view control_name, LLView* context);
+    virtual void        setControlName(const std::string& control_name, LLView* context) override;
 
-    virtual BOOL        isDirty()   const;      // Returns TRUE if the user has modified this control.
-    virtual void        resetDirty();           // Clear dirty state
+    virtual bool        isDirty()   const override;      // Returns true if the user has modified this control.
+    virtual void        resetDirty() override;           // Clear dirty state
+
+    LLTextBox* getTextBox() // Provide direct access to label textbox control
+    {
+        return mLabel;
+    }
 
 protected:
-    virtual std::string _getSearchText() const
+    virtual std::string _getSearchText() const override
     {
         return getLabel() + getToolTip();
     }
 
-    virtual void onSetHighlight() const // When highlight, really do highlight the label
+    virtual void onSetHighlight() const override // When highlight, really do highlight the label
     {
         if( mLabel )
             mLabel->ll::ui::SearchableControl::setHighlighted( ll::ui::SearchableControl::getHighlighted() );
@@ -151,7 +158,7 @@ protected:
 // Build time optimization, generate once in .cpp file
 #ifndef LLCHECKBOXCTRL_CPP
 extern template class LLCheckBoxCtrl* LLView::getChild<class LLCheckBoxCtrl>(
-    std::string_view name, BOOL recurse) const;
+    std::string_view name, bool recurse) const;
 #endif
 
 #endif  // LL_LLCHECKBOXCTRL_H

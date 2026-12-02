@@ -38,14 +38,13 @@ class LLFloaterJoystick final : public LLFloater
     friend class LLFloaterReg;
 
 public:
+    AL_VIEW_TYPE(LLFloaterJoystick, LLFloater);
 
-    virtual BOOL postBuild();
-    virtual void refresh();
-    virtual void apply();   // Apply the changed values.
+    virtual bool postBuild() override;
+    virtual void refresh() override;
     virtual void cancel();  // Cancel the changed values.
-    virtual void draw();
+    virtual void draw() override;
     static  void setSNDefaults();
-    static  void setXboxDefaults();
 
     static bool addDeviceCallback(std::string &name, LLSD& value, void* userdata);
     void addDevice(std::string &name, LLSD& value);
@@ -53,8 +52,8 @@ public:
 protected:
 
     void refreshListOfDevices();
-    void onClose(bool app_quitting);
-    void onClickCloseBtn(bool app_quitting);
+    void onClose(bool app_quitting) override;
+    void onClickCloseBtn(bool app_quitting) override;
 
 private:
 
@@ -65,7 +64,6 @@ private:
 
     static void onCommitJoystickEnabled(LLUICtrl*, void*);
     static void onClickRestoreSNDefaults(void*);
-    static void onClickRestoreXboxDefaults(void*);
     static void onClickCancel(void*);
     static void onClickOK(void*);
 
@@ -97,11 +95,11 @@ private:
     LLComboBox      *mJoysticksCombo;
 
     bool mHasDeviceList;
+    bool mJoystickInitialized;
+    LLUUID mCurrentDeviceId;
 
     // stats view
     LLStatBar* mAxisStatsBar[6];
-
-    LLButton* mAxisButton[16];
 };
 
 #endif

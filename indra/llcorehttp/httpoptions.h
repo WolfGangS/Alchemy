@@ -29,7 +29,6 @@
 
 
 #include "httpcommon.h"
-#include <boost/noncopyable.hpp>
 #include "_refcounted.h"
 
 
@@ -56,17 +55,20 @@ namespace LLCore
 /// Allocation:  Refcounted, heap only.  Caller of the constructor
 /// is given a refcount.
 ///
-class HttpOptions : private boost::noncopyable
+class HttpOptions
 {
 public:
     HttpOptions();
 
     typedef std::shared_ptr<HttpOptions> ptr_t;
 
-    virtual ~HttpOptions() = default;                       // Use release()
+    virtual ~HttpOptions();                     // Use release()
 
-    HttpOptions(const HttpOptions &) = delete;          // Not defined
-    void operator=(const HttpOptions &) = delete;       // Not defined
+    // Non-copyable
+    HttpOptions(const HttpOptions&) = delete;
+    HttpOptions& operator=(const HttpOptions&) = delete;
+
+public:
 
     // Default:   false
     void                setWantHeaders(bool wanted);
@@ -138,6 +140,15 @@ public:
         return mFollowRedirects;
     }
 
+    /// Fails the request if a redirect it would follow goes anywhere but
+    /// https, for a request whose body and headers must stay on TLS.
+    /// Default: false
+    void                setRedirectsHttpsOnly(bool https_only);
+    bool                getRedirectsHttpsOnly() const
+    {
+        return mRedirectsHttpsOnly;
+    }
+
     /// Instructs the LLCore::HTTPRequest to verify that the exchanged security
     /// certificate is authentic.
     /// Default: sDefaultVerifyPeer
@@ -175,6 +186,13 @@ public:
         return mNoBody;
     }
 
+    // Default:   0
+    void setLastModified(time_t lastModified);
+    time_t getLastModified() const
+    {
+        return mLastModified;
+    }
+
     /// Sets default behavior for verifying that the name in the
     /// security certificate matches the name of the host contacted.
     /// Defaults false if not set, but should be set according to
@@ -192,10 +210,12 @@ protected:
     HttpTime            mMaxRetryBackoff;
     bool                mUseRetryAfter;
     bool                mFollowRedirects;
+    bool                mRedirectsHttpsOnly;
     bool                mVerifyPeer;
     bool                mVerifyHost;
     int                 mDNSCacheTimeout;
     bool                mNoBody;
+    time_t              mLastModified;
 
     static bool         sDefaultVerifyPeer;
 }; // end class HttpOptions

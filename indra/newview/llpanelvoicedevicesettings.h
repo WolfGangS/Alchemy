@@ -30,21 +30,23 @@
 
 #include "llpanel.h"
 
-class LLPanelVoiceDeviceSettings : public LLPanel
+class LLPanelVoiceDeviceSettings final : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelVoiceDeviceSettings, LLPanel);
+
     LLPanelVoiceDeviceSettings();
     ~LLPanelVoiceDeviceSettings();
 
-    /*virtual*/ void draw();
-    /*virtual*/ BOOL postBuild();
+    /*virtual*/ void draw() override;
+    /*virtual*/ bool postBuild() override;
     void apply();
     void cancel();
-    void refresh();
+    void refresh() override;
     void initialize();
     void cleanup();
 
-    /*virtual*/ void onVisibilityChange ( BOOL new_visibility );
+    /*virtual*/ void onVisibilityChange ( bool new_visibility ) override;
 
     void setUseTuningMode(bool use) { mUseTuningMode = use; };
 
@@ -63,7 +65,7 @@ protected:
     class LLComboBox        *mCtrlInputDevices;
     class LLComboBox        *mCtrlOutputDevices;
     class LLButton          *mUnmuteBtn;
-    BOOL mDevicesUpdated;
+    bool mDevicesUpdated;
     bool mUseTuningMode;
     std::map<std::string, std::string> mLocalizedDeviceNames;
 };

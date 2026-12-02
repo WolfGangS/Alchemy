@@ -36,9 +36,10 @@ class LLTextBox;
 class LLPreviewAnim final : public LLPreview
 {
 public:
+    AL_VIEW_TYPE(LLPreviewAnim, LLPreview);
 
     LLPreviewAnim(const LLSD& key);
-    BOOL postBuild() override;
+    bool postBuild() override;
     void onClose(bool app_quitting) override;
     void draw() override;
     void refreshFromItem() override;

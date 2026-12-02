@@ -45,7 +45,7 @@ std::map<std::string, LLDebugVarMessageBox*> LLDebugVarMessageBox::sInstances;
 
 LLDebugVarMessageBox::LLDebugVarMessageBox(const std::string& title, EDebugVarType var_type, void *var) :
     LLFloater(LLSD()),
-    mVarType(var_type), mVarData(var), mAnimate(FALSE)
+    mVarType(var_type), mVarData(var), mAnimate(false)
 {
     setRect(LLRect(10,160,400,10));
 
@@ -272,7 +272,7 @@ void LLDebugVarMessageBox::draw()
     {
         if (mSlider1)
         {
-            F32 animated_val = clamp_rescale(fmodf((F32)LLFrameTimer::getElapsedSeconds() / 5.f, 1.f), 0.f, 1.f, 0.f, mSlider1->getMaxValue());
+            F32 animated_val = clamp_rescale((F32)fmod(LLFrameTimer::getUptimeSeconds().value() / 5.0, 1.0), 0.f, 1.f, 0.f, mSlider1->getMaxValue());
             mSlider1->setValue(animated_val);
             sliderChanged(LLSD());
             if (mSlider2)

@@ -1,25 +1,25 @@
-/** 
+/**
  * @file llsetkeybinddialog.cpp
  * @brief LLSetKeyBindDialog class implementation.
  *
  * $LicenseInfo:firstyear=2019&license=viewerlgpl$
  * Second Life Viewer Source Code
  * Copyright (C) 2019, Linden Research, Inc.
- * 
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation;
  * version 2.1 of the License only.
- * 
+ *
  * This library is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
  * Lesser General Public License for more details.
- * 
+ *
  * You should have received a copy of the GNU Lesser General Public
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
- * 
+ *
  * Linden Research, Inc., 945 Battery Street, San Francisco, CA  94111  USA
  * $/LicenseInfo$
  */
@@ -36,14 +36,54 @@
 #include "llkeyconflict.h"
 #include "llviewercontrol.h"
 
+namespace
+{
+    bool is_single_click(EMouseClickType clicktype)
+    {
+        return clicktype == CLICK_LEFT
+            || clicktype == CLICK_RIGHT
+            || clicktype == CLICK_MIDDLE;
+    }
+
+    EMouseClickType to_double_click(EMouseClickType clicktype)
+    {
+        switch (clicktype)
+        {
+        case CLICK_LEFT: return CLICK_DOUBLELEFT;
+        case CLICK_RIGHT: return CLICK_DOUBLERIGHT;
+        case CLICK_MIDDLE: return CLICK_DOUBLEMIDDLE;
+        default: return CLICK_NONE;
+        }
+    }
+
+    EMouseClickType to_single_click(EMouseClickType clicktype)
+    {
+        switch (clicktype)
+        {
+        case CLICK_DOUBLELEFT: return CLICK_LEFT;
+        case CLICK_DOUBLERIGHT: return CLICK_RIGHT;
+        case CLICK_DOUBLEMIDDLE: return CLICK_MIDDLE;
+        default: return CLICK_NONE;
+        }
+    }
+
+    bool is_double_click(EMouseClickType clicktype)
+    {
+        return clicktype == CLICK_DOUBLELEFT
+            || clicktype == CLICK_DOUBLERIGHT
+            || clicktype == CLICK_DOUBLEMIDDLE;
+    }
+}
+
 class LLSetKeyBindDialog::Updater : public LLEventTimer
 {
 public:
 
-    typedef boost::function<void(MASK)> callback_t;
+    typedef std::function<void(EMouseClickType, MASK)> callback_t;
 
-    Updater(callback_t cb, F32 period, MASK mask)
+    Updater(callback_t cb, F32 period, EMouseClickType click, MASK mask)
         :LLEventTimer(period),
+        mClick(click),
         mMask(mask),
         mCallback(cb)
     {
@@ -53,14 +93,15 @@ public:
     virtual ~Updater(){}
 
 protected:
-    BOOL tick()
+    bool tick()
     {
-        mCallback(mMask);
+        mCallback(mClick, mMask);
         // Deletes itseft after execution
-        return TRUE;
+        return true;
     }
 
 private:
+    EMouseClickType mClick;
     MASK mMask;
     callback_t mCallback;
 };
@@ -73,6 +114,7 @@ LLSetKeyBindDialog::LLSetKeyBindDialog(const LLSD& key)
     mKeyFilterMask(DEFAULT_KEY_FILTER),
     pUpdater(NULL),
     mLastMaskKey(0),
+    mPendingMouseClick(CLICK_NONE),
     mContextConeOpacity(0.f),
     mContextConeInAlpha(CONTEXT_CONE_IN_ALPHA),
     mContextConeOutAlpha(CONTEXT_CONE_OUT_ALPHA),
@@ -85,19 +127,19 @@ LLSetKeyBindDialog::~LLSetKeyBindDialog()
 }
 
 //virtual
-BOOL LLSetKeyBindDialog::postBuild()
+bool LLSetKeyBindDialog::postBuild()
 {
     childSetAction("SetEmpty", onBlank, this);
     childSetAction("Default", onDefault, this);
     childSetAction("Cancel", onCancel, this);
-    getChild<LLUICtrl>("Cancel")->setFocus(TRUE);
+    getChild<LLUICtrl>("Cancel")->setFocus(true);
 
     pCheckBox = getChild<LLCheckBoxCtrl>("apply_all");
     pDescription = getChild<LLTextBase>("description");
 
-    gFocusMgr.setKeystrokesOnly(TRUE);
+    gFocusMgr.setKeystrokesOnly(true);
 
-    return TRUE;
+    return true;
 }
 
 //virtual
@@ -122,6 +164,7 @@ void LLSetKeyBindDialog::onClose(bool app_quiting)
         delete pUpdater;
         pUpdater = NULL;
     }
+    mPendingMouseClick = CLICK_NONE;
     LLModalDialog::onClose(app_quiting);
 }
 
@@ -162,7 +205,7 @@ void LLSetKeyBindDialog::setParent(LLKeyBindResponderInterface* parent, LLView* 
 }
 
 // static
-bool LLSetKeyBindDialog::recordKey(KEY key, MASK mask, BOOL down)
+bool LLSetKeyBindDialog::recordKey(KEY key, MASK mask, bool down)
 {
     if (sRecordKeys)
     {
@@ -180,7 +223,7 @@ bool LLSetKeyBindDialog::recordKey(KEY key, MASK mask, BOOL down)
     return false;
 }
 
-bool LLSetKeyBindDialog::recordAndHandleKey(KEY key, MASK mask, BOOL down)
+bool LLSetKeyBindDialog::recordAndHandleKey(KEY key, MASK mask, bool down)
 {
     if ((key == 'Q' && mask == MASK_CONTROL)
         || key == KEY_ESCAPE)
@@ -214,7 +257,7 @@ bool LLSetKeyBindDialog::recordAndHandleKey(KEY key, MASK mask, BOOL down)
             // Masks by themself are not allowed
             return false;
         }
-        if (down == TRUE)
+        if (down)
         {
             // Most keys are handled on 'down' event because menu is handled on 'down'
             // masks are exceptions to let other keys be handled
@@ -230,7 +273,8 @@ bool LLSetKeyBindDialog::recordAndHandleKey(KEY key, MASK mask, BOOL down)
         // Mask up event often generates things like 'shift key + shift mask', filter it out.
         if (key == KEY_CONTROL)
         {
-            mask &= ~MASK_CONTROL;
+            // On the Mac the key is its own Control, not Command.
+            mask &= ~(MASK_CONTROL | MASK_MAC_CONTROL);
         }
         if (key == KEY_SHIFT)
         {
@@ -269,15 +313,36 @@ bool LLSetKeyBindDialog::recordAndHandleKey(KEY key, MASK mask, BOOL down)
     return true;
 }
 
-BOOL LLSetKeyBindDialog::handleAnyMouseClick(S32 x, S32 y, MASK mask, EMouseClickType clicktype, BOOL down)
+bool LLSetKeyBindDialog::handleAnyMouseClick(S32 x, S32 y, MASK mask, EMouseClickType clicktype, bool down)
 {
-    BOOL result = FALSE;
+    bool result = false;
     if (!pParent)
     {
         // we already processed 'down' event, this is 'up', consume
         closeFloater();
-        result = TRUE;
+        result = true;
     }
+
+    // Resolve explicit double click.
+    if (!result && down && is_double_click(clicktype))
+    {
+        if (pUpdater && mPendingMouseClick == to_single_click(clicktype))
+        {
+            delete pUpdater;
+            pUpdater = NULL;
+            mPendingMouseClick = CLICK_NONE;
+        }
+
+        if ((mKeyFilterMask & ALLOW_MOUSE) != 0
+            && (clicktype != CLICK_DOUBLERIGHT || mask != 0) // reassigning menu button is not supported
+            && ((mKeyFilterMask & ALLOW_MASK_MOUSE) != 0 || mask == 0))
+        {
+            setKeyBind(clicktype, KEY_NONE, mask, pCheckBox->getValue().asBoolean());
+            result = true;
+            closeFloater();
+        }
+    }
+
     if (!result && clicktype == CLICK_LEFT)
     {
         // try handling buttons first
@@ -291,20 +356,56 @@ BOOL LLSetKeyBindDialog::handleAnyMouseClick(S32 x, S32 y, MASK mask, EMouseClic
         }
         if (result)
         {
-            setFocus(TRUE);
-            gFocusMgr.setKeystrokesOnly(TRUE);
+            setFocus(true);
+            gFocusMgr.setKeystrokesOnly(true);
         }
-        // ignore selection related combinations
-        else if (down && (mask & (MASK_SHIFT | MASK_CONTROL)) == 0)
+    }
+
+    // If another same-button down happens while waiting, treat it as a double click.
+    if (!result
+        && down
+        && is_single_click(clicktype)
+        && pUpdater
+        && mPendingMouseClick == clicktype)
+    {
+        EMouseClickType double_click = to_double_click(clicktype);
+        if (double_click != CLICK_NONE
+            && (mKeyFilterMask & ALLOW_MOUSE) != 0
+            && (double_click != CLICK_DOUBLERIGHT || mask != 0)
+            && ((mKeyFilterMask & ALLOW_MASK_MOUSE) != 0 || mask == 0))
         {
-            // this can be a double click, wait a bit;
-            if (!pUpdater)
-            {
-                // Note: default doubleclick time is 500ms, but can stretch up to 5s
-                pUpdater = new Updater(boost::bind(&onClickTimeout, this, _1), 0.7f, mask);
-                result = TRUE;
-            }
+            delete pUpdater;
+            pUpdater = NULL;
+            mPendingMouseClick = CLICK_NONE;
+
+            setKeyBind(double_click, KEY_NONE, mask, pCheckBox->getValue().asBoolean());
+            result = true;
         }
+    }
+
+    // Start delayed single-click handling for left/right/middle.
+    if (!result
+        && down
+        && is_single_click(clicktype)
+        && ((mKeyFilterMask & ALLOW_MOUSE) != 0)
+        && (clicktype != CLICK_RIGHT || mask != 0) // reassigning menu button is not supported
+        && ((mKeyFilterMask & ALLOW_MASK_MOUSE) != 0 || mask == 0)
+        && ((clicktype != CLICK_LEFT) || (mask & (MASK_SHIFT | MASK_CONTROL)) == 0) // ignore selection related combinations for left
+        )
+    {
+        if (!pUpdater)
+        {
+            // Note: default doubleclick time is 500ms, but can stretch up to 5s
+            pUpdater = new Updater(boost::bind(&onClickTimeout, this, _1, _2), 0.7f, clicktype, mask);
+            mPendingMouseClick = clicktype;
+        }
+        result = true;
+    }
+
+    // Consume up while waiting for possible double click
+    if (!result && !down && pUpdater && mPendingMouseClick == clicktype)
+    {
+        result = true;
     }
 
     if (!result
@@ -314,7 +415,7 @@ BOOL LLSetKeyBindDialog::handleAnyMouseClick(S32 x, S32 y, MASK mask, EMouseClic
         && ((mKeyFilterMask & ALLOW_MASK_MOUSE) != 0 || mask == 0)) // reserved for selection
     {
         setKeyBind(clicktype, KEY_NONE, mask, pCheckBox->getValue().asBoolean());
-        result = TRUE;
+        result = true;
         if (!down)
         {
             // wait for 'up' event before closing
@@ -337,8 +438,8 @@ void LLSetKeyBindDialog::onCancel(void* user_data)
 void LLSetKeyBindDialog::onBlank(void* user_data)
 {
     LLSetKeyBindDialog* self = (LLSetKeyBindDialog*)user_data;
-    // tmp needs 'no key' button
-    self->setKeyBind(CLICK_NONE, KEY_NONE, MASK_NONE, false);
+
+    self->setKeyBind(CLICK_NONE, KEY_NONE, MASK_NONE, self->pCheckBox->getValue().asBoolean());
     self->closeFloater();
 }
 
@@ -355,14 +456,15 @@ void LLSetKeyBindDialog::onDefault(void* user_data)
 }
 
 //static
-void LLSetKeyBindDialog::onClickTimeout(void* user_data, MASK mask)
+void LLSetKeyBindDialog::onClickTimeout(void* user_data, EMouseClickType clicktype, MASK mask)
 {
     LLSetKeyBindDialog* self = (LLSetKeyBindDialog*)user_data;
 
     // timer will delete itself after timeout
     self->pUpdater = NULL;
+    self->mPendingMouseClick = CLICK_NONE;
 
-    self->setKeyBind(CLICK_LEFT, KEY_NONE, mask, self->pCheckBox->getValue().asBoolean());
+    self->setKeyBind(clicktype, KEY_NONE, mask, self->pCheckBox->getValue().asBoolean());
     self->closeFloater();
 }
 

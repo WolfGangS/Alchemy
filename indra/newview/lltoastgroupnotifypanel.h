@@ -44,6 +44,8 @@ class LLToastGroupNotifyPanel final
 :   public LLToastPanel
 {
 public:
+    AL_VIEW_TYPE(LLToastGroupNotifyPanel, LLToastPanel);
+
     void close();
 
     // Non-transient messages.  You can specify non-default button

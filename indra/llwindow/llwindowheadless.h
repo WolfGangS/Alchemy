@@ -29,99 +29,217 @@
 
 #include "llwindow.h"
 
+// LLWindowHeadless is the no-windowing backend. It's used in two scenarios:
+//   1. As a fallback when no display server is available (CLI tools that link
+//      the viewer but don't render).
+//   2. As a test backend for headless CI — drive the public LLWindow API from
+//      test code without a real display, and verify the viewer's UI / event
+//      plumbing reacts the way it would on a real window.
+//
+// Most input/output methods track minimal virtual state so the second case
+// works: tests can setSize / setCursorPosition / showCursor / hideCursor and
+// read back consistent values. Methods that have nothing meaningful to do
+// without a display (clipboard, flashIcon, gamma) stay as no-ops.
 class LLWindowHeadless : public LLWindow
 {
 public:
-    /*virtual*/ void show() override {}
-    /*virtual*/ void hide() override {}
-    /*virtual*/ void close() override {}
-    /*virtual*/ BOOL getVisible() override {return FALSE;}
-    /*virtual*/ BOOL getMinimized() override {return FALSE;}
-    /*virtual*/ BOOL getMaximized() override {return FALSE;}
-    /*virtual*/ BOOL maximize() override {return FALSE;}
-    /*virtual*/ void minimize() override {}
-    /*virtual*/ void restore() override {}
-    // TODO: LLWindow::getFullscreen() is (intentionally?) NOT virtual.
-    // Apparently the coder of LLWindowHeadless didn't realize that. Is it a
-    // mistake to shadow the base-class method with an LLWindowHeadless
-    // override when called on the subclass, yet call the base-class method
-    // when indirecting through a polymorphic pointer or reference?
-    BOOL getFullscreen() {return FALSE;}
-    /*virtual*/ BOOL getPosition(LLCoordScreen *position) override {return FALSE;}
-    /*virtual*/ BOOL getSize(LLCoordScreen *size) override {return FALSE;}
-    /*virtual*/ BOOL getSize(LLCoordWindow *size) override {return FALSE;}
-    /*virtual*/ BOOL setPosition(LLCoordScreen position) override {return FALSE;}
-    /*virtual*/ BOOL setSizeImpl(LLCoordScreen size) override {return FALSE;}
-    /*virtual*/ BOOL setSizeImpl(LLCoordWindow size) override {return FALSE;}
-    /*virtual*/ BOOL switchContext(BOOL fullscreen, const LLCoordScreen &size, BOOL enable_vsync, const LLCoordScreen * const posp = NULL) override {return FALSE;}
+    /*virtual*/ void show() override { mVisible = true; }
+    /*virtual*/ void hide() override { mVisible = false; }
+    /*virtual*/ void close() override { mVisible = false; }
+    /*virtual*/ bool getVisible() const override { return mVisible; }
+    /*virtual*/ bool getMinimized() const override { return mMinimized; }
+    /*virtual*/ bool getMaximized() const override { return mMaximized; }
+    /*virtual*/ bool maximize() override { mMaximized = true; return true; }
+    /*virtual*/ void minimize() override { mMinimized = true; }
+    /*virtual*/ void restore() override { mMinimized = false; mMaximized = false; }
+    /*virtual*/ bool getPosition(LLCoordScreen *position) const override
+    {
+        if (!position) return false;
+        *position = mPosition;
+        return true;
+    }
+    /*virtual*/ bool getSize(LLCoordScreen *size) const override
+    {
+        if (!size) return false;
+        size->mX = mSize.mX;
+        size->mY = mSize.mY;
+        return true;
+    }
+    /*virtual*/ bool getSize(LLCoordWindow *size) const override
+    {
+        if (!size) return false;
+        *size = mSize;
+        return true;
+    }
+    /*virtual*/ bool setPosition(LLCoordScreen position) override
+    {
+        mPosition = position;
+        return true;
+    }
+    /*virtual*/ bool setSizeImpl(LLCoordScreen size) override
+    {
+        mSize.mX = size.mX;
+        mSize.mY = size.mY;
+        return true;
+    }
+    /*virtual*/ bool setSizeImpl(LLCoordWindow size) override
+    {
+        mSize = size;
+        return true;
+    }
+    /*virtual*/ bool switchContext(bool fullscreen, const LLCoordScreen &size, bool enable_vsync, const LLCoordScreen * const posp = NULL) override
+    {
+        mSize.mX = size.mX;
+        mSize.mY = size.mY;
+        if (posp) { mPosition = *posp; }
+        return true;
+    }
     void* createSharedContext() override  { return nullptr; }
-    void makeContextCurrent(void*) override  {}
+    bool makeContextCurrent(void*) override  { return true; }
     void destroySharedContext(void*) override  {}
     /*virtual*/ void toggleVSync(bool enable_vsync) override { }
-    /*virtual*/ BOOL setCursorPosition(LLCoordWindow position) override {return FALSE;}
-    /*virtual*/ BOOL getCursorPosition(LLCoordWindow *position) override {return FALSE;}
-#if LL_WINDOWS
-    /*virtual*/ BOOL getCursorDelta(LLCoordCommon* delta) override { return FALSE; }
+    /*virtual*/ bool setCursorPosition(LLCoordWindow position) override
+    {
+        // Tests calling setCursorPosition expect getCursorPosition to read
+        // back the same value, and getCursorDelta to reflect the move.
+        // Mirrors the real backends: setCursorPosition is also the "warp"
+        // path, which would generate a delta on a real OS.
+        mCursorDelta.mX += position.mX - mCursorPos.mX;
+        mCursorDelta.mY += position.mY - mCursorPos.mY;
+        mCursorPos = position;
+        return true;
+    }
+    /*virtual*/ bool getCursorPosition(LLCoordWindow *position) override
+    {
+        if (!position) return false;
+        *position = mCursorPos;
+        return true;
+    }
+#if LL_WINDOWS || LL_SDL_WINDOW
+    /*virtual*/ bool getCursorDelta(LLCoordCommon* delta) override
+    {
+        if (!delta) return false;
+        *delta = mCursorDelta;
+        // Drain the accumulator on read — matches the contract of the
+        // Win32 and SDL3 backends' getCursorDelta.
+        mCursorDelta.mX = 0;
+        mCursorDelta.mY = 0;
+        return true;
+    }
 #endif
-    /*virtual*/ void showCursor() override {}
-    /*virtual*/ void hideCursor() override {}
+    /*virtual*/ bool isWrapMouse() const override { return false; }
+    /*virtual*/ void showCursor() override { mCursorHidden = false; }
+    /*virtual*/ void hideCursor() override { mCursorHidden = true; }
     /*virtual*/ void showCursorFromMouseMove() override {}
     /*virtual*/ void hideCursorUntilMouseMove() override {}
-    /*virtual*/ BOOL isCursorHidden() override {return FALSE;}
+    /*virtual*/ bool isCursorHidden() override { return mCursorHidden; }
     /*virtual*/ void updateCursor() override {}
     //virtual ECursorType getCursor() override { return mCurrentCursor; }
     /*virtual*/ void captureMouse() override {}
     /*virtual*/ void releaseMouse() override {}
-    /*virtual*/ void setMouseClipping( BOOL b ) override {}
-    /*virtual*/ BOOL isClipboardTextAvailable() override {return FALSE; }
-    /*virtual*/ BOOL pasteTextFromClipboard(LLWString &dst) override {return FALSE; }
-    /*virtual*/ BOOL copyTextToClipboard(const LLWString &src) override {return FALSE; }
+    /*virtual*/ void setMouseClipping( bool b ) override {}
+    /*virtual*/ bool isClipboardTextAvailable() override {return false; }
+    /*virtual*/ bool pasteTextFromClipboard(std::string &dst) override {return false; }
+    /*virtual*/ bool copyTextToClipboard(const std::string &src) override {return false; }
     /*virtual*/ void flashIcon(F32 seconds) override {}
-    /*virtual*/ F32 getGamma() override {return 1.0f; }
-    /*virtual*/ BOOL setGamma(const F32 gamma) override {return FALSE; } // Set the gamma
-    /*virtual*/ void setFSAASamples(const U32 fsaa_samples) override { }
-    /*virtual*/ U32 getFSAASamples() override { return 0; }
-    /*virtual*/ BOOL restoreGamma() override {return FALSE; }   // Restore original gamma table (before updating gamma)
+    /*virtual*/ F32 getGamma() const override {return 1.0f; }
+    /*virtual*/ bool setGamma(const F32 gamma) override {return false; } // Set the gamma
+    /*virtual*/ void setFSAASamples(const U32 fsaa_samples) override { mFSAASamples = fsaa_samples; }
+    /*virtual*/ U32 getFSAASamples() const override { return mFSAASamples; }
+    /*virtual*/ bool restoreGamma() override {return false; }   // Restore original gamma table (before updating gamma)
     //virtual ESwapMethod getSwapMethod() override { return mSwapMethod; }
-    /*virtual*/ void gatherInput() override {}
+    /*virtual*/ void gatherInput(bool app_has_focus) override {}
     /*virtual*/ void delayInputProcessing() override {}
     /*virtual*/ void swapBuffers() override;
 
 
-    // handy coordinate space conversion routines
-    /*virtual*/ BOOL convertCoords(LLCoordScreen from, LLCoordWindow *to) override { return FALSE; }
-    /*virtual*/ BOOL convertCoords(LLCoordWindow from, LLCoordScreen *to) override { return FALSE; }
-    /*virtual*/ BOOL convertCoords(LLCoordWindow from, LLCoordGL *to) override { return FALSE; }
-    /*virtual*/ BOOL convertCoords(LLCoordGL from, LLCoordWindow *to) override { return FALSE; }
-    /*virtual*/ BOOL convertCoords(LLCoordScreen from, LLCoordGL *to) override { return FALSE; }
-    /*virtual*/ BOOL convertCoords(LLCoordGL from, LLCoordScreen *to) override { return FALSE; }
+    // Coordinate-space conversion. The headless backend treats screen and
+    // window coordinates as the same space (no window origin offset — the
+    // virtual "window" fills the virtual "screen"). Window↔GL is the
+    // standard Y-flip on a [0, height-1] range, matching what the real
+    // Win32 and SDL3 backends do.
+    /*virtual*/ bool convertCoords(LLCoordScreen from, LLCoordWindow *to) const override
+    {
+        if (!to) return false;
+        to->mX = from.mX;
+        to->mY = from.mY;
+        return true;
+    }
+    /*virtual*/ bool convertCoords(LLCoordWindow from, LLCoordScreen *to) const override
+    {
+        if (!to) return false;
+        to->mX = from.mX;
+        to->mY = from.mY;
+        return true;
+    }
+    /*virtual*/ bool convertCoords(LLCoordWindow from, LLCoordGL *to) const override
+    {
+        if (!to) return false;
+        to->mX = from.mX;
+        to->mY = mSize.mY - from.mY - 1;
+        return true;
+    }
+    /*virtual*/ bool convertCoords(LLCoordGL from, LLCoordWindow *to) const override
+    {
+        if (!to) return false;
+        to->mX = from.mX;
+        to->mY = mSize.mY - from.mY - 1;
+        return true;
+    }
+    /*virtual*/ bool convertCoords(LLCoordScreen from, LLCoordGL *to) const override
+    {
+        if (!to) return false;
+        to->mX = from.mX;
+        to->mY = mSize.mY - from.mY - 1;
+        return true;
+    }
+    /*virtual*/ bool convertCoords(LLCoordGL from, LLCoordScreen *to) const override
+    {
+        if (!to) return false;
+        to->mX = from.mX;
+        to->mY = mSize.mY - from.mY - 1;
+        return true;
+    }
 
     /*virtual*/ LLWindowResolution* getSupportedResolutions(S32 &num_resolutions) override { return NULL; }
-    /*virtual*/ F32 getNativeAspectRatio() override { return 1.0f; }
+    /*virtual*/ F32 getNativeAspectRatio() override
+    {
+        return mSize.mY > 0 ? (F32)mSize.mX / (F32)mSize.mY : 1.0f;
+    }
     /*virtual*/ F32 getPixelAspectRatio() override { return 1.0f; }
     /*virtual*/ void setNativeAspectRatio(F32 ratio) override {}
 
-    U32 getAvailableVRAMMegabytes() override { return 4096; }
-
-    /*virtual*/ void *getPlatformWindow() override { return 0; }
+    /*virtual*/ void *getPlatformWindow() const override { return 0; }
     /*virtual*/ void bringToFront() override {}
 
     LLWindowHeadless(LLWindowCallbacks* callbacks,
         const std::string& title, const std::string& name,
         S32 x, S32 y,
         S32 width, S32 height,
-        U32 flags,  BOOL fullscreen, BOOL clear_background,
-        BOOL enable_vsync, BOOL use_gl, BOOL ignore_pixel_depth);
-    virtual ~LLWindowHeadless() = default;
+        U32 flags,  bool fullscreen, bool clear_background,
+        bool enable_vsync, bool use_gl, bool ignore_pixel_depth);
+    virtual ~LLWindowHeadless();
 
 private:
+    // Tracked virtual window state. Initialised from the constructor args
+    // (x/y/width/height) so tests can configure the virtual display through
+    // the normal LLWindowManager::createWindow path.
+    LLCoordScreen mPosition { 0, 0 };
+    LLCoordWindow mSize { 1024, 768 };
+    LLCoordWindow mCursorPos { 0, 0 };
+    LLCoordCommon mCursorDelta { 0, 0 };
+    bool mVisible = true;
+    bool mMinimized = false;
+    bool mMaximized = false;
+    bool mCursorHidden = false;
+    U32 mFSAASamples = 0;
 };
 
 class LLSplashScreenHeadless : public LLSplashScreen
 {
 public:
-    LLSplashScreenHeadless() = default;
-    virtual ~LLSplashScreenHeadless() = default;
+    LLSplashScreenHeadless() {}
+    virtual ~LLSplashScreenHeadless() {}
 
     /*virtual*/ void showImpl() override {}
     /*virtual*/ void updateImpl(const std::string& mesg) override {}

@@ -37,6 +37,12 @@ LLTextureAnim::LLTextureAnim()
     reset();
 }
 
+
+LLTextureAnim::~LLTextureAnim()
+{
+}
+
+
 void LLTextureAnim::reset()
 {
     mMode = 0;
@@ -48,38 +54,38 @@ void LLTextureAnim::reset()
     mRate = 1.f;
 }
 
-BOOL LLTextureAnim::equals(const LLTextureAnim &other) const
+bool LLTextureAnim::equals(const LLTextureAnim &other) const
 {
     if (mMode != other.mMode)
     {
-        return FALSE;
+        return false;
     }
     if (mFace != other.mFace)
     {
-        return FALSE;
+        return false;
     }
     if (mSizeX != other.mSizeX)
     {
-        return FALSE;
+        return false;
     }
     if (mSizeY != other.mSizeY)
     {
-        return FALSE;
+        return false;
     }
     if (mStart != other.mStart)
     {
-        return FALSE;
+        return false;
     }
     if (mLength != other.mLength)
     {
-        return FALSE;
+        return false;
     }
     if (mRate != other.mRate)
     {
-        return FALSE;
+        return false;
     }
 
-    return TRUE;
+    return true;
 }
 void LLTextureAnim::packTAMessage(LLMessageSystem *mesgsys) const
 {
@@ -145,11 +151,15 @@ void LLTextureAnim::unpackTAMessage(LLMessageSystem *mesgsys, const S32 block_nu
     htolememcpy(&mRate, data + 12, MVT_F32, sizeof(F32));
 }
 
-void LLTextureAnim::unpackTAMessage(LLDataPacker &dp)
+bool LLTextureAnim::unpackTAMessage(LLDataPacker &dp)
 {
-    S32 size;
+    S32 size = 0;
     U8 data[TA_BLOCK_SIZE];
-    dp.unpackBinaryData(data, size, "TextureAnimation");
+    if (!dp.unpackBinaryData(data, TA_BLOCK_SIZE, size, "TextureAnimation"))
+    {
+        mMode = 0;
+        return false;
+    }
     if (size != TA_BLOCK_SIZE)
     {
         if (size)
@@ -157,7 +167,7 @@ void LLTextureAnim::unpackTAMessage(LLDataPacker &dp)
             LL_WARNS() << "Bad size " << size << " for TA block, ignoring." << LL_ENDL;
         }
         mMode = 0;
-        return;
+        return true;
     }
 
     mMode = data[0];
@@ -167,6 +177,7 @@ void LLTextureAnim::unpackTAMessage(LLDataPacker &dp)
     htolememcpy(&mStart, data + 4, MVT_F32, sizeof(F32));
     htolememcpy(&mLength, data + 8, MVT_F32, sizeof(F32));
     htolememcpy(&mRate, data + 12, MVT_F32, sizeof(F32));
+    return true;
 }
 
 LLSD LLTextureAnim::asLLSD() const

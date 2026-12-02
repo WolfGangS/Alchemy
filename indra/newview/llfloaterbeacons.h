@@ -35,8 +35,9 @@ class LLFloaterBeacons final : public LLFloater
     friend class LLFloaterReg;
 
 public:
+    AL_VIEW_TYPE(LLFloaterBeacons, LLFloater);
 
-    /*virtual*/ BOOL postBuild();
+    bool postBuild() override;
 
     // Needed to make the floater visibility toggle the beacons.
     // Too bad we can't just add control_name="BeaconAlwaysOn" to the XML.

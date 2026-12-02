@@ -35,13 +35,15 @@ class LLUUID;
 class LLFloaterScriptDebug final : public LLMultiFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterScriptDebug, LLMultiFloater);
+
     LLFloaterScriptDebug(const LLSD& key);
     virtual ~LLFloaterScriptDebug();
-    virtual BOOL postBuild();
-    virtual void setVisible(BOOL visible);
+    virtual bool postBuild() override;
+    virtual void setVisible(bool visible) override;
     static void show(const LLUUID& object_id);
 
-    /*virtual*/ void closeFloater(bool app_quitting = false);
+    /*virtual*/ void closeFloater(bool app_quitting = false) override;
     static void addScriptLine(const std::string &utf8mesg, const std::string &user_name, const LLColor4& color, const LLUUID& source_id);
 
 protected:
@@ -54,12 +56,14 @@ protected:
 class LLFloaterScriptDebugOutput final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterScriptDebugOutput, LLFloater);
+
     LLFloaterScriptDebugOutput(const LLSD& object_id);
     ~LLFloaterScriptDebugOutput();
 
     void addLine(const std::string &utf8mesg, const std::string &user_name, const LLColor4& color);
 
-    virtual BOOL postBuild();
+    virtual bool postBuild() override;
 
 protected:
     LLTextEditor* mHistoryEditor;

@@ -4,7 +4,7 @@
  *
  * $LicenseInfo:firstyear=2007&license=viewerlgpl$
  * Second Life Viewer Source Code
- * Copyright (C) 2010, Linden Research, Inc.
+ * Copyright (C) 2026, Linden Research, Inc.
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -26,98 +26,47 @@
 
 #include "llviewerprecompiledheaders.h"
 
-#ifdef INCLUDE_VLD
-#include "vld.h"
-#endif
-#include "llwin32headerslean.h"
-
-#include "llwindowwin32.h" // *FIX: for setting gIconResource.
-
 #include "llappviewerwin32.h"
 
-#include "llgl.h"
+#include "alcrashreporter.h"
+
+#if !LL_SDL_WINDOW
+#include "llwindowwin32.h" // for gIconResource, set in the native WINMAIN below
+#endif
+
 #include "res/resource.h" // *FIX: for setting gIconResource.
 
-#include <fcntl.h>      //_O_APPEND
-#include <io.h>         //_open_osfhandle()
 #include <WERAPI.H>     // for WerAddExcludedApplication()
-#include <process.h>    // _spawnl()
-#include <tchar.h>      // For TCHAR support
 
+#include "altimerresolutionscope.h"
 #include "llviewercontrol.h"
 #include "lldxhardware.h"
 
-#ifdef LL_NVAPI
 #include "nvapi/nvapi.h"
 #include "nvapi/NvApiDriverSettings.h"
-#endif
 
 #include <stdlib.h>
 
-#include "llweb.h"
-
-#include "llviewernetwork.h"
 #include "llmd5.h"
 #include "llfindlocale.h"
 
 #include "llcommandlineparser.h"
-#include "lltrans.h"
 
 #ifndef LL_RELEASE_FOR_DOWNLOAD
 #include "llwindebug.h"
 #endif
 
-#include "stringize.h"
 #include "lldir.h"
-#include "llerrorcontrol.h"
 
-#include <fstream>
 #include <exception>
 
-// Sentry (https://sentry.io) crash reporting tool
-#if defined(AL_SENTRY)
-#include <sentry.h>
+// Velopack installer and update framework
+#if LL_VELOPACK
+#include "llvelopack.h"
 #endif
+#include "llversioninfovars.h"
 
-namespace
-{
-    void (*gOldTerminateHandler)() = NULL;
-}
-
-static void exceptionTerminateHandler()
-{
-    // reinstall default terminate() handler in case we re-terminate.
-    if (gOldTerminateHandler) std::set_terminate(gOldTerminateHandler);
-    // treat this like a regular viewer crash, with nice stacktrace etc.
-    long *null_ptr;
-    null_ptr = 0;
-    *null_ptr = 0xDEADBEEF; //Force an exception that will trigger breakpad.
-
-    // we've probably been killed-off before now, but...
-    gOldTerminateHandler(); // call old terminate() handler
-}
-
-LONG WINAPI catchallCrashHandler(EXCEPTION_POINTERS * /*ExceptionInfo*/)
-{
-    LL_WARNS() << "Hit last ditch-effort attempt to catch crash." << LL_ENDL;
-    exceptionTerminateHandler();
-    return 0;
-}
-
-// *FIX:Mani - This hack is to fix a linker issue with libndofdev.lib
-// The lib was compiled under VS2005 - in VS2003 we need to remap assert
-#ifdef LL_DEBUG
-#ifdef LL_MSVC7
-extern "C" {
-    void _wassert(const wchar_t * _Message, const wchar_t *_File, unsigned _Line)
-    {
-        LL_ERRS() << _Message << LL_ENDL;
-    }
-}
-#endif
-#endif
-
-const std::string LLAppViewerWin32::sWindowClass = "Alchemy";
+extern bool gGPUBenchmarkMode;
 
 // Create app mutex creates a unique global windows object.
 // If the object can be created it returns true, otherwise
@@ -133,18 +82,12 @@ bool create_app_mutex()
     LPCWSTR unique_mutex_name = L"AlchemyAppMutex";
     HANDLE hMutex;
     hMutex = CreateMutex(NULL, TRUE, unique_mutex_name);
-    if(GetLastError() == ERROR_ALREADY_EXISTS)
+    if (GetLastError() == ERROR_ALREADY_EXISTS)
     {
         result = false;
     }
     return result;
 }
-
-#ifdef LL_NVAPI
-
-#define ALWSTR_SIZE(inwstr) ((inwstr.size() + 1) * sizeof(wchar_t))
-
-static std::wstring NVAPI_APPNAME = TEXT("Alchemy Viewer");
 
 /*
     This function is used to print to the command line a text message
@@ -152,7 +95,7 @@ static std::wstring NVAPI_APPNAME = TEXT("Alchemy Viewer");
 */
 void nvapi_error(NvAPI_Status status)
 {
-    NvAPI_ShortString szDesc = { 0 };
+    NvAPI_ShortString szDesc = {0};
     NvAPI_GetErrorMessage(status, szDesc);
     LL_WARNS() << "nvapi error: " << szDesc << LL_ENDL;
 
@@ -170,11 +113,11 @@ void ll_nvapi_init(NvDRSSessionHandle hSession)
         return;
     }
 
-    NvAPI_UnicodeString profile_name = {};
-    memcpy_s(profile_name, sizeof(profile_name), NVAPI_APPNAME.c_str(), ALWSTR_SIZE(NVAPI_APPNAME));
-
+    NvAPI_UnicodeString profile_name;
+    std::wstring w_app_name = TEXT("Alchemy Viewer");
+    wsprintf(reinterpret_cast<wchar_t*>(profile_name), L"%s", w_app_name.c_str());
     NvDRSProfileHandle hProfile = 0;
-    // Check if we already have a Alchmey Viewer profile
+    // (3) Check if we already have an application profile for the viewer
     status = NvAPI_DRS_FindProfileByName(hSession, profile_name, &hProfile);
     if (status != NVAPI_OK && status != NVAPI_PROFILE_NOT_FOUND)
     {
@@ -183,13 +126,13 @@ void ll_nvapi_init(NvDRSSessionHandle hSession)
     }
     else if (status == NVAPI_PROFILE_NOT_FOUND)
     {
-        // Don't have a Alchemy Viewer profile yet - create one
+        // Don't have an application profile yet - create one
         LL_INFOS() << "Creating Alchemy Viewer profile for NVIDIA driver" << LL_ENDL;
 
         NVDRS_PROFILE profileInfo;
         profileInfo.version = NVDRS_PROFILE_VER;
         profileInfo.isPredefined = 0;
-        memcpy_s(profileInfo.profileName, sizeof(profileInfo.profileName), NVAPI_APPNAME.c_str(), ALWSTR_SIZE(NVAPI_APPNAME));
+        wsprintf(reinterpret_cast<wchar_t*>(profileInfo.profileName), L"%s", w_app_name.c_str());
 
         status = NvAPI_DRS_CreateProfile(hSession, &profileInfo, &hProfile);
         if (status != NVAPI_OK)
@@ -239,15 +182,14 @@ void ll_nvapi_init(NvDRSSessionHandle hSession)
         }
     }
 
-    // Check if current exe is part of the profile
+    // (4) Check if current exe is part of the profile
     std::string exe_name = gDirUtilp->getExecutableFilename();
     NVDRS_APPLICATION profile_application = {};
     profile_application.version = NVDRS_APPLICATION_VER;
 
-    std::wstring w_exe_name = ll_convert_string_to_wide(exe_name);
-    size_t w_exe_bytes = ALWSTR_SIZE(w_exe_name);
-    NvAPI_UnicodeString profile_app_name = {};
-    memcpy_s(profile_app_name, sizeof(profile_app_name), w_exe_name.c_str(), w_exe_bytes);
+    std::wstring w_exe_name = ll_convert<std::wstring>(exe_name);
+    NvAPI_UnicodeString profile_app_name;
+    wsprintf(reinterpret_cast<wchar_t*>(profile_app_name), L"%s", w_exe_name.c_str());
 
     status = NvAPI_DRS_GetApplicationInfo(hSession, hProfile, profile_app_name, &profile_application);
     if (status != NVAPI_OK && status != NVAPI_EXECUTABLE_NOT_FOUND)
@@ -257,16 +199,16 @@ void ll_nvapi_init(NvDRSSessionHandle hSession)
     }
     else if (status == NVAPI_EXECUTABLE_NOT_FOUND)
     {
-        LL_INFOS() << "Creating application for " << exe_name << " for NVIDIA driver" << LL_ENDL;
+        LL_INFOS() << "Creating application for " << exe_name << " for NVIDIA application profile" << LL_ENDL;
 
         // Add this exe to the profile
         NVDRS_APPLICATION application = {};
         application.version = NVDRS_APPLICATION_VER;
         application.isPredefined = 0;
-        memcpy_s(application.appName, sizeof(application.appName), w_exe_name.c_str(), w_exe_bytes);
-        memcpy_s(application.launcher, sizeof(application.launcher), w_exe_name.c_str(), w_exe_bytes);
-
-        memcpy_s(application.userFriendlyName, sizeof(application.userFriendlyName), TEXT(LL_VIEWER_CHANNEL), sizeof(TEXT(LL_VIEWER_CHANNEL)));
+        wsprintf(reinterpret_cast<wchar_t*>(application.appName), L"%s", w_exe_name.c_str());
+        wsprintf(reinterpret_cast<wchar_t*>(application.launcher), L"%s", w_exe_name.c_str());
+        wsprintf(reinterpret_cast<wchar_t*>(application.userFriendlyName), L"%s", w_app_name.c_str());
+        wsprintf(reinterpret_cast<wchar_t*>(application.fileInFolder), L"%s", "");
 
         status = NvAPI_DRS_CreateApplication(hSession, hProfile, &application);
         if (status != NVAPI_OK)
@@ -275,7 +217,7 @@ void ll_nvapi_init(NvDRSSessionHandle hSession)
             return;
         }
 
-        // apply our changes to the system
+        // Save application in case we added one
         status = NvAPI_DRS_SaveSettings(hSession);
         if (status != NVAPI_OK)
         {
@@ -300,7 +242,50 @@ void ll_nvapi_init(NvDRSSessionHandle hSession)
         return;
     }
 }
-#endif
+
+void* ll_nvapi_session_create()
+{
+    NvDRSSessionHandle hSession = 0;
+    static LLCachedControl<bool> use_nv_api(gSavedSettings, "NvAPICreateApplicationProfile", true);
+    if (use_nv_api)
+    {
+        NvAPI_Status status;
+
+        // Initialize NVAPI
+        status = NvAPI_Initialize();
+
+        if (status == NVAPI_OK)
+        {
+            // Create the session handle to access driver settings
+            status = NvAPI_DRS_CreateSession(&hSession);
+            if (status != NVAPI_OK)
+            {
+                nvapi_error(status);
+                hSession = 0;
+            }
+            else
+            {
+                //override driver setting as needed
+                ll_nvapi_init(hSession);
+            }
+        }
+    }
+    return hSession;
+}
+
+void ll_nvapi_session_destroy(void* session)
+{
+    // (NVAPI) (6) We clean up. This is analogous to doing a free()
+    if (session)
+    {
+        NvAPI_DRS_DestroySession(reinterpret_cast<NvDRSSessionHandle>(session));
+    }
+}
+
+// When USE_SDL_WINDOW is enabled on Windows the exe entry point is SDL's
+// generated wWinMain in llappviewersdl.cpp (SDL_MAIN_USE_CALLBACKS), which
+// drives LLAppViewerWin32 through the SDL_App* callbacks instead.
+#if !LL_SDL_WINDOW
 
 //#define DEBUGGING_SEH_FILTER 1
 #if DEBUGGING_SEH_FILTER
@@ -314,16 +299,47 @@ int APIENTRY WINMAIN(HINSTANCE hInstance,
                      PWSTR     pCmdLine,
                      int       nCmdShow)
 {
+#if LL_VELOPACK
+    // Velopack MUST be initialized first - it may handle install/uninstall
+    // commands and exit the process before we do anything else.
+    if (!velopack_initialize())
+    {
+        // Obsolete? Always return true
+        // Velopack handled the invocation (install/uninstall hook)
+        return 0;
+    }
+#endif
+
     // Call Tracy first thing to have it allocate memory
     // https://github.com/wolfpld/tracy/issues/196
     LL_PROFILER_FRAME_END;
     LL_PROFILER_SET_THREAD_NAME("App");
 
+    // The crash reporter next, so that whatever crashes from here on is
+    // reported: it needs only the viewer's directories. After Velopack, which
+    // may be replacing the crash handler's executable. Whether the command
+    // line turns it off is read here, the settings that hold it coming later.
+    {
+        std::vector<std::string> arguments;
+        int argc = 0;
+        if (LPWSTR* argw = CommandLineToArgvW(GetCommandLineW(), &argc))
+        {
+            for (int i = 1; i < argc; ++i)
+            {
+                arguments.push_back(ll_convert_wide_to_string(argw[i]));
+            }
+            LocalFree(argw);
+        }
+        LLAppViewer::initAppDirs();
+        ALCrashReporter::start(!ALCrashReporter::crashLoggerDisabledBy(arguments));
+    }
+    LLAppViewer::installTerminateHandler();
+
     const S32 MAX_HEAPS = 255;
     DWORD heap_enable_lfh_error[MAX_HEAPS];
     S32 num_heaps = 0;
 
-#if WINDOWS_CRT_MEM_CHECKS && !INCLUDE_VLD
+#if WINDOWS_CRT_MEM_CHECKS
     _CrtSetDbgFlag ( _CRTDBG_ALLOC_MEM_DF | _CRTDBG_LEAK_CHECK_DF ); // dump memory leaks on exit
 #elif 0
     // Experimental - enable the low fragmentation heap
@@ -350,41 +366,41 @@ int APIENTRY WINMAIN(HINSTANCE hInstance,
 #endif
 #endif
 
+    // *FIX: global
+    gIconResource = MAKEINTRESOURCE(IDI_LL_ICON);
+
+    // Benchmark subprocess mode before full init for LLFeatureManager::loadGPUClass().
+    {
+        std::wstring cmdLineStr(pCmdLine ? pCmdLine : L"");
+        if (cmdLineStr.find(L"--gpubenchmark") != std::wstring::npos)
+        {
+            gGPUBenchmarkMode = true;
+        }
+    }
+
+    // A crash of the last run waiting for an answer is asked about before
+    // anything else can crash. The benchmark child asks nothing: its parent
+    // does.
+    if (!gGPUBenchmarkMode)
+    {
+        ALCrashReporter::askAfterHeldCrash();
+    }
+    ALCrashReporter::probe("main");
+
     LLAppViewerWin32* viewer_app_ptr = new LLAppViewerWin32(ll_convert_wide_to_string(pCmdLine).c_str());
 
-    gOldTerminateHandler = std::set_terminate(exceptionTerminateHandler);
-
     // Set a debug info flag to indicate if multiple instances are running.
-    bool found_other_instance = !create_app_mutex();
+    bool found_other_instance = gGPUBenchmarkMode || !create_app_mutex();
     gDebugInfo["FoundOtherInstanceAtStartup"] = LLSD::Boolean(found_other_instance);
 
     bool ok = viewer_app_ptr->init();
-    if(!ok)
+    if (!ok)
     {
         LL_WARNS() << "Application init failed." << LL_ENDL;
         return -1;
     }
 
-#ifdef LL_NVAPI
-    // Initialize NVAPI
-    NvAPI_Status nvStatus = NvAPI_Initialize();
-    NvDRSSessionHandle nvhSession = 0;
-
-    if (nvStatus == NVAPI_OK)
-    {
-        // Create the session handle to access driver settings
-        nvStatus = NvAPI_DRS_CreateSession(&nvhSession);
-        if (nvStatus != NVAPI_OK)
-        {
-            nvapi_error(nvStatus);
-        }
-        else
-        {
-            //override driver setting as needed
-            ll_nvapi_init(nvhSession);
-        }
-    }
-#endif
+    NvDRSSessionHandle hSession = reinterpret_cast<NvDRSSessionHandle>(ll_nvapi_session_create());
 
     // Have to wait until after logging is initialized to display LFH info
     if (num_heaps > 0)
@@ -422,7 +438,7 @@ int APIENTRY WINMAIN(HINSTANCE hInstance,
         }
 #endif
 
-        gGLActive = TRUE;
+        gGLActive = true;
 
         viewer_app_ptr->cleanup();
 
@@ -442,28 +458,8 @@ int APIENTRY WINMAIN(HINSTANCE hInstance,
     delete viewer_app_ptr;
     viewer_app_ptr = NULL;
 
-#ifdef LL_NVAPI
-    // (NVAPI) (6) We clean up. This is analogous to doing a free()
-    if (nvhSession)
-    {
-        NvAPI_DRS_DestroySession(nvhSession);
-        nvhSession = 0;
-    }
-
-    if (nvStatus == NVAPI_OK)
-    {
-        nvStatus = NvAPI_Unload();
-        if (nvStatus != NVAPI_OK)
-        {
-            nvapi_error(nvStatus);
-        }
-    }
-
-#endif
-
-#if defined(AL_SENTRY)
-    sentry_close();
-#endif
+    ll_nvapi_session_destroy(hSession);
+    hSession = 0;
 
     return 0;
 }
@@ -489,17 +485,25 @@ int APIENTRY wWinMain(HINSTANCE hInstance,
 }
 #endif
 
-void LLAppViewerWin32::disableWinErrorReporting()
+#endif // !LL_SDL_WINDOW
+
+void LLAppViewerWin32::setWinErrorReportingExcluded(bool excluded)
 {
     std::string executable_name = gDirUtilp->getExecutableFilename();
+    std::wstring wide_name = ll_convert<std::wstring>(executable_name);
 
-    if( S_OK == WerRemoveExcludedApplication( ll_convert_string_to_wide(executable_name).c_str(), FALSE ) )
+    const char* call = excluded ? "WerAddExcludedApplication" : "WerRemoveExcludedApplication";
+    HRESULT result = excluded ? WerAddExcludedApplication(wide_name.c_str(), FALSE)
+                              : WerRemoveExcludedApplication(wide_name.c_str(), FALSE);
+    if (S_OK == result)
     {
-        LL_INFOS() << "WerRemoveExcludedApplication() succeeded for " << executable_name << LL_ENDL;
+        LL_INFOS() << call << "() succeeded for " << executable_name << LL_ENDL;
     }
     else
     {
-        LL_INFOS() << "WerRemoveExcludedApplication() failed for " << executable_name << LL_ENDL;
+        // Removing an entry that is not there is the usual way here.
+        LL_INFOS() << call << "() returned 0x" << std::hex << result << std::dec
+                   << " for " << executable_name << LL_ENDL;
     }
 }
 
@@ -588,22 +592,19 @@ bool LLAppViewerWin32::init()
 {
     // Platform specific initialization.
 
-    // Turn off Windows Error Reporting
-    // (Don't send our data to Microsoft--at least until we are Logo approved and have a way
-    // of getting the data back from them.)
-    //
-    // LL_INFOS() << "Turning off Windows error reporting." << LL_ENDL;
-    disableWinErrorReporting();
+    // What a sleep, a wait's timeout or a timed condition variable of the
+    // system's own rounds to, for the whole run.
+    mTimerResolution = std::make_unique<ALTimerResolutionScope>(1);
 
 #ifndef LL_RELEASE_FOR_DOWNLOAD
     // Merely requesting the LLSingleton instance initializes it.
     LLWinDebug::instance();
 #endif
 
-    LLAppViewer* pApp = LLAppViewer::instance();
-    pApp->initCrashReporting();
-
     bool success = LLAppViewer::init();
+
+    // Enable WER for this process. This is a no-op if WER is not available.
+    setWinErrorReportingExcluded(false);
 
     return success;
 }
@@ -613,27 +614,34 @@ bool LLAppViewerWin32::cleanup()
     bool result = LLAppViewer::cleanup();
 
     gDXHardware.cleanup();
+    cleanupConsole();
 
-    if (mIsConsoleAllocated)
-    {
-        FreeConsole();
-        mIsConsoleAllocated = false;
-    }
+    mTimerResolution.reset();
 
     return result;
 }
 
-void LLAppViewerWin32::setCrashUserMetadata(const LLUUID& user_id, const std::string& avatar_name)
+bool LLAppViewerWin32::initWindow()
 {
-#if defined(AL_SENTRY)
-    if (mSentryInitialized)
+    // This is a workaround/hotfix for a change in Windows 11 24H2 (and possibly later)
+    // Where the window width and height need to correctly reflect an available FullScreen size
+    if (gSavedSettings.getBOOL("FullScreen"))
     {
-        sentry_value_t user = sentry_value_new_object();
-        sentry_value_set_by_key(user, "id", sentry_value_new_string(user_id.asString().c_str()));
-        sentry_value_set_by_key(user, "username", sentry_value_new_string(avatar_name.c_str()));
-        sentry_set_user(user);
+        DEVMODE dev_mode;
+        ::ZeroMemory(&dev_mode, sizeof(DEVMODE));
+        dev_mode.dmSize = sizeof(DEVMODE);
+        if (EnumDisplaySettings(NULL, ENUM_CURRENT_SETTINGS, &dev_mode))
+        {
+            gSavedSettings.setU32("WindowWidth", dev_mode.dmPelsWidth);
+            gSavedSettings.setU32("WindowHeight", dev_mode.dmPelsHeight);
+        }
+        else
+        {
+            LL_WARNS("AppInit") << "Unable to set WindowWidth and WindowHeight for FullScreen mode" << LL_ENDL;
+        }
     }
-#endif
+
+    return LLAppViewer::initWindow();
 }
 
 void LLAppViewerWin32::initLoggingAndGetLastDuration()
@@ -644,8 +652,20 @@ void LLAppViewerWin32::initLoggingAndGetLastDuration()
 void LLAppViewerWin32::initConsole()
 {
     // pop up debug console
-    mIsConsoleAllocated = create_console();
+    if (!gGPUBenchmarkMode)
+    {
+        mIsConsoleAllocated = create_console();
+    }
     return LLAppViewer::initConsole();
+}
+
+void LLAppViewerWin32::cleanupConsole()
+{
+    if (mIsConsoleAllocated)
+    {
+        FreeConsole();
+        mIsConsoleAllocated = false;
+    }
 }
 
 void write_debug_dx(const char* str)
@@ -662,39 +682,10 @@ void write_debug_dx(const std::string& str)
 
 bool LLAppViewerWin32::initHardwareTest()
 {
-    //
-    // Do driver verification and initialization based on DirectX
-    // hardware polling and driver versions
-    //
-    if (FALSE == gSavedSettings.getBOOL("NoHardwareProbe"))
-    {
-        LLSplashScreen::update(LLTrans::getString("StartupDetectingHardware"));
-
-        LL_DEBUGS("AppInit") << "Attempting to poll DirectX for hardware info" << LL_ENDL;
-        gDXHardware.setWriteDebugFunc(write_debug_dx);
-        gDXHardware.updateVRAM();
-        LL_DEBUGS("AppInit") << "Done polling DXGI for vram info" << LL_ENDL;
-
-        // Disable so debugger can work
-        std::string splash_msg;
-        LLStringUtil::format_map_t args;
-        args["[APP_NAME]"] = LLAppViewer::instance()->getSecondLifeTitle();
-        splash_msg = LLTrans::getString("StartupLoading", args);
-
-        LLSplashScreen::update(splash_msg);
-    }
-
     if (!restoreErrorTrap())
     {
-        LL_WARNS("AppInit") << " Someone took over my exception handler (post hardware probe)!" << LL_ENDL;
+        LL_WARNS("AppInit") << " Someone took over my exception handler!" << LL_ENDL;
     }
-
-    if (gGLManager.mVRAM == 0)
-    {
-        gGLManager.mVRAM = gDXHardware.getVRAM();
-    }
-
-    LL_INFOS("AppInit") << "Detected VRAM: " << gGLManager.mVRAM << LL_ENDL;
 
     return true;
 }
@@ -738,58 +729,248 @@ bool LLAppViewerWin32::restoreErrorTrap()
     return true; // we don't check for handler collisions on windows, so just say they're ok
 }
 
-void LLAppViewerWin32::initCrashReporting(bool reportFreeze)
-{
-#if defined(AL_SENTRY)
-    sentry_options_t* options = sentry_options_new();
-    sentry_options_set_dsn(options, SENTRY_DSN);
-    sentry_options_set_release(options, LL_VIEWER_CHANNEL_AND_VERSION);
-
-    std::string crashpad_path = gDirUtilp->getExpandedFilename(LL_PATH_EXECUTABLE, "crashpad_handler.exe");
-    sentry_options_set_handler_pathw(options, ll_convert_string_to_wide(crashpad_path).c_str());
-
-    std::string database_path = gDirUtilp->getExpandedFilename(LL_PATH_LOGS, "sentry");
-    sentry_options_set_database_pathw(options, ll_convert_string_to_wide(database_path).c_str());
-
-    std::string logfile_path = gDirUtilp->getExpandedFilename(LL_PATH_LOGS, "Alchemy.log");
-    sentry_options_add_attachmentw(options, ll_convert_string_to_wide(logfile_path).c_str());
-
-    mSentryInitialized = (sentry_init(options) == 0);
-    if (mSentryInitialized)
-    {
-        LL_INFOS() << "Successfully initialized Sentry" << LL_ENDL;
-    }
-    else
-    {
-        LL_WARNS() << "Failed to initialize Sentry" << LL_ENDL;
-    }
-#endif
-}
-
 //virtual
 bool LLAppViewerWin32::sendURLToOtherInstance(const std::string& url)
 {
     wchar_t window_class[256]; /* Flawfinder: ignore */   // Assume max length < 255 chars.
-    mbstowcs(window_class, sWindowClass.c_str(), 255);
+    mbstowcs(window_class, sWindowClass, 255);
     window_class[255] = 0;
     // Use the class instead of the window name.
     HWND other_window = FindWindow(window_class, NULL);
 
     if (other_window != NULL)
     {
-        LL_DEBUGS() << "Found other window with the name '" << getWindowTitle() << "'" << LL_ENDL;
+        LL_DEBUGS("AppInit") << "Found other window with the name '" << getWindowTitle() << "'" << LL_ENDL;
         COPYDATASTRUCT cds;
         const S32 SLURL_MESSAGE_TYPE = 0;
         cds.dwData = SLURL_MESSAGE_TYPE;
-        cds.cbData = url.length() + 1;
+        cds.cbData = static_cast<DWORD>(url.length()) + 1;
         cds.lpData = (void*)url.c_str();
 
         LRESULT msg_result = SendMessage(other_window, WM_COPYDATA, NULL, (LPARAM)&cds);
-        LL_DEBUGS() << "SendMessage(WM_COPYDATA) to other window '"
+        LL_DEBUGS("AppInit") << "SendMessage(WM_COPYDATA) to other window '"
                  << getWindowTitle() << "' returned " << msg_result << LL_ENDL;
         return true;
     }
     return false;
+}
+
+bool LLAppViewerWin32::sendShutdownToOtherInstances(const std::wstring& install_dir)
+{
+    // Velopack installs viewer like this:
+    // %appdata%\Local\ChannelNameViewer\Update.exe // which is our uninstaller
+    // %appdata%\Local\ChannelNameViewer\SecondLifeViewer.exe // wrapper, redirects to main executable
+    // %appdata%\Local\ChannelNameViewer\current\SecondLifeViewer.exe // main executable
+    // For reliability don't expect install_dir to be actually in the base path, strip 'current'
+
+    const std::wstring current_suffix = L"\\current";
+    std::wstring normalized_path(install_dir);
+    if (normalized_path.length() >= current_suffix.length() &&
+        _wcsicmp(normalized_path.c_str() + normalized_path.length() - current_suffix.length(),
+            current_suffix.c_str()) == 0)
+    {
+        normalized_path.resize(normalized_path.length() - current_suffix.length());
+    }
+
+    wchar_t window_class[256]; // Assume max length < 255 chars.
+    mbstowcs(window_class, sWindowClass, 255);
+    window_class[255] = 0;
+
+    // Normalize the directory path
+    wchar_t our_dir_normalized[MAX_PATH];
+    wchar_t* file_part = nullptr;
+    DWORD result = GetFullPathNameW(normalized_path.c_str(), MAX_PATH, our_dir_normalized, &file_part);
+    if (result == 0 || result >= MAX_PATH)
+    {
+        LL_WARNS() << "Failed to normalize our executable path" << LL_ENDL;
+        return false;
+    }
+
+    // Remove trailing backslash if present
+    size_t dir_len = wcslen(our_dir_normalized);
+    if (dir_len > 0 && our_dir_normalized[dir_len - 1] == L'\\')
+    {
+        our_dir_normalized[dir_len - 1] = L'\0';
+        dir_len--;
+    }
+
+    // This message is meant for velopack, so we don't expect to have
+    // a window of our own, store any matching windows.
+    struct EnumData
+    {
+        const wchar_t* target_class;
+        const wchar_t* our_dir_normalized;
+        std::vector<HWND> found_windows;
+    };
+
+    EnumData enum_data;
+    enum_data.target_class = window_class;
+    enum_data.our_dir_normalized = our_dir_normalized;
+
+    // Callback function to find all matching windows
+    auto find_windows_callback = [](HWND hwnd, LPARAM lParam) -> BOOL
+    {
+        EnumData* data = reinterpret_cast<EnumData*>(lParam);
+        wchar_t class_name[256];
+
+        if (GetClassName(hwnd, class_name, 256) > 0)
+        {
+            if (wcscmp(class_name, data->target_class) == 0)
+            {
+                // Get the process ID for this window
+                DWORD process_id = 0;
+                GetWindowThreadProcessId(hwnd, &process_id);
+
+                // Open the process to query its executable path
+                HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id);
+                if (hProcess)
+                {
+                    wchar_t exe_path[MAX_PATH];
+                    DWORD size = MAX_PATH;
+                    if (QueryFullProcessImageNameW(hProcess, 0, exe_path, &size))
+                    {
+                        // Normalize the other process's path
+                        wchar_t other_dir_normalized[MAX_PATH];
+                        wchar_t* other_file_part = nullptr;
+                        DWORD result = GetFullPathNameW(exe_path, MAX_PATH, other_dir_normalized, &other_file_part);
+
+                        if (result > 0 && result < MAX_PATH)
+                        {
+                            // Remove the filename part to get just the directory
+                            // We are doing this to avoid incidents, like having
+                            // multiple viewer version exes in the same folder.
+                            if (other_file_part)
+                            {
+                                *other_file_part = L'\0';
+                            }
+
+                            // Remove trailing backslash if present
+                            size_t other_dir_len = wcslen(other_dir_normalized);
+                            if (other_dir_len > 0 && other_dir_normalized[other_dir_len - 1] == L'\\')
+                            {
+                                other_dir_normalized[other_dir_len - 1] = L'\0';
+                                other_dir_len--;
+                            }
+
+                            // Strip "\current" suffix if present to normalize comparison
+                            // This handles both release (with \current) and debug builds (without)
+                            const std::wstring current_suffix = L"\\current";
+                            if (other_dir_len >= current_suffix.length())
+                            {
+                                size_t offset = other_dir_len - current_suffix.length();
+                                if (_wcsicmp(other_dir_normalized + offset, current_suffix.c_str()) == 0)
+                                {
+                                    other_dir_normalized[offset] = L'\0';
+                                }
+                            }
+
+                            // Compare directories (case-insensitive)
+                            if (_wcsicmp(other_dir_normalized, data->our_dir_normalized) == 0)
+                            {
+                                data->found_windows.push_back(hwnd);
+                            }
+                        }
+                    }
+                    CloseHandle(hProcess);
+                }
+            }
+        }
+
+        return TRUE; // Continue enumeration
+    };
+
+    // Find all matching windows and send shutdown messages
+    EnumWindows(find_windows_callback, reinterpret_cast<LPARAM>(&enum_data));
+
+    if (enum_data.found_windows.empty())
+    {
+        LL_DEBUGS("AppInit") << "No other instances found" << LL_ENDL;
+        return false;
+    }
+
+    LL_INFOS("AppInit") << "Found " << (S32)(enum_data.found_windows.size()) << " other instance(s), sending shutdown messages" << LL_ENDL;
+
+    // Get our own process ID to include in the message
+    DWORD our_process_id = GetCurrentProcessId();
+
+    constexpr UINT timeout_ms = 2000; // 2s. Viewer's message thread is supposed to be fast.
+    for (HWND other_window : enum_data.found_windows)
+    {
+        if (IsWindow(other_window))
+        {
+            DWORD_PTR result = 0;
+            LRESULT send_result = SendMessageTimeout(
+                other_window,
+                WM_POST_UNINSTALL_,
+                static_cast<WPARAM>(our_process_id),
+                static_cast<LPARAM>(WM_POST_UNINSTALL_MSG_SHUTDOWN),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                timeout_ms,
+                &result
+            );
+
+            if (send_result == 0)
+            {
+                DWORD error = GetLastError();
+                if (error == ERROR_TIMEOUT)
+                {
+                    LL_WARNS("AppInit") << "Shutdown message timed out for window " << std::hex << other_window << std::dec << LL_ENDL;
+                }
+                else
+                {
+                    LL_WARNS("AppInit") << "Failed to send shutdown message to window " << std::hex << other_window
+                        << ", error: " << error << std::dec << LL_ENDL;
+                }
+
+                PostMessage(other_window, WM_CLOSE, 0, 0);
+            }
+            else
+            {
+                LL_DEBUGS("AppInit") << "Shutdown message sent successfully to window " << std::hex << other_window << std::dec << LL_ENDL;
+            }
+        }
+    }
+
+    // Poll for up to 30 seconds, checking every 5 seconds
+    const S32 MAX_WAIT_TIME_MS = 60000; // 30 seconds
+    const S32 POLL_INTERVAL_MS = 5000;  // 5 seconds
+    S32 elapsed_time_ms = 0;
+    size_t still_open_count = enum_data.found_windows.size();
+
+    while (elapsed_time_ms < MAX_WAIT_TIME_MS)
+    {
+        LL_INFOS("AppInit") << "Waiting for " << (S32)still_open_count << " instance(s) to close... ("
+            << (S32)(elapsed_time_ms / 1000) << "s elapsed)" << LL_ENDL;
+
+        ms_sleep(POLL_INTERVAL_MS);
+        elapsed_time_ms += POLL_INTERVAL_MS;
+
+        // Check if the specific windows we found still exist
+        // Don't enumerate all windows for new ones, assume that
+        // no instances were reused and assume user won't open
+        // the app again. For now just check our list.
+        still_open_count = 0;
+        for (HWND hwnd : enum_data.found_windows)
+        {
+            if (IsWindow(hwnd))
+            {
+                still_open_count++;
+            }
+        }
+
+        if (still_open_count == 0)
+        {
+            LL_INFOS("AppInit") << "All other instances have closed after " << (S32)(elapsed_time_ms / 1000) << " seconds" << LL_ENDL;
+            return false;
+        }
+    }
+
+    if (still_open_count != 0)
+    {
+        LL_WARNS("AppInit") << "Proceeding with uninstall with " << (S32)still_open_count << " instance(s) still open." << LL_ENDL;
+    }
+
+    return true;
 }
 
 

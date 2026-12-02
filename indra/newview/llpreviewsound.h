@@ -32,13 +32,15 @@
 class LLPreviewSound final : public LLPreview
 {
 public:
+    AL_VIEW_TYPE(LLPreviewSound, LLPreview);
+
     LLPreviewSound(const LLSD& key);
 
     static void playSound( void* userdata );
     static void auditionSound( void* userdata );
 
 protected:
-    /* virtual */ BOOL  postBuild();
+    bool postBuild() override;
 };
 
 #endif  // LL_LLPREVIEWSOUND_H

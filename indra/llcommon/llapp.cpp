@@ -37,8 +37,7 @@
 #endif
 
 #include "llcommon.h"
-#include "llapr.h"
-#include "llerrorcontrol.h"
+
 #include "llframetimer.h"
 #include "lllivefile.h"
 #include "llmemory.h"
@@ -52,15 +51,7 @@
 
 //
 // Signal handling
-//
-// Windows uses structured exceptions, so it's handled a bit differently.
-//
-#if LL_WINDOWS
-#include "llwin32headerslean.h"
-
-LONG WINAPI default_windows_exception_handler(struct _EXCEPTION_POINTERS *exception_infop);
-BOOL ConsoleCtrlHandler(DWORD fdwCtrlType);
-#else
+#ifndef LL_WINDOWS
 # include <signal.h>
 # include <unistd.h> // for fork()
 void setup_signals();
@@ -79,30 +70,24 @@ S32 LL_HEARTBEAT_SIGNAL = SIGUSR2;
 S32 LL_SMACKDOWN_SIGNAL = (SIGRTMAX >= 0) ? (SIGRTMAX-1) : SIGUSR1;
 S32 LL_HEARTBEAT_SIGNAL = (SIGRTMAX >= 0) ? (SIGRTMAX-0) : SIGUSR2;
 # endif // LL_DARWIN
-#endif // LL_WINDOWS
+#endif // !LL_WINDOWS
 
 // the static application instance
 LLApp* LLApp::sApplication = NULL;
 
 // Allows the generation of core files for post mortem under gdb
 // and disables crashlogger
-BOOL LLApp::sDisableCrashlogger = FALSE;
-
-// Local flag for whether or not to do logging in signal handlers.
-//static
-BOOL LLApp::sLogInSignal = FALSE;
+bool LLApp::sDisableCrashlogger = false;
 
 // static
 // Keeps track of application status
 LLScalarCond<LLApp::EAppStatus> LLApp::sStatus{LLApp::APP_STATUS_STOPPED};
 LLAppErrorHandler LLApp::sErrorHandler = NULL;
 
+bool gDisconnected = false;
 
 LLApp::LLApp()
 {
-    assert_main_thread();       // Make sure we record the main thread
-    on_main_thread();           // Make sure we record the main thread
-
     // Set our status to running
     setStatus(APP_STATUS_RUNNING);
 
@@ -124,6 +109,11 @@ LLApp::LLApp()
 
     // Set the application to this instance.
     sApplication = this;
+
+    // initialize the buffer to write the minidump filename to
+    // (this is used to avoid allocating memory in the crash handler)
+    memset(mMinidumpPath, 0, MAX_MINDUMP_PATH_LENGTH);
+    mCrashReportPipeStr = L"\\\\.\\pipe\\LLCrashReporterPipe";
 }
 
 
@@ -137,6 +127,12 @@ LLApp::~LLApp()
     setStopped();
 
     SUBSYSTEM_CLEANUP_DBG(LLCommon);
+
+    // Gone, so instance() no longer finds it.
+    if (sApplication == this)
+    {
+        sApplication = NULL;
+    }
 }
 
 // static
@@ -157,130 +153,6 @@ LLSD LLApp::getOption(const std::string& name) const
         if(rv.isDefined()) break;
     }
     return rv;
-}
-
-bool LLApp::parseCommandOptions(int argc, char** argv)
-{
-    LLSD commands;
-    std::string name;
-    std::string value;
-    for(int ii = 1; ii < argc; ++ii)
-    {
-        if(argv[ii][0] != '-')
-        {
-            LL_INFOS() << "Did not find option identifier while parsing token: "
-                << argv[ii] << LL_ENDL;
-            return false;
-        }
-        int offset = 1;
-        if(argv[ii][1] == '-') ++offset;
-        name.assign(&argv[ii][offset]);
-        if(((ii+1) >= argc) || (argv[ii+1][0] == '-'))
-        {
-            // we found another option after this one or we have
-            // reached the end. simply record that this option was
-            // found and continue.
-            int flag = name.compare("logfile");
-            if (0 == flag)
-            {
-                commands[name] = "log";
-            }
-            else
-            {
-                commands[name] = true;
-            }
-
-            continue;
-        }
-        ++ii;
-        value.assign(argv[ii]);
-
-#if LL_WINDOWS
-        //Windows changed command line parsing.  Deal with it.
-        S32 slen = value.length() - 1;
-        S32 start = 0;
-        S32 end = slen;
-        if (argv[ii][start]=='"')start++;
-        if (argv[ii][end]=='"')end--;
-        if (start!=0 || end!=slen)
-        {
-            value = value.substr (start,end);
-        }
-#endif
-
-        commands[name] = value;
-    }
-    setOptionData(PRIORITY_COMMAND_LINE, commands);
-    return true;
-}
-
-bool LLApp::parseCommandOptions(int argc, wchar_t** wargv)
-{
-    LLSD commands;
-    std::string name;
-    std::string value;
-    for(int ii = 1; ii < argc; ++ii)
-    {
-        if(wargv[ii][0] != '-')
-        {
-            LL_INFOS() << "Did not find option identifier while parsing token: "
-#if LL_WINDOWS
-                << ll_convert_wide_to_string(wargv[ii]) << LL_ENDL;
-#else
-                << wstring_to_utf8str(wargv[ii]) << LL_ENDL;
-#endif
-            return false;
-        }
-        int offset = 1;
-        if(wargv[ii][1] == '-') ++offset;
-
-#if LL_WINDOWS
-    name.assign(ll_convert_wide_to_string(&wargv[ii][offset]));
-#else
-    name.assign(wstring_to_utf8str(&wargv[ii][offset]));
-#endif
-        if(((ii+1) >= argc) || (wargv[ii+1][0] == '-'))
-        {
-            // we found another option after this one or we have
-            // reached the end. simply record that this option was
-            // found and continue.
-            int flag = name.compare("logfile");
-            if (0 == flag)
-            {
-                commands[name] = "log";
-            }
-            else
-            {
-                commands[name] = true;
-            }
-
-            continue;
-        }
-        ++ii;
-
-#if LL_WINDOWS
-    value.assign(ll_convert_wide_to_string((wargv[ii])));
-#else
-    value.assign(wstring_to_utf8str((wargv[ii])));
-#endif
-
-#if LL_WINDOWS
-        //Windows changed command line parsing.  Deal with it.
-        S32 slen = value.length() - 1;
-        S32 start = 0;
-        S32 end = slen;
-        if (wargv[ii][start]=='"')start++;
-        if (wargv[ii][end]=='"')end--;
-        if (start!=0 || end!=slen)
-        {
-            value = value.substr (start,end);
-        }
-#endif
-
-        commands[name] = value;
-    }
-    setOptionData(PRIORITY_COMMAND_LINE, commands);
-    return true;
 }
 
 void LLApp::manageLiveFile(LLLiveFile* livefile)
@@ -320,50 +192,23 @@ void LLApp::stepFrame()
     mRunner.run();
 }
 
-#if LL_WINDOWS
-//The following code is needed for 32-bit apps on 64-bit windows to keep it from eating
-//crashes.   It is a lovely undocumented 'feature' in SP1 of Windows 7. An excellent
-//in-depth article on the issue may be found here:  http://randomascii.wordpress.com/2012/07/05/when-even-crashing-doesn-work/
-void EnableCrashingOnCrashes()
-{
-    typedef BOOL (WINAPI *tGetPolicy)(LPDWORD lpFlags);
-    typedef BOOL (WINAPI *tSetPolicy)(DWORD dwFlags);
-    const DWORD EXCEPTION_SWALLOWING = 0x1;
-
-    HMODULE kernel32 = LoadLibrary(TEXT("kernel32.dll"));
-    tGetPolicy pGetPolicy = (tGetPolicy)GetProcAddress(kernel32,
-        "GetProcessUserModeExceptionPolicy");
-    tSetPolicy pSetPolicy = (tSetPolicy)GetProcAddress(kernel32,
-        "SetProcessUserModeExceptionPolicy");
-    if (pGetPolicy && pSetPolicy)
-    {
-        DWORD dwFlags;
-        if (pGetPolicy(&dwFlags))
-        {
-            // Turn off the filter
-            pSetPolicy(dwFlags & ~EXCEPTION_SWALLOWING);
-        }
-    }
-}
-#endif
-
 void LLApp::setupErrorHandling(bool second_instance)
 {
     // Error handling is done by starting up an error handling thread, which just sleeps and
     // occasionally checks to see if the app is in an error state, and sees if it needs to be run.
 
-#if defined(LL_WINDOWS)
+#if LL_WINDOWS
 
 #else  // ! LL_WINDOWS
+
     //
-#if ! defined(AL_SENTRY)
     // Start up signal handling.
     //
     // There are two different classes of signals.  Synchronous signals are delivered to a specific
     // thread, asynchronous signals can be delivered to any thread (in theory)
     //
     setup_signals();
-#endif // ! AL_SENTRY
+
 #endif // ! LL_WINDOWS
 }
 
@@ -400,6 +245,9 @@ static std::map<LLApp::EAppStatus, const char*> statusDesc
 // static
 void LLApp::setStatus(EAppStatus status)
 {
+    auto status_it = statusDesc.find(status);
+    std::string status_text = status_it != statusDesc.end() ? std::string(status_it->second) : std::to_string(status);
+    LL_INFOS() << "status: " << status_text << LL_ENDL;
     // notify everyone waiting on sStatus any time its value changes
     sStatus.set_all(status);
 
@@ -408,18 +256,7 @@ void LLApp::setStatus(EAppStatus status)
     if (! LLEventPumps::wasDeleted())
     {
         // notify interested parties of status change
-        LLSD statsd;
-        auto found = statusDesc.find(status);
-        if (found != statusDesc.end())
-        {
-            statsd = found->second;
-        }
-        else
-        {
-            // unknown status? at least report value
-            statsd = LLSD::Integer(status);
-        }
-        LLEventPumps::instance().obtain("LLApp").post(llsd::map("status", statsd));
+        LLEventPumps::instance().obtain("LLApp").post(llsd::map("status", status_text));
     }
 }
 
@@ -435,6 +272,10 @@ void LLApp::setDebugFileNames(const std::string &path)
 {
     mStaticDebugFileName = path + "static_debug_info.log";
     mDynamicDebugFileName = path + "dynamic_debug_info.log";
+}
+
+void LLApp::writeMiniDump()
+{
 }
 
 // static
@@ -491,13 +332,13 @@ bool LLApp::isExiting()
 
 void LLApp::disableCrashlogger()
 {
-    sDisableCrashlogger = TRUE;
+    sDisableCrashlogger = true;
 }
 
 // static
 bool LLApp::isCrashloggerDisabled()
 {
-    return (sDisableCrashlogger == TRUE);
+    return sDisableCrashlogger;
 }
 
 // static
@@ -510,77 +351,39 @@ int LLApp::getPid()
 #endif
 }
 
-#if LL_WINDOWS
-LONG WINAPI default_windows_exception_handler(struct _EXCEPTION_POINTERS *exception_infop)
+// static
+void LLApp::notifyOutOfDiskSpace()
 {
-    // Translate the signals/exceptions into cross-platform stuff
-    // Windows implementation
+    static const U32Seconds min_interval = U32Seconds(60);
+    static U32Seconds min_time_to_send = U32Seconds(0);
+    U32Seconds now = LLTimer::getTotalTime();
+    if (now < min_time_to_send)
+        return;
 
-    // Make sure the user sees something to indicate that the app crashed.
-    LONG retval;
+    min_time_to_send = now + min_interval;
 
-    if (LLApp::isError())
+    if (LLApp* app = instance())
     {
-        LL_WARNS() << "Got another fatal signal while in the error handler, die now!" << LL_ENDL;
-        retval = EXCEPTION_EXECUTE_HANDLER;
-        return retval;
+        app->sendOutOfDiskSpaceNotification();
     }
-
-    // Flag status to error, so thread_error starts its work
-    LLApp::setError();
-
-    // Block in the exception handler until the app has stopped
-    // This is pretty sketchy, but appears to work just fine
-    while (!LLApp::isStopped())
+    else
     {
-        ms_sleep(10);
-    }
-
-    //
-    // Generate a minidump if we can.
-    //
-    // TODO: This needs to be ported over form the viewer-specific
-    // LLWinDebug class
-
-    //
-    // At this point, we always want to exit the app.  There's no graceful
-    // recovery for an unhandled exception.
-    //
-    // Just kill the process.
-    retval = EXCEPTION_EXECUTE_HANDLER;
-    return retval;
-}
-
-// Win32 doesn't support signals. This is used instead.
-BOOL ConsoleCtrlHandler(DWORD fdwCtrlType)
-{
-    switch (fdwCtrlType)
-    {
-        case CTRL_BREAK_EVENT:
-        case CTRL_LOGOFF_EVENT:
-        case CTRL_SHUTDOWN_EVENT:
-        case CTRL_CLOSE_EVENT: // From end task or the window close button.
-        case CTRL_C_EVENT:  // from CTRL-C on the keyboard
-            // Just set our state to quitting, not error
-            if (LLApp::isQuitting() || LLApp::isError())
-            {
-                // We're already trying to die, just ignore this signal
-                if (LLApp::sLogInSignal)
-                {
-                    LL_INFOS() << "Signal handler - Already trying to quit, ignoring signal!" << LL_ENDL;
-                }
-                return TRUE;
-            }
-            LLApp::setQuitting();
-            return TRUE;
-
-        default:
-            return FALSE;
+        LL_WARNS() << "No app instance" << LL_ENDL;
     }
 }
 
-#else //!LL_WINDOWS
+// virtual
+void LLApp::sendOutOfDiskSpaceNotification()
+{
+    LL_WARNS() << "Should never be called" << LL_ENDL; // Should be overridden
+}
 
+#ifndef LL_WINDOWS
+// With a crash reporter in the process, the crash signals are its own:
+// crashpad on Linux and SentryCrash on macOS install their handlers after
+// this runs, and a handler of ours underneath would have nothing to add once
+// the reporter re-raises. The signals the app answers itself, for a graceful
+// quit or to ignore, stay with it either way.
 void setup_signals()
 {
     //
@@ -591,25 +394,32 @@ void setup_signals()
     sigemptyset( &act.sa_mask );
     act.sa_flags = SA_SIGINFO;
 
+#if ! AL_SENTRY
     // Synchronous signals
-#if !defined(AL_SENTRY)
     sigaction(SIGABRT, &act, NULL);
-#endif
-    sigaction(SIGALRM, &act, NULL);
-#if !defined(AL_SENTRY)
     sigaction(SIGBUS, &act, NULL);
     sigaction(SIGFPE, &act, NULL);
-#endif
-    sigaction(SIGHUP, &act, NULL);
-#if !defined(AL_SENTRY)
     sigaction(SIGILL, &act, NULL);
     sigaction(SIGPIPE, &act, NULL);
     sigaction(SIGSEGV, &act, NULL);
     sigaction(SIGSYS, &act, NULL);
-#endif
 
     sigaction(LL_HEARTBEAT_SIGNAL, &act, NULL);
     sigaction(LL_SMACKDOWN_SIGNAL, &act, NULL);
+
+    // Asynchronous signals that result in core
+    sigaction(SIGQUIT, &act, NULL);
+#else // AL_SENTRY
+    // SentryCrash counts a broken pipe as a crash, and leaves an ignored
+    // signal alone.
+    struct sigaction ignore;
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset( &ignore.sa_mask );
+    ignore.sa_flags = 0;
+    sigaction(SIGPIPE, &ignore, NULL);
+#endif // AL_SENTRY
+
+    sigaction(SIGALRM, &act, NULL);
 
     // Asynchronous signals that are normally ignored
 #ifndef LL_IGNORE_SIGCHLD
@@ -621,10 +431,6 @@ void setup_signals()
     sigaction(SIGHUP, &act, NULL);
     sigaction(SIGTERM, &act, NULL);
     sigaction(SIGINT, &act, NULL);
-
-    // Asynchronous signals that result in core
-    sigaction(SIGQUIT, &act, NULL);
-
 }
 
 void clear_signals()
@@ -634,49 +440,53 @@ void clear_signals()
     sigemptyset( &act.sa_mask );
     act.sa_flags = SA_SIGINFO;
 
+#if ! AL_SENTRY
     // Synchronous signals
-#if !defined(AL_SENTRY)
     sigaction(SIGABRT, &act, NULL);
-#endif
-    sigaction(SIGALRM, &act, NULL);
-#if !defined(AL_SENTRY)
     sigaction(SIGBUS, &act, NULL);
     sigaction(SIGFPE, &act, NULL);
-#endif
-    sigaction(SIGHUP, &act, NULL);
-#if !defined(AL_SENTRY)
     sigaction(SIGILL, &act, NULL);
     sigaction(SIGPIPE, &act, NULL);
     sigaction(SIGSEGV, &act, NULL);
     sigaction(SIGSYS, &act, NULL);
-#endif
 
     sigaction(LL_HEARTBEAT_SIGNAL, &act, NULL);
     sigaction(LL_SMACKDOWN_SIGNAL, &act, NULL);
+
+    // Asynchronous signals that result in core
+    sigaction(SIGQUIT, &act, NULL);
+#endif // ! AL_SENTRY
+
+    sigaction(SIGALRM, &act, NULL);
 
     // Asynchronous signals that are normally ignored
 #ifndef LL_IGNORE_SIGCHLD
     sigaction(SIGCHLD, &act, NULL);
 #endif // LL_IGNORE_SIGCHLD
+    sigaction(SIGUSR2, &act, NULL);
 
     // Asynchronous signals that result in attempted graceful exit
     sigaction(SIGHUP, &act, NULL);
     sigaction(SIGTERM, &act, NULL);
     sigaction(SIGINT, &act, NULL);
-
-    // Asynchronous signals that result in core
-    sigaction(SIGUSR2, &act, NULL);
-    sigaction(SIGQUIT, &act, NULL);
 }
 
-
+const char* signal_to_string(int sig) {
+    switch (sig) {
+        case SIGINT:  return "SIGINT";
+        case SIGILL:  return "SIGILL";
+        case SIGFPE:  return "SIGFPE";
+        case SIGSEGV: return "SIGSEGV";
+        case SIGTERM: return "SIGTERM";
+        case SIGABRT: return "SIGABRT";
+        default:      return "UNKNOWN_SIGNAL";
+    }
+}
 
 void default_unix_signal_handler(int signum, siginfo_t *info, void *)
 {
     // Unix implementation of synchronous signal handler
     // This runs in the thread that threw the signal.
-    // We do the somewhat sketchy operation of blocking in here until the error handler
-    // has gracefully stopped the app.
 
     // FIXME(brad) - we are using this handler for asynchronous signals as well, so sLogInSignal is currently
     // disabled for safety.  we need to find a way to selectively reenable it when it is safe.
@@ -684,7 +494,7 @@ void default_unix_signal_handler(int signum, siginfo_t *info, void *)
 
     if (LLApp::sLogInSignal)
     {
-        LL_INFOS() << "Signal handler - Got signal " << signum << " - " << apr_signal_description_get(signum) << LL_ENDL;
+        LL_INFOS() << "Signal handler - Got signal " << signum << " (" << signal_to_string(signum) << ")" << LL_ENDL;
     }
 
 
@@ -699,7 +509,8 @@ void default_unix_signal_handler(int signum, siginfo_t *info, void *)
 
         return;
     case SIGABRT:
-        // Note that this handler is not set for SIGABRT when using Bugsplat
+        // With a crash reporter in the process this handler is not installed
+        // for SIGABRT, or any other crash signal; see setup_signals().
         // Abort just results in termination of the app, no funky error handling.
         if (LLApp::sLogInSignal)
         {
@@ -745,11 +556,6 @@ void default_unix_signal_handler(int signum, siginfo_t *info, void *)
                 {
                     LL_WARNS() << "Signal handler - Handling smackdown signal!" << LL_ENDL;
                 }
-                else
-                {
-                    // Don't log anything, even errors - this is because this signal could happen anywhere.
-                    LLError::setDefaultLevel(LLError::LEVEL_NONE);
-                }
 
                 // Change the signal that we reraise to SIGABRT, so we generate a core dump.
                 signum = SIGABRT;
@@ -757,43 +563,21 @@ void default_unix_signal_handler(int signum, siginfo_t *info, void *)
 
             if (LLApp::sLogInSignal)
             {
-                LL_WARNS() << "Signal handler - Handling fatal signal!" << LL_ENDL;
+                LL_WARNS() << "Signal handler - Fatal signal, passing it back to the operating system" << LL_ENDL;
             }
 
-            if (LLApp::isError())
-            {
-                // Received second fatal signal while handling first, just die right now
-                // Set the signal handlers back to default before handling the signal - this makes the next signal wipe out the app.
-                clear_signals();
-
-                if (LLApp::sLogInSignal)
-                {
-                    LL_WARNS() << "Signal handler - Got another fatal signal while in the error handler, die now!" << LL_ENDL;
-                }
-                raise(signum);
-                return;
-            }
-
-            if (LLApp::sLogInSignal)
-            {
-                LL_WARNS() << "Signal handler - Flagging error status and waiting for shutdown" << LL_ENDL;
-            }
-
-            if (LLApp::isCrashloggerDisabled()) // Don't gracefully handle any signal, crash and core for a gdb post mortem
-            {
-                clear_signals();
-                LL_WARNS() << "Fatal signal received, not handling the crash here, passing back to operating system" << LL_ENDL;
-                raise(signum);
-                return;
-            }
-
-            // Flag status to ERROR
-            LLApp::setError();
-
-            if (LLApp::sLogInSignal)
-            {
-                LL_WARNS() << "Signal handler - App is stopped, reraising signal" << LL_ENDL;
-            }
+            // A fatal signal is never handled here, on any thread. LLApp::setError()
+            // posts the status change, and its listeners close work queues and join
+            // thread pools -- none of it safe inside a signal handler, least of all
+            // after a fault, when the heap may already be damaged. Each worker that
+            // exits frees its malloc cache on the way out and aborts on that damage,
+            // so the core records a worker's abort instead of the fault that started
+            // it; and a fault on a thread the shutdown waits for, such as a
+            // libdispatch worker inside the macOS GL driver, deadlocks outright.
+            // LLApp::isError() is no safer, since it locks a fiber mutex.
+            //
+            // Restoring the default handlers before re-raising also covers a second
+            // fatal signal: it takes the process down by default.
             clear_signals();
             raise(signum);
             return;
@@ -805,4 +589,5 @@ void default_unix_signal_handler(int signum, siginfo_t *info, void *)
         }
     }
 }
+
 #endif // !WINDOWS

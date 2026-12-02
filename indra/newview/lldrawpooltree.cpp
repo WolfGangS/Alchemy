@@ -30,13 +30,11 @@
 
 #include "lldrawable.h"
 #include "llface.h"
-#include "llsky.h"
 #include "llvotree.h"
 #include "pipeline.h"
 #include "llviewercamera.h"
 #include "llviewershadermgr.h"
 #include "llrender.h"
-#include "llviewercontrol.h"
 #include "llviewerregion.h"
 #include "llenvironment.h"
 
@@ -47,7 +45,6 @@ LLDrawPoolTree::LLDrawPoolTree(LLViewerTexture *texturep) :
     LLFacePool(POOL_TREE),
     mTexturep(texturep)
 {
-    mTexturep->setAddressMode(LLTexUnit::TAM_WRAP);
 }
 
 //============================================
@@ -57,42 +54,44 @@ void LLDrawPoolTree::beginDeferredPass(S32 pass)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
 
-    shader = &gDeferredTreeProgram;
+    shader = gDeferredTreeProgram.selectVariant();
     shader->bind();
     shader->setMinimumAlpha(0.5f);
 }
 
 void LLDrawPoolTree::renderDeferred(S32 pass)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
+    LL_PROFILE_ZONE_SCOPED;
 
     if (mDrawFace.empty())
     {
         return;
     }
 
+    // Decode on the sampler; the store re-encodes via the deferred pass's hoisted
+    // GL_FRAMEBUFFER_SRGB (renderGeomDeferred), so the tree writer shades in linear.
+    //
+    // renderShadow() calls this function too, with the shadow program bound. The decode is
+    // inert there: the shadow shader only alpha-tests, which sRGB decode never touches, and
+    // a shadow target has no colour attachment for FRAMEBUFFER_SRGB to act on anyway.
 
 // [SL:KB] - Patch: Render-TextureToggle (Catznip-4.0)
     LLViewerTexture* pTexture = (LLPipeline::sRenderTextures) ? mTexturep.get() : LLViewerFetchedTexture::sDefaultDiffuseImagep.get();
-    gGL.getTexUnit(sDiffTex)->bindFast(pTexture);
+    gGL.getTextureSlot(sDiffTex)->bindFast(pTexture, ALSamplers::AnisoWrapSRGB);
 // [/SL:KB]
-//  gGL.getTexUnit(sDiffTex)->bindFast(mTexturep);
+//  gGL.getTextureSlot(sDiffTex)->bindFast(mTexturep, ALSamplers::AnisoWrap);
     mTexturep->addTextureStats(1024.f * 1024.f); // <=== keep Linden tree textures at full res
 
-    for (LLFace* face : mDrawFace)
+    for (std::vector<LLFace*>::iterator iter = mDrawFace.begin();
+        iter != mDrawFace.end(); iter++)
     {
-        if (!face || !face->getDrawable() || !face->getDrawable()->getRegion())
-            continue;
-
+        LLFace* face = *iter;
         LLVertexBuffer* buff = face->getVertexBuffer();
 
         if (buff)
         {
             LLMatrix4a* model_matrix = &(face->getDrawable()->getRegion()->mRenderMatrix);
-            if(model_matrix && model_matrix->isIdentity())
-            {
-                model_matrix = NULL;
-            }
+
             llassert(gGL.getMatrixMode() == LLRender::MM_MODELVIEW);
             LLRenderPass::applyModelMatrix(model_matrix);
 
@@ -114,10 +113,7 @@ void LLDrawPoolTree::endDeferredPass(S32 pass)
 //============================================
 void LLDrawPoolTree::beginShadowPass(S32 pass)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
-
-    glPolygonOffset(gSavedSettings.getF32("RenderDeferredTreeShadowOffset"),
-                    gSavedSettings.getF32("RenderDeferredTreeShadowBias"));
+    LL_PROFILE_ZONE_SCOPED;
 
     LLEnvironment& environment = LLEnvironment::instance();
 
@@ -131,18 +127,37 @@ void LLDrawPoolTree::renderShadow(S32 pass)
     renderDeferred(pass);
 }
 
+// virtual
+void LLDrawPoolTree::addShadowCasters(ALSpotShadowCache::Casters& casters)
+{
+    // What renderDeferred draws each face from, with the texture it alpha tests by.
+    const LLViewerTexture* texture = LLPipeline::sRenderTextures ? mTexturep.get() : LLViewerFetchedTexture::sDefaultDiffuseImagep.get();
+    ALSpotShadowCache::Placements placements;
+    for (LLFace* face : mDrawFace)
+    {
+        const LLVertexBuffer* buffer = face->getVertexBuffer();
+        if (!buffer)
+        {
+            continue;
+        }
+        ALSpotShadowCache::Hash draw;
+        ALSpotShadowCache::foldGeometry(draw, buffer, 0, buffer->getNumVerts() - 1, buffer->getNumIndices(), 0,
+                                        placements.of(&face->getDrawable()->getRegion()->mRenderMatrix));
+        add_shadow_texture(casters, draw, texture);
+        casters.add(draw);
+    }
+}
+
 void LLDrawPoolTree::endShadowPass(S32 pass)
 {
     LL_PROFILE_ZONE_SCOPED;
 
-    glPolygonOffset(gSavedSettings.getF32("RenderDeferredSpotShadowOffset"),
-                        gSavedSettings.getF32("RenderDeferredSpotShadowBias"));
     gDeferredTreeShadowProgram.unbind();
 }
 
-BOOL LLDrawPoolTree::verify() const
+bool LLDrawPoolTree::verify() const
 {
-    return TRUE;
+    return true;
 }
 
 LLViewerTexture *LLDrawPoolTree::getTexture()

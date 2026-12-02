@@ -38,14 +38,16 @@ class LLFloaterLandHoldings final
 :   public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterLandHoldings, LLFloater);
+
     LLFloaterLandHoldings(const LLSD& key);
     virtual ~LLFloaterLandHoldings();
 
-    virtual BOOL postBuild();
-    virtual void onOpen(const LLSD& key);
-    virtual void draw();
+    virtual bool postBuild() override;
+    virtual void onOpen(const LLSD& key) override;
+    virtual void draw() override;
 
-    void refresh();
+    void refresh() override;
 
     void buttonCore(S32 which);
 
@@ -69,10 +71,10 @@ protected:
 
     // Has a packet of data been received?
     // Used to clear out the mParcelList's "Loading..." indicator
-    BOOL mFirstPacketReceived;
+    bool mFirstPacketReceived;
 
     std::string mSortColumn;
-    BOOL mSortAscending;
+    bool mSortAscending;
 };
 
 #endif

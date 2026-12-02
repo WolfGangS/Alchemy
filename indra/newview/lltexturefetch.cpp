@@ -29,8 +29,10 @@
 #include <iostream>
 #include <map>
 #include <algorithm>
+#include <atomic>
 
 #include "lltexturefetch.h"
+#include "llappviewer.h"
 
 #include "lldir.h"
 #include "llhttpconstants.h"
@@ -48,6 +50,7 @@
 #include "llviewerregion.h"
 #include "llviewerstats.h"
 #include "llviewerstatsrecorder.h"
+#include "llviewerthrottle.h"
 #include "llviewerassetstats.h"
 #include "llworld.h"
 #include "llsdparam.h"
@@ -70,9 +73,6 @@ LLTrace::SampleStatHandle<F32Seconds> LLTextureFetch::sCacheReadLatency("texture
 LLTrace::SampleStatHandle<F32Seconds> LLTextureFetch::sTexDecodeLatency("texture_decode_latency");
 LLTrace::SampleStatHandle<F32Seconds> LLTextureFetch::sCacheWriteLatency("texture_write_latency");
 LLTrace::SampleStatHandle<F32Seconds> LLTextureFetch::sTexFetchLatency("texture_fetch_latency");
-
-LLTextureFetchTester* LLTextureFetch::sTesterp = NULL ;
-const std::string sTesterName("TextureFetchTester");
 
 //////////////////////////////////////////////////////////////////////////////
 //
@@ -286,7 +286,7 @@ class LLTextureFetchWorker : public LLWorkerClass, public LLCore::HttpHandler
     friend class LLTextureFetch;
 
 private:
-    class CacheReadResponder : public LLTextureCache::ReadResponder
+    class CacheReadResponder final : public LLTextureCache::ReadResponder
     {
     public:
 
@@ -298,7 +298,7 @@ private:
         }
 
         // Threads:  Ttc
-        virtual void completed(bool success)
+        void completed(bool success) override
         {
             LL_PROFILE_ZONE_SCOPED;
             LLTextureFetchWorker* worker = mFetcher->getWorker(mID);
@@ -312,7 +312,7 @@ private:
         LLUUID mID;
     };
 
-    class CacheWriteResponder : public LLTextureCache::WriteResponder
+    class CacheWriteResponder final : public LLTextureCache::WriteResponder
     {
     public:
 
@@ -323,7 +323,7 @@ private:
         }
 
         // Threads:  Ttc
-        virtual void completed(bool success)
+        void completed(bool success) override
         {
             LL_PROFILE_ZONE_SCOPED;
             LLTextureFetchWorker* worker = mFetcher->getWorker(mID);
@@ -337,29 +337,42 @@ private:
         LLUUID mID;
     };
 
-    class DecodeResponder : public LLImageDecodeThread::Responder
+    class DecodeResponder final : public LLImageDecodeThread::Responder
     {
     public:
 
         // Threads:  Ttf
         DecodeResponder(LLTextureFetch* fetcher, const LLUUID& id, LLTextureFetchWorker* worker)
-            : mFetcher(fetcher), mID(id)
+            : mFetcher(fetcher), mID(id), mWorker(worker)
         {
+            ++mWorker->mDecodesInFlight;
+        }
+
+        // Threads:  Tid once the decode has run, or the posting thread if it could not be queued
+        ~DecodeResponder() override
+        {
+            // The last thing this responder does with the worker. deleteOK holds the worker's
+            // deletion until every responder carrying a pointer to it has got this far.
+            --mWorker->mDecodesInFlight;
         }
 
         // Threads:  Tid
-        virtual void completed(bool success, const std::string& error_message, LLImageRaw* raw, LLImageRaw* aux, U32 request_id)
+        void completed(bool success, const std::string& error_message, LLImageRaw* raw, LLImageRaw* aux, U32 request_id) override
         {
             LL_PROFILE_ZONE_SCOPED;
-            LLTextureFetchWorker* worker = mFetcher->getWorker(mID);
-            if (worker)
+            // A worker taken out of the fetcher is on its way to deletion and takes no result.
+            // The lookup's answer is only compared, never called through: this responder keeps
+            // mWorker alive, while a newer worker filed under the same id did not ask for this
+            // decode and could be freed between the lookup and the call.
+            if (mFetcher->getWorker(mID) == mWorker)
             {
-                worker->callbackDecoded(success, error_message, raw, aux, request_id);
+                mWorker->callbackDecoded(success, error_message, raw, aux, request_id);
             }
         }
     private:
         LLTextureFetch* mFetcher;
         LLUUID mID;
+        LLTextureFetchWorker* mWorker;
     };
 
     struct Compare
@@ -392,7 +405,7 @@ public:
 
     // Threads:  Ttc
     void callbackCacheRead(bool success, LLImageFormatted* image,
-                           S32 imagesize, BOOL islocal);
+                           S32 imagesize, bool islocal);
 
     // Threads:  Ttc
     void callbackCacheWrite(bool success);
@@ -412,7 +425,10 @@ public:
     void setCanUseHTTP(bool can_use_http) { mCanUseHTTP = can_use_http; }
     bool getCanUseHTTP() const { return mCanUseHTTP; }
 
-    void setUrl(std::string url) { mUrl = std::move(url); }
+    // Locks:  Mw (held by the caller)
+    void getStatus(LLTextureFetch::FetchStatus& status) const;
+
+    void setUrl(const std::string& url) { mUrl = url; }
 
     LLTextureFetch & getFetcher() { return *mFetcher; }
 
@@ -467,13 +483,20 @@ private:
     // Locks:  Mw (ctor invokes without lock)
     void setDesiredDiscard(S32 discard, S32 size);
 
-    // Threads:  T*
     // Locks:  Mw
-    bool insertPacket(S32 index, U8* data, S32 size);
+    // The bytes a request for `discard` needs: from the codestream's layout once it is known,
+    // `estimate` until then. A request for discard 0 keeps `estimate`, which asks for all of it.
+    S32 calcDesiredSize(S32 discard, S32 estimate) const;
 
     // Locks:  Mw
-    void clearPackets();
+    // Takes the layout from the formatted image once it holds the codestream's headers, and
+    // sizes the request by it. True when this call found it.
+    bool updateLayout();
 
+    // Locks:  Mw
+    // The discard level `bytes` of formatted data decode a request for `discard` at: the
+    // finest they reach, never finer than the request.
+    S32 calcLoadedDiscard(S32 discard, S32 bytes) const;
 
     // Locks:  Mw
     void removeFromCache();
@@ -528,7 +551,8 @@ private:
         SHOULD_WRITE = 2
     };
 
-    e_state mState;
+    // Changed under the work mutex; read without it by getRequestFinished and the debugger.
+    std::atomic<e_state> mState;
     void setState(e_state new_state);
     LLViewerRegion* getRegion();
 
@@ -537,6 +561,8 @@ private:
     LLPointer<LLImageFormatted> mFormattedImage;
     LLPointer<LLImageRaw>       mRawImage,
                                 mAuxImage;
+    // The codestream's layout, once mFormattedImage has held its headers.
+    ALJ2CLayout mLayout;
     FTType mFTType;
     LLUUID mID;
     LLHost mHost;
@@ -545,12 +571,13 @@ private:
     F32 mImagePriority; // should map to max virtual size
     F32 mRequestedPriority;
     S32 mDesiredDiscard;
-    S32 mSimRequestedDiscard;
     S32 mRequestedDiscard;
     S32 mLoadedDiscard;
     S32 mDecodedDiscard;
-    LLFrameTimer mRequestedDeltaTimer;
-    LLFrameTimer mFetchDeltaTimer;
+    // LLTimer, not LLFrameTimer: the fetch thread resets them, and the frame clock is the
+    // main thread's.
+    LLTimer mRequestedDeltaTimer;
+    LLTimer mFetchDeltaTimer;
     LLTimer mCacheReadTimer;
     LLTimer mDecodeTimer;
     LLTimer mCacheWriteTimer;
@@ -568,16 +595,24 @@ private:
                                 mRequestedOffset,
                                 mDesiredSize,
                                 mFileSize,
-                                mCachedSize;
+                                mCachedSize,
+                                mCacheReadEnd;   // where the last cache read was asked to stop
     e_request_state mSentRequest;
     handle_t mDecodeHandle;
-    BOOL mLoaded;
-    BOOL mDecoded;
-    BOOL mWritten;
-    BOOL mNeedsAux;
-    BOOL mHaveAllData;
-    BOOL mInLocalCache;
-    BOOL mInCache;
+    // DecodeResponders alive that point at this worker. A responder lives on past completed()
+    // and past the worker's interest in its decode, so neither mDecodeHandle nor mDecoded can
+    // say when the last one is gone; this can.
+    std::atomic<S32> mDecodesInFlight;
+    bool mLoaded;
+    bool mDecoded;
+    bool mWritten;
+    bool mNeedsAux;
+    bool mHaveAllData;
+    // The last network request failed: the worker decodes what it holds and finishes rather
+    // than asking again.
+    bool mFetchFailed;
+    bool mInLocalCache;
+    bool mInCache;
     bool                        mCanUseHTTP;
     S32 mRetryAttempt;
     S32 mActiveCount;
@@ -592,21 +627,6 @@ private:
 
     // Work Data
     LLMutex mWorkMutex;
-    struct PacketData
-    {
-        PacketData(U8* data, S32 size)
-        :   mData(data), mSize(size)
-        {}
-        ~PacketData() { clearData(); }
-        void clearData() { delete[] mData; mData = NULL; }
-
-        U8* mData;
-        U32 mSize;
-    };
-    std::vector<PacketData*> mPackets;
-    S32 mFirstPacket;
-    S32 mLastPacket;
-    U16 mTotalPackets;
     U8 mImageCodec;
 
     LLViewerAssetStats::duration_t mMetricsStartTime;
@@ -765,10 +785,10 @@ public:
         : LLTextureFetch::TFRequest(),
           mRegionHandle(region_handle)
         {}
-    TFReqSetRegion & operator=(const TFReqSetRegion &); // Not defined
+    TFReqSetRegion(const TFReqSetRegion&) = delete;
+    TFReqSetRegion& operator=(const TFReqSetRegion&) = delete;
 
-    virtual ~TFReqSetRegion()
-        {}
+    virtual ~TFReqSetRegion() = default;
 
     virtual bool doWork(LLTextureFetch * fetcher);
 
@@ -815,7 +835,9 @@ public:
         const LLUUID & session_id,
         const LLUUID & agent_id,
         LLSD& stats_sd);
-    TFReqSendMetrics & operator=(const TFReqSendMetrics &); // Not defined
+
+    TFReqSendMetrics(const TFReqSendMetrics&) = delete;
+    TFReqSendMetrics& operator=(const TFReqSendMetrics&) = delete;
 
     virtual ~TFReqSendMetrics();
 
@@ -893,7 +915,6 @@ LLTextureFetchWorker::LLTextureFetchWorker(LLTextureFetch* fetcher,
       mImagePriority(priority),
       mRequestedPriority(0.f),
       mDesiredDiscard(-1),
-      mSimRequestedDiscard(-1),
       mRequestedDiscard(-1),
       mLoadedDiscard(-1),
       mDecodedDiscard(-1),
@@ -909,22 +930,22 @@ LLTextureFetchWorker::LLTextureFetchWorker(LLTextureFetch* fetcher,
       mFileSize(0),
       mSkippedStatesTime(0),
       mCachedSize(0),
-      mLoaded(FALSE),
+      mCacheReadEnd(0),
+      mLoaded(false),
       mSentRequest(UNSENT),
       mDecodeHandle(0),
-      mDecoded(FALSE),
-      mWritten(FALSE),
-      mNeedsAux(FALSE),
-      mHaveAllData(FALSE),
-      mInLocalCache(FALSE),
-      mInCache(FALSE),
+      mDecodesInFlight(0),
+      mDecoded(false),
+      mWritten(false),
+      mNeedsAux(false),
+      mHaveAllData(false),
+      mFetchFailed(false),
+      mInLocalCache(false),
+      mInCache(false),
       mCanUseHTTP(true),
       mRetryAttempt(0),
       mActiveCount(0),
       mWorkMutex(),
-      mFirstPacket(0),
-      mLastPacket(-1),
-      mTotalPackets(0),
       mImageCodec(IMG_CODEC_INVALID),
       mMetricsStartTime(0),
       mHttpHandle(LLCORE_HTTP_HANDLE_INVALID),
@@ -943,6 +964,10 @@ LLTextureFetchWorker::LLTextureFetchWorker(LLTextureFetch* fetcher,
 {
     mType = host.isOk() ? LLImageBase::TYPE_AVATAR_BAKE : LLImageBase::TYPE_NORMAL;
 //  LL_INFOS(LOG_TXT) << "Create: " << mID << " mHost:" << host << " Discard=" << discard << LL_ENDL;
+    // The fetch thread may start on the work as soon as it is added, and doWork takes the
+    // work mutex before it reads anything: hold it until the desired discard is set too,
+    // as setDesiredDiscard's callers do.
+    LLMutexLock lock(&mWorkMutex);                                      // +Mw
     if (!mFetcher->mDebugPause)
     {
         addWork(0);
@@ -980,7 +1005,6 @@ LLTextureFetchWorker::~LLTextureFetchWorker()
         mFetcher->mTextureCache->writeComplete(mCacheWriteHandle, true);
     }
     mFormattedImage = NULL;
-    clearPackets();
     if (mHttpBufferArray)
     {
         mHttpBufferArray->release();
@@ -992,19 +1016,10 @@ LLTextureFetchWorker::~LLTextureFetchWorker()
     mFetcher->updateStateStats(mCacheReadCount, mCacheWriteCount, mResourceWaitCount);
 }
 
-// Locks:  Mw
-void LLTextureFetchWorker::clearPackets()
-{
-    for_each(mPackets.begin(), mPackets.end(), DeletePointer());
-    mPackets.clear();
-    mTotalPackets = 0;
-    mLastPacket = -1;
-    mFirstPacket = 0;
-}
-
 // Locks:  Mw (ctor invokes without lock)
 void LLTextureFetchWorker::setDesiredDiscard(S32 discard, S32 size)
 {
+    size = calcDesiredSize(discard, size);
     bool prioritize = false;
     if (mDesiredDiscard != discard)
     {
@@ -1035,6 +1050,42 @@ void LLTextureFetchWorker::setDesiredDiscard(S32 discard, S32 size)
 }
 
 // Locks:  Mw
+S32 LLTextureFetchWorker::calcDesiredSize(S32 discard, S32 estimate) const
+{
+    return (mLayout.isValid() && discard > 0) ? mLayout.calcDataSize(discard) : estimate;
+}
+
+// Locks:  Mw
+bool LLTextureFetchWorker::updateLayout()
+{
+    if (mLayout.isValid() || mFormattedImage.isNull() || mFormattedImage->getCodec() != IMG_CODEC_J2C)
+    {
+        return false;
+    }
+
+    {
+        LLImageDataSharedLock lock(mFormattedImage);
+        mLayout = static_cast<const LLImageJ2C*>(mFormattedImage.get())->getLayout();
+    }
+    if (!mLayout.isValid())
+    {
+        return false;
+    }
+    mDesiredSize = llmax(calcDesiredSize(mDesiredDiscard, mDesiredSize), TEXTURE_CACHE_ENTRY_SIZE);
+    return true;
+}
+
+// Locks:  Mw
+S32 LLTextureFetchWorker::calcLoadedDiscard(S32 discard, S32 bytes) const
+{
+    if (mHaveAllData || !mLayout.isValid())
+    {
+        return discard;
+    }
+    return llmax(discard, mLayout.calcDiscardLevelBytes(bytes));
+}
+
+// Locks:  Mw
 void LLTextureFetchWorker::setImagePriority(F32 priority)
 {
     mImagePriority = priority; //should map to max virtual size, abort if zero
@@ -1054,12 +1105,35 @@ void LLTextureFetchWorker::resetFormattedData()
     }
     mHttpReplySize = 0;
     mHttpReplyOffset = 0;
-    mHaveAllData = FALSE;
+    mHaveAllData = false;
 }
 
 F32 LLTextureFetchWorker::getImagePriority() const
 {
     return mImagePriority;
+}
+
+// Locks:  Mw (held by the caller)
+void LLTextureFetchWorker::getStatus(LLTextureFetch::FetchStatus& status) const
+{
+    status.mState = mState;
+    status.mFetchDeltaTime = mFetchDeltaTimer.getElapsedTimeF32();
+    status.mRequestDeltaTime = mRequestedDeltaTimer.getElapsedTimeF32();
+    status.mDataProgress = 0.f;
+    if (mFileSize > 0 && mFormattedImage.notNull())
+    {
+        status.mDataProgress = (F32)mFormattedImage->getDataSize() / (F32)mFileSize;
+    }
+    if (mState >= LOAD_FROM_NETWORK && mState <= WAIT_HTTP_REQ)
+    {
+        status.mRequestedPriority = mRequestedPriority;
+    }
+    else
+    {
+        status.mRequestedPriority = mImagePriority;
+    }
+    status.mFetchPriority = (U32)getImagePriority();
+    status.mCanUseHTTP = getCanUseHTTP();
 }
 
 // Threads:  Tmain
@@ -1079,6 +1153,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
     static const LLCore::HttpStatus http_not_found(HTTP_NOT_FOUND);                     // 404
     static const LLCore::HttpStatus http_service_unavail(HTTP_SERVICE_UNAVAILABLE);     // 503
     static const LLCore::HttpStatus http_not_sat(HTTP_REQUESTED_RANGE_NOT_SATISFIABLE); // 416;
+    static const LLCore::HttpStatus http_forbidden(HTTP_FORBIDDEN);                     // 403
 
     LLMutexLock lock(&mWorkMutex);                                      // +Mw
 
@@ -1096,9 +1171,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
         if (mState == INIT || mState == LOAD_FROM_NETWORK)
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_THREAD("tfwdw - priority < 0");
-#ifdef SHOW_DEBUG
             LL_DEBUGS(LOG_TXT) << mID << " abort: mImagePriority < F_ALMOST_ZERO" << LL_ENDL;
-#endif
             return true; // abort
         }
     }
@@ -1154,10 +1227,10 @@ bool LLTextureFetchWorker::doWork(S32 param)
         mRequestedOffset = 0;
         mFileSize = 0;
         mCachedSize = 0;
-        mLoaded = FALSE;
+        mLoaded = false;
         mSentRequest = UNSENT;
-        mDecoded  = FALSE;
-        mWritten  = FALSE;
+        mDecoded  = false;
+        mWritten  = false;
         if (mHttpBufferArray)
         {
             mHttpBufferArray->release();
@@ -1165,17 +1238,17 @@ bool LLTextureFetchWorker::doWork(S32 param)
         }
         mHttpReplySize = 0;
         mHttpReplyOffset = 0;
-        mHaveAllData = FALSE;
-        clearPackets(); // TODO: Shouldn't be necessary
+        mHaveAllData = false;
+        mFetchFailed = false;
+        mCacheReadEnd = 0;
         mCacheReadHandle = LLTextureCache::nullHandle();
         mCacheWriteHandle = LLTextureCache::nullHandle();
         setState(LOAD_FROM_TEXTURE_CACHE);
-        mInCache = FALSE;
+        mInCache = false;
         mDesiredSize = llmax(mDesiredSize, TEXTURE_CACHE_ENTRY_SIZE); // min desired size is TEXTURE_CACHE_ENTRY_SIZE
-#ifdef SHOW_DEBUG
         LL_DEBUGS(LOG_TXT) << mID << ": Priority: " << llformat("%8.0f",mImagePriority)
                            << " Desired Discard: " << mDesiredDiscard << " Desired Size: " << mDesiredSize << LL_ENDL;
-#endif
+
         // fall through
     }
 
@@ -1192,8 +1265,15 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 return doWork(param);
                 // return false;
             }
+            if (mLayout.isValid() && 2 * S64(mDesiredSize) >= mLayout.mLength)
+            {
+                // Reading the rest of a local entry now costs less than reading it later
+                // for a finer level.
+                size = llmax(size, mLayout.mLength - offset);
+            }
+            mCacheReadEnd = offset + size;
             mFileSize = 0;
-            mLoaded = FALSE;
+            mLoaded = false;
 
             add(LLTextureFetch::sCacheAttempt, 1.0);
 
@@ -1241,14 +1321,14 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 //
                 //This should never happen
                 //
-#ifdef SHOW_DEBUG
                 LL_DEBUGS(LOG_TXT) << mID << " this should never happen" << LL_ENDL;
-#endif
                 return false;
             }
         }
         else
         {
+            // callbackCacheRead wakes this
+            waitForWake();
             return false;
         }
     }
@@ -1257,25 +1337,30 @@ bool LLTextureFetchWorker::doWork(S32 param)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_THREAD("tfwdw - CACHE_POST");
         mCachedSize = mFormattedImage.notNull() ? mFormattedImage->getDataSize() : 0;
+        if (updateLayout() && mCachedSize < mDesiredSize && !mHaveAllData && mCachedSize >= mCacheReadEnd)
+        {
+            // The headers just read size the request past a read the entry filled, so it
+            // may hold more.
+            setState(LOAD_FROM_TEXTURE_CACHE);
+            return doWork(param);
+        }
         // Successfully loaded
         if ((mCachedSize >= mDesiredSize) || mHaveAllData)
         {
             // we have enough data, decode it
             llassert_always(mFormattedImage->getDataSize() > 0);
-            mLoadedDiscard = mDesiredDiscard;
+            mLoadedDiscard = calcLoadedDiscard(mDesiredDiscard, mCachedSize);
             if (mLoadedDiscard < 0)
             {
                 LL_WARNS(LOG_TXT) << mID << " mLoadedDiscard is " << mLoadedDiscard
                                   << ", should be >=0" << LL_ENDL;
             }
             setState(DECODE_IMAGE);
-            mInCache = TRUE;
+            mInCache = true;
             mWriteToCacheState = NOT_WRITE ;
-#ifdef SHOW_DEBUG
             LL_DEBUGS(LOG_TXT) << mID << ": Cached. Bytes: " << mFormattedImage->getDataSize()
                                << " Size: " << llformat("%dx%d",mFormattedImage->getWidth(),mFormattedImage->getHeight())
                                << " Desired Discard: " << mDesiredDiscard << " Desired Size: " << mDesiredSize << LL_ENDL;
-#endif
             record(LLTextureFetch::sCacheHitRate, LLUnits::Ratio::fromValue(1));
         }
         else
@@ -1289,9 +1374,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
             // need more data
             else
             {
-#ifdef SHOW_DEBUG
                 LL_DEBUGS(LOG_TXT) << mID << ": Not in Cache" << LL_ENDL;
-#endif
                 setState(LOAD_FROM_NETWORK);
             }
             record(LLTextureFetch::sCacheHitRate, LLUnits::Ratio::fromValue(0));
@@ -1317,29 +1400,23 @@ bool LLTextureFetchWorker::doWork(S32 param)
             }
         }
 
+        static LLCachedControl<bool> use_http(gSavedSettings, "ImagePipelineUseHTTP", true);
+
 //      if (mHost.isInvalid()) get_url = false;
-        if (mCanUseHTTP && mUrl.empty())//get http url.
+        if ( use_http && mCanUseHTTP && mUrl.empty())//get http url.
         {
             LLViewerRegion* region = getRegion();
             if (region)
             {
                 std::string http_url = region->getViewerAssetUrl();
-                if (http_url.empty())
-                {
-                    http_url = region->getLegacyHttpUrl();
-                }
                 if (!http_url.empty())
                 {
                     if (mFTType != FTT_DEFAULT)
                     {
                         LL_WARNS(LOG_TXT) << "Trying to fetch a texture of non-default type by UUID. This probably won't work!" << LL_ENDL;
                     }
-                    http_url += "/?texture_id=";
-                    http_url += mID.asString();
-                    setUrl(std::move(http_url));
-#ifdef SHOW_DEBUG
+                    setUrl(http_url + "/?texture_id=" + mID.asString().c_str());
                     LL_DEBUGS(LOG_TXT) << "Texture URL: " << mUrl << LL_ENDL;
-#endif
                     mWriteToCacheState = CAN_WRITE ; //because this texture has a fixed texture id.
                     mCanUseCapability = true;
                     mRegionRetryAttempt = 0;
@@ -1348,15 +1425,30 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 else
                 {
                     mCanUseCapability = false;
-                    mRegionRetryAttempt++;
-                    mRegionRetryTimer.setTimerExpirySec(CAP_MISSING_EXPIRATION_DELAY);
-                    // ex: waiting for caps
-                    LL_INFOS_ONCE(LOG_TXT) << "Texture not available via HTTP: empty URL." << LL_ENDL;
+                    if (gDisconnected || LLAppViewer::isExiting())
+                    {
+                        // We lost connection or are shutting down.
+                        mCanUseHTTP = false;
+                        return true; // abort
+                    }
+                    else
+                    {
+                        // Ex: waiting for caps
+                        mRegionRetryAttempt++;
+                        mRegionRetryTimer.setTimerExpirySec(CAP_MISSING_EXPIRATION_DELAY);
+                        LL_INFOS_ONCE(LOG_TXT) << "Texture not available via HTTP: empty URL." << LL_ENDL;
+                    }
                 }
             }
             else
             {
                 mCanUseCapability = false;
+                if (gDisconnected || LLAppViewer::isExiting())
+                {
+                    // We lost connection or are shutting down.
+                    mCanUseHTTP = false;
+                    return true; // abort
+                }
                 mRegionRetryAttempt++;
                 mRegionRetryTimer.setTimerExpirySec(CAP_MISSING_EXPIRATION_DELAY);
                 // This will happen if not logged in or if a region deoes not have HTTP Texture enabled
@@ -1401,6 +1493,8 @@ bool LLTextureFetchWorker::doWork(S32 param)
             setState(WAIT_HTTP_RESOURCE2);
             mFetcher->addHttpWaiter(this->mID);
             ++mResourceWaitCount;
+            // releaseHttpWaiters wakes this
+            waitForWake();
             return false;
         }
 
@@ -1413,7 +1507,8 @@ bool LLTextureFetchWorker::doWork(S32 param)
     if (mState == WAIT_HTTP_RESOURCE2)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_THREAD("tfwdw - WAIT_HTTP_RESOURCE2");
-        // Just idle it if we make it to the head...
+        // Just idle it if we make it to the head... releaseHttpWaiters wakes this
+        waitForWake();
         return false;
     }
 
@@ -1491,15 +1586,13 @@ bool LLTextureFetchWorker::doWork(S32 param)
         }
 
         mRequestedDeltaTimer.reset();
-        mLoaded = FALSE;
+        mLoaded = false;
         mGetStatus = LLCore::HttpStatus();
         mGetReason.clear();
-#ifdef SHOW_DEBUG
         LL_DEBUGS(LOG_TXT) << "HTTP GET: " << mID << " Offset: " << mRequestedOffset
                            << " Bytes: " << mRequestedSize
                            << " Bandwidth(kbps): " << mFetcher->getTextureBandwidth() << "/" << mFetcher->mMaxBandwidth
                            << LL_ENDL;
-#endif
 
         // Will call callbackHttpGet when curl request completes
         // Only server bake images use the returned headers currently, for getting retry-after field.
@@ -1560,18 +1653,13 @@ bool LLTextureFetchWorker::doWork(S32 param)
             {
                 if (http_not_found == mGetStatus)
                 {
-                    if (mFTType != FTT_MAP_TILE)
-                    {
-                        LL_WARNS(LOG_TXT) << "Texture missing from server (404): " << mUrl << LL_ENDL;
-                    }
-
                     if(mWriteToCacheState == NOT_WRITE) //map tiles or server bakes
                     {
                         setState(DONE);
                         releaseHttpSemaphore();
                         if (mFTType != FTT_MAP_TILE)
                         {
-                            LL_WARNS(LOG_TXT) << mID << " abort: WAIT_HTTP_REQ not found" << LL_ENDL;
+                            LL_WARNS(LOG_TXT) << mID << "NOT_WRITE texture missing from server (404), abort: " << mUrl << LL_ENDL;
                         }
                         return true;
                     }
@@ -1581,6 +1669,10 @@ bool LLTextureFetchWorker::doWork(S32 param)
                         LLViewerRegion* region = getRegion();
                         if (!region || mLastRegionId != region->getRegionID())
                         {
+                            if (mFTType != FTT_MAP_TILE)
+                            {
+                                LL_INFOS(LOG_TXT) << "Texture missing from server (404), retrying: " << mUrl << " mRetryAttempt " << mRetryAttempt << LL_ENDL;
+                            }
                             // cap failure? try on new region.
                             mUrl.clear();
                             ++mRetryAttempt;
@@ -1588,6 +1680,11 @@ bool LLTextureFetchWorker::doWork(S32 param)
                             setState(INIT);
                             return false;
                         }
+                    }
+
+                    if (mFTType != FTT_MAP_TILE)
+                    {
+                        LL_WARNS(LOG_TXT) << "Texture missing from server (404): " << mUrl << LL_ENDL;
                     }
                 }
                 else if (http_service_unavail == mGetStatus)
@@ -1610,10 +1707,13 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 else if (http_not_sat == mGetStatus)
                 {
                     // Allowed, we'll accept whatever data we have as complete.
-                    mHaveAllData = TRUE;
+                    mHaveAllData = true;
                 }
-                else
+                else if (mFTType != FTT_MAP_TILE || http_forbidden != mGetStatus)
                 {
+                    // Map tiles that do not exist come back 403 from the CDN;
+                    // that is the expected answer for open water, not a failure.
+                    // Anything else a tile fetch gets back is still news.
                     LL_INFOS(LOG_TXT) << "HTTP GET failed for: " << mUrl
                                       << " Status: " << mGetStatus.toTerseString()
                                       << " Reason: '" << mGetReason << "'"
@@ -1627,6 +1727,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 if (cur_size > 0)
                 {
                     // Use available data
+                    mFetchFailed = true;
                     mLoadedDiscard = mFormattedImage->getDiscardLevel();
                     if (mLoadedDiscard < 0)
                     {
@@ -1643,7 +1744,10 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 resetFormattedData();
                 setState(DONE);
                 releaseHttpSemaphore();
-                LL_WARNS(LOG_TXT) << mID << " abort: fail harder" << LL_ENDL;
+                if (mFTType != FTT_MAP_TILE)
+                {
+                    LL_WARNS(LOG_TXT) << mID << " abort: fail harder" << LL_ENDL;
+                }
                 return true; // failed
             }
 
@@ -1672,7 +1776,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 return true;
             }
 
-            S32 append_size(mHttpBufferArray->size());
+            S32 append_size(static_cast<S32>(mHttpBufferArray->size()));
             S32 total_size(cur_size + append_size);
             S32 src_offset(0);
             llassert_always(append_size == mRequestedSize);
@@ -1681,7 +1785,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 // In case of a partial response, our offset may
                 // not be trivially contiguous with the data we have.
                 // Get back into alignment.
-                if ( (mHttpReplyOffset > cur_size) || (cur_size > mHttpReplyOffset + append_size))
+                if ( ((S32)mHttpReplyOffset > cur_size) || (cur_size > (S32)mHttpReplyOffset + append_size))
                 {
                     LL_WARNS(LOG_TXT) << "Partial HTTP response produces break in image data for texture "
                                       << mID << ".  Aborting load."  << LL_ENDL;
@@ -1717,6 +1821,8 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 }
             }
 
+            LLImageDataLock lock(mFormattedImage);
+
             if (mHaveAllData) //the image file is fully loaded.
             {
                 mFileSize = total_size;
@@ -1742,11 +1848,12 @@ bool LLTextureFetchWorker::doWork(S32 param)
             mHttpReplySize = 0;
             mHttpReplyOffset = 0;
 
-            mLoadedDiscard = mRequestedDiscard;
-            if (mLoadedDiscard < 0)
+            updateLayout();
+            mLoadedDiscard = calcLoadedDiscard(mRequestedDiscard, total_size);
+            if (mLoadedDiscard < 0 || (mLoadedDiscard > MAX_DISCARD_LEVEL && mFormattedImage->getCodec() == IMG_CODEC_J2C))
             {
                 LL_WARNS(LOG_TXT) << mID << " mLoadedDiscard is " << mLoadedDiscard
-                                  << ", should be >=0" << LL_ENDL;
+                                  << ", should be >=0 and <=" << MAX_DISCARD_LEVEL << LL_ENDL;
             }
             setState(DECODE_IMAGE);
             if (mWriteToCacheState != NOT_WRITE)
@@ -1766,6 +1873,8 @@ bool LLTextureFetchWorker::doWork(S32 param)
             // various possible timeout components (total request time, connection
             // time, I/O time, with and without retries, etc.) in the future.
 
+            // onCompleted wakes this
+            waitForWake();
             return false;
         }
     }
@@ -1786,9 +1895,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
         {
             // We aborted, don't decode
             setState(DONE);
-#ifdef SHOW_DEBUG
             LL_DEBUGS(LOG_TXT) << mID << " DECODE_IMAGE abort: desired discard " << mDesiredDiscard << "<0" << LL_ENDL;
-#endif
             return true;
         }
 
@@ -1798,9 +1905,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
 
             //abort, don't decode
             setState(DONE);
-#ifdef SHOW_DEBUG
             LL_DEBUGS(LOG_TXT) << mID << " DECODE_IMAGE abort: (mFormattedImage->getDataSize() <= 0)" << LL_ENDL;
-#endif
             return true;
         }
         if (mLoadedDiscard < 0)
@@ -1809,22 +1914,35 @@ bool LLTextureFetchWorker::doWork(S32 param)
 
             //abort, don't decode
             setState(DONE);
-#ifdef SHOW_DEBUG
             LL_DEBUGS(LOG_TXT) << mID << " DECODE_IMAGE abort: mLoadedDiscard < 0" << LL_ENDL;
-#endif
             return true;
         }
+
+        llassert_always(mFormattedImage.notNull());
+        S32 discard = mHaveAllData && mFormattedImage->getCodec() != IMG_CODEC_J2C ? 0 : mLoadedDiscard;
+        if (discard > MAX_DISCARD_LEVEL) // only warn for j2c
+        {
+            // We encode j2c with fixed amount of discard levels,
+            // Trying to decode beyound that will fail.
+            LL_WARNS(LOG_TXT) << "Decode entered with invalid discard. ID = " << mID << LL_ENDL;
+
+            //abort, don't decode
+            setState(DONE);
+            LL_DEBUGS(LOG_TXT) << mID << " DECODE_IMAGE abort: mLoadedDiscard > MAX_DISCARD_LEVEL" << LL_ENDL;
+            return true;
+        }
+
         mDecodeTimer.reset();
         mRawImage = NULL;
         mAuxImage = NULL;
-        llassert_always(mFormattedImage.notNull());
-        S32 discard = mHaveAllData ? 0 : mLoadedDiscard;
-        mDecoded  = FALSE;
+
+        // if we have the entire image data (and the image is not J2C), decode the full res image
+        // DO NOT decode a higher res j2c than was requested.  This is a waste of time and memory.
+        mDecoded  = false;
         setState(DECODE_IMAGE_UPDATE);
-#ifdef SHOW_DEBUG
         LL_DEBUGS(LOG_TXT) << mID << ": Decoding. Bytes: " << mFormattedImage->getDataSize() << " Discard: " << discard
                            << " All Data: " << mHaveAllData << LL_ENDL;
-#endif
+
         // In case worked manages to request decode, be shut down,
         // then init and request decode again with first decode
         // still in progress, assign a sufficiently unique id
@@ -1855,11 +1973,10 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 if (mCachedSize > 0 && !mInLocalCache && mRetryAttempt == 0)
                 {
                     // Cache file should be deleted, try again
-#ifdef SHOW_DEBUG
                     LL_DEBUGS(LOG_TXT) << mID << ": Decode of cached file failed (removed), retrying" << LL_ENDL;
-#endif
                     llassert_always(mDecodeHandle == 0);
                     mFormattedImage = NULL;
+                    mLayout = {};
                     ++mRetryAttempt;
                     setState(INIT);
                     //return false;
@@ -1867,25 +1984,38 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 }
                 else
                 {
-#ifdef SHOW_DEBUG
                     LL_DEBUGS(LOG_TXT) << "Failed to Decode image " << mID << " after " << mRetryAttempt << " retries" << LL_ENDL;
-#endif
                     setState(DONE); // failed
                 }
             }
             else
             {
                 llassert_always(mRawImage.notNull());
-#ifdef SHOW_DEBUG
                 LL_DEBUGS(LOG_TXT) << mID << ": Decoded. Discard: " << mDecodedDiscard
                                    << " Raw Image: " << llformat("%dx%d",mRawImage->getWidth(),mRawImage->getHeight()) << LL_ENDL;
-#endif
+                if (mLayout.isValid() && mFormattedImage.notNull())
+                {
+                    // Once a texture: a decode finer than its bytes reach, which decodes what they lack as nothing --
+                    // a codestream with fewer resolutions than the level asked for, or bytes short of the level's target.
+                    const S32 bytes = mFormattedImage->getDataSize();
+                    const S32 reach = mLayout.calcDiscardLevelBytes(bytes);
+                    if (mDecodedDiscard < reach)
+                    {
+                        LL_INFOS_ONCE(LOG_TXT) << mID << " decoded " << mRawImage->getWidth() << "x" << mRawImage->getHeight()
+                                               << " at discard " << mDecodedDiscard << " from " << bytes << " of " << mLayout.mLength
+                                               << " bytes, which reach discard " << reach << " (" << mLayout.mWidth << "x"
+                                               << mLayout.mHeight << ", " << mLayout.mLevels << " levels, " << mLayout.mLayers
+                                               << " layers, all data " << mHaveAllData << ")" << LL_ENDL;
+                    }
+                }
                 setState(WRITE_TO_CACHE);
             }
             // fall through
         }
         else
         {
+            // callbackDecoded wakes this
+            waitForWake();
             return false;
         }
     }
@@ -1901,7 +2031,17 @@ bool LLTextureFetchWorker::doWork(S32 param)
             //return false;
             return doWork(param);
         }
-        S32 datasize = mFormattedImage->getDataSize();
+
+        // Locked to read the data and its size, and let go before the cache's own lock is
+        // taken: the cache finishes a read under that one and then locks the image it fills.
+        // The write that follows reads the data later, on the cache's thread, unlocked either way.
+        U8* data;
+        S32 datasize;
+        {
+            LLImageDataSharedLock lock(mFormattedImage);
+            data = mFormattedImage->getData();
+            datasize = mFormattedImage->getDataSize();
+        }
         if(mFileSize < datasize)//This could happen when http fetching and sim fetching mixed.
         {
             if(mHaveAllData)
@@ -1914,7 +2054,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
             }
         }
         llassert_always(datasize);
-        mWritten = FALSE;
+        mWritten = false;
         setState(WAIT_ON_WRITE);
         ++mCacheWriteCount;
         CacheWriteResponder* responder = new CacheWriteResponder(mFetcher, mID);
@@ -1925,7 +2065,7 @@ bool LLTextureFetchWorker::doWork(S32 param)
         // fetcher is working
         mCacheWriteTimer.reset();
         mCacheWriteHandle = mFetcher->mTextureCache->writeToCache(mID,
-                                                                  mFormattedImage->getData(), datasize,
+                                                                  data, datasize,
                                                                   mFileSize, mRawImage, mDecodedDiscard, responder);
         // fall through
     }
@@ -1948,6 +2088,11 @@ bool LLTextureFetchWorker::doWork(S32 param)
                 // Prioritize the write
                 mFetcher->mTextureCache->prioritizeWrite(mCacheWriteHandle);
             }
+            if (!mWritten)
+            {
+                // callbackCacheWrite wakes this
+                waitForWake();
+            }
             return false;
         }
     }
@@ -1955,15 +2100,15 @@ bool LLTextureFetchWorker::doWork(S32 param)
     if (mState == DONE)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_THREAD("tfwdw - DONE");
-        if (mDecodedDiscard >= 0 && mDesiredDiscard < mDecodedDiscard)
+        // The decode can come out finer than the bytes support when the codestream has fewer
+        // resolutions than the level loaded, so the bytes' level counts as well.
+        if (mDecodedDiscard >= 0 && !mFetchFailed && mDesiredDiscard < llmax(mDecodedDiscard, mLoadedDiscard))
         {
             // More data was requested, return to INIT
             setState(INIT);
-#ifdef SHOW_DEBUG
             LL_DEBUGS(LOG_TXT) << mID << " more data requested, returning to INIT: "
-                               << " mDecodedDiscard " << mDecodedDiscard << ">= 0 && mDesiredDiscard " << mDesiredDiscard
-                               << "<" << " mDecodedDiscard " << mDecodedDiscard << LL_ENDL;
-#endif
+                               << " mDecodedDiscard " << mDecodedDiscard << " mLoadedDiscard " << mLoadedDiscard
+                               << " > mDesiredDiscard " << mDesiredDiscard << LL_ENDL;
             // return false;
             return doWork(param);
         }
@@ -1990,7 +2135,10 @@ void LLTextureFetchWorker::onCompleted(LLCore::HttpHandle handle, LLCore::HttpRe
 
     mHttpActive = false;
 
-#ifndef LL_RELEASE_FOR_DOWNLOAD
+    // Whichever way this ends, doWork has something to act on. This runs on
+    // the fetch thread, so it runs again once this returns.
+    wakeWork();
+
     if (log_to_viewer_log || log_to_sim)
     {
         mFetcher->mTextureInfo.setRequestStartTime(mID, mMetricsStartTime.value());
@@ -1999,7 +2147,6 @@ void LLTextureFetchWorker::onCompleted(LLCore::HttpHandle handle, LLCore::HttpRe
         mFetcher->mTextureInfo.setRequestOffset(mID, mRequestedOffset);
         mFetcher->mTextureInfo.setRequestCompleteTimeAndLog(mID, LLTimer::getTotalTime());
     }
-#endif
 
     static LLCachedControl<F32> fake_failure_rate(gSavedSettings, "TextureFetchFakeFailureRate", 0.0f);
     F32 rand_val = ll_frand();
@@ -2040,12 +2187,10 @@ void LLTextureFetchWorker::onCompleted(LLCore::HttpHandle handle, LLCore::HttpRe
 
     std::string reason(status.toString());
     setGetStatus(status, reason);
-#ifdef SHOW_DEBUG
     LL_DEBUGS(LOG_TXT) << "HTTP COMPLETE: " << mID
                        << " status: " << status.toTerseString()
                        << " '" << reason << "'"
                        << LL_ENDL;
-#endif
 
     if (! status)
     {
@@ -2159,7 +2304,7 @@ bool LLTextureFetchWorker::deleteOK()
     // Allow any pending reads or writes to complete
     if (mCacheReadHandle != LLTextureCache::nullHandle())
     {
-        if (mFetcher->mTextureCache->readComplete(mCacheReadHandle, true))
+        if (!mFetcher->mTextureCache || mFetcher->mTextureCache->readComplete(mCacheReadHandle, true))
         {
             mCacheReadHandle = LLTextureCache::nullHandle();
         }
@@ -2170,7 +2315,7 @@ bool LLTextureFetchWorker::deleteOK()
     }
     if (mCacheWriteHandle != LLTextureCache::nullHandle())
     {
-        if (mFetcher->mTextureCache->writeComplete(mCacheWriteHandle))
+        if (!mFetcher->mTextureCache || mFetcher->mTextureCache->writeComplete(mCacheWriteHandle))
         {
             mCacheWriteHandle = LLTextureCache::nullHandle();
         }
@@ -2183,6 +2328,14 @@ bool LLTextureFetchWorker::deleteOK()
     if ((haveWork() &&
          // not ok to delete from these states
          ((mState >= WRITE_TO_CACHE && mState <= WAIT_ON_WRITE))))
+    {
+        delete_ok = false;
+    }
+
+    // A decode responder dereferences this worker until it is destroyed, whether or not its
+    // decode still matters. Once a worker is out of mRequestMap its decode's result is
+    // dropped, so neither mDecodeHandle nor mDecoded ever settles for it; the count does.
+    if (mDecodesInFlight > 0)
     {
         delete_ok = false;
     }
@@ -2224,11 +2377,9 @@ S32 LLTextureFetchWorker::callbackHttpGet(LLCore::HttpResponse * response,
     {
         // get length of stream:
         LLCore::BufferArray * body(response->getBody());
-        data_size = body ? body->size() : 0;
+        data_size = body ? static_cast<S32>(body->size()) : 0;
 
-#ifdef SHOW_DEBUG
         LL_DEBUGS(LOG_TXT) << "HTTP RECEIVED: " << mID.asString() << " Bytes: " << data_size << LL_ENDL;
-#endif
         if (data_size > 0)
         {
             // *TODO: set the formatted image data here directly to avoid the copy
@@ -2272,19 +2423,19 @@ S32 LLTextureFetchWorker::callbackHttpGet(LLCore::HttpResponse * response,
                                       << mFileSize << " datasize:  " << mFormattedImage->getDataSize()
                                       << LL_ENDL;
                 }
-                mHaveAllData = TRUE;
+                mHaveAllData = true;
                 llassert_always(mDecodeHandle == 0);
                 mFormattedImage = NULL; // discard any previous data we had
             }
             else if (data_size < mRequestedSize)
             {
-                mHaveAllData = TRUE;
+                mHaveAllData = true;
             }
             else if (data_size > mRequestedSize)
             {
                 // *TODO: This shouldn't be happening any more  (REALLY don't expect this anymore)
                 LL_WARNS(LOG_TXT) << "data_size = " << data_size << " > requested: " << mRequestedSize << LL_ENDL;
-                mHaveAllData = TRUE;
+                mHaveAllData = true;
                 llassert_always(mDecodeHandle == 0);
                 mFormattedImage = NULL; // discard any previous data we had
             }
@@ -2293,7 +2444,7 @@ S32 LLTextureFetchWorker::callbackHttpGet(LLCore::HttpResponse * response,
         {
             // We requested data but received none (and no error),
             // so presumably we have all of it
-            mHaveAllData = TRUE;
+            mHaveAllData = true;
         }
         mRequestedSize = data_size;
 
@@ -2309,7 +2460,7 @@ S32 LLTextureFetchWorker::callbackHttpGet(LLCore::HttpResponse * response,
         mRequestedSize = -1; // error
     }
 
-    mLoaded = TRUE;
+    mLoaded = true;
 
     return data_size ;
 }
@@ -2318,7 +2469,7 @@ S32 LLTextureFetchWorker::callbackHttpGet(LLCore::HttpResponse * response,
 
 // Threads:  Ttc
 void LLTextureFetchWorker::callbackCacheRead(bool success, LLImageFormatted* image,
-                                             S32 imagesize, BOOL islocal)
+                                             S32 imagesize, bool islocal)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_TEXTURE;
     LLMutexLock lock(&mWorkMutex);                                      // +Mw
@@ -2336,10 +2487,11 @@ void LLTextureFetchWorker::callbackCacheRead(bool success, LLImageFormatted* ima
         mInLocalCache = islocal;
         if (mFileSize != 0 && mFormattedImage->getDataSize() >= mFileSize)
         {
-            mHaveAllData = TRUE;
+            mHaveAllData = true;
         }
     }
-    mLoaded = TRUE;
+    mLoaded = true;
+    wakeWork();
 }                                                                       // -Mw
 
 // Threads:  Ttc
@@ -2351,7 +2503,8 @@ void LLTextureFetchWorker::callbackCacheWrite(bool success)
 //      LL_WARNS(LOG_TXT) << "Write callback for " << mID << " with state = " << mState << LL_ENDL;
         return;
     }
-    mWritten = TRUE;
+    mWritten = true;
+    wakeWork();
 }                                                                       // -Mw
 
 //////////////////////////////////////////////////////////////////////////////
@@ -2387,10 +2540,12 @@ void LLTextureFetchWorker::callbackDecoded(bool success, const std::string &erro
         mRawImage = raw;
         mAuxImage = aux;
         mDecodedDiscard = mFormattedImage->getDiscardLevel();
-#ifdef SHOW_DEBUG
+        if (mDecodedDiscard < mDesiredDiscard)
+        {
+            LL_WARNS_ONCE(LOG_TXT) << "Decoded higher resolution than requested" << LL_ENDL;
+        }
         LL_DEBUGS(LOG_TXT) << mID << ": Decode Finished. Discard: " << mDecodedDiscard
                            << " Raw Image: " << llformat("%dx%d",mRawImage->getWidth(),mRawImage->getHeight()) << LL_ENDL;
-#endif
     }
     else
     {
@@ -2398,7 +2553,8 @@ void LLTextureFetchWorker::callbackDecoded(bool success, const std::string &erro
         removeFromCache();
         mDecodedDiscard = -1; // Redundant, here for clarity and paranoia
     }
-    mDecoded = TRUE;
+    mDecoded = true;
+    wakeWork();
 //  LL_INFOS(LOG_TXT) << mID << " : DECODE COMPLETE " << LL_ENDL;
 }                                                                       // -Mw
 
@@ -2475,16 +2631,13 @@ std::string LLTextureFetch::getStateString(S32 state)
 LLTextureFetch::LLTextureFetch(LLTextureCache* cache, bool threaded, bool qa_mode)
     : LLWorkerThread("TextureFetch", threaded, true),
       mDebugCount(0),
-      mDebugPause(FALSE),
-      mPacketCount(0),
-      mBadPacketCount(0),
+      mDebugPause(false),
       mQueueMutex(),
       mNetworkQueueMutex(),
       mTextureCache(cache),
       mTextureBandwidth(0),
-      mHTTPTextureBits((U32Bits)0),
+      mHTTPTextureBits(0),
       mTotalHTTPRequests(0),
-      mCommandsSize(0),
       mQAMode(qa_mode),
       mHttpRequest(NULL),
       mHttpOptions(),
@@ -2497,19 +2650,16 @@ LLTextureFetch::LLTextureFetch(LLTextureCache* cache, bool threaded, bool qa_mod
       mTotalCacheWriteCount(0U),
       mTotalResourceWaitCount(0U),
       mFetchSource(LLTextureFetch::FROM_ALL),
-      mOriginFetchSource(LLTextureFetch::FROM_ALL)
-#ifndef LL_RELEASE_FOR_DOWNLOAD
-      , mTextureInfoMainThread(false)
-#endif
+      mOriginFetchSource(LLTextureFetch::FROM_ALL),
+      mTextureInfoMainThread(false)
 {
-    mMaxBandwidth = gSavedSettings.getF32("ThrottleBandwidthKBPS");
-#ifndef LL_RELEASE_FOR_DOWNLOAD
+    mRequestMap.reserve(4096);
+    mMaxBandwidth = LLViewerThrottle::getMaxBandwidthKbps();
     mTextureInfo.setLogging(true);
-#endif
 
     LLAppCoreHttp & app_core_http(LLAppViewer::instance()->getAppCoreHttp());
-    mHttpRequest            = new LLCore::HttpRequest;
-    mHttpOptions            = std::make_shared<LLCore::HttpOptions>();
+    mHttpRequest = new LLCore::HttpRequest;
+    mHttpOptions  = std::make_shared<LLCore::HttpOptions>();
     mHttpOptionsWithHeaders = std::make_shared<LLCore::HttpOptions>();
     mHttpOptionsWithHeaders->setWantHeaders(true);
     mHttpHeaders = std::make_shared<LLCore::HttpHeaders>();
@@ -2521,30 +2671,26 @@ LLTextureFetch::LLTextureFetch(LLTextureCache* cache, bool threaded, bool qa_mod
     mHttpHighWater = HTTP_NONPIPE_REQUESTS_HIGH_WATER;
     mHttpLowWater = HTTP_NONPIPE_REQUESTS_LOW_WATER;
     mHttpSemaphore = 0;
-
-    // If that test log has ben requested but not yet created, create it
-    if (LLMetricPerformanceTesterBasic::isMetricLogRequested(sTesterName) && !LLMetricPerformanceTesterBasic::getTester(sTesterName))
-    {
-        sTesterp = new LLTextureFetchTester() ;
-        if (!sTesterp->isValid())
-        {
-            delete sTesterp;
-            sTesterp = NULL;
-        }
-    }
 }
 
 LLTextureFetch::~LLTextureFetch()
 {
+    // A texture that outlives the fetcher, as one LLWearableList holds does (see
+    // ~LLViewerFetchedTexture), never asks for its worker to be deleted, and with the
+    // thread stopped nothing else will.
+    for (const auto& [id, worker] : mRequestMap)
+    {
+        worker->scheduleDelete();
+    }
+    mRequestMap.clear();
     clearDeleteList();
 
     while (! mCommands.empty())
     {
         TFRequest * req(mCommands.front());
-        mCommands.erase(mCommands.begin());
+        mCommands.pop_front();
         delete req;
     }
-    mCommandsSize = 0;
 
     mHttpWaitResource.clear();
 
@@ -2555,32 +2701,38 @@ LLTextureFetch::~LLTextureFetch()
 }
 
 S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const LLUUID& id, const LLHost& host, F32 priority,
-                                   S32 w, S32 h, S32 c, S32 desired_discard, bool needs_aux, bool can_use_http)
+    S32 w, S32 h, S32 c, S32 desired_discard, bool needs_aux, bool can_use_http, FetchStatus& status)
 {
     LL_PROFILE_ZONE_SCOPED;
     if (mDebugPause)
     {
-        return -1;
+        return CREATE_REQUEST_ERROR_DEFAULT;
     }
 
-#ifdef SHOW_DEBUG
     if (f_type == FTT_SERVER_BAKE)
     {
         LL_DEBUGS("Avatar") << " requesting " << id << " " << w << "x" << h << " discard " << desired_discard << " type " << f_type << LL_ENDL;
     }
-#endif
-    LLTextureFetchWorker* worker = getWorker(id) ;
+
+    // Potentially we might remove a request, lock queue here instead
+    // of getWorker to make sure request will persist till removeRequest
+    lockQueue();
+    LLTextureFetchWorker* worker = getWorkerAfterLock(id);
     if (worker)
     {
         if (worker->mHost != host)
         {
             LL_WARNS(LOG_TXT) << "LLTextureFetch::createRequest " << id << " called with multiple hosts: "
-                              << host << " != " << worker->mHost << LL_ENDL;
-            removeRequest(worker, true);
+                << host << " != " << worker->mHost << LL_ENDL;
+            size_t erased_1 = mRequestMap.erase(worker->mID);
+            llassert_always(erased_1 > 0);
+            unlockQueue();
+            worker->scheduleDelete();
             worker = NULL;
-            return -1;
+            return CREATE_REQUEST_ERROR_MHOSTS;
         }
     }
+    unlockQueue();
 
     S32 desired_size;
     std::string exten = gDirUtilp->getExtension(url);
@@ -2592,17 +2744,13 @@ S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const L
         llassert(!url.empty() && (!exten.empty() && LLImageBase::getCodecFromExtension(exten) != IMG_CODEC_J2C));
 
         // Do full requests for baked textures to reduce interim blurring.
-#ifdef SHOW_DEBUG
         LL_DEBUGS(LOG_TXT) << "full request for " << id << " texture is FTT_SERVER_BAKE" << LL_ENDL;
-#endif
         desired_size = MAX_IMAGE_DATA_SIZE;
         desired_discard = 0;
     }
     else if (!url.empty() && (!exten.empty() && LLImageBase::getCodecFromExtension(exten) != IMG_CODEC_J2C))
     {
-#ifdef SHOW_DEBUG
         LL_DEBUGS(LOG_TXT) << "full request for " << id << " exten is not J2C: " << exten << LL_ENDL;
-#endif
         // Only do partial requests for J2C at the moment
         desired_size = MAX_IMAGE_DATA_SIZE;
         desired_discard = 0;
@@ -2615,7 +2763,7 @@ S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const L
         // we really do get it.)
         desired_size = MAX_IMAGE_DATA_SIZE;
     }
-    else if (w*h*c > 0)
+    else if (w * h * c > 0)
     {
         // If the requester knows the dimensions of the image,
         // this will calculate how much data we need without having to parse the header
@@ -2635,13 +2783,14 @@ S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const L
     {
         if (worker->wasAborted())
         {
-            return -1; // need to wait for previous aborted request to complete
+            return CREATE_REQUEST_ERROR_ABORTED; // need to wait for previous aborted request to complete
         }
         worker->lockWorkMutex();                                        // +Mw
+        desired_size = worker->calcDesiredSize(desired_discard, desired_size);
         if (worker->mState == LLTextureFetchWorker::DONE && worker->mDesiredSize == llmax(desired_size, TEXTURE_CACHE_ENTRY_SIZE) && worker->mDesiredDiscard == desired_discard) {
             worker->unlockWorkMutex();                                  // -Mw
 
-            return -1; // similar request has failed or is in a transitional state
+            return CREATE_REQUEST_ERROR_TRANSITION; // similar request has finished, failed or is in a transitional state
         }
         worker->mActiveCount++;
         worker->mNeedsAux = needs_aux;
@@ -2651,16 +2800,17 @@ S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const L
 
         //MAINT-4184 url is always empty.  Do not set with it.
 
-        if (!worker->haveWork())
+        const bool start_work = !worker->haveWork();
+        if (start_work)
         {
             worker->setState(LLTextureFetchWorker::INIT);
-            worker->unlockWorkMutex();                                  // -Mw
-
-            worker->addWork(0);
         }
-        else
+        worker->getStatus(status);
+        worker->unlockWorkMutex();                                      // -Mw
+
+        if (start_work)
         {
-            worker->unlockWorkMutex();                                  // -Mw
+            worker->addWork(0);
         }
     }
     else
@@ -2673,16 +2823,16 @@ S32 LLTextureFetch::createRequest(FTType f_type, const std::string& url, const L
         worker->lockWorkMutex();                                        // +Mw
         worker->mActiveCount++;
         worker->mNeedsAux = needs_aux;
-        worker->setCanUseHTTP(can_use_http) ;
+        worker->setCanUseHTTP(can_use_http);
+        worker->getStatus(status);
         worker->unlockWorkMutex();                                      // -Mw
     }
 
-#ifdef SHOW_DEBUG
     LL_DEBUGS(LOG_TXT) << "REQUESTED: " << id << " f_type " << fttype_to_string(f_type)
-                       << " Discard: " << desired_discard << " size " << desired_size << LL_ENDL;
-#endif
+        << " Discard: " << desired_discard << " size " << desired_size << LL_ENDL;
     return desired_discard;
 }
+
 // Threads:  T*
 //
 // protected
@@ -2700,7 +2850,7 @@ void LLTextureFetch::removeFromHTTPQueue(const LLUUID& id, S32Bytes received_siz
     LL_PROFILE_ZONE_SCOPED;
     LLMutexLock lock(&mNetworkQueueMutex);                              // +Mfnq
     mHTTPTextureQueue.erase(id);
-    mHTTPTextureBits = U32Bits(mHTTPTextureBits) + received_size;
+    mHTTPTextureBits += received_size; // Approximate - does not include header bits
 }                                                                       // -Mfnq
 
 // NB:  If you change deleteRequest() you should probably make
@@ -2764,9 +2914,11 @@ void LLTextureFetch::deleteAllRequests()
         }
 
         LLTextureFetchWorker* worker = mRequestMap.begin()->second;
-        unlockQueue() ;
+        size_t erased_1 = mRequestMap.erase(worker->mID);
+        llassert_always(erased_1 > 0);
+        unlockQueue();
 
-        removeRequest(worker, true);
+        worker->scheduleDelete();
     }
 }
 
@@ -2805,7 +2957,6 @@ U32 LLTextureFetch::getTotalNumHTTPRequests()
 // Locks:  Mfq
 LLTextureFetchWorker* LLTextureFetch::getWorkerAfterLock(const LLUUID& id)
 {
-    LL_PROFILE_ZONE_SCOPED;
     LLTextureFetchWorker* res = NULL;
     map_t::iterator iter = mRequestMap.find(id);
     if (iter != mRequestMap.end())
@@ -2825,15 +2976,16 @@ LLTextureFetchWorker* LLTextureFetch::getWorker(const LLUUID& id)
 
 
 // Threads:  T*
-bool LLTextureFetch::getRequestFinished(const LLUUID& id, S32& discard_level,
+bool LLTextureFetch::getRequestFinished(const LLUUID& id, S32& discard_level, S32& worker_state,
                                         LLPointer<LLImageRaw>& raw, LLPointer<LLImageRaw>& aux,
-                                        LLCore::HttpStatus& last_http_get_status)
+                                        LLCore::HttpStatus& last_http_get_status, FetchStatus& status)
 {
     LL_PROFILE_ZONE_SCOPED;
     bool res = false;
     LLTextureFetchWorker* worker = getWorker(id);
     if (worker)
     {
+        worker_state = worker->mState;
         if (worker->wasAborted())
         {
             res = true;
@@ -2846,6 +2998,12 @@ bool LLTextureFetch::getRequestFinished(const LLUUID& id, S32& discard_level,
 //              LL_WARNS(LOG_TXT) << "Adding work for inactive worker: " << id << LL_ENDL;
                 worker->addWork(0);
             }
+            if (worker->haveWork())
+            {
+                worker->lockWorkMutex();                                // +Mw
+                worker->getStatus(status);
+                worker->unlockWorkMutex();                              // -Mw
+            }
         }
         else if (worker->checkWork())
         {
@@ -2854,8 +3012,6 @@ bool LLTextureFetch::getRequestFinished(const LLUUID& id, S32& discard_level,
             F32 cache_read_time;
             F32 cache_write_time;
             S32 file_size;
-            std::map<S32, F32> logged_state_timers;
-            F32 skipped_states_time;
             worker->lockWorkMutex();                                    // +Mw
             last_http_get_status = worker->mGetStatus;
             discard_level = worker->mDecodedDiscard;
@@ -2871,13 +3027,9 @@ bool LLTextureFetch::getRequestFinished(const LLUUID& id, S32& discard_level,
             worker->mDecodeTimer.reset();
             worker->mCacheWriteTimer.reset();
             worker->mFetchTimer.reset();
-            logged_state_timers = worker->mStateTimersMap;
-            skipped_states_time = worker->mSkippedStatesTime;
             worker->mStateTimer.reset();
             res = true;
-#ifdef SHOW_DEBUG
             LL_DEBUGS(LOG_TXT) << id << ": Request Finished. State: " << worker->mState << " Discard: " << discard_level << LL_ENDL;
-#endif
             worker->unlockWorkMutex();                                  // -Mw
 
             sample(sTexDecodeLatency, decode_time);
@@ -2885,17 +3037,11 @@ bool LLTextureFetch::getRequestFinished(const LLUUID& id, S32& discard_level,
             sample(sCacheReadLatency, cache_read_time);
             sample(sCacheWriteLatency, cache_write_time);
 
-            static LLCachedControl<F32> min_time_to_log(gSavedSettings, "TextureFetchMinTimeToLog", 2.f);
-            if (fetch_time > min_time_to_log)
-            {
-                //LL_INFOS() << "fetch_time: " << fetch_time << " cache_read_time: " << cache_read_time << " decode_time: " << decode_time << " cache_write_time: " << cache_write_time << LL_ENDL;
-
-                LLTextureFetchTester* tester = (LLTextureFetchTester*)LLMetricPerformanceTesterBasic::getTester(sTesterName);
-                if (tester)
-                {
-                    tester->updateStats(logged_state_timers, fetch_time, skipped_states_time, file_size) ;
-                }
-            }
+            //static LLCachedControl<F32> min_time_to_log(gSavedSettings, "TextureFetchMinTimeToLog", 2.f);
+            //if (fetch_time > min_time_to_log)
+            //{
+            //    LL_INFOS() << "fetch_time: " << fetch_time << " cache_read_time: " << cache_read_time << " decode_time: " << decode_time << " cache_write_time: " << cache_write_time << LL_ENDL;
+            //}
         }
         else
         {
@@ -2909,11 +3055,13 @@ bool LLTextureFetch::getRequestFinished(const LLUUID& id, S32& discard_level,
                 raw = worker->mRawImage;
                 aux = worker->mAuxImage;
             }
+            worker->getStatus(status);
             worker->unlockWorkMutex();                                  // -Mw
         }
     }
     else
     {
+        worker_state = 0;
         res = true;
     }
     return res;
@@ -2923,7 +3071,7 @@ bool LLTextureFetch::getRequestFinished(const LLUUID& id, S32& discard_level,
 bool LLTextureFetch::updateRequestPriority(const LLUUID& id, F32 priority)
 {
     LL_PROFILE_ZONE_SCOPED;
-    mRequestQueue.tryPost([=]()
+    mRequestQueue.tryPost([=, this]()
         {
             LLTextureFetchWorker* worker = getWorker(id);
             if (worker)
@@ -2938,13 +3086,7 @@ bool LLTextureFetch::updateRequestPriority(const LLUUID& id, F32 priority)
 }
 
 // Replicates and expands upon the base class's
-// getPending() implementation.  getPending() and
-// runCondition() replicate one another's logic to
-// an extent and are sometimes used for the same
-// function (deciding whether or not to sleep/pause
-// a thread).  So the implementations need to stay
-// in step, at least until this can be refactored and
-// the redundancy eliminated.
+// getPending() implementation.
 //
 // Threads:  T*
 
@@ -2962,30 +3104,6 @@ size_t LLTextureFetch::getPending()
     }                                                                   // -Mfq
     unlockData();                                                       // -Ct
     return res;
-}
-
-// Locks:  Ct
-// virtual
-bool LLTextureFetch::runCondition()
-{
-    // Caller is holding the lock on LLThread's condition variable.
-
-    // LLQueuedThread, unlike its base class LLThread, makes this a
-    // private method which is unfortunate.  I want to use it directly
-    // but I'm going to have to re-implement the logic here (or change
-    // declarations, which I don't want to do right now).
-    //
-    // Changes here may need to be reflected in getPending().
-
-    bool have_no_commands(false);
-    {
-        LLMutexLock lock(&mQueueMutex);                                 // +Mfq
-
-        have_no_commands = mCommands.empty();
-    }                                                                   // -Mfq
-
-    return ! (have_no_commands
-              && (mRequestQueue.size() == 0 && mIdleThread));       // From base class
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -3031,12 +3149,15 @@ void LLTextureFetch::commonUpdate()
 size_t LLTextureFetch::update(F32 max_time_ms)
 {
     LL_PROFILE_ZONE_SCOPED;
-    static LLCachedControl<F32> band_width(gSavedSettings,"ThrottleBandwidthKBPS", 3000.0f);
 
     {
-        mMaxBandwidth = band_width();
+        mNetworkQueueMutex.lock();                                      // +Mfnq
+        mMaxBandwidth = LLViewerThrottle::getMaxBandwidthKbps();
 
-        add(LLStatViewer::TEXTURE_NETWORK_DATA_RECEIVED, mHTTPTextureBits.exchange((U32Bits)0));
+        add(LLStatViewer::TEXTURE_NETWORK_DATA_RECEIVED, mHTTPTextureBits);
+        mHTTPTextureBits = (U32Bits)0;
+
+        mNetworkQueueMutex.unlock();                                    // -Mfnq
     }
 
     size_t res = LLWorkerThread::update(max_time_ms);
@@ -3064,9 +3185,7 @@ void LLTextureFetch::shutDownTextureCacheThread()
 // Threads:  Ttf
 void LLTextureFetch::startThread()
 {
-#ifndef LL_RELEASE_FOR_DOWNLOAD
     mTextureInfo.startRecording();
-#endif
 }
 
 // Threads:  Ttf
@@ -3077,9 +3196,8 @@ void LLTextureFetch::endThread()
                       << ", ResWaits:  " << mTotalResourceWaitCount
                       << ", TotalHTTPReq:  " << getTotalNumHTTPRequests()
                       << LL_ENDL;
-#ifndef LL_RELEASE_FOR_DOWNLOAD
+
     mTextureInfo.stopRecording();
-#endif
 }
 
 // Threads:  Ttf
@@ -3114,43 +3232,6 @@ void LLTextureFetch::threadedUpdate()
         }
     }
 #endif
-}
-
-//////////////////////////////////////////////////////////////////////////////
-
-// Threads:  T*
-// Locks:  Mw
-bool LLTextureFetchWorker::insertPacket(S32 index, U8* data, S32 size)
-{
-    LL_PROFILE_ZONE_SCOPED;
-    mRequestedDeltaTimer.reset();
-    if (index >= mTotalPackets)
-    {
-//      LL_WARNS(LOG_TXT) << "Received Image Packet " << index << " > max: " << mTotalPackets << " for image: " << mID << LL_ENDL;
-        return false;
-    }
-    if (index > 0 && index < mTotalPackets-1 && size != MAX_IMG_PACKET_SIZE)
-    {
-//      LL_WARNS(LOG_TXT) << "Received bad sized packet: " << index << ", " << size << " != " << MAX_IMG_PACKET_SIZE << " for image: " << mID << LL_ENDL;
-        return false;
-    }
-
-    if (index >= (S32)mPackets.size())
-    {
-        mPackets.resize(index+1, (PacketData*)NULL); // initializes v to NULL pointers
-    }
-    else if (mPackets[index] != NULL)
-    {
-//      LL_WARNS(LOG_TXT) << "Received duplicate packet: " << index << " for image: " << mID << LL_ENDL;
-        return false;
-    }
-
-    mPackets[index] = new PacketData(data, size);
-    while (mLastPacket+1 < (S32)mPackets.size() && mPackets[mLastPacket+1] != NULL)
-    {
-        ++mLastPacket;
-    }
-    return true;
 }
 
 void LLTextureFetchWorker::setState(e_state new_state)
@@ -3199,9 +3280,9 @@ LLViewerRegion* LLTextureFetchWorker::getRegion()
 //////////////////////////////////////////////////////////////////////////////
 
 // Threads:  T*
-BOOL LLTextureFetch::isFromLocalCache(const LLUUID& id)
+bool LLTextureFetch::isFromLocalCache(const LLUUID& id)
 {
-    BOOL from_cache = FALSE ;
+    bool from_cache = false ;
 
     LLTextureFetchWorker* worker = getWorker(id);
     if (worker)
@@ -3214,62 +3295,41 @@ BOOL LLTextureFetch::isFromLocalCache(const LLUUID& id)
     return from_cache ;
 }
 
-S32 LLTextureFetch::getFetchState(const LLUUID& id)
+// Threads:  T*
+S32 LLTextureFetch::getLastFetchState(const LLUUID& id, S32& requested_discard, S32& decoded_discard, bool& decoded)
 {
+    LL_PROFILE_ZONE_SCOPED;
     S32 state = LLTextureFetchWorker::INVALID;
-    LLTextureFetchWorker* worker = getWorker(id);
-    if (worker && worker->haveWork())
-    {
-        state = worker->mState;
-    }
 
+    LLTextureFetchWorker* worker = getWorker(id);
+    if (worker) // Don't check haveWork, intent is to get whatever is in the worker
+    {
+        worker->lockWorkMutex();                                        // +Mw
+        state = worker->mState;
+        requested_discard = worker->mDesiredDiscard;
+        decoded_discard = worker->mDecodedDiscard;
+        decoded = worker->mDecoded;
+        worker->unlockWorkMutex();                                      // -Mw
+    }
     return state;
 }
 
 // Threads:  T*
-S32 LLTextureFetch::getFetchState(const LLUUID& id, F32& data_progress_p, F32& requested_priority_p,
-                                  U32& fetch_priority_p, F32& fetch_dtime_p, F32& request_dtime_p, bool& can_use_http)
+S32 LLTextureFetch::getLastRawImage(const LLUUID& id,
+    LLPointer<LLImageRaw>& raw, LLPointer<LLImageRaw>& aux)
 {
     LL_PROFILE_ZONE_SCOPED;
-    S32 state = LLTextureFetchWorker::INVALID;
-    F32 data_progress = 0.0f;
-    F32 requested_priority = 0.0f;
-    F32 fetch_dtime = 999999.f;
-    F32 request_dtime = 999999.f;
-    U32 fetch_priority = 0;
-
+    S32 decoded_discard = -1;
     LLTextureFetchWorker* worker = getWorker(id);
-    if (worker && worker->haveWork())
+    if (worker && !worker->haveWork() && worker->mDecodedDiscard >= 0)
     {
-        worker->lockWorkMutex();                                        // +Mw
-        state = worker->mState;
-        fetch_dtime = worker->mFetchDeltaTimer.getElapsedTimeF32();
-        request_dtime = worker->mRequestedDeltaTimer.getElapsedTimeF32();
-        if (worker->mFileSize > 0)
-        {
-            if (worker->mFormattedImage.notNull())
-            {
-                data_progress = (F32)worker->mFormattedImage->getDataSize() / (F32)worker->mFileSize;
-            }
-        }
-        if (state >= LLTextureFetchWorker::LOAD_FROM_NETWORK && state <= LLTextureFetchWorker::WAIT_HTTP_REQ)
-        {
-            requested_priority = worker->mRequestedPriority;
-        }
-        else
-        {
-            requested_priority = worker->mImagePriority;
-        }
-        fetch_priority = worker->getImagePriority();
-        can_use_http = worker->getCanUseHTTP() ;
-        worker->unlockWorkMutex();                                      // -Mw
+            worker->lockWorkMutex();                                    // +Mw
+            raw = worker->mRawImage;
+            aux = worker->mAuxImage;
+            decoded_discard = worker->mDecodedDiscard;
+            worker->unlockWorkMutex();                                  // -Mw
     }
-    data_progress_p = data_progress;
-    requested_priority_p = requested_priority;
-    fetch_priority_p = fetch_priority;
-    fetch_dtime_p = fetch_dtime;
-    request_dtime_p = request_dtime;
-    return state;
+    return decoded_discard;
 }
 
 void LLTextureFetch::dump()
@@ -3437,6 +3497,7 @@ void LLTextureFetch::releaseHttpWaiters()
         }
 
         worker->setState(LLTextureFetchWorker::SEND_HTTP_REQ);
+        worker->wakeWork();
         worker->unlockWorkMutex();                                      // -Mw
 
         removeHttpWaiter(worker->mID);
@@ -3455,7 +3516,7 @@ void LLTextureFetch::cancelHttpWaiters()
 int LLTextureFetch::getHttpWaitersCount()
 {
     mNetworkQueueMutex.lock();                                          // +Mfnq
-    int ret(mHttpWaitResource.size());
+    int ret(static_cast<int>(mHttpWaitResource.size()));
     mNetworkQueueMutex.unlock();                                        // -Mfnq
     return ret;
 }
@@ -3529,7 +3590,6 @@ void LLTextureFetch::cmdEnqueue(TFRequest * req)
     LL_PROFILE_ZONE_SCOPED;
     lockQueue();                                                        // +Mfq
     mCommands.push_back(req);
-    mCommandsSize = mCommands.size();
     unlockQueue();                                                      // -Mfq
 
     unpause();
@@ -3547,7 +3607,6 @@ LLTextureFetch::TFRequest * LLTextureFetch::cmdDequeue()
         ret = mCommands.front();
         mCommands.pop_front();
     }
-    mCommandsSize = mCommands.size();
     unlockQueue();                                                      // -Mfq
 
     return ret;
@@ -3595,10 +3654,8 @@ public:
 
         if (status)
         {
-#ifdef SHOW_DEBUG
             LL_DEBUGS(LOG_TXT) << "Successfully delivered asset metrics to grid."
                                << LL_ENDL;
-#endif
         }
         else
         {
@@ -3631,7 +3688,7 @@ TFReqSendMetrics::TFReqSendMetrics(const std::string & caps_url,
     mSessionID(session_id),
     mAgentID(agent_id),
     mStatsSD(stats_sd),
-    mHandler(new AssetReportHandler)
+    mHandler(std::make_shared<AssetReportHandler>())
 {}
 
 
@@ -3654,29 +3711,30 @@ TFReqSendMetrics::doWork(LLTextureFetch * fetcher)
     //if (! gViewerAssetStatsThread1)
     //  return true;
 
-    static std::atomic_bool reporting_started(false);
-    static std::atomic_int report_sequence(0);
+    static std::atomic<bool> reporting_started(false);
+    static std::atomic<S32> report_sequence(0);
 
     // In mStatsSD, we have a copy we own of the LLSD representation
     // of the asset stats. Add some additional fields and ship it off.
 
     static const S32 metrics_data_version = 2;
 
-    bool initial_report = !reporting_started;
+    bool initial_report = !reporting_started.load();
     mStatsSD["session_id"] = mSessionID;
     mStatsSD["agent_id"] = mAgentID;
     mStatsSD["message"] = "ViewerAssetMetrics";
-    mStatsSD["sequence"] = report_sequence;
+    mStatsSD["sequence"] = report_sequence.load();
     mStatsSD["initial"] = initial_report;
     mStatsSD["version"] = metrics_data_version;
     mStatsSD["break"] = static_cast<bool>(LLTextureFetch::svMetricsDataBreak);
 
     // Update sequence number
-    if (S32_MAX == ++report_sequence)
+    if (S32_MAX == report_sequence.fetch_add(1))
     {
-        report_sequence = 0;
+        report_sequence.store(0);
     }
-    reporting_started = true;
+
+    reporting_started.store(true);
 
     // Limit the size of the stats report if necessary.
 
@@ -3752,41 +3810,3 @@ truncate_viewer_metrics(int max_regions, LLSD & metrics)
 }
 
 } // end of anonymous namespace
-
-LLTextureFetchTester::LLTextureFetchTester() : LLMetricPerformanceTesterBasic(sTesterName)
-{
-    mTextureFetchTime = 0;
-    mSkippedStatesTime = 0;
-    mFileSize = 0;
-}
-
-LLTextureFetchTester::~LLTextureFetchTester()
-{
-    outputTestResults();
-    LLTextureFetch::sTesterp = NULL;
-}
-
-//virtual
-void LLTextureFetchTester::outputTestRecord(LLSD *sd)
-{
-    std::string currentLabel = getCurrentLabelName();
-
-    (*sd)[currentLabel]["Texture Fetch Time"]   = (LLSD::Real)mTextureFetchTime;
-    (*sd)[currentLabel]["File Size"]            = (LLSD::Integer)mFileSize;
-    (*sd)[currentLabel]["Skipped States Time"]  = (LLSD::String)llformat("%.6f", mSkippedStatesTime);
-
-    for(auto i : LOGGED_STATES)
-    {
-        (*sd)[currentLabel][sStateDescs[i]] = mStateTimersMap[i];
-    }
-}
-
-void LLTextureFetchTester::updateStats(const std::map<S32, F32> state_timers, const F32 fetch_time, const F32 skipped_states_time, const S32 file_size)
-{
-    mTextureFetchTime = fetch_time;
-    mStateTimersMap = state_timers;
-    mFileSize = file_size;
-    mSkippedStatesTime = skipped_states_time;
-    outputTestResults();
-}
-

@@ -63,6 +63,8 @@ const S32 PING_RELEASE_BLOCK = 2;   // How many pings behind we have to be to co
 const F32Seconds TARGET_PERIOD_LENGTH(5.f);
 const F32Seconds LL_DUPLICATE_SUPPRESSION_TIMEOUT(60.f); //this can be long, as time-based cleanup is
                                                     // only done when wrapping packetids, now...
+const F32Seconds LL_DUPLICATE_COPY_WINDOW(5.f);     // how long after a reliable packet, or its latest copy, a copy may still arrive:
+                                                    // an unmarked copy counts as a duplicate, and a ping keeps its number
 
 LLCircuitData::LLCircuitData(const LLHost &host, TPACKETID in_id,
                              const F32Seconds circuit_heartbeat_interval, const F32Seconds circuit_timeout)
@@ -71,12 +73,12 @@ LLCircuitData::LLCircuitData(const LLHost &host, TPACKETID in_id,
     mPacketsOutID(0),
     mPacketsInID(in_id),
     mHighestPacketID(in_id),
-    mTimeoutCallback(NULL),
-    mTimeoutUserData(NULL),
-    mTrusted(FALSE),
-    mbAllowTimeout(TRUE),
-    mbAlive(TRUE),
-    mBlocked(FALSE),
+    mTimeoutCallback(nullptr),
+    mTimeoutUserData(nullptr),
+    mTrusted(false),
+    mbAllowTimeout(true),
+    mbAlive(true),
+    mBlocked(false),
     mPingTime(0.0),
     mLastPingSendTime(0.0),
     mLastPingReceivedTime(0.0),
@@ -111,7 +113,7 @@ LLCircuitData::LLCircuitData(const LLHost &host, TPACKETID in_id,
 {
     // Need to guarantee that this time is up to date, we may be creating a circuit even though we haven't been
     //  running a message system loop.
-    F64Seconds mt_sec = LLMessageSystem::getMessageTimeSeconds(TRUE);
+    F64Seconds mt_sec = LLMessageSystem::getMessageTimeSeconds(true);
     F32 distribution_offset = ll_frand();
 
     mPingTime = mt_sec;
@@ -282,7 +284,7 @@ S32 LLCircuitData::resendUnackedPackets(const F64Seconds now)
     //
 
     reliable_iter iter;
-    BOOL have_resend_overflow = FALSE;
+    bool have_resend_overflow = false;
     for (iter = mUnackedPackets.begin(); iter != mUnackedPackets.end();)
     {
         packetp = iter->second;
@@ -346,8 +348,7 @@ S32 LLCircuitData::resendUnackedPackets(const F64Seconds now)
 
             packetp->mBuffer[0] |= LL_RESENT_FLAG;  // tag packet id as being a resend
 
-            gMessageSystem->mPacketRing.sendPacket(packetp->mSocket,
-                                               (char *)packetp->mBuffer, packetp->mBufferLength,
+            gMessageSystem->sendPacketToSocket((char *)packetp->mBuffer, packetp->mBufferLength,
                                                packetp->mHost);
 
             mThrottles.throttleOverflow(TC_RESEND, packetp->mBufferLength * 8.f);
@@ -435,7 +436,11 @@ LLCircuit::LLCircuit(const F32Seconds circuit_heartbeat_interval, const F32Secon
 LLCircuit::~LLCircuit()
 {
     // delete pointers in the map.
-    delete_and_clear(mCircuitData);
+    std::for_each(mCircuitData.begin(),
+                  mCircuitData.end(),
+                  llcompose1(
+                      DeletePointerFunctor<LLCircuitData>(),
+                      llselect2nd<circuit_data_map::value_type>()));
 }
 
 LLCircuitData *LLCircuit::addCircuitData(const LLHost &host, TPACKETID in_id)
@@ -484,7 +489,7 @@ void LLCircuit::removeCircuitData(const LLHost &host)
     mLastCircuit = NULL;
 }
 
-void LLCircuitData::setAlive(BOOL b_alive)
+void LLCircuitData::setAlive(bool b_alive)
 {
     if (mbAlive != b_alive)
     {
@@ -496,12 +501,12 @@ void LLCircuitData::setAlive(BOOL b_alive)
     {
         mLastPingReceivedTime = LLMessageSystem::getMessageTimeSeconds();
         mPingsInTransit = 0;
-        mBlocked = FALSE;
+        mBlocked = false;
     }
 }
 
 
-void LLCircuitData::setAllowTimeout(BOOL allow)
+void LLCircuitData::setAllowTimeout(bool allow)
 {
     mbAllowTimeout = allow;
 
@@ -509,7 +514,7 @@ void LLCircuitData::setAllowTimeout(BOOL allow)
     {
         // resuming circuit
         // make sure it's alive
-        setAlive(TRUE);
+        setAlive(true);
     }
 }
 
@@ -521,13 +526,13 @@ void LLCircuitData::checkPeriodTime()
     F64Seconds period_length = mt_sec - mPeriodTime;
     if ( period_length > TARGET_PERIOD_LENGTH)
     {
-        F32 bps_in = F32Bits(mBytesInThisPeriod).value() / period_length.value();
+        F32 bps_in = F32Bits(mBytesInThisPeriod).value() / (F32)period_length.value();
         if (bps_in > mPeakBPSIn)
         {
             mPeakBPSIn = bps_in;
         }
 
-        F32 bps_out = F32Bits(mBytesOutThisPeriod).value() / period_length.value();
+        F32 bps_out = F32Bits(mBytesOutThisPeriod).value() / (F32)period_length.value();
         if (bps_out > mPeakBPSOut)
         {
             mPeakBPSOut = bps_out;
@@ -595,9 +600,50 @@ void LLCircuit::resendUnackedPackets(S32& unacked_list_length, S32& unacked_list
 }
 
 
-BOOL LLCircuitData::isDuplicateResend(TPACKETID packetnum)
+bool LLCircuitData::checkDuplicate(TPACKETID packetnum, bool resent)
 {
-    return (mRecentlyReceivedReliablePackets.find(packetnum) != mRecentlyReceivedReliablePackets.end());
+    packet_time_map::iterator it = mRecentlyReceivedReliablePackets.find(packetnum);
+    if (it == mRecentlyReceivedReliablePackets.end())
+    {
+        return false;
+    }
+
+    // A copy the network made of a packet comes within moments of the last,
+    // unmarked. An older number an unmarked packet meets is left from
+    // numbering the sender has since started over, on a circuit kept up.
+    U64Microseconds mt_usec = LLMessageSystem::getMessageTimeUsecs();
+    U64Microseconds delta_t_usec = mt_usec - it->second;
+    F64Seconds delta_t_sec = delta_t_usec;
+    if (!resent && delta_t_sec >= LL_DUPLICATE_COPY_WINDOW)
+    {
+        return false;
+    }
+
+    // While acks for a packet are lost its sender goes on resending it, and
+    // the last resend can come after the ping that says it was acked: the
+    // window a copy may still arrive in runs from the latest copy.
+    it->second = mt_usec;
+    return true;
+}
+
+
+void LLCircuitData::recordReliablePacket(TPACKETID packetnum)
+{
+    mRecentlyReceivedReliablePackets[packetnum] = LLMessageSystem::getMessageTimeUsecs();
+
+    // Only the peer's pings let the list shrink (clearDuplicateList), so a
+    // peer that sends reliable packets and no pings would grow it without
+    // end. The oldest number is the first past the highest, since numbers
+    // wrap, or the lowest if nothing is past it.
+    if (mRecentlyReceivedReliablePackets.size() > LL_MAX_RECENT_RELIABLE_PACKETS)
+    {
+        packet_time_map::iterator oldest = mRecentlyReceivedReliablePackets.upper_bound(mHighestPacketID);
+        if (oldest == mRecentlyReceivedReliablePackets.end())
+        {
+            oldest = mRecentlyReceivedReliablePackets.begin();
+        }
+        mRecentlyReceivedReliablePackets.erase(oldest);
+    }
 }
 
 
@@ -628,7 +674,7 @@ LLCircuitData* LLCircuit::findCircuit(const LLHost& host) const
 }
 
 
-BOOL LLCircuit::isCircuitAlive(const LLHost& host) const
+bool LLCircuit::isCircuitAlive(const LLHost& host) const
 {
     LLCircuitData *cdp = findCircuit(host);
     if(cdp)
@@ -636,7 +682,7 @@ BOOL LLCircuit::isCircuitAlive(const LLHost& host) const
         return cdp->mbAlive;
     }
 
-    return FALSE;
+    return false;
 }
 
 void LLCircuitData::setTimeoutCallback(void (*callback_func)(const LLHost &host, void *user_data), void *user_data)
@@ -645,7 +691,7 @@ void LLCircuitData::setTimeoutCallback(void (*callback_func)(const LLHost &host,
     mTimeoutUserData = user_data;
 }
 
-void LLCircuitData::checkPacketInID(TPACKETID id, BOOL receive_resent)
+void LLCircuitData::checkPacketInID(TPACKETID id, bool receive_resent)
 {
     // Done as floats so we don't have to worry about running out of room
     // with U32 getting poked into an S32.
@@ -725,7 +771,13 @@ void LLCircuitData::checkPacketInID(TPACKETID id, BOOL receive_resent)
             U64Microseconds time = LLMessageSystem::getMessageTimeUsecs();
             TPACKETID index = mPacketsInID;
             S32 gap_count = 0;
-            if ((index < id) && ((id - index) < 16))
+            // Modular forward distance, so a small gap that spans the 24-bit
+            // packet-id wrap fills in normally; a genuinely old id yields a
+            // huge forward distance and still takes the out-of-order path.
+            // So does an id past the 24 bits, which the wire can carry: the
+            // distance ignores its high bits, but the walk below wraps at 24
+            // bits and would never reach it.
+            if (id < LL_MAX_OUT_PACKET_ID && LLModularMath::subtract<width>(id, index) < 16)
             {
                 while (index != id)
                 {
@@ -777,8 +829,8 @@ void LLCircuitData::checkPacketInID(TPACKETID id, BOOL receive_resent)
 void LLCircuit::updateWatchDogTimers(LLMessageSystem *msgsys)
 {
     F64Seconds cur_time = LLMessageSystem::getMessageTimeSeconds();
-    S32 count = mPingSet.size();
-    S32 cur = 0;
+    size_t count = mPingSet.size();
+    size_t cur = 0;
 
     // Only process each circuit once at most, stop processing if no circuits
     while((cur < count) && !mPingSet.empty())
@@ -840,7 +892,7 @@ void LLCircuit::updateWatchDogTimers(LLMessageSystem *msgsys)
 }
 
 
-BOOL LLCircuitData::updateWatchDogTimers(LLMessageSystem *msgsys)
+bool LLCircuitData::updateWatchDogTimers(LLMessageSystem *msgsys)
 {
     F64Seconds cur_time = LLMessageSystem::getMessageTimeSeconds();
     mLastPingSendTime = cur_time;
@@ -848,21 +900,20 @@ BOOL LLCircuitData::updateWatchDogTimers(LLMessageSystem *msgsys)
     if (!checkCircuitTimeout())
     {
         // Pass this back to the calling LLCircuit, this circuit needs to be cleaned up.
-        return FALSE;
+        return false;
     }
 
     // WARNING!
-    // Duplicate suppression can FAIL if packets are delivered out of
-    // order, although it's EXTREMELY unlikely.  It would require
-    // that the ping get delivered out of order enough that the ACK
-    // for the packet that it was out of order with was received BEFORE
-    // the ping was sent.
+    // Duplicate suppression can FAIL if a copy of a packet is delivered
+    // after the ping, and longer than LL_DUPLICATE_COPY_WINDOW after the
+    // packet or its last copy came: the ping lets the receiver forget a
+    // number its oldest unacked passes once nothing of it came for that long.
 
     // Find the current oldest reliable packetID
     // This is to handle the case if we actually manage to wrap our
     // packet IDs - the oldest will actually have a higher packet ID
     // than the current.
-    BOOL wrapped = FALSE;
+    bool wrapped = false;
     reliable_iter iter;
     iter = mUnackedPackets.upper_bound(getPacketOutID());
     if (iter == mUnackedPackets.end())
@@ -870,19 +921,19 @@ BOOL LLCircuitData::updateWatchDogTimers(LLMessageSystem *msgsys)
         // Nothing AFTER this one, so we want the lowest packet ID
         // then.
         iter = mUnackedPackets.begin();
-        wrapped = TRUE;
+        wrapped = true;
     }
 
     TPACKETID packet_id = 0;
 
     // Check against the "final" packets
-    BOOL wrapped_final = FALSE;
+    bool wrapped_final = false;
     reliable_iter iter_final;
     iter_final = mFinalRetryPackets.upper_bound(getPacketOutID());
     if (iter_final == mFinalRetryPackets.end())
     {
         iter_final = mFinalRetryPackets.begin();
-        wrapped_final = TRUE;
+        wrapped_final = true;
     }
 
     //LL_INFOS() << mHost << " - unacked count " << mUnackedPackets.size() << LL_ENDL;
@@ -918,12 +969,12 @@ BOOL LLCircuitData::updateWatchDogTimers(LLMessageSystem *msgsys)
         }
         else
         {
-            BOOL had_unacked = FALSE;
+            bool had_unacked = false;
             if (iter != mUnackedPackets.end())
             {
                 // Unacked list has the lowest so far
                 packet_id = iter->first;
-                had_unacked = TRUE;
+                had_unacked = true;
                 //LL_INFOS() << mHost << ": Unacked" << LL_ENDL;
             }
 
@@ -969,7 +1020,7 @@ BOOL LLCircuitData::updateWatchDogTimers(LLMessageSystem *msgsys)
         {
             // let's call this one a loss!
             mPacketsLost++;
-            gMessageSystem->mDroppedPackets++;
+            gMessageSystem->mLostPackets++;
             if(gMessageSystem->mVerboseLog)
             {
                 std::ostringstream str;
@@ -985,7 +1036,7 @@ BOOL LLCircuitData::updateWatchDogTimers(LLMessageSystem *msgsys)
         }
     }
 
-    return TRUE;
+    return true;
 }
 
 
@@ -993,26 +1044,40 @@ void LLCircuitData::clearDuplicateList(TPACKETID oldest_id)
 {
     // purge old data from the duplicate suppression queue
 
-    // we want to KEEP all x where oldest_id <= x <= last incoming packet, and delete everything else.
+    // we want to KEEP all x where oldest_id <= x <= last incoming packet, and delete everything else
+    // once no copy of it can still be coming.
 
     //LL_INFOS() << mHost << ": clearing before oldest " << oldest_id << LL_ENDL;
     //LL_INFOS() << "Recent list before: " << mRecentlyReceivedReliablePackets.size() << LL_ENDL;
+    U64Microseconds mt_usec = LLMessageSystem::getMessageTimeUsecs();
+
+    packet_time_map::iterator pit;
     if (oldest_id < mHighestPacketID)
     {
-        // Clean up everything with a packet ID less than oldest_id.
-        packet_time_map::iterator pit_start;
-        packet_time_map::iterator pit_end;
-        pit_start = mRecentlyReceivedReliablePackets.begin();
-        pit_end = mRecentlyReceivedReliablePackets.lower_bound(oldest_id);
-        mRecentlyReceivedReliablePackets.erase(pit_start, pit_end);
+        // Clean up everything with a packet ID less than oldest_id that was
+        // handled, or last seen again, longer ago than a copy of it takes to
+        // arrive. The sender
+        // pings once it has the ack, and a resend that crossed the ack, or a
+        // copy the network made, can come after the ping.
+        packet_time_map::iterator pit_end = mRecentlyReceivedReliablePackets.lower_bound(oldest_id);
+        for (pit = mRecentlyReceivedReliablePackets.begin(); pit != pit_end; )
+        {
+            U64Microseconds delta_t_usec = mt_usec - (*pit).second;
+            F64Seconds delta_t_sec = delta_t_usec;
+            if (delta_t_sec >= LL_DUPLICATE_COPY_WINDOW)
+            {
+                mRecentlyReceivedReliablePackets.erase(pit++);
+            }
+            else
+            {
+                ++pit;
+            }
+        }
     }
 
     // Do timeout checks on everything with an ID > mHighestPacketID.
     // This should be empty except for wrapping IDs.  Thus, this should be
     // highly rare.
-    U64Microseconds mt_usec = LLMessageSystem::getMessageTimeUsecs();
-
-    packet_time_map::iterator pit;
     for(pit = mRecentlyReceivedReliablePackets.upper_bound(mHighestPacketID);
         pit != mRecentlyReceivedReliablePackets.end(); )
     {
@@ -1037,7 +1102,7 @@ void LLCircuitData::clearDuplicateList(TPACKETID oldest_id)
     //LL_INFOS() << "Recent list after: " << mRecentlyReceivedReliablePackets.size() << LL_ENDL;
 }
 
-BOOL LLCircuitData::checkCircuitTimeout()
+bool LLCircuitData::checkCircuitTimeout()
 {
     F64Seconds time_since_last_ping = LLMessageSystem::getMessageTimeSeconds() - mLastPingReceivedTime;
 
@@ -1045,7 +1110,7 @@ BOOL LLCircuitData::checkCircuitTimeout()
     if (time_since_last_ping > mHeartbeatTimeout)
     {
         LL_WARNS() << "LLCircuitData::checkCircuitTimeout for " << mHost << " last ping " << time_since_last_ping << " seconds ago." <<LL_ENDL;
-        setAlive(FALSE);
+        setAlive(false);
         if (mTimeoutCallback)
         {
             LL_WARNS() << "LLCircuitData::checkCircuitTimeout for " << mHost << " calling callback." << LL_ENDL;
@@ -1055,29 +1120,29 @@ BOOL LLCircuitData::checkCircuitTimeout()
         {
             // The callback didn't try and resurrect the circuit.  We should kill it.
             LL_WARNS() << "LLCircuitData::checkCircuitTimeout for " << mHost << " still dead, dropping." << LL_ENDL;
-            return FALSE;
+            return false;
         }
     }
 
-    return TRUE;
+    return true;
 }
 
 // Call this method when a reliable message comes in - this will
 // correctly place the packet in the correct list to be acked later.
-BOOL LLCircuitData::collectRAck(TPACKETID packet_num)
+bool LLCircuitData::collectRAck(TPACKETID packet_num)
 {
     if (mAcks.empty())
     {
         // First extra ack, we need to add ourselves to the list of circuits that need to send acks
         gMessageSystem->mCircuitInfo.mSendAckMap[mHost] = this;
+
+        // and the acks have waited since now, whether the last ones went in
+        // a PacketAck or on the end of a packet sent to the host.
+        mAckCreationTime = getAgeInSeconds();
     }
 
     mAcks.push_back(packet_num);
-    if (mAckCreationTime == 0)
-    {
-        mAckCreationTime = getAgeInSeconds();
-    }
-    return TRUE;
+    return true;
 }
 
 // this method is called during the message system processAcks() to
@@ -1092,7 +1157,7 @@ void LLCircuit::sendAcks(F32 collect_time)
         circuit_data_map::iterator cur_it = it++;
         cd = (*cur_it).second;
         S32 count = (S32)cd->mAcks.size();
-        F32 age = cd->getAgeInSeconds() - cd->mAckCreationTime;
+        F32 age = (F32)(cd->getAgeInSeconds() - cd->mAckCreationTime);
         if (age > collect_time || count == 0)
         {
             if (count>0)
@@ -1130,7 +1195,6 @@ void LLCircuit::sendAcks(F32 collect_time)
 
                 // empty out the acks list
                 cd->mAcks.clear();
-                cd->mAckCreationTime = 0.f;
             }
             // remove data map
             mSendAckMap.erase(cur_it);
@@ -1269,7 +1333,8 @@ void LLCircuitData::pingTimerStop(const U8 ping_id)
     {
         // Ack, we got our ping response on the same frame! Sigh, let's get a real time otherwise
         // all of our ping calculations will be skewed.
-        mt_secs = LLMessageSystem::getMessageTimeSeconds(TRUE);
+        mt_secs = LLMessageSystem::getMessageTimeSeconds(true);
+        time = mt_secs - mPingTime;
     }
     mLastPingReceivedTime = mt_secs;
 
@@ -1282,24 +1347,30 @@ void LLCircuitData::pingTimerStop(const U8 ping_id)
     }
 
     U32Milliseconds msec = delta_ping*mHeartbeatInterval + time;
+
+    // Only the pings sent after this one are still in flight. Count them
+    // before averaging: setPingDelay starts from getPingDelayAveraged(),
+    // which takes the time in flight of every ping counted as a floor.
+    mPingsInTransit = delta_ping;
     setPingDelay(msec);
 
-    mPingsInTransit = delta_ping;
     if (mBlocked && (mPingsInTransit <= PING_RELEASE_BLOCK))
     {
-        mBlocked = FALSE;
+        mBlocked = false;
     }
 }
 
 
 void LLCircuitData::pingTimerStart()
 {
-    mPingTime = LLMessageSystem::getMessageTimeSeconds();
+    // The message time is when this frame's message handling began, and the
+    // ping goes out once the frame's packets are handled: time it from now.
+    mPingTime = LLMessageSystem::getMessageTimeSeconds(true);
     mPingsInTransit++;
 
     if (!mBlocked && (mPingsInTransit > PING_START_BLOCK))
     {
-        mBlocked = TRUE;
+        mBlocked = true;
     }
 }
 
@@ -1340,19 +1411,19 @@ U32 LLCircuitData::getPacketsLost() const
 }
 
 
-BOOL LLCircuitData::isAlive() const
+bool LLCircuitData::isAlive() const
 {
     return mbAlive;
 }
 
 
-BOOL LLCircuitData::isBlocked() const
+bool LLCircuitData::isBlocked() const
 {
     return mBlocked;
 }
 
 
-BOOL LLCircuitData::getAllowTimeout() const
+bool LLCircuitData::getAllowTimeout() const
 {
     return mbAllowTimeout;
 }
@@ -1398,20 +1469,20 @@ F32Milliseconds LLCircuitData::getPingDelayAveraged()
 }
 
 
-BOOL LLCircuitData::getTrusted() const
+bool LLCircuitData::getTrusted() const
 {
     return mTrusted;
 }
 
 
-void LLCircuitData::setTrusted(BOOL t)
+void LLCircuitData::setTrusted(bool t)
 {
     mTrusted = t;
 }
 
-F32 LLCircuitData::getAgeInSeconds() const
+F64 LLCircuitData::getAgeInSeconds() const
 {
-    return mExistenceTimer.getElapsedTimeF32();
+    return mExistenceTimer.getElapsedTimeF64();
 }
 
 std::vector<LLCircuitData*> LLCircuit::getCircuitDataList() const

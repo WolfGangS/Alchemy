@@ -24,6 +24,8 @@
  * $/LicenseInfo$
  */
 
+#include "linden_common.h"
+
 #include "llcallbacklist.h"
 #include "lleventtimer.h"
 #include "llerrorlegacy.h"
@@ -35,6 +37,16 @@ LLCallbackList gIdleCallbacks;
 //
 // Member functions
 //
+
+LLCallbackList::LLCallbackList()
+{
+    // nothing
+}
+
+LLCallbackList::~LLCallbackList()
+{
+}
+
 
 void LLCallbackList::addFunction( callback_t func, void *data)
 {
@@ -56,14 +68,15 @@ void LLCallbackList::addFunction( callback_t func, void *data)
 
 bool LLCallbackList::containsFunction( callback_t func, void *data)
 {
+    callback_pair_t t(func, data);
     callback_list_t::iterator iter = find(func,data);
     if (iter != mCallbackList.end())
     {
-        return TRUE;
+        return true;
     }
     else
     {
-        return FALSE;
+        return false;
     }
 }
 
@@ -74,11 +87,11 @@ bool LLCallbackList::deleteFunction( callback_t func, void *data)
     if (iter != mCallbackList.end())
     {
         mCallbackList.erase(iter);
-        return TRUE;
+        return true;
     }
     else
     {
-        return FALSE;
+        return false;
     }
 }
 
@@ -90,9 +103,21 @@ LLCallbackList::find(callback_t func, void *data)
     return std::find(mCallbackList.begin(), mCallbackList.end(), t);
 }
 
+namespace
+{
+    void delete_if_shim(LLCallbackList::callback_t func, void* data);
+}
+
 void LLCallbackList::deleteAllFunctions()
 {
-    mCallbackList.clear();
+    // Emptied before the shims go, so a callable's destructor that asks after the
+    // list finds it settled.
+    callback_list_t pending;
+    pending.swap(mCallbackList);
+    for (const callback_pair_t& entry : pending)
+    {
+        delete_if_shim(entry.first, entry.second);
+    }
 }
 
 
@@ -170,6 +195,24 @@ void doOnIdleRepeating(bool_func_t callable)
     gIdleCallbacks.addFunction(&OnIdleCallbackRepeating::onIdle,cb_functor);
 }
 
+namespace
+{
+    // The shims are the list's own, made by doOnIdleOneTime() and doOnIdleRepeating() and
+    // deleted as they finish. One still waiting when the list is emptied would otherwise
+    // be lost, and with it whatever its callable holds.
+    void delete_if_shim(LLCallbackList::callback_t func, void* data)
+    {
+        if (func == &OnIdleCallbackOneTime::onIdle)
+        {
+            delete static_cast<OnIdleCallbackOneTime*>(data);
+        }
+        else if (func == &OnIdleCallbackRepeating::onIdle)
+        {
+            delete static_cast<OnIdleCallbackRepeating*>(data);
+        }
+    }
+}
+
 class NullaryFuncEventTimer: public LLEventTimer
 {
 public:
@@ -180,10 +223,10 @@ public:
     }
 
 private:
-    BOOL tick()
+    bool tick()
     {
         mCallable();
-        return TRUE;
+        return true;
     }
 
     nullary_func_t mCallable;
@@ -204,7 +247,7 @@ public:
     {
     }
 private:
-    BOOL tick()
+    bool tick()
     {
         return mCallable();
     }

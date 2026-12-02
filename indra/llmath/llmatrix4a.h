@@ -28,28 +28,25 @@
 #define LL_LLMATRIX4A_H
 
 #include "llvector4a.h"
-#include "llmemory.h"
 #include "m4math.h"
 #include "m3math.h"
+#include "llquaternion2.h"
 
+// Four rows of four, a row vector on the left: v' = v * M, so a point is
+// transformed by row 0 weighted by x, row 1 by y, row 2 by z and row 3 (the
+// translation) by w, and M then N applies M first. The sixteen floats are
+// laid out row after row, which is the order GL and std140 read a matrix
+// in.
 class alignas(16) LLMatrix4a
 {
-    LL_ALIGN_NEW
 public:
-    LL_ALIGN_PREFIX(16) LLVector4a mMatrix[4] LL_ALIGN_POSTFIX(16);
-public:
-    enum
-    {
-        ROW_FWD = 0,
-        ROW_LEFT,
-        ROW_UP,
-        ROW_TRANS
-    };
+    LLVector4a mMatrix[4];
 
     LLMatrix4a() = default;
+
     explicit LLMatrix4a(const LLMatrix4& val)
     {
-        loadu(val);
+        set(val);
     }
 
     explicit LLMatrix4a(const F32* val)
@@ -57,37 +54,68 @@ public:
         loadu(val);
     }
 
-    LLMatrix4a(const LLQuad& q1,const LLQuad& q2,const LLQuad& q3,const LLQuad& q4)
+    static const LLMatrix4a& identity()
     {
-        mMatrix[0] = q1;
-        mMatrix[1] = q2;
-        mMatrix[2] = q3;
-        mMatrix[3] = q4;
-    }
-    explicit LLMatrix4a(const LLQuaternion2& quat)
-    {
-        const LLVector4a& xyzw = quat.getVector4a();
-        LLVector4a nyxwz = _mm_shuffle_ps(xyzw, xyzw, _MM_SHUFFLE(2,3,0,1));
-        nyxwz.negate();
+        static const LLMatrix4a identity_mat = []
+        {
+            LLMatrix4a m;
+            m.setIdentity();
+            return m;
+        }();
 
-        const LLVector4a xnyynx = _mm_unpacklo_ps(xyzw,nyxwz);
-        const LLVector4a znwwnz = _mm_unpackhi_ps(xyzw,nyxwz);
-
-        LLMatrix4a mata;
-        mata.setRow<0>(_mm_shuffle_ps(xyzw, xnyynx, _MM_SHUFFLE(0,1,2,3)));
-        mata.setRow<1>(_mm_shuffle_ps(znwwnz, xyzw, _MM_SHUFFLE(1,0,2,3)));
-        mata.setRow<2>(_mm_shuffle_ps(xnyynx, xyzw, _MM_SHUFFLE(2,3,3,2)));
-        mata.setRow<3>(_mm_shuffle_ps(xnyynx, znwwnz, _MM_SHUFFLE(2,3,1,3)));
-
-        LLMatrix4a matb;
-        matb.setRow<0>(_mm_shuffle_ps(xyzw, xnyynx, _MM_SHUFFLE(3,1,2,3)));
-        matb.setRow<1>(_mm_shuffle_ps(znwwnz, xnyynx, _MM_SHUFFLE(1,0,2,3)));
-        matb.setRow<2>(_mm_shuffle_ps(xnyynx, znwwnz, _MM_SHUFFLE(3,2,3,2)));
-        matb.setRow<3>(xyzw);
-
-        setMul(matb,mata);
+        return identity_mat;
     }
 
+    ////////////////////////////////////
+    // Builders. Each returns the matrix that applies the one transform.
+    ////////////////////////////////////
+
+    // Moves by t; lane w of t is ignored.
+    static inline LLMatrix4a translation(const LLVector4a& t);
+    static inline LLMatrix4a translation(F32 x, F32 y, F32 z);
+
+    // Scales each axis by the matching lane of s.
+    static inline LLMatrix4a scaling(const LLVector4a& s);
+    static inline LLMatrix4a scaling(F32 x, F32 y, F32 z);
+
+    // Rotates by radians about axis, which need not be unit length.
+    static LLMatrix4a rotation(F32 radians, const LLVector4a& axis);
+    static inline LLMatrix4a rotation(const LLQuaternion2& q);
+
+    // The right-handed perspective projection, y spanning fovy radians,
+    // clip z from -1 at the near plane to 1 at the far (perspective) or
+    // from 0 to 1 (perspectiveZO).
+    static LLMatrix4a perspective(F32 fovy, F32 aspect, F32 z_near, F32 z_far);
+    static LLMatrix4a perspectiveZO(F32 fovy, F32 aspect, F32 z_near, F32 z_far);
+
+    // The right-handed orthographic projection of the box, clip z from -1
+    // to 1 (ortho) or 0 to 1 (orthoZO).
+    static LLMatrix4a ortho(F32 left, F32 right, F32 bottom, F32 top, F32 z_near, F32 z_far);
+    static LLMatrix4a orthoZO(F32 left, F32 right, F32 bottom, F32 top, F32 z_near, F32 z_far);
+
+    // The matrix that maps the width by height window region centred on
+    // (center_x, center_y), in the pixels of viewport {x, y, width, height},
+    // onto the whole viewport: left of the projection when picking. The
+    // identity when the region has no area.
+    static LLMatrix4a pick(F32 center_x, F32 center_y, F32 width, F32 height, const S32 viewport[4]);
+
+    // The view from eye looking along dir with up roughly up, or at the
+    // point at: the camera at the origin looking down -z, x right, y up.
+    // dir and up need not be unit length.
+    static LLMatrix4a lookDir(const LLVector4a& eye, const LLVector4a& dir, const LLVector4a& up);
+    static LLMatrix4a lookAt(const LLVector4a& eye, const LLVector4a& at, const LLVector4a& up);
+
+    bool operator==(const LLMatrix4a& rhs) const
+    {
+        return mMatrix[0] == rhs.mMatrix[0] && mMatrix[1] == rhs.mMatrix[1] && mMatrix[2] == rhs.mMatrix[2] && mMatrix[3] == rhs.mMatrix[3];
+    }
+
+    bool operator!=(const LLMatrix4a& rhs) const
+    {
+        return !(*this == rhs);
+    }
+
+    // The sixteen floats, row after row
     inline F32* getF32ptr()
     {
         return mMatrix[0].getF32ptr();
@@ -98,14 +126,20 @@ public:
         return mMatrix[0].getF32ptr();
     }
 
-    inline LLMatrix4& asMatrix4()
+    // The inverse of set(LLMatrix4)
+    inline void store(LLMatrix4& dst) const
     {
-        return *(LLMatrix4*)this;
+        alsimd::storeu(dst.mMatrix[0], mMatrix[0]);
+        alsimd::storeu(dst.mMatrix[1], mMatrix[1]);
+        alsimd::storeu(dst.mMatrix[2], mMatrix[2]);
+        alsimd::storeu(dst.mMatrix[3], mMatrix[3]);
     }
 
-    inline const LLMatrix4& asMatrix4() const
+    inline LLMatrix4 toMatrix4() const
     {
-        return *(LLMatrix4*)this;
+        LLMatrix4 out;
+        store(out);
+        return out;
     }
 
     inline void clear()
@@ -118,23 +152,60 @@ public:
 
     inline void setIdentity()
     {
-        const LLQuad ones = _mm_set_ps(1.f,0.f,0.f,1.f);
-        const LLQuad zeroes = _mm_setzero_ps();
-        mMatrix[0] = _mm_movelh_ps(ones, zeroes);
-        mMatrix[1] = _mm_movehl_ps(zeroes,ones);
-        mMatrix[2] = _mm_movelh_ps(zeroes,ones);
-        mMatrix[3] = _mm_movehl_ps(ones, zeroes);
+        mMatrix[0].set(1.f, 0.f, 0.f, 0.f);
+        mMatrix[1].set(0.f, 1.f, 0.f, 0.f);
+        mMatrix[2].set(0.f, 0.f, 1.f, 0.f);
+        mMatrix[3].set(0.f, 0.f, 0.f, 1.f);
     }
 
-    inline void load4a(const F32* src)
+    // Builds scale * rotation * translation directly, so a caller that wants
+    // the result in SIMD registers does not have to build an LLMatrix4 and
+    // load it back. Each term is written in the same order as
+    // LLMatrix4::initAll, but the results are not bit-identical: this tree
+    // compiles with /fp:fast, which lets the compiler contract and reorder
+    // each version independently. They agree to well within single precision.
+    //
+    // LLMatrix4::initAll leaves the fourth column of the upper three rows
+    // untouched, relying on them already holding zero; this writes the zeroes,
+    // which is what an affine transform is expected to carry regardless of
+    // what the matrix held before.
+    inline void initAll(const LLVector3& scale, const LLQuaternion& q, const LLVector3& pos)
     {
-        mMatrix[0].load4a(src+0);
-        mMatrix[1].load4a(src+4);
-        mMatrix[2].load4a(src+8);
-        mMatrix[3].load4a(src+12);
+        const F32 sx = scale.mV[VX];
+        const F32 sy = scale.mV[VY];
+        const F32 sz = scale.mV[VZ];
+
+        const F32 xx = q.mQ[VX] * q.mQ[VX];
+        const F32 xy = q.mQ[VX] * q.mQ[VY];
+        const F32 xz = q.mQ[VX] * q.mQ[VZ];
+        const F32 xw = q.mQ[VX] * q.mQ[VW];
+
+        const F32 yy = q.mQ[VY] * q.mQ[VY];
+        const F32 yz = q.mQ[VY] * q.mQ[VZ];
+        const F32 yw = q.mQ[VY] * q.mQ[VW];
+
+        const F32 zz = q.mQ[VZ] * q.mQ[VZ];
+        const F32 zw = q.mQ[VZ] * q.mQ[VW];
+
+        mMatrix[0] = alsimd::set((1.f - 2.f * ( yy + zz )) * sx,
+                                 (      2.f * ( xy + zw )) * sx,
+                                 (      2.f * ( xz - yw )) * sx,
+                                 0.f);
+        mMatrix[1] = alsimd::set((      2.f * ( xy - zw )) * sy,
+                                 (1.f - 2.f * ( xx + zz )) * sy,
+                                 (      2.f * ( yz + xw )) * sy,
+                                 0.f);
+        mMatrix[2] = alsimd::set((      2.f * ( xz + yw )) * sz,
+                                 (      2.f * ( yz - xw )) * sz,
+                                 (1.f - 2.f * ( xx + yy )) * sz,
+                                 0.f);
+        mMatrix[3] = alsimd::set(pos.mV[VX], pos.mV[VY], pos.mV[VZ], 1.f);
     }
 
-    inline void loadu(const LLMatrix4& src)
+    // Conversions from the scalar matrix types. These are not unaligned
+    // loads of a float buffer -- loadu(const F32*) is -- so they do not carry
+    // its name; the LLMatrix3 form does not load a fourth row at all.
+    inline void set(const LLMatrix4& src)
     {
         mMatrix[0].loadua(src.mMatrix[0]);
         mMatrix[1].loadua(src.mMatrix[1]);
@@ -144,26 +215,18 @@ public:
 
     inline void loadu(const F32* src)
     {
-        mMatrix[0].loadua(src+0);
+        mMatrix[0].loadua(src);
         mMatrix[1].loadua(src+4);
         mMatrix[2].loadua(src+8);
         mMatrix[3].loadua(src+12);
     }
 
-    inline void loadu(const LLMatrix3& src)
+    inline void set(const LLMatrix3& src)
     {
         mMatrix[0].load3(src.mMatrix[0]);
         mMatrix[1].load3(src.mMatrix[1]);
         mMatrix[2].load3(src.mMatrix[2]);
         mMatrix[3].set(0,0,0,1.f);
-    }
-
-    inline void store4a(F32* dst) const
-    {
-        mMatrix[0].store4a(dst+0);
-        mMatrix[1].store4a(dst+4);
-        mMatrix[2].store4a(dst+8);
-        mMatrix[3].store4a(dst+12);
     }
 
     inline void add(const LLMatrix4a& rhs)
@@ -174,75 +237,6 @@ public:
         mMatrix[3].add(rhs.mMatrix[3]);
     }
 
-    inline void mul(const LLMatrix4a& rhs)
-    {
-        //Not using rotate4 to avoid extra copy of *this.
-        LLVector4a x0,y0,z0,w0;
-        LLVector4a x1,y1,z1,w1;
-        LLVector4a x2,y2,z2,w2;
-        LLVector4a x3,y3,z3,w3;
-
-        //16 shuffles
-        x0.splat<0>(rhs.mMatrix[0]);
-        x1.splat<0>(rhs.mMatrix[1]);
-        x2.splat<0>(rhs.mMatrix[2]);
-        x3.splat<0>(rhs.mMatrix[3]);
-
-        y0.splat<1>(rhs.mMatrix[0]);
-        y1.splat<1>(rhs.mMatrix[1]);
-        y2.splat<1>(rhs.mMatrix[2]);
-        y3.splat<1>(rhs.mMatrix[3]);
-
-        z0.splat<2>(rhs.mMatrix[0]);
-        z1.splat<2>(rhs.mMatrix[1]);
-        z2.splat<2>(rhs.mMatrix[2]);
-        z3.splat<2>(rhs.mMatrix[3]);
-
-        w0.splat<3>(rhs.mMatrix[0]);
-        w1.splat<3>(rhs.mMatrix[1]);
-        w2.splat<3>(rhs.mMatrix[2]);
-        w3.splat<3>(rhs.mMatrix[3]);
-
-        //16 muls
-        x0.mul(mMatrix[0]);
-        x1.mul(mMatrix[0]);
-        x2.mul(mMatrix[0]);
-        x3.mul(mMatrix[0]);
-
-        y0.mul(mMatrix[1]);
-        y1.mul(mMatrix[1]);
-        y2.mul(mMatrix[1]);
-        y3.mul(mMatrix[1]);
-
-        z0.mul(mMatrix[2]);
-        z1.mul(mMatrix[2]);
-        z2.mul(mMatrix[2]);
-        z3.mul(mMatrix[2]);
-
-        w0.mul(mMatrix[3]);
-        w1.mul(mMatrix[3]);
-        w2.mul(mMatrix[3]);
-        w3.mul(mMatrix[3]);
-
-        //12 adds
-        x0.add(y0);
-        z0.add(w0);
-
-        x1.add(y1);
-        z1.add(w1);
-
-        x2.add(y2);
-        z2.add(w2);
-
-        x3.add(y3);
-        z3.add(w3);
-
-        mMatrix[0].setAdd(x0,z0);
-        mMatrix[1].setAdd(x1,z1);
-        mMatrix[2].setAdd(x2,z2);
-        mMatrix[3].setAdd(x3,z3);
-    }
-
     inline void setRows(const LLVector4a& r0, const LLVector4a& r1, const LLVector4a& r2)
     {
         mMatrix[0] = r0;
@@ -250,585 +244,317 @@ public:
         mMatrix[2] = r2;
     }
 
-    template<int N>
-    inline void setRow(const LLVector4a& row)
-    {
-        mMatrix[N] = row;
-    }
-
-    template<int N>
-    inline const LLVector4a& getRow() const
-    {
-        return mMatrix[N];
-    }
-
-    template<int N>
-    inline LLVector4a& getRow()
-    {
-        return mMatrix[N];
-    }
-
-    template<int N>
-    inline void setColumn(const LLVector4a& col)
-    {
-        mMatrix[0].copyComponent<N>(col.getScalarAt<0>());
-        mMatrix[1].copyComponent<N>(col.getScalarAt<1>());
-        mMatrix[2].copyComponent<N>(col.getScalarAt<2>());
-        mMatrix[3].copyComponent<N>(col.getScalarAt<3>());
-    }
-
-    template<int N>
-    inline LLVector4a getColumn() const
-    {
-        LLVector4a v;
-        v.clear();
-        v.copyComponent<0>(mMatrix[0].getScalarAt<N>());
-        v.copyComponent<1>(mMatrix[1].getScalarAt<N>());
-        v.copyComponent<2>(mMatrix[2].getScalarAt<N>());
-        v.copyComponent<3>(mMatrix[3].getScalarAt<N>());
-        return v;
-    }
-
-    // Set element-wise to mMatrix + (m*v)
-    inline void setMulAdd(const LLMatrix4a& m, const LLVector4a& v)
-    {
-        mMatrix[0] = _mm_add_ps(mMatrix[0], _mm_mul_ps(m.mMatrix[0], v));
-        mMatrix[1] = _mm_add_ps(mMatrix[1], _mm_mul_ps(m.mMatrix[1], v));
-        mMatrix[2] = _mm_add_ps(mMatrix[2], _mm_mul_ps(m.mMatrix[2], v));
-        mMatrix[3] = _mm_add_ps(mMatrix[3], _mm_mul_ps(m.mMatrix[3], v));
-    }
-
     inline void setMul(const LLMatrix4a& m, const F32 s)
     {
-        const LLVector4a ssss(s);
-        mMatrix[0].setMul(m.mMatrix[0], ssss);
-        mMatrix[1].setMul(m.mMatrix[1], ssss);
-        mMatrix[2].setMul(m.mMatrix[2], ssss);
-        mMatrix[3].setMul(m.mMatrix[3], ssss);
-    }
-
-    inline void setMul(const LLMatrix4a& m, const LLVector4a& v)
-    {
-        mMatrix[0].setMul(m.mMatrix[0], v);
-        mMatrix[1].setMul(m.mMatrix[1], v);
-        mMatrix[2].setMul(m.mMatrix[2], v);
-        mMatrix[3].setMul(m.mMatrix[3], v);
-    }
-
-    inline void setMul(const LLMatrix4a& m0, const LLMatrix4a& m1)
-    {
-        m0.rotate4(m1.mMatrix[0],mMatrix[0]);
-        m0.rotate4(m1.mMatrix[1],mMatrix[1]);
-        m0.rotate4(m1.mMatrix[2],mMatrix[2]);
-        m0.rotate4(m1.mMatrix[3],mMatrix[3]);
+        const LLVector4a scale(s);
+        mMatrix[0].setMul(m.mMatrix[0], scale);
+        mMatrix[1].setMul(m.mMatrix[1], scale);
+        mMatrix[2].setMul(m.mMatrix[2], scale);
+        mMatrix[3].setMul(m.mMatrix[3], scale);
     }
 
     inline void setLerp(const LLMatrix4a& a, const LLMatrix4a& b, F32 w)
     {
-        LLVector4a d0,d1,d2,d3;
-        d0.setSub(b.mMatrix[0], a.mMatrix[0]);
-        d1.setSub(b.mMatrix[1], a.mMatrix[1]);
-        d2.setSub(b.mMatrix[2], a.mMatrix[2]);
-        d3.setSub(b.mMatrix[3], a.mMatrix[3]);
-
-        // this = a + d*w
-
-        const LLVector4a wwww(w);
-        d0.mul(wwww);
-        d1.mul(wwww);
-        d2.mul(wwww);
-        d3.mul(wwww);
-
-        mMatrix[0].setAdd(a.mMatrix[0],d0);
-        mMatrix[1].setAdd(a.mMatrix[1],d1);
-        mMatrix[2].setAdd(a.mMatrix[2],d2);
-        mMatrix[3].setAdd(a.mMatrix[3],d3);
+        mMatrix[0].setLerp(a.mMatrix[0], b.mMatrix[0], w);
+        mMatrix[1].setLerp(a.mMatrix[1], b.mMatrix[1], w);
+        mMatrix[2].setLerp(a.mMatrix[2], b.mMatrix[2], w);
+        mMatrix[3].setLerp(a.mMatrix[3], b.mMatrix[3], w);
     }
 
-    // Alchemy Note: Don't mess with this. It's intentionally different from LL's.
-    // Note how res isn't manipulated until the very end.
-    //Fast(er). Treats v[VW] as 0.f
+    // Transforms v as a direction: the upper 3x3 applies and the
+    // translation row does not.
     inline void rotate(const LLVector4a& v, LLVector4a& res) const
     {
-        LLVector4a x,y,z;
-
-        x.splat<0>(v);
-        y.splat<1>(v);
-        z.splat<2>(v);
-
-        x.mul(mMatrix[0]);
-        y.mul(mMatrix[1]);
-        z.mul(mMatrix[2]);
-
-        x.add(y);
-        res.setAdd(x,z);
+        const LLQuad q = v;
+        LLQuad r = alsimd::mul(alsimd::splat<0>(q), mMatrix[0]);
+        r = alsimd::fmadd_lane<1>(mMatrix[1], q, r);
+        res = alsimd::fmadd_lane<2>(mMatrix[2], q, r);
     }
 
-    //Proper. v[VW] as v[VW]
-    inline void rotate4(const LLVector4a& v, LLVector4a& res) const
-    {
-        LLVector4a x,y,z,w;
-
-        x.splat<0>(v);
-        y.splat<1>(v);
-        z.splat<2>(v);
-        w.splat<3>(v);
-
-        x.mul(mMatrix[0]);
-        y.mul(mMatrix[1]);
-        z.mul(mMatrix[2]);
-        w.mul(mMatrix[3]);
-
-        x.add(y);
-        z.add(w);
-        res.setAdd(x,z);
-    }
-
-    //Fast(er). Treats v[VW] as 1.f
+    // Transforms v as a point: the upper 3x3 applies, then the translation
+    // row is added. Contrast rotate(), which leaves the translation out.
     inline void affineTransform(const LLVector4a& v, LLVector4a& res) const
     {
-        LLVector4a x,y,z;
-
-        x.splat<0>(v);
-        y.splat<1>(v);
-        z.splat<2>(v);
-
-        x.mul(mMatrix[0]);
-        y.mul(mMatrix[1]);
-        z.mul(mMatrix[2]);
-
-        x.add(y);
-        z.add(mMatrix[3]);
-        res.setAdd(x,z);
+        const LLQuad q = v;
+        LLQuad r = alsimd::fmadd_lane<0>(mMatrix[0], q, mMatrix[3]);
+        r = alsimd::fmadd_lane<1>(mMatrix[1], q, r);
+        res = alsimd::fmadd_lane<2>(mMatrix[2], q, r);
     }
 
+    // Transforms v by the whole matrix: every lane of v weights its row, the
+    // fourth included, so a projective row is applied and the result's w is
+    // the divisor. affineTransform and rotate are this with w taken as 1 and
+    // as 0.
+    inline void transform4(const LLVector4a& v, LLVector4a& res) const
+    {
+        res = rowMul(v, *this);
+    }
+
+    // Transforms v as a point through every row and divides by the w that
+    // comes out: the point in normalized device coordinates when the matrix
+    // ends in a projection, and the affine transform when it does not. The
+    // result's w is 1.
     inline void perspectiveTransform(const LLVector4a& v, LLVector4a& res) const
     {
-        LLVector4a x,y,z,s,t,p,q;
-
-        x.splat<0>(v);
-        y.splat<1>(v);
-        z.splat<2>(v);
-
-        s.splat<3>(mMatrix[0]);
-        t.splat<3>(mMatrix[1]);
-        p.splat<3>(mMatrix[2]);
-        q.splat<3>(mMatrix[3]);
-
-        s.mul(x);
-        t.mul(y);
-        p.mul(z);
-        q.add(s);
-        t.add(p);
-        q.add(t);
-
-        x.mul(mMatrix[0]);
-        y.mul(mMatrix[1]);
-        z.mul(mMatrix[2]);
-
-        x.add(y);
-        z.add(mMatrix[3]);
-        res.setAdd(x,z);
-        res.div(q);
+        const LLQuad point = alsimd::select(alsimd::mask_xyz(), v, alsimd::set(0.f, 0.f, 0.f, 1.f));
+        const LLQuad clip = rowMul(point, *this);
+        res = alsimd::div(clip, alsimd::splat<3>(clip));
     }
 
-    inline void transpose()
-    {
-        __m128 q1 = _mm_unpackhi_ps(mMatrix[0],mMatrix[1]);
-        __m128 q2 = _mm_unpacklo_ps(mMatrix[0],mMatrix[1]);
-        __m128 q3 = _mm_unpacklo_ps(mMatrix[2],mMatrix[3]);
-        __m128 q4 = _mm_unpackhi_ps(mMatrix[2],mMatrix[3]);
+    template<int N> const LLVector4a& getRow() const { return mMatrix[N]; }
+    template<int N> void setRow(const LLVector4a& row) { mMatrix[N] = row; }
 
-        mMatrix[0] = _mm_movelh_ps(q2,q3);
-        mMatrix[1] = _mm_movehl_ps(q3,q2);
-        mMatrix[2] = _mm_movelh_ps(q1,q4);
-        mMatrix[3] = _mm_movehl_ps(q4,q1);
+    // Lane N of every row, which is what a column-vector reading of the
+    // same bytes calls row N: the projection's depth and w rows live here.
+    template<int N> LLVector4a getColumn() const
+    {
+        static_assert(N >= 0 && N < 4, "getColumn<N>: N is 0 to 3");
+        return alsimd::set(mMatrix[0][N], mMatrix[1][N], mMatrix[2][N], mMatrix[3][N]);
+    }
+
+    template<int N> void setColumn(const LLVector4a& column)
+    {
+        static_assert(N >= 0 && N < 4, "setColumn<N>: N is 0 to 3");
+        const LLQuad c = column;
+        mMatrix[0] = alsimd::select(alsimd::mask_lane<N>(), alsimd::splat<0>(c), mMatrix[0]);
+        mMatrix[1] = alsimd::select(alsimd::mask_lane<N>(), alsimd::splat<1>(c), mMatrix[1]);
+        mMatrix[2] = alsimd::select(alsimd::mask_lane<N>(), alsimd::splat<2>(c), mMatrix[2]);
+        mMatrix[3] = alsimd::select(alsimd::mask_lane<N>(), alsimd::splat<3>(c), mMatrix[3]);
     }
 
     const LLVector4a& getTranslation() const { return mMatrix[3]; }
 
-//  Following procedure adapted from:
-//      http://software.intel.com/en-us/articles/optimized-matrix-library-for-use-with-the-intel-pentiumr-4-processors-sse2-instructions/
-//
-//  License/Copyright Statement:
-//
-//          Copyright (c) 2001 Intel Corporation.
-//
-//      Permition is granted to use, copy, distribute and prepare derivative works
-//      of this library for any purpose and without fee, provided, that the above
-//      copyright notice and this statement appear in all copies.
-//      Intel makes no representations about the suitability of this library for
-//      any purpose, and specifically disclaims all warranties.
-//      See LEGAL-intel_matrixlib.TXT for all the legal information.
-    inline float invert()
+    // Replaces the translation while leaving the basis alone, keeping the
+    // row's w at 1 so the matrix stays affine.
+    inline void setTranslation(const LLVector3& pos)
     {
-        LL_ALIGN_16(const unsigned int Sign_PNNP[4]) = { 0x00000000, 0x80000000, 0x80000000, 0x00000000 };
-
-        // The inverse is calculated using "Divide and Conquer" technique. The
-        // original matrix is divide into four 2x2 sub-matrices. Since each
-        // register holds four matrix element, the smaller matrices are
-        // represented as a registers. Hence we get a better locality of the
-        // calculations.
-
-        LLVector4a A = _mm_movelh_ps(mMatrix[0], mMatrix[1]),    // the four sub-matrices
-                B = _mm_movehl_ps(mMatrix[1], mMatrix[0]),
-                C = _mm_movelh_ps(mMatrix[2], mMatrix[3]),
-                D = _mm_movehl_ps(mMatrix[3], mMatrix[2]);
-        LLVector4a iA, iB, iC, iD,                  // partial inverse of the sub-matrices
-                DC, AB;
-        LLSimdScalar dA, dB, dC, dD;                 // determinant of the sub-matrices
-        LLSimdScalar det, d, d1, d2;
-        LLVector4a rd;
-
-        //  AB = A# * B
-        AB.setMul(_mm_shuffle_ps(A,A,0x0F), B);
-        AB.sub(_mm_mul_ps(_mm_shuffle_ps(A,A,0xA5), _mm_shuffle_ps(B,B,0x4E)));
-        //  DC = D# * C
-        DC.setMul(_mm_shuffle_ps(D,D,0x0F), C);
-        DC.sub(_mm_mul_ps(_mm_shuffle_ps(D,D,0xA5), _mm_shuffle_ps(C,C,0x4E)));
-
-        //  dA = |A|
-        dA = _mm_mul_ps(_mm_shuffle_ps(A, A, 0x5F),A);
-        dA -= _mm_movehl_ps(dA,dA);
-        //  dB = |B|
-        dB = _mm_mul_ps(_mm_shuffle_ps(B, B, 0x5F),B);
-        dB -= _mm_movehl_ps(dB,dB);
-
-        //  dC = |C|
-        dC = _mm_mul_ps(_mm_shuffle_ps(C, C, 0x5F),C);
-        dC -= _mm_movehl_ps(dC,dC);
-        //  dD = |D|
-        dD = _mm_mul_ps(_mm_shuffle_ps(D, D, 0x5F),D);
-        dD -= _mm_movehl_ps(dD,dD);
-
-        //  d = trace(AB*DC) = trace(A#*B*D#*C)
-        d = _mm_mul_ps(_mm_shuffle_ps(DC,DC,0xD8),AB);
-
-        //  iD = C*A#*B
-        iD.setMul(_mm_shuffle_ps(C,C,0xA0), _mm_movelh_ps(AB,AB));
-        iD.add(_mm_mul_ps(_mm_shuffle_ps(C,C,0xF5), _mm_movehl_ps(AB,AB)));
-        //  iA = B*D#*C
-        iA.setMul(_mm_shuffle_ps(B,B,0xA0), _mm_movelh_ps(DC,DC));
-        iA.add(_mm_mul_ps(_mm_shuffle_ps(B,B,0xF5), _mm_movehl_ps(DC,DC)));
-
-        //  d = trace(AB*DC) = trace(A#*B*D#*C) [continue]
-        d = _mm_add_ps(d, _mm_movehl_ps(d, d));
-        d += _mm_shuffle_ps(d, d, 1);
-        d1 = dA*dD;
-        d2 = dB*dC;
-
-        //  iD = D*|A| - C*A#*B
-        iD.setSub(_mm_mul_ps(D,_mm_shuffle_ps(dA,dA,0)), iD);
-
-        //  iA = A*|D| - B*D#*C;
-        iA.setSub(_mm_mul_ps(A,_mm_shuffle_ps(dD,dD,0)), iA);
-
-        //  det = |A|*|D| + |B|*|C| - trace(A#*B*D#*C)
-        det = d1+d2-d;
-
-        __m128 is_zero_mask = _mm_cmpeq_ps(det,_mm_setzero_ps());
-        rd = _mm_div_ss(_mm_set_ss(1.f),_mm_or_ps(_mm_andnot_ps(is_zero_mask, det), _mm_and_ps(is_zero_mask, _mm_set_ss(1.f))));
-#ifdef ZERO_SINGULAR
-        rd = _mm_and_ps(_mm_cmpneq_ss(det,_mm_setzero_ps()), rd);
-#endif
-
-        //  iB = D * (A#B)# = D*B#*A
-        iB.setMul(D, _mm_shuffle_ps(AB,AB,0x33));
-        iB.sub(_mm_mul_ps(_mm_shuffle_ps(D,D,0xB1), _mm_shuffle_ps(AB,AB,0x66)));
-        //  iC = A * (D#C)# = A*C#*D
-        iC.setMul(A, _mm_shuffle_ps(DC,DC,0x33));
-        iC.sub(_mm_mul_ps(_mm_shuffle_ps(A,A,0xB1), _mm_shuffle_ps(DC,DC,0x66)));
-
-        rd = _mm_shuffle_ps(rd,rd,0);
-        rd = _mm_xor_ps(rd, _mm_load_ps((const float*)Sign_PNNP));
-
-        //  iB = C*|B| - D*B#*A
-        iB.setSub(_mm_mul_ps(C,_mm_shuffle_ps(dB,dB,0)), iB);
-
-        //  iC = B*|C| - A*C#*D;
-        iC.setSub(_mm_mul_ps(B,_mm_shuffle_ps(dC,dC,0)), iC);
-
-
-        //  iX = iX / det
-        iA.mul(rd);
-        iB.mul(rd);
-        iC.mul(rd);
-        iD.mul(rd);
-
-        mMatrix[0] = _mm_shuffle_ps(iA,iB,0x77);
-        mMatrix[1] = _mm_shuffle_ps(iA,iB,0x22);
-        mMatrix[2] = _mm_shuffle_ps(iC,iD,0x77);
-        mMatrix[3] = _mm_shuffle_ps(iC,iD,0x22);
-
-        F32 ret;
-        _mm_store_ss(&ret,det);
-        return ret;
+        mMatrix[3] = alsimd::set(pos.mV[VX], pos.mV[VY], pos.mV[VZ], 1.f);
     }
 
-    void mulBoundBox(const LLVector4a *in_extents, LLVector4a *out_extents) const
+    inline void setTranslation(const LLVector4a& pos)
     {
-        //get 8 corners of bounding box
-        LLVector4Logical mask[6];
-
-        for (auto& i : mask)
-        {
-            i.clear();
-        }
-
-        mask[0].setElement<2>(); //001
-        mask[1].setElement<1>(); //010
-        mask[2].setElement<1>(); //011
-        mask[2].setElement<2>();
-        mask[3].setElement<0>(); //100
-        mask[4].setElement<0>(); //101
-        mask[4].setElement<2>();
-        mask[5].setElement<0>(); //110
-        mask[5].setElement<1>();
-
-        LLVector4a v[8];
-
-        v[6] = in_extents[0];
-        v[7] = in_extents[1];
-
-        for (U32 i = 0; i < 6; ++i)
-        {
-            v[i].setSelectWithMask(mask[i], in_extents[0], in_extents[1]);
-        }
-
-        LLVector4a tv[8];
-
-        //transform bounding box into drawable space
-        for (U32 i = 0; i < 8; ++i)
-        {
-            affineTransform(v[i], tv[i]);
-        }
-
-        //find bounding box
-        out_extents[0] = out_extents[1] = tv[0];
-
-        for (U32 i = 1; i < 8; ++i)
-        {
-            out_extents[0].setMin(out_extents[0], tv[i]);
-            out_extents[1].setMax(out_extents[1], tv[i]);
-        }
-    }
-    //=============Affine transformation matrix only=========================
-
-    //Multiply matrix with a pure translation matrix.
-    inline void applyTranslation_affine(const F32& x, const F32& y, const F32& z)
-    {
-        const LLVector4a xyz0(x,y,z,0); //load
-        LLVector4a xxxx;
-        xxxx.splat<0>(xyz0);
-        LLVector4a yyyy;
-        yyyy.splat<1>(xyz0);
-        LLVector4a zzzz;
-        zzzz.splat<2>(xyz0);
-
-        LLVector4a sum1;
-        LLVector4a sum2;
-        LLVector4a sum3;
-
-        sum1.setMul(xxxx,mMatrix[0]);
-        sum2.setMul(yyyy,mMatrix[1]);
-        sum3.setMul(zzzz,mMatrix[2]);
-
-        mMatrix[3].add(sum1);
-        mMatrix[3].add(sum2);
-        mMatrix[3].add(sum3);
+        mMatrix[3] = alsimd::select(alsimd::mask_xyz(), pos, alsimd::set(0.f, 0.f, 0.f, 1.f));
     }
 
-    //Multiply matrix with a pure translation matrix.
-    inline void applyTranslation_affine(const LLVector3& trans)
+    // The basis rows from the rotation, the translation zero.
+    inline void setRotation(const LLQuaternion2& q);
+
+    // Scale, then rotate, then translate: the matrix a scene node's
+    // transform decomposes into, and what decompose() takes apart.
+    inline void setTRS(const LLVector4a& translation, const LLQuaternion2& rotation, const LLVector4a& scale);
+
+    // The scale, rotation and translation this matrix applies, in that
+    // order, when it is affine: the length of each basis row is the scale,
+    // the rows made orthonormal are the rotation, and a left-handed basis
+    // is read as a negative scale. Shear is dropped, so a sheared matrix
+    // does not round-trip. False, with the outputs untouched, when the
+    // matrix is singular or projective.
+    bool decompose(LLVector4a& scale, LLQuaternion2& rotation, LLVector4a& translation) const;
+
+    // this = src transposed. src may be this.
+    inline void setTranspose(const LLMatrix4a& src)
     {
-        applyTranslation_affine(trans.mV[VX],trans.mV[VY],trans.mV[VZ]);
+        const LLQuad lo01 = alsimd::unpacklo(src.mMatrix[0], src.mMatrix[1]);
+        const LLQuad lo23 = alsimd::unpacklo(src.mMatrix[2], src.mMatrix[3]);
+        const LLQuad hi01 = alsimd::unpackhi(src.mMatrix[0], src.mMatrix[1]);
+        const LLQuad hi23 = alsimd::unpackhi(src.mMatrix[2], src.mMatrix[3]);
+        mMatrix[0] = alsimd::movelh(lo01, lo23);
+        mMatrix[1] = alsimd::movehl(lo23, lo01);
+        mMatrix[2] = alsimd::movelh(hi01, hi23);
+        mMatrix[3] = alsimd::movehl(hi23, hi01);
     }
 
-    //Multiply matrix with a pure scale matrix.
-    inline void applyScale_affine(const F32& x, const F32& y, const F32& z)
+    inline void transpose()
     {
-        const LLVector4a xyz0(x,y,z,0); //load
-        LLVector4a xxxx;
-        xxxx.splat<0>(xyz0);
-        LLVector4a yyyy;
-        yyyy.splat<1>(xyz0);
-        LLVector4a zzzz;
-        zzzz.splat<2>(xyz0);
-
-        mMatrix[0].mul(xxxx);
-        mMatrix[1].mul(yyyy);
-        mMatrix[2].mul(zzzz);
+        setTranspose(*this);
     }
 
-    //Multiply matrix with a pure scale matrix.
-    inline void applyScale_affine(const LLVector3& scale)
+    F32 determinant() const;
+
+    // this = the inverse of src, for any invertible matrix, projective ones
+    // included. False, with this untouched, when src is singular. src may
+    // be this.
+    bool setInverse(const LLMatrix4a& src);
+
+    inline bool invert()
     {
-        applyScale_affine(scale.mV[VX],scale.mV[VY],scale.mV[VZ]);
+        return setInverse(*this);
     }
 
-    //Multiply matrix with a pure scale matrix.
-    inline void applyScale_affine(const F32& s)
+    // this = the inverse of src taken as affine: the upper 3x3 inverted on
+    // its own and the translation run back through it, which is the whole
+    // inverse when the fourth column is (0, 0, 0, 1) and cheaper than
+    // setInverse. False, with this untouched, when the 3x3 is singular.
+    inline bool setAffineInverse(const LLMatrix4a& src);
+
+    // this = the matrix that carries normals across src: the inverse
+    // transpose of its upper 3x3, with no translation. Under a rotation
+    // it is the rotation; under a non-uniform scale it is what keeps the
+    // normal perpendicular. False, with this untouched, when the 3x3 is
+    // singular.
+    inline bool setNormalMatrix(const LLMatrix4a& src);
+
+    // this = a * b. a or b may alias this.
+    inline void setMul(const LLMatrix4a& a, const LLMatrix4a& b)
     {
-        const LLVector4a scale(s);  //load
-        mMatrix[0].mul(scale);
-        mMatrix[1].mul(scale);
-        mMatrix[2].mul(scale);
+        const LLVector4a row0 = rowMul(a.mMatrix[0], b);
+        const LLVector4a row1 = rowMul(a.mMatrix[1], b);
+        const LLVector4a row2 = rowMul(a.mMatrix[2], b);
+        const LLVector4a row3 = rowMul(a.mMatrix[3], b);
+
+        mMatrix[0] = row0;
+        mMatrix[1] = row1;
+        mMatrix[2] = row2;
+        mMatrix[3] = row3;
     }
 
-    //Direct addition to row3.
-    inline void translate_affine(const LLVector3& trans)
+    // this = a * b, without the temporaries setMul needs to tolerate
+    // aliasing. Neither a nor b may be this.
+    inline void setMulNoAlias(const LLMatrix4a& a, const LLMatrix4a& b)
     {
-        LLVector4a translation;
-        translation.load3(trans.mV);
-        mMatrix[3].add(translation);
+        mMatrix[0] = rowMul(a.mMatrix[0], b);
+        mMatrix[1] = rowMul(a.mMatrix[1], b);
+        mMatrix[2] = rowMul(a.mMatrix[2], b);
+        mMatrix[3] = rowMul(a.mMatrix[3], b);
     }
 
-    //Direct assignment of row3.
-    inline void setTranslate_affine(const LLVector3& trans)
-    {
-        const LLVector4Logical mask = _mm_load_ps((F32*)&S_V4LOGICAL_MASK_TABLE[3*4]);
-
-        LLVector4a translation;
-        translation.load3(trans.mV);
-
-        mMatrix[3].setSelectWithMask(mask,mMatrix[3],translation);
-    }
-
-    inline void mul_affine(const LLMatrix4a& rhs)
-    {
-        LLVector4a x0,y0,z0;
-        LLVector4a x1,y1,z1;
-        LLVector4a x2,y2,z2;
-        LLVector4a x3,y3,z3;
-
-        //12 shuffles
-        x0.splat<0>(rhs.mMatrix[0]);
-        x1.splat<0>(rhs.mMatrix[1]);
-        x2.splat<0>(rhs.mMatrix[2]);
-        x3.splat<0>(rhs.mMatrix[3]);
-
-        y0.splat<1>(rhs.mMatrix[0]);
-        y1.splat<1>(rhs.mMatrix[1]);
-        y2.splat<1>(rhs.mMatrix[2]);
-        y3.splat<1>(rhs.mMatrix[3]);
-
-        z0.splat<2>(rhs.mMatrix[0]);
-        z1.splat<2>(rhs.mMatrix[1]);
-        z2.splat<2>(rhs.mMatrix[2]);
-        z3.splat<2>(rhs.mMatrix[3]);
-
-        //12 muls
-        x0.mul(mMatrix[0]);
-        x1.mul(mMatrix[0]);
-        x2.mul(mMatrix[0]);
-        x3.mul(mMatrix[0]);
-
-        y0.mul(mMatrix[1]);
-        y1.mul(mMatrix[1]);
-        y2.mul(mMatrix[1]);
-        y3.mul(mMatrix[1]);
-
-        z0.mul(mMatrix[2]);
-        z1.mul(mMatrix[2]);
-        z2.mul(mMatrix[2]);
-        z3.mul(mMatrix[2]);
-
-        //9 adds
-        x0.add(y0);
-
-        x1.add(y1);
-
-        x2.add(y2);
-
-        x3.add(y3);
-        z3.add(mMatrix[3]);
-
-        mMatrix[0].setAdd(x0,z0);
-        mMatrix[1].setAdd(x1,z1);
-        mMatrix[2].setAdd(x2,z2);
-        mMatrix[3].setAdd(x3,z3);
-    }
-
-    inline void extractRotation_affine()
-    {
-        const LLVector4Logical mask = _mm_load_ps((F32*)&S_V4LOGICAL_MASK_TABLE[3*4]);
-        mMatrix[0].setSelectWithMask(mask,_mm_setzero_ps(),mMatrix[0]);
-        mMatrix[1].setSelectWithMask(mask,_mm_setzero_ps(),mMatrix[1]);
-        mMatrix[2].setSelectWithMask(mask,_mm_setzero_ps(),mMatrix[2]);
-        mMatrix[3].setSelectWithMask(mask,LLVector4a(1.f),_mm_setzero_ps());
-    }
-
-    //======================Logic====================
 private:
-    template<bool mins> inline void init_foos(LLMatrix4a& foos) const
+    // The rows of mat weighted by the lanes of row
+    static inline LLVector4a rowMul(const LLVector4a& row, const LLMatrix4a& mat)
     {
-        thread_local bool done(false);
-        if (done) return;
-        const LLVector4a delta(0.0001f);
-        foos.setIdentity();
-        foos.getRow<0>().sub(delta);
-        foos.getRow<1>().sub(delta);
-        foos.getRow<2>().sub(delta);
-        foos.getRow<3>().sub(delta);
-        done = true;
-    }
-
-public:
-    inline bool isIdentity() const
-    {
-        thread_local LLMatrix4a mins;
-        thread_local LLMatrix4a maxs;
-
-        init_foos<false>(mins);
-        init_foos<true>(maxs);
-
-        LLVector4a mask1 = _mm_and_ps(_mm_cmpgt_ps(mMatrix[0],mins.getRow<0>()), _mm_cmplt_ps(mMatrix[0],maxs.getRow<0>()));
-        LLVector4a mask2 = _mm_and_ps(_mm_cmpgt_ps(mMatrix[1],mins.getRow<1>()), _mm_cmplt_ps(mMatrix[1],maxs.getRow<1>()));
-        LLVector4a mask3 = _mm_and_ps(_mm_cmpgt_ps(mMatrix[2],mins.getRow<2>()), _mm_cmplt_ps(mMatrix[2],maxs.getRow<2>()));
-        LLVector4a mask4 = _mm_and_ps(_mm_cmpgt_ps(mMatrix[3],mins.getRow<3>()), _mm_cmplt_ps(mMatrix[3],maxs.getRow<3>()));
-
-        mask1 = _mm_and_ps(mask1,mask2);
-        mask2 = _mm_and_ps(mask3,mask4);
-
-        return _mm_movemask_epi8(_mm_castps_si128(_mm_and_ps(mask1, mask2))) == 0xFFFF;
+        const LLQuad r = row;
+        LLQuad result = alsimd::mul(alsimd::splat<0>(r), mat.mMatrix[0]);
+        result = alsimd::fmadd_lane<1>(mat.mMatrix[1], r, result);
+        result = alsimd::fmadd_lane<2>(mat.mMatrix[2], r, result);
+        return alsimd::fmadd_lane<3>(mat.mMatrix[3], r, result);
     }
 };
 
-#ifndef SHOW_ASSERT
-static_assert(std::is_trivial<LLMatrix4a>::value, "LLMatrix4a must be a trivial type");
-static_assert(std::is_standard_layout<LLMatrix4a>::value, "LLMatrix4a must be a standard layout type");
-#endif
+static_assert(std::is_trivially_copyable<LLMatrix4a>::value && std::is_standard_layout<LLMatrix4a>::value, "LLMatrix4a is plain data");
+static_assert(sizeof(LLMatrix4a) == 64 && alignof(LLMatrix4a) == 16, "LLMatrix4a is four registers");
 
-inline LLVector4a rowMul(const LLVector4a &row, const LLMatrix4a &mat)
+inline LLMatrix4a LLMatrix4a::translation(const LLVector4a& t)
 {
-    LLVector4a result;
-    result = _mm_mul_ps(_mm_shuffle_ps(row, row, _MM_SHUFFLE(0, 0, 0, 0)), mat.mMatrix[0]);
-    result = _mm_add_ps(result, _mm_mul_ps(_mm_shuffle_ps(row, row, _MM_SHUFFLE(1, 1, 1, 1)), mat.mMatrix[1]));
-    result = _mm_add_ps(result, _mm_mul_ps(_mm_shuffle_ps(row, row, _MM_SHUFFLE(2, 2, 2, 2)), mat.mMatrix[2]));
-    result = _mm_add_ps(result, _mm_mul_ps(_mm_shuffle_ps(row, row, _MM_SHUFFLE(3, 3, 3, 3)), mat.mMatrix[3]));
-    return result;
+    LLMatrix4a m;
+    m.setIdentity();
+    m.setTranslation(t);
+    return m;
 }
 
-inline void matMul(const LLMatrix4a &a, const LLMatrix4a &b, LLMatrix4a &res)
+inline LLMatrix4a LLMatrix4a::translation(F32 x, F32 y, F32 z)
 {
-    LLVector4a row0 = rowMul(a.mMatrix[0], b);
-    LLVector4a row1 = rowMul(a.mMatrix[1], b);
-    LLVector4a row2 = rowMul(a.mMatrix[2], b);
-    LLVector4a row3 = rowMul(a.mMatrix[3], b);
-
-    res.mMatrix[0] = row0;
-    res.mMatrix[1] = row1;
-    res.mMatrix[2] = row2;
-    res.mMatrix[3] = row3;
+    return translation(LLVector4a(x, y, z));
 }
 
-//Faster version of matMul wehere res must not be a or b
-inline void matMulUnsafe(const LLMatrix4a &a, const LLMatrix4a &b, LLMatrix4a &res)
+inline LLMatrix4a LLMatrix4a::scaling(const LLVector4a& s)
 {
-    res.mMatrix[0] = rowMul(a.mMatrix[0], b);
-    res.mMatrix[1] = rowMul(a.mMatrix[1], b);
-    res.mMatrix[2] = rowMul(a.mMatrix[2], b);
-    res.mMatrix[3] = rowMul(a.mMatrix[3], b);
+    LLMatrix4a m;
+    m.mMatrix[0] = alsimd::and_(s, alsimd::mask_lane<0>());
+    m.mMatrix[1] = alsimd::and_(s, alsimd::mask_lane<1>());
+    m.mMatrix[2] = alsimd::and_(s, alsimd::mask_lane<2>());
+    m.mMatrix[3] = alsimd::set(0.f, 0.f, 0.f, 1.f);
+    return m;
+}
+
+inline LLMatrix4a LLMatrix4a::scaling(F32 x, F32 y, F32 z)
+{
+    return scaling(LLVector4a(x, y, z));
+}
+
+inline LLMatrix4a LLMatrix4a::rotation(const LLQuaternion2& q)
+{
+    LLMatrix4a m;
+    m.setRotation(q);
+    m.mMatrix[3] = alsimd::set(0.f, 0.f, 0.f, 1.f);
+    return m;
+}
+
+inline void LLMatrix4a::setRotation(const LLQuaternion2& q)
+{
+    // Each basis row is one axis rotated: the diagonal from the squares of
+    // the other two components, the rest from the products of pairs with
+    // the cross term from w added in one row and taken out in its mirror.
+    const LLQuad v = q.getVector4a();
+    const LLQuad two_v = alsimd::add(v, v);
+
+    // (2xx, 2yy, 2zz, 2ww) and the mixed products
+    const LLQuad sq = alsimd::mul(two_v, v);
+    const LLQuad xy_yz_xz = alsimd::mul(two_v, alsimd::shuffle<1, 2, 0, 3>(v)); // 2xy 2yz 2zx 2ww
+    const LLQuad zw_xw_yw = alsimd::mul(alsimd::splat<3>(two_v), alsimd::shuffle<2, 0, 1, 3>(v)); // 2zw 2xw 2yw 2ww
+
+    const F32 xx = alsimd::lane<0>(sq), yy = alsimd::lane<1>(sq), zz = alsimd::lane<2>(sq);
+    const F32 xy = alsimd::lane<0>(xy_yz_xz), yz = alsimd::lane<1>(xy_yz_xz), xz = alsimd::lane<2>(xy_yz_xz);
+    const F32 zw = alsimd::lane<0>(zw_xw_yw), xw = alsimd::lane<1>(zw_xw_yw), yw = alsimd::lane<2>(zw_xw_yw);
+
+    mMatrix[0] = alsimd::set(1.f - (yy + zz), xy + zw, xz - yw, 0.f);
+    mMatrix[1] = alsimd::set(xy - zw, 1.f - (xx + zz), yz + xw, 0.f);
+    mMatrix[2] = alsimd::set(xz + yw, yz - xw, 1.f - (xx + yy), 0.f);
+}
+
+inline void LLMatrix4a::setTRS(const LLVector4a& translation, const LLQuaternion2& rotation, const LLVector4a& scale)
+{
+    setRotation(rotation);
+    mMatrix[0] = alsimd::mul(mMatrix[0], alsimd::splat<0>(scale));
+    mMatrix[1] = alsimd::mul(mMatrix[1], alsimd::splat<1>(scale));
+    mMatrix[2] = alsimd::mul(mMatrix[2], alsimd::splat<2>(scale));
+    setTranslation(translation);
+}
+
+inline bool LLMatrix4a::setAffineInverse(const LLMatrix4a& src)
+{
+    // The inverse of a 3x3 has the cross products of its row pairs for
+    // columns, over the determinant, which is the first row against the
+    // first of those. The translation of the inverse is the translation
+    // run back through the inverted basis and negated.
+    const LLQuad r0 = src.mMatrix[0];
+    const LLQuad r1 = src.mMatrix[1];
+    const LLQuad r2 = src.mMatrix[2];
+    const LLQuad c0 = alsimd::cross3(r1, r2);
+    const LLQuad c1 = alsimd::cross3(r2, r0);
+    const LLQuad c2 = alsimd::cross3(r0, r1);
+    const LLQuad det = alsimd::dot3(r0, c0);
+    if (alsimd::lane<0>(det) == 0.f)
+    {
+        return false;
+    }
+    const LLQuad rdet = alsimd::div(alsimd::set1(1.f), det);
+
+    LLMatrix4a inv;
+    inv.mMatrix[0] = alsimd::mul(c0, rdet);
+    inv.mMatrix[1] = alsimd::mul(c1, rdet);
+    inv.mMatrix[2] = alsimd::mul(c2, rdet);
+    inv.mMatrix[3] = alsimd::zero();
+    inv.transpose();
+
+    LLVector4a t;
+    inv.rotate(src.mMatrix[3], t);
+    inv.mMatrix[3] = alsimd::sub(alsimd::set(0.f, 0.f, 0.f, 1.f), t);
+    *this = inv;
+    return true;
+}
+
+inline bool LLMatrix4a::setNormalMatrix(const LLMatrix4a& src)
+{
+    // The inverse transpose of the 3x3 is the cross products of the row
+    // pairs as rows, over the determinant: the columns of the inverse,
+    // laid flat.
+    const LLQuad r0 = src.mMatrix[0];
+    const LLQuad r1 = src.mMatrix[1];
+    const LLQuad r2 = src.mMatrix[2];
+    const LLQuad c0 = alsimd::cross3(r1, r2);
+    const LLQuad c1 = alsimd::cross3(r2, r0);
+    const LLQuad c2 = alsimd::cross3(r0, r1);
+    const LLQuad det = alsimd::dot3(r0, c0);
+    if (alsimd::lane<0>(det) == 0.f)
+    {
+        return false;
+    }
+    const LLQuad rdet = alsimd::div(alsimd::set1(1.f), det);
+    mMatrix[0] = alsimd::mul(c0, rdet);
+    mMatrix[1] = alsimd::mul(c1, rdet);
+    mMatrix[2] = alsimd::mul(c2, rdet);
+    mMatrix[3] = alsimd::set(0.f, 0.f, 0.f, 1.f);
+    return true;
 }
 
 inline std::ostream& operator<<(std::ostream& s, const LLMatrix4a& m)
@@ -836,5 +562,7 @@ inline std::ostream& operator<<(std::ostream& s, const LLMatrix4a& m)
     s << "[" << m.mMatrix[0] << ", " << m.mMatrix[1] << ", " << m.mMatrix[2] << ", " << m.mMatrix[3] << "]";
     return s;
 }
+
+void matMulBoundBox(const LLMatrix4a &a, const LLVector4a *in_extents, LLVector4a *out_extents);
 
 #endif

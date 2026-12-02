@@ -27,7 +27,6 @@
 #include "_httpservice.h"
 
 #include <boost/bind.hpp>
-#include <boost/function.hpp>
 
 #include "_httpoperation.h"
 #include "_httprequestqueue.h"
@@ -63,15 +62,15 @@ const HttpService::OptionDescriptor HttpService::sOptionDesc[] =
     {   true,       true,       true,       false,      false   },      // PO_TRACE
     {   true,       true,       false,      true,       false   },      // PO_ENABLE_PIPELINING
     {   true,       true,       false,      true,       false   },      // PO_THROTTLE_RATE
-    {   false,      false,      true,       false,      true    },      // PO_SSL_VERIFY_CALLBACK
-    {   false,      false,      true,       false,      false   }       // PO_USER_AGENT
+    {   false,      false,      true,       false,      true    }       // PO_SSL_VERIFY_CALLBACK
 };
 HttpService * HttpService::sInstance(NULL);
-volatile HttpService::EState HttpService::sState(NOT_INITIALIZED);
+std::atomic<HttpService::EState> HttpService::sState(NOT_INITIALIZED);
 
 HttpService::HttpService()
     : mRequestQueue(NULL),
       mExitRequested(0U),
+      mLoopCount(0),
       mPolicy(NULL),
       mTransport(NULL),
       mLastPolicy(0)
@@ -90,21 +89,36 @@ HttpService::~HttpService()
         {
             if (mRequestQueue->stopQueue())
             {
-                // Give mRequestQueue a chance to finish
-                ms_sleep(10);
+                // Now wait a bit for the thread to exit
+                S32       counter  = 0;
+                const S32 MAX_WAIT = 600;
+                while (counter < MAX_WAIT)
+                {
+                    if (STOPPED == sState)
+                    {
+                        break;
+                    }
+                    // Sleep for a tenth of a second
+                    ms_sleep(100);
+                    LLThread::yield();
+                    counter++;
+                }
             }
+        }
+
+        if (mThread && RUNNING == sState)
+        {
+            // Failed to shutdown, expect problems ahead so do a hard termination.
+            LL_WARNS(LOG_CORE) << "Destroying HttpService with running thread.  Expect problems." << LL_NEWLINE << "State: " << S32(sState.load())
+                               << " Last policy: " << U32(mLastPolicy) << LL_ENDL;
+
+            mThread->cancel();
         }
     }
 
-    if (mThread && mThread->joinable())
-    {
-        mThread->join();
-        LL_INFOS() << "Joined HTTP Service Thread." << LL_ENDL;
-    }
-    mThread.reset();
-
     if (mRequestQueue)
     {
+        mRequestQueue->setWake(NULL);
         mRequestQueue->release();
         mRequestQueue = NULL;
     }
@@ -114,6 +128,8 @@ HttpService::~HttpService()
 
     delete mPolicy;
     mPolicy = NULL;
+
+    mThread.reset();
 }
 
 
@@ -199,7 +215,19 @@ void HttpService::startThread()
     mPolicy->start();
     mTransport->start(mLastPolicy + 1);
 
+    // Without a wake the worker cannot wait on its transfers, and
+    // polls them instead
+    if (mWake.open())
+    {
+        mRequestQueue->setWake(&mWake);
+    }
+    else
+    {
+        LL_WARNS(LOG_CORE) << "No wake socket for the HTTP worker; it will poll its transfers." << LL_ENDL;
+    }
+
     mThread = std::make_unique<LLCoreInt::HttpThread>(boost::bind(&HttpService::threadRun, this, _1));
+    mThread->detach(); // Detach thread to let it clean its self up
     sState = RUNNING;
 }
 
@@ -243,6 +271,7 @@ void HttpService::shutdown()
     LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK;
     // Disallow future enqueue of requests
     mRequestQueue->stopQueue();
+    mRequestQueue->setWake(NULL);
 
     // Cancel requests already on the request queue
     HttpRequestQueue::OpContainer ops;
@@ -265,17 +294,19 @@ void HttpService::shutdown()
 
 // Working thread loop-forever method.  Gives time to
 // each of the request queue, policy layer and transport
-// layer pieces and then either sleeps for a small time
-// or waits for a request to come in.  Repeats until
-// requested to stop.
+// layer pieces and then either goes round again at once,
+// waits on the transfers, or waits for a request to come
+// in.  Repeats until requested to stop.
 void HttpService::threadRun(LLCoreInt::HttpThread * thread)
 {
+    set_thread_name("HttpService");
     LL_PROFILER_SET_THREAD_NAME("HttpService");
 
     ELoopSpeed loop(REQUEST_SLEEP);
     while (! mExitRequested)
     {
         LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK;
+        mLoopCount.fetch_add(1, std::memory_order_relaxed);
         try
         {
             loop = processRequestQueue(loop);
@@ -288,10 +319,24 @@ void HttpService::threadRun(LLCoreInt::HttpThread * thread)
             new_loop = mTransport->processTransport();
             loop = (std::min)(loop, new_loop);
 
-            // Determine whether to spin, sleep briefly or sleep for next request
-            if (REQUEST_SLEEP != loop)
+            // Determine whether to go round at once, wait on the
+            // transfers until the policy's next deadline, or sleep
+            // for next request.  A stop staged this pass ends the
+            // loop now: nothing would wake the wait for it.
+            if (NORMAL == loop && ! mExitRequested)
             {
-                ms_sleep(HTTP_SERVICE_LOOP_SLEEP_NORMAL_MS);
+                long timeout_ms(HTTP_SERVICE_LOOP_WAIT_MAX_MS);
+                const HttpTime wake_at(mPolicy->getWakeAt());
+                if (wake_at)
+                {
+                    const HttpTime now(totalTime());
+                    const HttpTime until_ms(wake_at > now ? (wake_at - now + 999) / 1000 : 0);
+                    if (until_ms < HttpTime(timeout_ms))
+                    {
+                        timeout_ms = long(until_ms);
+                    }
+                }
+                mTransport->wait(timeout_ms, mWake);
             }
         }
         catch (const LLContinueError&)
@@ -300,11 +345,10 @@ void HttpService::threadRun(LLCoreInt::HttpThread * thread)
         }
         catch (const std::bad_alloc&)
         {
-            LLMemory::logMemoryInfo(TRUE);
+            LLMemory::logMemoryInfo(true);
 
             //output possible call stacks to log file.
             LLError::LLUserWarningMsg::showOutOfMemory();
-            LLError::LLCallStacks::print();
 
             LL_ERRS() << "Bad memory allocation in HttpService::threadRun()!" << LL_ENDL;
         }

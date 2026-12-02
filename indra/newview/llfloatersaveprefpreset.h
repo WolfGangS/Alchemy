@@ -36,10 +36,12 @@ class LLFloaterSavePrefPreset final : public LLFloater
 {
 
 public:
+    AL_VIEW_TYPE(LLFloaterSavePrefPreset, LLFloater);
+
     LLFloaterSavePrefPreset(const LLSD &key);
 
-    /*virtual*/ BOOL    postBuild();
-    /*virtual*/ void    onOpen(const LLSD& key);
+    bool postBuild() override;
+    void onOpen(const LLSD& key) override;
 
     void onBtnSave();
     void onBtnCancel();

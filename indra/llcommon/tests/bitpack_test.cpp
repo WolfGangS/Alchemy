@@ -30,21 +30,13 @@
 
 #include "../llbitpack.h"
 
-#include "../test/lltut.h"
+#include <catch2/catch_test_macros.hpp>
+#include "altestmatchers.h"
 
 
-namespace tut
+namespace
 {
-    struct bit_pack
-    {
-    };
-    typedef test_group<bit_pack> bit_pack_t;
-    typedef bit_pack_t::object bit_pack_object_t;
-    tut::bit_pack_t tut_bit_pack("LLBitPack");
-
-    // pack -> unpack
-    template<> template<>
-    void bit_pack_object_t::test<1>()
+    TEST_CASE("LLBitPack: a string packed then unpacked comes back unchanged", "[LLBitPack]")
     {
         U8 packbuffer[255];
         U8 unpackbuffer[255];
@@ -60,13 +52,11 @@ namespace tut
 
         LLBitPack bitunpack(packbuffer, pack_bufsize*8);
         unpack_bufsize = bitunpack.bitUnpack(unpackbuffer, len*8);
-        ensure("bitPack: unpack size should be same as string size prior to pack", len == unpack_bufsize);
-        ensure_memory_matches("str->bitPack->bitUnpack should be equal to string", str, len, unpackbuffer, unpack_bufsize);
+        CHECK(len == unpack_bufsize);
+        CHECK_THAT(ll_test::Memory(str, len), ll_test::MemoryMatches(unpackbuffer, unpack_bufsize));
     }
 
-    // pack large, unpack in individual bytes
-    template<> template<>
-    void bit_pack_object_t::test<2>()
+    TEST_CASE("LLBitPack: a packed string unpacks a byte at a time", "[LLBitPack]")
     {
         U8 packbuffer[255];
         U8 unpackbuffer[255];
@@ -81,24 +71,22 @@ namespace tut
 
         LLBitPack bitunpack(packbuffer, pack_bufsize*8);
         bitunpack.bitUnpack(&unpackbuffer[0], 8);
-        ensure("bitPack: individual unpack: 0", unpackbuffer[0] == (U8) str[0]);
+        CHECK(unpackbuffer[0] == (U8) str[0]);
         bitunpack.bitUnpack(&unpackbuffer[0], 8);
-        ensure("bitPack: individual unpack: 1", unpackbuffer[0] == (U8) str[1]);
+        CHECK(unpackbuffer[0] == (U8) str[1]);
         bitunpack.bitUnpack(&unpackbuffer[0], 8);
-        ensure("bitPack: individual unpack: 2", unpackbuffer[0] == (U8) str[2]);
+        CHECK(unpackbuffer[0] == (U8) str[2]);
         bitunpack.bitUnpack(&unpackbuffer[0], 8);
-        ensure("bitPack: individual unpack: 3", unpackbuffer[0] == (U8) str[3]);
+        CHECK(unpackbuffer[0] == (U8) str[3]);
         bitunpack.bitUnpack(&unpackbuffer[0], 8);
-        ensure("bitPack: individual unpack: 4", unpackbuffer[0] == (U8) str[4]);
+        CHECK(unpackbuffer[0] == (U8) str[4]);
         bitunpack.bitUnpack(&unpackbuffer[0], 8);
-        ensure("bitPack: individual unpack: 5", unpackbuffer[0] == (U8) str[5]);
+        CHECK(unpackbuffer[0] == (U8) str[5]);
         bitunpack.bitUnpack(unpackbuffer, 8*4); // Life
-        ensure_memory_matches("bitPack: 4 bytes unpack:", unpackbuffer, 4, str+6, 4);
+        CHECK_THAT(ll_test::Memory(unpackbuffer, 4), ll_test::MemoryMatches(str+6, 4));
     }
 
-    // U32 packing
-    template<> template<>
-    void bit_pack_object_t::test<3>()
+    TEST_CASE("LLBitPack: a U32 packed then unpacked comes back unchanged", "[LLBitPack]")
     {
         U8 packbuffer[255];
         int pack_bufsize = 0;
@@ -113,6 +101,94 @@ namespace tut
         // since packing and unpacking is done on same machine in the unit test run,
         // endianness should not matter
         bitunpack.bitUnpack((U8*) &res, sizeof(res)*8);
-        ensure("U32->bitPack->bitUnpack->U32 should be equal", num == res);
+        CHECK(num == res);
+    }
+
+    TEST_CASE("LLBitPack: a read past the data takes zeros and not what lies after it", "[LLBitPack]")
+    {
+        U8 buffer[] = { 0xA5, 0x5A, 0xFF, 0xFF };
+        LLBitPack reader(buffer, 2);
+
+        U8 read = 0;
+        reader.bitUnpack(&read, 8);
+        CHECK(read == 0xA5);
+        reader.bitUnpack(&read, 8);
+        CHECK(read == 0x5A);
+        CHECK_FALSE(reader.readPastEnd());
+
+        read = 0x11;
+        reader.bitUnpack(&read, 8);
+        CHECK(read == 0);
+        CHECK(reader.readPastEnd());
+    }
+
+    TEST_CASE("LLBitPack: bits of the data's last byte are within it until they run out", "[LLBitPack]")
+    {
+        U8 buffer[] = { 0xFF, 0xFF };
+        LLBitPack reader(buffer, 1);
+
+        U8 read = 0;
+        reader.bitUnpack(&read, 3);
+        CHECK(read == 0x07);
+        reader.bitUnpack(&read, 5);
+        CHECK(read == 0x1F);
+        CHECK_FALSE(reader.readPastEnd());
+
+        reader.bitUnpack(&read, 1);
+        CHECK(read == 0);
+        CHECK(reader.readPastEnd());
+    }
+
+    TEST_CASE("LLBitPack: a read that crosses the data's end keeps the bits it had", "[LLBitPack]")
+    {
+        U8 buffer[] = { 0xFF, 0xFF };
+        LLBitPack reader(buffer, 1);
+
+        U8 read[2] = { 0xEE, 0xEE };
+        reader.bitUnpack(read, 2 * 8);
+        CHECK(read[0] == 0xFF);
+        CHECK(read[1] == 0);
+        CHECK(reader.readPastEnd());
+    }
+
+    TEST_CASE("LLBitPack: every byte a read takes past the data is zero and counted", "[LLBitPack]")
+    {
+        U8 buffer[] = { 0xFF, 0xFF, 0xFF, 0xFF };
+        LLBitPack reader(buffer, 1);
+
+        U8 read[4] = { 0xEE, 0xEE, 0xEE, 0xEE };
+        CHECK(reader.bitUnpack(read, 4 * 8) == 4);
+        CHECK(read[0] == 0xFF);
+        CHECK(read[1] == 0);
+        CHECK(read[2] == 0);
+        CHECK(read[3] == 0);
+        CHECK(reader.mBufferSize == 4);
+    }
+
+    TEST_CASE("LLBitPack: data of no bytes reads as zeros from no buffer", "[LLBitPack]")
+    {
+        LLBitPack reader(nullptr, 0);
+        CHECK_FALSE(reader.readPastEnd());
+
+        U8 read = 0x11;
+        reader.bitUnpack(&read, 8);
+        CHECK(read == 0);
+        CHECK(reader.readPastEnd());
+    }
+
+    TEST_CASE("LLBitPack: resetting reads the data again from its start", "[LLBitPack]")
+    {
+        U8 buffer[] = { 0xA5 };
+        LLBitPack reader(buffer, 1);
+
+        U8 read[2] = { 0 };
+        reader.bitUnpack(read, 2 * 8);
+        REQUIRE(reader.readPastEnd());
+
+        reader.resetBitPacking();
+        CHECK_FALSE(reader.readPastEnd());
+        reader.bitUnpack(read, 8);
+        CHECK(read[0] == 0xA5);
+        CHECK_FALSE(reader.readPastEnd());
     }
 }

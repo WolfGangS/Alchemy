@@ -15,7 +15,7 @@
      <string name="height_value_label_color" translate="false">White</string>
      <text
          follows="top|left|right"
-         font="SansSerifSmallBold"
+         font="SansSerifSmall"
          halign="right"
          height="12"
          layout="topleft"
@@ -26,8 +26,8 @@
      </text>
      <panel
          border="false"
-         bg_alpha_color="PanelDefaultBackgroundColor"
-         bg_opaque_color="PanelDefaultBackgroundColor"
+         bg_alpha_color="DkGray2"
+         bg_opaque_color="DkGray2"
          background_visible="true"
          background_opaque="true"
          follows="all"
@@ -36,7 +36,7 @@
          layout="topleft"
 		 left="10"
          name="accordion_panel"
-		 top_pad="0"
+		 top_pad="5"
          width="313">
 	 <accordion
         layout="topleft"

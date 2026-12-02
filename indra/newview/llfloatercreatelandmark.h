@@ -35,17 +35,18 @@ class LLLineEditor;
 class LLTextEditor;
 class LLLandmarksInventoryObserver;
 
-class LLFloaterCreateLandmark final :
+class LLFloaterCreateLandmark final:
     public LLFloater
 {
     friend class LLFloaterReg;
 
 public:
+    AL_VIEW_TYPE(LLFloaterCreateLandmark, LLFloater);
 
     LLFloaterCreateLandmark(const LLSD& key);
     ~LLFloaterCreateLandmark();
 
-    BOOL postBuild() override;
+    bool postBuild() override;
     void onOpen(const LLSD& key) override;
 
     void setItem(const uuid_set_t& items);
@@ -69,6 +70,7 @@ private:
     LLTextEditor*   mNotesEditor;
     LLUUID          mLandmarksID;
     LLUUID          mAssetID;
+    LLUUID          mParentID;
 
     LLLandmarksInventoryObserver*   mInventoryObserver;
     LLPointer<LLInventoryItem>      mItem;

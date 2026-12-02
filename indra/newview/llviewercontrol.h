@@ -29,13 +29,12 @@
 
 #include <map>
 #include "llcontrol.h"
-#include "alcontrolcache.h"
 
 // Enabled this definition to compile a 'hacked' viewer that
 // allows a hacked godmode to be toggled on and off.
 #define TOGGLE_HACKED_GODLIKE_VIEWER
 #ifdef TOGGLE_HACKED_GODLIKE_VIEWER
-extern BOOL gHackGodmode;
+extern bool gHackGodmode;
 #endif
 
 bool toggle_show_navigation_panel(const LLSD& newvalue);
@@ -47,6 +46,19 @@ void settings_setup_listeners();
 
 // for the graphics settings
 void create_graphics_group(LLControlGroup& group);
+
+class LLF32UICtrl;
+class LLUICtrl;
+
+// Holds a draw distance control to what the depth convention lets RenderFarClip reach
+// (ALFarPlane::drawDistanceCeiling): range takes the ceiling as its maximum, and bound, the
+// control bound to RenderFarClip, shows the setting held to it. The setting itself is left
+// alone, so switching back to reverse-Z gives back what was chosen. A control capped once is
+// capped again whenever the depth convention changes, while it lives.
+void cap_draw_distance_control(LLF32UICtrl* range, LLUICtrl* bound);
+// Caps again every draw distance control still alive, for the depth convention now in force
+// (LLPipeline::updateReverseZ).
+void recap_draw_distance_controls();
 
 // saved at end of session
 extern LLControlGroup gSavedSettings;

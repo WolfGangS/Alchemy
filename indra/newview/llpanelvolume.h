@@ -48,15 +48,17 @@ class LLVOVolume;
 class LLPanelVolume final : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelVolume, LLPanel);
+
     LLPanelVolume();
     virtual ~LLPanelVolume();
 
-    virtual void    draw();
-    virtual void    clearCtrls();
+    virtual void    draw() override;
+    virtual void    clearCtrls() override;
 
-    virtual BOOL    postBuild();
+    virtual bool    postBuild() override;
 
-    void            refresh();
+    void            refresh() override;
 
     void            sendIsLight();
 
@@ -105,6 +107,9 @@ public:
 protected:
     void            getState();
     void            refreshCost();
+    // Gives the light the swatch's color and shows in the swatch the color the light holds, which the wire can
+    // carry, rather than the one picked.
+    void            applyLightSwatchColor(LLVOVolume* volobjp);
 
 protected:
     void            sendPhysicsShapeType(LLUICtrl* ctrl, void* userdata);
@@ -114,7 +119,6 @@ protected:
     void            sendPhysicsDensity(LLUICtrl* ctrl, void* userdata);
 
     void            handleResponseChangeToFlexible(const LLSD &pNotification, const LLSD &pResponse);
-
 
     //Animesh
     LLCheckBoxCtrl* mCheckAnimesh = nullptr;
@@ -145,9 +149,8 @@ protected:
     LLSpinCtrl*     mSpinForceY   = nullptr;
     LLSpinCtrl*     mSpinForceZ   = nullptr;
 
-    S32         mComboMaterialItemCount;
+    S32             mComboMaterialItemCount;
     LLComboBox*     mComboMaterial = nullptr;
-
 
     LLColor4        mLightSavedColor;
     LLPointer<LLViewerObject> mObject;

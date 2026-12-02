@@ -29,7 +29,7 @@
 #include "lldockcontrol.h"
 #include "lldockablefloater.h"
 
-LLDockControl::LLDockControl(LLView* dockWidget, LLFloater* dockableFloater,
+LLDockControl::LLDockControl(LLView* dockWidget, LLDockableFloater* dockableFloater,
         const LLUIImagePtr& dockTongue, DocAt dockAt, get_allowed_rect_callback_t get_allowed_rect_callback) :
         mDockableFloater(dockableFloater),
         mDockTongue(dockTongue),
@@ -42,6 +42,8 @@ LLDockControl::LLDockControl(LLView* dockWidget, LLFloater* dockableFloater,
     {
         mDockWidgetHandle = dockWidget->getHandle();
     }
+
+    mNonToolbarPanelHandle = mDockableFloater->getRootView()->getChild<LLView>("non_toolbar_panel")->getHandle();
 
     if (dockableFloater->isDocked())
     {
@@ -76,6 +78,10 @@ LLDockControl::LLDockControl(LLView* dockWidget, LLFloater* dockableFloater,
     }
 }
 
+LLDockControl::~LLDockControl()
+{
+}
+
 void LLDockControl::setDock(LLView* dockWidget)
 {
     if (dockWidget != NULL)
@@ -93,11 +99,10 @@ void LLDockControl::setDock(LLView* dockWidget)
 
 void LLDockControl::getAllowedRect(LLRect& rect)
 {
-    if (!mNonToolbarPanelHandle.get())
+    if(!mNonToolbarPanelHandle.isDead())
     {
-        mNonToolbarPanelHandle = LLUI::getRootView()->getChild<LLLayoutPanel>("non_toolbar_panel")->getHandle();
+        rect = mNonToolbarPanelHandle.get()->getRect();
     }
-    rect = mNonToolbarPanelHandle.get()->getRect();
 }
 
 void LLDockControl::repositionDockable()
@@ -122,12 +127,7 @@ void LLDockControl::repositionDockable()
             mDockableFloater->setDocked(false);
             // force off() since dockable may not have dockControll at this time
             off();
-            LLDockableFloater* dockable_floater =
-                    dynamic_cast<LLDockableFloater*> (mDockableFloater);
-            if(dockable_floater != NULL)
-            {
-                dockable_floater->onDockHidden();
-            }
+            mDockableFloater->onDockHidden();
         }
         else
         {
@@ -135,12 +135,7 @@ void LLDockControl::repositionDockable()
             {
                 moveDockable();
             }
-            LLDockableFloater* dockable_floater =
-                    dynamic_cast<LLDockableFloater*> (mDockableFloater);
-            if(dockable_floater != NULL)
-            {
-                dockable_floater->onDockShown();
-            }
+            mDockableFloater->onDockShown();
         }
 
         mPrevDockRect = dockRect;
@@ -151,7 +146,7 @@ void LLDockControl::repositionDockable()
     }
 }
 
-bool LLDockControl::isDockVisible()
+bool LLDockControl::isDockVisible() const
 {
     bool res = true;
 
@@ -198,13 +193,7 @@ void LLDockControl::moveDockable()
     LLRect rootRect;
     mGetAllowedRectCallback(rootRect);
 
-    bool use_tongue = false;
-    LLDockableFloater* dockable_floater =
-            dynamic_cast<LLDockableFloater*> (mDockableFloater);
-    if (dockable_floater != NULL)
-    {
-        use_tongue = dockable_floater->getUseTongue();
-    }
+    const bool use_tongue = mDockableFloater->getUseTongue();
 
     LLRect dockableRect = mDockableFloater->calcScreenRect();
     S32 x = 0;
@@ -367,13 +356,7 @@ void LLDockControl::forceRecalculatePosition()
 
 void LLDockControl::drawToungue()
 {
-    bool use_tongue = false;
-    LLDockableFloater* dockable_floater =
-            dynamic_cast<LLDockableFloater*> (mDockableFloater);
-    if (dockable_floater != NULL)
-    {
-        use_tongue = dockable_floater->getUseTongue();
-    }
+    const bool use_tongue = mDockableFloater->getUseTongue();
 
     if (mEnabled && use_tongue)
     {

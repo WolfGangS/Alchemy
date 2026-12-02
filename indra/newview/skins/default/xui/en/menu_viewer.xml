@@ -19,7 +19,7 @@
          label="Inventory..."
          name="Inventory"
          shortcut="control|I"
-		     visible="true">
+         visible="true">
         <menu_item_check.on_check
          function="Floater.Visible"
          parameter="inventory" />
@@ -48,6 +48,13 @@
             parameter="places" />
       </menu_item_check>
       <menu_item_call
+       label="Visited places..."
+       name="Visited Places"
+       shortcut="control|shift|L">
+        <menu_item_call.on_click
+         function="Tools.Unlink"/>
+      </menu_item_call>
+      <menu_item_call
        label="Picks..."
        name="Picks">
         <menu_item_call.on_click
@@ -70,8 +77,6 @@
         <menu_item_check.on_click
          function="Floater.Toggle"
          parameter="music_ticker" />
-        <menu_item_check.on_enable
-         function="EnableMusicTicker" />
       </menu_item_check>
       <menu_item_separator/>
       <menu_item_call
@@ -157,9 +162,7 @@
             <menu_item_call.on_visible
                  function="Membership.UpdateLabel"/>
       </menu_item_call>
-
       <menu_item_separator/>
-
       <menu_item_call
          label="Preferences..."
          name="Preferences"
@@ -168,6 +171,13 @@
              function="Floater.Toggle"
              parameter="preferences" />
         </menu_item_call>
+        <menu_item_call
+         label="Lightbox..."
+         name="Lightbox Settings">
+            <menu_item_call.on_click
+             function="Floater.Toggle"
+             parameter="lightbox" />
+        </menu_item_call>
          <menu_item_call
          label="Toolbar buttons..."
          name="Toolbars">
@@ -175,14 +185,6 @@
              function="Floater.Toggle"
              parameter="toybox" />
         </menu_item_call>
-      <menu_item_call
-          label="Cinematic Mode"
-          name="CinematicMode"
-          shortcut="alt|shift|c">
-        <menu_item_call.on_click
-            function="View.ToggleCinematicMode" >
-        </menu_item_call.on_click>
-      </menu_item_call>
          <menu_item_call
          label="Hide all controls"
          name="Hide UI"
@@ -234,6 +236,7 @@
        </menu_item_call>
        <menu_item_call label="Hover height..."
          layout="topleft"
+         shortcut="alt|control|H"
          name="Hover Height">
             <menu_item_call.on_click
              function="HoverHeight" />
@@ -452,11 +455,11 @@
       </menu_item_call>
       <menu_item_separator/>
       <menu_item_call
-        label="Complete avatars..."
-        name="Avatar Picker">
+        label="Avatar Welcome Pack..."
+        name="Avatar Welcome Pack">
         <menu_item_call.on_click
          function="Floater.ToggleOrBringToFront"
-         parameter="avatar" />
+         parameter="avatar_welcome_pack" />
       </menu_item_call>
       <menu_item_separator/>
 
@@ -478,7 +481,7 @@
            function="Agent.toggleFlying" />
           <menu_item_call.on_enable
            function="Agent.enableFlyLand" />
-        </menu_item_call>       
+        </menu_item_call>
         <menu_item_call
          label="Stop animations"
          name="Stop Animating My Avatar"
@@ -519,14 +522,14 @@
          parameter="gestures" />
       </menu_item_check>
       <menu_item_separator/>
-      <menu_item_call 
+      <menu_item_call
        label="Reset skeleton"
        layout="topleft"
        name="Reset Skeleton">
         <menu_item_call.on_click
-         function="Avatar.ResetSkeleton" />
+         function="Avatar.ResetSelfSkeleton" />
       </menu_item_call>
-      <menu_item_call 
+      <menu_item_call
        label="Reset skeleton and animations"
        layout="topleft"
        name="Reset Skeleton And Animations">
@@ -589,6 +592,19 @@
              function="Communicate.NearbyChat"/>
         </menu_item_check>
         <menu_item_check
+         label="Speak"
+         name="Speak">
+            <menu_item_check.on_check
+             function="Agent.IsMicrophoneOn"
+             parameter="speak" />
+            <menu_item_check.on_enable
+             function="Agent.IsActionAllowed"
+             parameter="speak" />
+            <menu_item_check.on_click
+             function="Agent.ToggleMicrophone"
+             parameter="speak" />
+        </menu_item_check>
+        <menu_item_check
          name="Conversation Log..."
          label="Conversation Log...">
             <menu_item_check.on_check
@@ -610,6 +626,7 @@
              function="Floater.Toggle"
              parameter="chat_alerts" />
         </menu_item_check>
+        <menu_item_separator/>
         <menu_item_check
          label="Gestures..."
          name="Gestures"
@@ -620,20 +637,6 @@
             <menu_item_check.on_click
              function="Floater.Toggle"
              parameter="gestures" />
-        </menu_item_check>
-        <menu_item_separator/>
-        <menu_item_check
-         label="Speak"
-         name="Speak">
-            <menu_item_check.on_check
-             function="Agent.IsMicrophoneOn"
-             parameter="speak" />
-            <menu_item_check.on_enable
-             function="Agent.IsActionAllowed"
-             parameter="speak" />
-            <menu_item_check.on_click
-             function="Agent.ToggleMicrophone"
-             parameter="speak" />
         </menu_item_check>
         <menu_item_separator/>
         <menu_item_check
@@ -692,62 +695,42 @@
          label="Reject teleport offers and requests"
          name="Automatically reject teleport offers">
          <menu_item_check.on_check
-            function="World.GetRejectTeleportOffers"/>
-            <menu_item_check.on_click
-               function="World.SetRejectTeleportOffers"/>
-            </menu_item_check>
+            function="Communicate.GetRejectTeleportOffers"/>
+         <menu_item_check.on_click
+            function="Communicate.SetRejectTeleportOffers"/>
+      </menu_item_check>
       <menu_item_check
          label="Reject all friendship requests"
          name="Reject all friendship requests">
          <menu_item_check.on_check
-             function="World.GetRejectFriendshipRequests"/>
+             function="Communicate.GetRejectFriendshipRequests"/>
           <menu_item_check.on_click
-              function="World.SetRejectFriendshipRequests"/>
+              function="Communicate.SetRejectFriendshipRequests"/>
       </menu_item_check>
       <menu_item_separator/>
       <menu_item_check
          label="Autorespond"
          name="Set AutoRespond">
-            <menu_item_check.on_check
+         <menu_item_check.on_check
             function="Communicate.GetAutoRespond"/>
-            <menu_item_check.on_click
+         <menu_item_check.on_click
             function="Communicate.SetAutoRespond"/>
-      </menu_item_check>
-      <menu_item_check
-         label="AutoRespond to non-friends"
-         name="Set AutoRespond to non-friends">
+         </menu_item_check>
+         <menu_item_check
+            label="AutoRespond to non-friends"
+            name="Set AutoRespond to non-friends">
             <menu_item_check.on_check
-            function="Communicate.GetAutoRespondNonFriends"/>
+               function="Communicate.GetAutoRespondNonFriends"/>
             <menu_item_check.on_click
-            function="Communicate.SetAutoRespondNonFriends"/>
-      </menu_item_check>
+               function="Communicate.SetAutoRespondNonFriends"/>
+         </menu_item_check>
+
     </menu>
     <menu
      create_jump_keys="true"
      label="World"
      name="World"
      tear_off="true">
-		<menu_item_check
-         label="Poser"
-         name="Poser"
-         use_mac_ctrl="true">
-			<menu_item_check.on_check
-             function="Floater.Visible"
-             parameter="poser" />
-			<menu_item_check.on_click
-             function="Floater.Toggle"
-             parameter="poser" />
-		</menu_item_check>
-		<menu_item_check
-			 label="Pose Creator"
-			 name="Pose Creator">
-			<menu_item_check.on_check
-             function="Floater.Visible"
-             parameter="poser_creator" />
-			<menu_item_check.on_click
-             function="Floater.Toggle"
-             parameter="poser_creator" />
-		</menu_item_check>
         <menu_item_call
          label="Resync Animations"
          name="Resync Animations"
@@ -755,17 +738,39 @@
           <menu_item_call.on_click
            function="World.SyncAnimations" />
         </menu_item_call>
-		<menu_item_check
+        <menu_item_check
          label="Sound Explorer"
          name="Sound Explorer"
          use_mac_ctrl="true">
-			<menu_item_check.on_check
+            <menu_item_check.on_check
              function="Floater.Visible"
              parameter="sound_explorer" />
-			<menu_item_check.on_click
+            <menu_item_check.on_click
              function="Floater.Toggle"
              parameter="sound_explorer" />
-		</menu_item_check>
+        </menu_item_check>
+        <menu_item_check
+         label="Poser"
+         name="Poser"
+         use_mac_ctrl="true">
+            <menu_item_check.on_check
+             function="Floater.Visible"
+             parameter="fs_poser" />
+            <menu_item_check.on_click
+             function="Floater.Toggle"
+             parameter="fs_poser" />
+        </menu_item_check>
+        <menu_item_check
+         label="Scene Explorer"
+         name="Scene Explorer"
+         use_mac_ctrl="true">
+            <menu_item_check.on_check
+             function="Floater.Visible"
+             parameter="scene_explorer" />
+            <menu_item_check.on_click
+             function="Floater.Toggle"
+             parameter="scene_explorer" />
+        </menu_item_check>
         <menu_item_separator/>
         <menu_item_call
          label="Landmark This Place"
@@ -832,7 +837,7 @@
              parameter="search" />
             <menu_item_check.on_click
              function="Avatar.ToggleSearch"/>
-            </menu_item_check>
+        </menu_item_check>
         <menu_item_separator/>
         <menu_item_call
          label="Teleport home"
@@ -860,15 +865,33 @@
              function="Floater.Show"
              parameter="snapshot" />
         </menu_item_call>
-        
-<menu_item_call
+        <menu_item_call
          label="360 snapshot"
-         name="Capture 360"
-         shortcut="control|alt|shift|s">
+         name="Capture 360">
             <menu_item_call.on_click
              function="Floater.Show"
              parameter="360capture" />
         </menu_item_call>
+        <menu_item_check
+         label="Lightbox"
+         name="Lightbox">
+            <menu_item_check.on_check
+             function="Floater.Visible"
+             parameter="lightbox" />
+            <menu_item_check.on_click
+             function="Floater.Toggle"
+             parameter="lightbox" />
+        </menu_item_check>
+        <menu_item_check
+         label="Scopes"
+         name="Scopes">
+            <menu_item_check.on_check
+             function="Floater.Visible"
+             parameter="scopes" />
+            <menu_item_check.on_click
+             function="Floater.Toggle"
+             parameter="scopes" />
+        </menu_item_check>
         <menu
          create_jump_keys="true"
          label="Zoom level"
@@ -919,8 +942,7 @@
         <menu_item_call
          label="Region / Estate"
          name="RegionEstate"
-         shortcut="alt|R"
-         use_mac_ctrl="true">
+         shortcut="alt|R">
             <menu_item_call.on_click
              function="Floater.Show"
              parameter="region_info" />
@@ -1038,21 +1060,8 @@
           </menu_item_check>
           <menu_item_separator />
           <menu_item_check
-	          label="Depth of Field Focus lock"
-	          layout="topleft"
-	          shortcut="alt|shift|X"
-	          name="lock_focus_point">
-	          <menu_item_check.on_check
-		          function="CheckControl"
-		          parameter="RenderFocusPointLocked" />
-	          <menu_item_check.on_click
-		          function="ToggleControl"
-		          parameter="RenderFocusPointLocked" />
-          </menu_item_check>
-          <menu_item_check
              label="Advanced Menu"
-             name="Show Advanced Menu"
-             shortcut="control|alt|D">
+             name="Show Advanced Menu">
             <on_check
                function="CheckControl"
                parameter="UseDebugMenus" />
@@ -1107,7 +1116,7 @@
                  function="World.EnvSettings"
                  parameter="sunrise" />
                 <menu_item_check.on_check
-                 function="World.EnableEnvSettings" 
+                 function="World.EnableEnvSettings"
                  parameter="sunrise" />
                 <menu_item_check.on_enable
                  function="RLV.EnableIfNot"
@@ -1129,7 +1138,8 @@
           </menu_item_check>
           <menu_item_check
              label="Midday (Legacy)"
-             name="legacy noon">
+             name="legacy noon"
+             shortcut="control|shift|T">
             <menu_item_check.on_click
              function="World.EnvSettings"
              parameter="legacy noon" />
@@ -1138,7 +1148,7 @@
              parameter="legacy noon" />
             <menu_item_check.on_enable
              function="RLV.EnableIfNot"
-             parameter="setenv" />
+             parameter="setenv" />	     
           </menu_item_check>
             <menu_item_check
              label="Sunset"
@@ -1148,7 +1158,7 @@
                  function="World.EnvSettings"
                  parameter="sunset" />
                 <menu_item_check.on_check
-                 function="World.EnableEnvSettings" 
+                 function="World.EnableEnvSettings"
                  parameter="sunset" />
                 <menu_item_check.on_enable
                  function="RLV.EnableIfNot"
@@ -1162,7 +1172,7 @@
                  function="World.EnvSettings"
                  parameter="midnight" />
                 <menu_item_check.on_check
-                 function="World.EnableEnvSettings" 
+                 function="World.EnableEnvSettings"
                  parameter="midnight" />
                 <menu_item_check.on_enable
                  function="RLV.EnableIfNot"
@@ -1171,18 +1181,29 @@
             <menu_item_check
              label="Use Shared Environment"
              name="Use Shared Environment"
-			 shortcut="control|shift|X">
+             shortcut="control|shift|X">
                 <menu_item_check.on_click
                  function="World.EnvSettings"
                  parameter="region" />
                 <menu_item_check.on_check
-                 function="World.EnableEnvSettings" 
+                 function="World.EnableEnvSettings"
                  parameter="region" />
                 <menu_item_check.on_enable
                  function="RLV.EnableIfNot"
                  parameter="setenv" />
             </menu_item_check>
         <menu_item_separator/>
+           <menu_item_check
+             label="Switch to Shared after teleport"
+             name="Switch to Shared after teleport">
+                <menu_item_check.on_click
+                 function="ToggleControl"
+                 parameter="SwitchToSharedEnvAfterTeleport" />
+                <menu_item_check.on_check
+                 function="CheckControl"
+                 parameter="SwitchToSharedEnvAfterTeleport" />
+            </menu_item_check>
+            <menu_item_separator/>
 	     	<menu_item_call
 	     	 label="My Environments..."
 	     	 name="my_environs">
@@ -1193,7 +1214,7 @@
 				 function="RLV.EnableIfNot"
 				 parameter="setenv" />
 	     	</menu_item_call>
-	     	
+
 <menu_item_call
 	     	 	 label="Personal Lighting..."
 	     	 	 name="adjustment_tool">
@@ -1212,15 +1233,23 @@
 	     	 	 	function="World.EnvSettings"
 	     	 	 	parameter="pause_clouds" />
 	     	 	 	<menu_item_check.on_check
-	     	 	 	function="World.EnableEnvSettings" 
+	     	 	 	function="World.EnableEnvSettings"
 	     	 	 	parameter="pause_clouds" />
                                <menu_item_check.on_enable
                                 function="RLV.EnableIfNot"
                                 parameter="setenv" />
 	     	 	</menu_item_check>
 	     	</menu>
-	     	
-<!--   
+        <menu_item_check
+          label="Mute/unmute sound"
+          name="toggle_sound"
+          shortcut="control|alt|shift|M">
+          <menu_item_check.on_click
+           function="World.ToggleMasterAudio"/>
+          <menu_item_check.on_check
+           function="World.IsMasterAudioMuted"/>
+        </menu_item_check>
+<!--
 	    <menu
 	     create_jump_keys="true"
 	     label="Environment Editor"
@@ -1232,6 +1261,9 @@
 <menu_item_call.on_click
 	     	 	 function="World.EnvSettings"
                  parameter="editor"/>
+          <menu_item_call.on_enable
+           function="RLV.EnableIfNot"
+           parameter="setenv" />
 	     	</menu_item_call>
 	     		     	<menu_item_separator/>
 <menu
@@ -1243,6 +1275,9 @@ label="New preset..."
 <menu_item_call.on_click
 function="World.EnvPreset"
 	     	 	 	parameter="new_water"/>
+            <menu_item_call.on_enable
+            function="RLV.EnableIfNot"
+            parameter="setenv" />
 </menu_item_call>
 <menu_item_call
 label="Edit preset..."
@@ -1250,6 +1285,10 @@ label="Edit preset..."
 <menu_item_call.on_click
 function="World.EnvPreset"
 	     	 	 	parameter="edit_water"/>
+            <menu_item_call.on_enable
+            function="RLV.EnableIfNot"
+            parameter="setenv" />
+</menu_item_call>
 </menu>
 	     	 	 <menu
 name="Sky Presets"
@@ -1260,6 +1299,9 @@ label="New preset..."
 <menu_item_call.on_click
 function="World.EnvPreset"
 	     	 	 	parameter="new_sky"/>
+            <menu_item_call.on_enable
+            function="RLV.EnableIfNot"
+            parameter="setenv" />
 </menu_item_call>
 <menu_item_call
 label="Edit preset..."
@@ -1267,6 +1309,9 @@ label="Edit preset..."
 <menu_item_call.on_click
 function="World.EnvPreset"
 	     	 	 	parameter="edit_sky"/>
+            <menu_item_call.on_enable
+            function="RLV.EnableIfNot"
+            parameter="setenv" />
 </menu_item_call>
 </menu>
 <menu
@@ -1278,6 +1323,9 @@ label="New preset..."
 <menu_item_call.on_click
 function="World.EnvPreset"
 	     	 	 	parameter="new_day_cycle"/>
+            <menu_item_call.on_enable
+            function="RLV.EnableIfNot"
+            parameter="setenv" />
 </menu_item_call>
 <menu_item_call
 label="Edit preset..."
@@ -1285,11 +1333,14 @@ label="Edit preset..."
 <menu_item_call.on_click
 function="World.EnvPreset"
 	     	 	 	parameter="edit_day_cycle"/>
+            <menu_item_call.on_enable
+            function="RLV.EnableIfNot"
+            parameter="setenv" />
 </menu_item_call>
 </menu>
 </menu>
--->    
-    
+-->
+
     </menu>
     <menu
      create_jump_keys="true"
@@ -1297,6 +1348,14 @@ function="World.EnvPreset"
      name="BuildTools"
      tear_off="true"
      visible="true">
+       <menu_item_call
+        label="Local Assets..."
+        name="LocalAssets">
+         <menu_item_call.on_click
+          function="Floater.ToggleOrBringToFront"
+          parameter="local_assets"/>
+       </menu_item_call>
+       <menu_item_separator/>
        <menu_item_check
          label="Build"
          name="Show Build Tools"
@@ -1437,7 +1496,7 @@ function="World.EnvPreset"
               parameter="pathfinding_linksets" />
           <menu_item_call.on_enable
               function="Tools.EnablePathfinding" />
-        </menu_item_call> 
+        </menu_item_call>
         <menu_item_separator/>
 
         <menu_item_call
@@ -1447,8 +1506,8 @@ function="World.EnvPreset"
           <menu_item_call.on_click
              function="Tools.LookAtSelection"
              parameter="focus" />
-          <menu_item_call.on_enable
-             function="Tools.SomethingSelectedNoHUD" />
+          <!--<menu_item_call.on_enable
+             function="Tools.SomethingSelectedNoHUD" />-->
         </menu_item_call>
         <menu_item_call
            label="Zoom to Selection"
@@ -1457,10 +1516,10 @@ function="World.EnvPreset"
           <menu_item_call.on_click
              function="Tools.LookAtSelection"
              parameter="zoom" />
-          <menu_item_call.on_enable
-             function="Tools.SomethingSelectedNoHUD" />
+          <!--<menu_item_call.on_enable
+             function="Tools.SomethingSelectedNoHUD" />-->
         </menu_item_call>
-		 
+
         <menu_item_separator/>
 
         <menu
@@ -1534,6 +1593,17 @@ function="World.EnvPreset"
            name="Scripts"
            tear_off="true">
           <menu_item_check
+             label="Script Studio..."
+             name="Script Studio Build">
+            <menu_item_check.on_check
+             function="Floater.IsOpen"
+             parameter="script_studio" />
+            <menu_item_check.on_click
+             function="Floater.ToggleOrBringToFront"
+             parameter="script_studio" />
+          </menu_item_check>
+          <menu_item_separator/>
+          <menu_item_check
              label="Script warnings/errors..."
              name="Script debug">
             <menu_item_check.on_check
@@ -1544,7 +1614,7 @@ function="World.EnvPreset"
              parameter="script_debug" />
           </menu_item_check>
           <menu_item_call
-             label="Recompile Scripts (Mono)"
+             label="Recompile Scripts as LSL (Mono)"
              name="Mono">
             <menu_item_call.on_click
                function="Tools.SelectedScriptAction"
@@ -1553,13 +1623,31 @@ function="World.EnvPreset"
                function="EditableSelectedMono" />
           </menu_item_call>
           <menu_item_call
-             label="Recompile Scripts (LSL)"
+             label="Recompile Scripts as LSL (LSO)"
              name="LSL">
             <menu_item_call.on_click
                function="Tools.SelectedScriptAction"
                parameter="compile lsl" />
             <menu_item_call.on_enable
                function="EditableSelected" />
+          </menu_item_call>
+          <menu_item_call
+             label="Recompile Scripts as SLua"
+             name="Lua">
+            <menu_item_call.on_click
+               function="Tools.SelectedScriptAction"
+               parameter="compile lua" />
+            <menu_item_call.on_enable
+               function="EditableSelectedLua" />
+          </menu_item_call>
+          <menu_item_call
+             label="Recompile Scripts as LSL (Luau)"
+             name="LSL on Luau">
+            <menu_item_call.on_click
+               function="Tools.SelectedScriptAction"
+               parameter="compile lsl-luau" />
+            <menu_item_call.on_enable
+               function="EditableSelectedLua" />
           </menu_item_call>
           <menu_item_call
              label="Reset Scripts"
@@ -1580,13 +1668,13 @@ function="World.EnvPreset"
                function="EditableSelected" />
           </menu_item_call>
           <menu_item_call
-             label="Set Scripts to Not Running"
-             name="Set Scripts to Not Running">
+              label="Set Scripts to Not Running"
+              name="Set Scripts to Not Running">
             <menu_item_call.on_click
-               function="Tools.SelectedScriptAction"
-               parameter="stop" />
+                function="Tools.SelectedScriptAction"
+                parameter="stop" />
             <menu_item_call.on_enable
-               function="EditableSelected" />
+                function="EditableSelected" />
           </menu_item_call>
           <menu_item_call
              label="Delete Scripts"
@@ -1597,6 +1685,17 @@ function="World.EnvPreset"
             <menu_item_call.on_enable
                function="EditableSelected" />
           </menu_item_call>
+          <menu_item_separator/>
+          <menu_item_check
+              label="Script Editor Server"
+              name="Script Editor Server">
+            <menu_item_check.on_check
+                function="Tools.CheckScriptEditorServer" />
+            <menu_item_check.on_click
+                function="Tools.ToggleScriptEditorServer" />
+            <menu_item_check.on_enable
+                function="Tools.EnableScriptEditorServer" />
+          </menu_item_check>
         </menu>
 
       <menu
@@ -1661,6 +1760,7 @@ function="World.EnvPreset"
 			</menu_item_check>
 
             <menu_item_separator/>
+
             <menu_item_check
                  label="Select Only My Objects"
                  name="Select Only My Objects">
@@ -1670,7 +1770,7 @@ function="World.EnvPreset"
                      function="Tools.SelectOnlyMyObjects"
                      parameter="agents" />
                 </menu_item_check>
-            <menu_item_check
+                <menu_item_check
                  label="Select Only Copyable Objects"
                  name="Select Only Copyable Objects">
                     <menu_item_check.on_check
@@ -1728,17 +1828,174 @@ function="World.EnvPreset"
                      function="ToggleControl"
                      parameter="RenderHighlightSelections" />
                 </menu_item_check>
-                <menu_item_check			
-                 shortcut="alt|control|shift|h"
-                 label="Show Hidden Selection"
-                 name="Show Hidden Selection">
+                <menu_item_check
+                 label="Show Selection Wireframe"
+                 name="Show Selection Wireframe">
                     <menu_item_check.on_check
-                     function="CheckControl"
-                     parameter="RenderHiddenSelections" />
+                     control="AlchemySelectionWireframe" />
                     <menu_item_check.on_click
                      function="ToggleControl"
-                     parameter="RenderHiddenSelections" />
+                     parameter="AlchemySelectionWireframe" />
                 </menu_item_check>
+                <menu
+                 create_jump_keys="true"
+                 label="Selection Outline Options"
+                 name="Selection Outline Options"
+                 tear_off="true">
+                    <menu_item_check
+                     shortcut="alt|control|shift|h"
+                     label="Show Hidden Parts"
+                     name="Show Hidden Selection">
+                        <menu_item_check.on_check
+                         control="RenderHiddenSelections" />
+                        <menu_item_check.on_click
+                         function="Tools.ShowHiddenSelection" />
+                    </menu_item_check>
+                    <menu_item_check
+                     label="Outline Whole Faces (Ignore Alpha)"
+                     name="Outline Whole Faces">
+                        <menu_item_check.on_check
+                         function="Tools.CheckOutlineWholeFaces" />
+                        <menu_item_check.on_click
+                         function="ToggleControl"
+                         parameter="AlchemySelectionOutlineGeometry" />
+                        <menu_item_check.on_enable
+                         function="Tools.EnableOutlineWholeFaces" />
+                    </menu_item_check>
+                    <menu_item_separator/>
+                    <menu_item_check
+                     label="Thin Outline"
+                     name="Outline Thin">
+                        <menu_item_check.on_check
+                         function="Tools.CheckSelectionOutlineWidth"
+                         parameter="2" />
+                        <menu_item_check.on_click
+                         function="Tools.SelectionOutlineWidth"
+                         parameter="2" />
+                        <menu_item_check.on_enable
+                         function="CheckControl"
+                         parameter="RenderHighlightSelections" />
+                    </menu_item_check>
+                    <menu_item_check
+                     label="Normal Outline"
+                     name="Outline Normal">
+                        <menu_item_check.on_check
+                         function="Tools.CheckSelectionOutlineWidth"
+                         parameter="3" />
+                        <menu_item_check.on_click
+                         function="Tools.SelectionOutlineWidth"
+                         parameter="3" />
+                        <menu_item_check.on_enable
+                         function="CheckControl"
+                         parameter="RenderHighlightSelections" />
+                    </menu_item_check>
+                    <menu_item_check
+                     label="Thick Outline"
+                     name="Outline Thick">
+                        <menu_item_check.on_check
+                         function="Tools.CheckSelectionOutlineWidth"
+                         parameter="5" />
+                        <menu_item_check.on_click
+                         function="Tools.SelectionOutlineWidth"
+                         parameter="5" />
+                        <menu_item_check.on_enable
+                         function="CheckControl"
+                         parameter="RenderHighlightSelections" />
+                    </menu_item_check>
+                    <menu_item_check
+                     label="Extra Thick Outline"
+                     name="Outline Extra Thick">
+                        <menu_item_check.on_check
+                         function="Tools.CheckSelectionOutlineWidth"
+                         parameter="8" />
+                        <menu_item_check.on_click
+                         function="Tools.SelectionOutlineWidth"
+                         parameter="8" />
+                        <menu_item_check.on_enable
+                         function="CheckControl"
+                         parameter="RenderHighlightSelections" />
+                    </menu_item_check>
+                    <menu_item_separator/>
+                    <menu_item_check
+                     label="Contrast: None"
+                     name="Outline Contrast Off">
+                        <menu_item_check.on_check
+                         function="Tools.CheckSelectionOutlineContrast"
+                         parameter="0" />
+                        <menu_item_check.on_click
+                         function="Tools.SelectionOutlineContrast"
+                         parameter="0" />
+                        <menu_item_check.on_enable
+                         function="Tools.EnableSelectionOutlineOptions" />
+                    </menu_item_check>
+                    <menu_item_check
+                     label="Contrast: Adapt Brightness"
+                     name="Outline Contrast Shift">
+                        <menu_item_check.on_check
+                         function="Tools.CheckSelectionOutlineContrast"
+                         parameter="1" />
+                        <menu_item_check.on_click
+                         function="Tools.SelectionOutlineContrast"
+                         parameter="1" />
+                        <menu_item_check.on_enable
+                         function="Tools.EnableSelectionOutlineOptions" />
+                    </menu_item_check>
+                    <menu_item_check
+                     label="Contrast: Dark or Light Rim"
+                     name="Outline Contrast Rim">
+                        <menu_item_check.on_check
+                         function="Tools.CheckSelectionOutlineContrast"
+                         parameter="2" />
+                        <menu_item_check.on_click
+                         function="Tools.SelectionOutlineContrast"
+                         parameter="2" />
+                        <menu_item_check.on_enable
+                         function="Tools.EnableSelectionOutlineOptions" />
+                    </menu_item_check>
+                    <menu_item_separator/>
+                    <menu_item_check
+                     label="Wireframe Lines: 1 px"
+                     name="Wireframe Width 1">
+                        <menu_item_check.on_check
+                         function="Tools.CheckSelectionWireframeWidth"
+                         parameter="1" />
+                        <menu_item_check.on_click
+                         function="Tools.SelectionWireframeWidth"
+                         parameter="1" />
+                        <menu_item_check.on_enable
+                         function="CheckControl"
+                         parameter="AlchemySelectionWireframe" />
+                    </menu_item_check>
+                    <menu_item_check
+                     label="Wireframe Lines: 2 px"
+                     name="Wireframe Width 2">
+                        <menu_item_check.on_check
+                         function="Tools.CheckSelectionWireframeWidth"
+                         parameter="2" />
+                        <menu_item_check.on_click
+                         function="Tools.SelectionWireframeWidth"
+                         parameter="2" />
+                        <menu_item_check.on_enable
+                         function="CheckControl"
+                         parameter="AlchemySelectionWireframe" />
+                    </menu_item_check>
+                    <menu_item_check
+                     label="Wireframe Lines: 3 px"
+                     name="Wireframe Width 3">
+                        <menu_item_check.on_check
+                         function="Tools.CheckSelectionWireframeWidth"
+                         parameter="3" />
+                        <menu_item_check.on_click
+                         function="Tools.SelectionWireframeWidth"
+                         parameter="3" />
+                        <menu_item_check.on_enable
+                         function="CheckControl"
+                         parameter="AlchemySelectionWireframe" />
+                    </menu_item_check>
+                </menu>
+
+          <menu_item_separator/>
+
                 <menu_item_check
                  label="Show Light Radius for Selection"
                  name="Show Light Radius for Selection">
@@ -1765,7 +2022,7 @@ function="World.EnvPreset"
                      function="ToggleControl"
                      parameter="ShowSelectionBeam" />
                 </menu_item_check>
-	        <menu_item_check
+                <menu_item_check
 	         label="Show Parcel Boundary Outline"
 	         name="RenderParcelSelection">
 			  <menu_item_check.on_check
@@ -1798,30 +2055,31 @@ function="World.EnvPreset"
                   <menu_item_check.on_click
                    function="View.HighlightTransparent" />
                 </menu_item_check>
-			<menu_item_check
-				   label="Highlight Transparent Probes"
-				   name="Highlight Transparent Probes" >
-				<menu_item_check.on_check
-				 function="CheckControl"
-				 parameter="RenderReflectionProbeShowTransparent" />
-				<menu_item_check.on_click
-				 function="View.HighlightTransparentProbe" />
-				<menu_item_check.on_enable
-				 function="View.CheckHighlightTransparent"/>
-			</menu_item_check>
-		    	<menu_item_separator/>
                 <menu_item_check
-                       label="Grab objects with Ctrl-Drag"
-                       name="EnableCtrlDragMovement">
-                    <menu_item_check.on_check
-                     function="CheckControl"
-                     parameter="EnableGrab" />
-                    <menu_item_check.on_click
-                     function="ToggleControl"
-                     parameter="EnableGrab" />
+                   label="Highlight Transparent Probes"
+                   name="Highlight Transparent Probes"
+                   shortcut="alt|shift|T">
+                  <menu_item_check.on_check
+                   function="CheckControl"
+                   parameter="RenderReflectionProbeShowTransparent" />
+                  <menu_item_check.on_click
+                   function="View.HighlightTransparentProbe" />
+                  <menu_item_check.on_enable
+                   function="View.CheckHighlightTransparent"/>
+                </menu_item_check>
+                <menu_item_separator/>
+                <menu_item_check
+                   label="Grab objects with Ctrl-Drag"
+                   name="EnableCtrlDragMovement">
+                  <menu_item_check.on_check
+                   function="CheckControl"
+                   parameter="EnableGrab" />
+                  <menu_item_check.on_click
+                   function="ToggleControl"
+                   parameter="EnableGrab" />
                 </menu_item_check>
         <menu_item_separator/>
-          
+
           <menu_item_check
             label="No Post-processing"
             name="No Post">
@@ -1831,7 +2089,65 @@ function="World.EnvPreset"
              function="ToggleControl"
              parameter="RenderDisablePostProcessing" />
           </menu_item_check>
-          
+
+
+          <menu
+           create_jump_keys="true"
+           label="Selection level of detail"
+           name="Selection level of detail"
+           tear_off="true">
+
+              <menu_item_check
+                label="Default"
+                name="Default lod setting">
+                  <menu_item_check.on_check
+                   function="Tools.ToolsCheckSelectionLODMode"
+                   parameter="default" />
+                  <menu_item_check.on_click
+                   function="Tools.SelectionLODMode"
+                   parameter="default" />
+              </menu_item_check>
+              <menu_item_check
+                label="High"
+                name="High lod setting">
+                  <menu_item_check.on_check
+                   function="Tools.ToolsCheckSelectionLODMode"
+                   parameter="high" />
+                  <menu_item_check.on_click
+                   function="Tools.SelectionLODMode"
+                   parameter="high" />
+              </menu_item_check>
+              <menu_item_check
+                label="Medium"
+                name="Medium lod setting">
+                  <menu_item_check.on_check
+                   function="Tools.ToolsCheckSelectionLODMode"
+                   parameter="medium" />
+                  <menu_item_check.on_click
+                   function="Tools.SelectionLODMode"
+                   parameter="medium" />
+              </menu_item_check>
+              <menu_item_check
+                label="Low"
+                name="Low lod setting">
+                  <menu_item_check.on_check
+                   function="Tools.ToolsCheckSelectionLODMode"
+                   parameter="low" />
+                  <menu_item_check.on_click
+                   function="Tools.SelectionLODMode"
+                   parameter="low" />
+              </menu_item_check>
+              <menu_item_check
+                label="Lowest"
+                name="Lowest lod setting">
+                  <menu_item_check.on_check
+                   function="Tools.ToolsCheckSelectionLODMode"
+                   parameter="lowest" />
+                  <menu_item_check.on_click
+                   function="Tools.SelectionLODMode"
+                   parameter="lowest" />
+              </menu_item_check>
+          </menu>
         <menu_item_separator/>
 
                 <menu_item_check
@@ -1989,21 +2305,13 @@ function="World.EnvPreset"
              userdata="" />
             <on_enable
              function="Edit.EnableRedo" />
-        </menu_item_call>        
+        </menu_item_call>
     </menu>
     <menu
      create_jump_keys="true"
      label="Help"
      name="Help"
      tear_off="true">
-        <menu_item_call
-         label="Guidebook"
-         name="How To"
-         shortcut="F1">
-            <menu_item_call.on_click
-             function="Help.ToggleHowTo"
-             parameter="" />
-        </menu_item_call>
 <!--        <menu_item_call
          label="Tutorial"
          name="Tutorial">
@@ -2011,78 +2319,41 @@ function="World.EnvPreset"
              function="Floater.Show"
              parameter="hud" />
         </menu_item_call>-->
-		<menu_item_separator/>
-		<menu_item_call
-             label="Alchemy Website"
-             name="Alchemy Website">
-			<menu_item_call.on_click
-				function="Advanced.ShowURL"
-				parameter="https://www.alchemyviewer.org"/>
-		</menu_item_call>
-		<menu_item_call
-             label="Alchemy Downloads"
-             name="Alchemy Downloads">
-			<menu_item_call.on_click
-				function="Advanced.ShowURL"
-				parameter="https://www.alchemyviewer.org/downloads"/>
-		</menu_item_call>
-		<menu_item_call
-             label="Report Alchemy Bug"
-             name="Report Alchemy Bug">
-			<menu_item_call.on_click
-				function="Advanced.ShowURL"
-				parameter="https://github.com/AlchemyViewer/Alchemy/issues/new?assignees=&amp;labels=bug%2Ctriage&amp;projects=&amp;template=10-bug.yaml"/>
-		</menu_item_call>
-		<menu_item_call
-             label="Request Alchemy Improvement"
-             name="Request Alchemy Improvement">
-			<menu_item_call.on_click
-				function="Advanced.ShowURL"
-				parameter="https://github.com/AlchemyViewer/Alchemy/issues/new?assignees=&amp;labels=enhancement%2C+triage&amp;projects=&amp;template=20-enhancement.md&amp;title=New+Feature"/>
-		</menu_item_call>
-		<menu_item_separator/>
         <menu_item_call
-             label="Second Life Knowledge Base"
+             label="Knowledge Base"
              name="Knowledge Base">
              <menu_item_call.on_click
                  function="Advanced.ShowURL"
             parameter="http://community.secondlife.com/t5/English-Knowledge-Base/Second-Life-User-s-Guide/ta-p/1244857"/>
         </menu_item_call>
         <menu_item_call
-             label="Second Life Wiki"
+             label="Wiki"
              name="Wiki">
              <menu_item_call.on_click
                  function="Advanced.ShowURL"
                  parameter="http://wiki.secondlife.com"/>
         </menu_item_call>
         <menu_item_call
-             label="Second Life Community Forums"
+             label="Community Forums"
              name="Community Forums">
              <menu_item_call.on_click
                  function="Advanced.ShowURL"
                  parameter="http://community.secondlife.com/t5/Forums/ct-p/Forums"/>
-        </menu_item_call>         
+        </menu_item_call>
         <menu_item_call
-             label="Second Life Support portal"
+             label="Support portal"
              name="Support portal">
              <menu_item_call.on_click
                  function="Advanced.ShowURL"
-                 parameter="https://support.secondlife.com/"/>         
+                 parameter="https://support.secondlife.com/"/>
         </menu_item_call>
         <menu_item_separator/>
         <menu_item_call
-             label="Second Life News"
-             name="Second Life News">
-             <menu_item_call.on_click
-                 function="Advanced.ShowURL"
-                 parameter="http://community.secondlife.com/t5/Featured-News/bg-p/blog_feature_news"/>  
-        </menu_item_call>
-        <menu_item_call
-             label="Second Life Blogs"
+             label="[SECOND_LIFE] Blogs"
              name="Second Life Blogs">
              <menu_item_call.on_click
                  function="Advanced.ShowURL"
-                 parameter="http://community.secondlife.com/t5/Blogs/ct-p/Blogs"/>
+                 parameter="https://community.secondlife.com/news/"/>
         </menu_item_call>
         <menu_item_separator/>
 
@@ -2093,8 +2364,8 @@ function="World.EnvPreset"
                  function="ReportAbuse" />
             </menu_item_call>
         <menu_item_call
-             label="Report Second Life Bug"
-             name="Report Bug">
+             label="Send Feedback..."
+             name="Send Feedback">
                 <menu_item_call.on_click
                  function="Advanced.ReportBug"/>
             </menu_item_call>
@@ -2107,7 +2378,7 @@ function="World.EnvPreset"
                  function="Floater.Show"
                  parameter="bumps" />
         </menu_item_call>
-        <menu_item_separator/>    
+        <menu_item_separator/>
         <menu_item_call
          label="About [APP_NAME]"
          name="About Second Life">
@@ -2123,7 +2394,7 @@ function="World.EnvPreset"
      tear_off="true"
      visible="true">
       <menu
-       label="Debug"
+       label="Develop"
        name="Debug"
        tear_off="true">
         <menu_item_check
@@ -2380,16 +2651,16 @@ function="World.EnvPreset"
              function="ToggleControl"
              parameter="LimitSelectDistance" />
         </menu_item_check>
-		<menu_item_check
+        <menu_item_check
          label="Limit Drag Distance"
          name="Limit Drag Distance">
-			<menu_item_check.on_check
+            <menu_item_check.on_check
              function="CheckControl"
              parameter="LimitDragDistance" />
-			<menu_item_check.on_click
+            <menu_item_check.on_click
              function="ToggleControl"
              parameter="LimitDragDistance" />
-		</menu_item_check>
+        </menu_item_check>
         <menu_item_check
          label="Disable Camera Constraints"
          name="Disable Camera Distance">
@@ -2400,26 +2671,25 @@ function="World.EnvPreset"
              function="ToggleControl"
              parameter="DisableCameraConstraints" />
         </menu_item_check>
+        <!-- Lock the Depth-of-Field focus point in place. Registers the
+             Alt+Shift+X accelerator advertised by the "Lock Focus (alt+shift+X)"
+             checkbox in the Lightbox (graphics) floater; both drive the same
+             RenderFocusPointLocked setting, which is read by
+             LLPipeline::renderDoF(). Kept always-enabled (no enabled_control)
+             so the shortcut fires regardless of whether the Advanced menu is
+             visible or Depth of Field is currently on. -->
         <menu_item_check
-         label="Disable Minimum Zoom Distance"
-         name="Disable Minimum Zoom Distance">
+         label="Lock DoF Focus Point"
+         name="Lock DoF Focus Point"
+         shortcut="alt|shift|X">
             <menu_item_check.on_check
              function="CheckControl"
-             parameter="AlchemyCameraNoZoomLimit" />
+             parameter="RenderFocusPointLocked" />
             <menu_item_check.on_click
              function="ToggleControl"
-             parameter="AlchemyCameraNoZoomLimit" />
+             parameter="RenderFocusPointLocked" />
         </menu_item_check>
-        <menu_item_check
-         label="Disable Sim Camera Collision Plane"
-         name="Disable Sim Camera Collision Plane">
-            <menu_item_check.on_check
-             function="CheckControl"
-             parameter="AlchemyIgnoreSimCameraConstraint" />
-            <menu_item_check.on_click
-             function="ToggleControl"
-             parameter="AlchemyIgnoreSimCameraConstraint" />
-        </menu_item_check>
+
         <menu_item_separator/>
 		<menu_item_check
          label="Avatar Nimble"
@@ -2432,7 +2702,7 @@ function="World.EnvPreset"
              parameter="AlchemyNimble" />
 		</menu_item_check>
 		<menu_item_separator/>
-		<menu_item_check
+        <menu_item_check
          label="High-res Snapshot"
          name="HighResSnapshot">
             <menu_item_check.on_check
@@ -2545,7 +2815,7 @@ function="World.EnvPreset"
             </menu_item_check>
         </menu>
 
-		<menu
+        <menu
          create_jump_keys="true"
          label="Hover Tips"
          name="Hover Tips"
@@ -2585,7 +2855,7 @@ function="World.EnvPreset"
                  function="View.CheckShowHoverTips" />
             </menu_item_check>
         </menu>
-		
+
         <menu
          create_jump_keys="true"
          label="Rendering Types"
@@ -2644,7 +2914,7 @@ function="World.EnvPreset"
           </menu_item_check>
           <menu_item_check
              label="Fullbright"
-             name="Rendering Type Glow">
+             name="Rendering Type Fullbright">
             <menu_item_check.on_check
              function="Advanced.CheckRenderType"
              parameter="fullbright" />
@@ -2782,6 +3052,16 @@ function="World.EnvPreset"
                 <menu_item_check.on_click
                  function="Advanced.ToggleRenderType"
                  parameter="bump" />
+            </menu_item_check>
+            <menu_item_check
+             label="PBR"
+             name="Rendering Type PBR">
+                <menu_item_check.on_check
+                 function="Advanced.CheckRenderType"
+                 parameter="pbr" />
+                <menu_item_check.on_click
+                 function="Advanced.ToggleRenderType"
+                 parameter="pbr" />
             </menu_item_check>
         </menu>
         <menu
@@ -3022,10 +3302,9 @@ function="World.EnvPreset"
              parameter="all" />
         </menu_item_call>
      <menu_item_check
-         label="Show Developer Menu"
+         label="Show Develop Menu"
          name="Debug Mode"
-         shortcut="control|alt|Q"
-         use_mac_ctrl="true">
+         shortcut="control|alt|Q">
             <menu_item_check.on_check
              function="CheckControl"
              parameter="QAMode" />
@@ -3036,10 +3315,16 @@ function="World.EnvPreset"
     </menu>
     <menu
      create_jump_keys="true"
-     label="Developer"
+     label="Develop"
      name="Develop"
      tear_off="true"
      visible="false">
+        <menu_item_call
+         label="Load Local Mesh..."
+         name="LoadLocalMesh">
+            <menu_item_call.on_click
+             function="Advanced.LoadLocalMesh" />
+        </menu_item_call>
         <menu
          create_jump_keys="true"
          label="Consoles"
@@ -3056,7 +3341,7 @@ function="World.EnvPreset"
                 <menu_item_check.on_click
                  function="Advanced.ToggleConsole"
                  parameter="texture" />
-            </menu_item_check>            
+            </menu_item_check>
             <menu_item_check
              label="Debug Console"
              name="Debug Console"
@@ -3068,38 +3353,6 @@ function="World.EnvPreset"
                 <menu_item_check.on_click
                  function="Advanced.ToggleConsole"
                  parameter="debug" />
-            </menu_item_check>
-            <menu_item_call
-             label="Notifications Console"
-             name="Notifications"
-             shortcut="control|shift|5">
-              <menu_item_call.on_click
-               function="Floater.Toggle"
-               parameter="notifications_console" />
-            </menu_item_call>
-            <menu_item_check
-             label="Fast Timers"
-             name="Fast Timers"
-             shortcut="control|shift|9"
-             use_mac_ctrl="true">
-                <menu_item_check.on_check
-                 function="Advanced.CheckConsole"
-                 parameter="fast timers" />
-                <menu_item_check.on_click
-                 function="Advanced.ToggleConsole"
-                 parameter="fast timers" />
-            </menu_item_check>
-            <menu_item_check
-             label="Memory"
-             name="Memory"
-             shortcut="control|shift|0"
-             use_mac_ctrl="true">
-                <menu_item_check.on_check
-                 function="Advanced.CheckConsole"
-                 parameter="memory view" />
-                <menu_item_check.on_click
-                 function="Advanced.ToggleConsole"
-                 parameter="memory view" />
             </menu_item_check>
             <menu_item_check
                label="Scene Statistics"
@@ -3294,6 +3547,16 @@ function="World.EnvPreset"
                function="ToggleControl"
                parameter="DebugShowMemory" />
             </menu_item_check>
+            <menu_item_check
+             label="Show Game Controller State"
+             name="Show Game Controller State">
+                <menu_item_check.on_check
+                 function="CheckControl"
+                 parameter="DebugShowControllerState" />
+                <menu_item_check.on_click
+                 function="ToggleControl"
+                 parameter="DebugShowControllerState" />
+            </menu_item_check>
 
             <menu_item_separator/>
 
@@ -3330,7 +3593,7 @@ function="World.EnvPreset"
             </menu_item_call>
             <menu_item_call
              label="Force LLError, Message And Crash"
-             name="Force LLError And Crash">
+             name="Force LLError Message And Crash">
                 <menu_item_call.on_click
                  function="Advanced.ForceErrorLlerrorMsg" />
             </menu_item_call>
@@ -3371,7 +3634,7 @@ function="World.EnvPreset"
                  function="Advanced.ForceErrorOSException" />
                 <menu_item_call.on_visible
                  function="Advanced.EnableErrorOSException" />
-            </menu_item_call>            
+            </menu_item_call>
             <menu_item_call
              label="Force a Crash in a Coroutine"
              name="Force a Crash in a Coroutine">
@@ -3379,10 +3642,46 @@ function="World.EnvPreset"
                  function="Advanced.ForceErrorCoroutineCrash" />
             </menu_item_call>
             <menu_item_call
-             label="Force a Crash in a Thread"
-             name="Force a Crash in a Thread">
+             label="Force a Crash in a Coroprocedure"
+             name="Force a Crash in a Coroprocedure">
+                <menu_item_call.on_click
+                 function="Advanced.ForceErrorCoroprocedureCrash" />
+            </menu_item_call>
+            <menu_item_call
+             label="Force a Crash in a Work Queue"
+             name="Force a Crash in a Work Queue">
+                <menu_item_call.on_click
+                 function="Advanced.ForceErrorWorkQueueCrash" />
+            </menu_item_call>
+            <menu_item_call
+             label="Force an LLError Crash in a Thread"
+             name="Force an LLError Crash in a Thread">
                 <menu_item_call.on_click
                  function="Advanced.ForceErrorThreadCrash" />
+            </menu_item_call>
+            <menu_item_call
+             label="Force an Exception Crash in a Thread"
+             name="Force an Exception Crash in a Thread">
+                <menu_item_call.on_click
+                 function="Advanced.ForceExceptionThreadCrash" />
+            </menu_item_call>
+            <menu_item_call
+             label="Force Abort"
+             name="Force Abort">
+                <menu_item_call.on_click
+                 function="Advanced.ForceErrorAbort" />
+            </menu_item_call>
+            <menu_item_call
+             label="Force Stack Overflow"
+             name="Force Stack Overflow">
+                <menu_item_call.on_click
+                 function="Advanced.ForceErrorStackOverflow" />
+            </menu_item_call>
+            <menu_item_call
+             label="Force Terminate"
+             name="Force Terminate">
+                <menu_item_call.on_click
+                 function="Advanced.ForceErrorTerminate" />
             </menu_item_call>
             <menu_item_call
              label="Force Disconnect Viewer"
@@ -3398,6 +3697,48 @@ function="World.EnvPreset"
                 parameter="mem_leaking" />
                </menu_item_call>
         </menu>
+        <menu_item_call
+         label="Send Test Feedback..."
+         name="Send Test Feedback">
+            <menu_item_call.on_click
+             function="Advanced.SendTestFeedback" />
+            <menu_item_call.on_enable
+             function="Feedback.CanSend" />
+        </menu_item_call>
+      <menu
+         create_jump_keys="true"
+         label="Video"
+         name="Video"
+         tear_off="true">
+        <menu_item_call
+         label="1080x1920"
+         name="1080x1920">
+          <menu_item_call.on_click
+           function="Advanced.ClickResizeWindow"
+            parameter="1080x1920"/>
+        </menu_item_call>
+        <menu_item_call
+         label="1920x1080"
+         name="1920x1080">
+          <menu_item_call.on_click
+           function="Advanced.ClickResizeWindow"
+            parameter="1920x1080"/>
+        </menu_item_call>
+        <menu_item_call
+         label="1280x720"
+         name="1280x720">
+          <menu_item_call.on_click
+           function="Advanced.ClickResizeWindow"
+            parameter="1280x720"/>
+          </menu_item_call>
+        <menu_item_call
+          label="720x1280"
+         name="720x1280">
+          <menu_item_call.on_click
+           function="Advanced.ClickResizeWindow"
+            parameter="720x1280"/>
+          </menu_item_call>
+      </menu>
         <menu
          create_jump_keys="true"
          label="Render Tests"
@@ -3449,12 +3790,6 @@ function="World.EnvPreset"
            name="HDRI Preview">
             <menu_item_call.on_click
              function="Advanced.ClickHDRIPreview" />
-          </menu_item_call>
-          <menu_item_call
-           label="GLTF Scene Preview"
-           name="GLTF Scene Preview">
-            <menu_item_call.on_click
-             function="Advanced.ClickGLTFScenePreview" />
           </menu_item_call>
         </menu>
       <menu
@@ -3754,6 +4089,53 @@ function="World.EnvPreset"
          label="Rendering"
          name="Rendering"
          tear_off="true">
+            <menu
+             create_jump_keys="true"
+             label="Far Plane"
+             name="Far Plane"
+             tear_off="true">
+                <menu_item_check
+                 label="Projection Overlay"
+                 name="Projection Overlay">
+                    <menu_item_check.on_check
+                     function="CheckControl"
+                     parameter="AlchemyRenderFarPlaneOverlay" />
+                    <menu_item_check.on_click
+                     function="ToggleControl"
+                     parameter="AlchemyRenderFarPlaneOverlay" />
+                </menu_item_check>
+                <menu_item_separator />
+                <menu_item_check
+                 label="Projection: Automatic"
+                 name="Projection Automatic">
+                    <menu_item_check.on_check
+                     function="Advanced.CheckFarPlaneForce"
+                     parameter="0" />
+                    <menu_item_check.on_click
+                     function="Advanced.SetFarPlaneForce"
+                     parameter="0" />
+                </menu_item_check>
+                <menu_item_check
+                 label="Projection: Finite (2x draw distance)"
+                 name="Projection Finite">
+                    <menu_item_check.on_check
+                     function="Advanced.CheckFarPlaneForce"
+                     parameter="1" />
+                    <menu_item_check.on_click
+                     function="Advanced.SetFarPlaneForce"
+                     parameter="1" />
+                </menu_item_check>
+                <menu_item_check
+                 label="Projection: Infinite (reverse-Z)"
+                 name="Projection Infinite">
+                    <menu_item_check.on_check
+                     function="Advanced.CheckFarPlaneForce"
+                     parameter="2" />
+                    <menu_item_check.on_click
+                     function="Advanced.SetFarPlaneForce"
+                     parameter="2" />
+                </menu_item_check>
+            </menu>
             <menu_item_check
              label="Axes"
              name="Axes">
@@ -3783,8 +4165,7 @@ function="World.EnvPreset"
             </menu_item_call>
             <menu_item_call
              label="Selected Material Info"
-             name="Selected Material Info"
-             shortcut="control|alt|shift|M">
+             name="Selected Material Info">
                 <menu_item_call.on_click
                  function="Advanced.SelectedMaterialInfo" />
             </menu_item_call>
@@ -3800,9 +4181,7 @@ function="World.EnvPreset"
             </menu_item_check>
             <menu_item_check
              label="Object-Object Occlusion"
-             name="Object-Object Occlusion"
-             shortcut="control|alt|shift|O"
-             use_mac_ctrl="true">
+             name="Object-Object Occlusion">
                 <menu_item_check.on_check
                  function="CheckControl"
                  parameter="UseOcclusion" />
@@ -3821,8 +4200,6 @@ function="World.EnvPreset"
             <menu_item_check.on_click
              function="Advanced.ClickRenderShadowOption"
              parameter="RenderShadowDetail" />
-            <menu_item_check.on_enable
-                 function="Advanced.EnableRenderDeferredOptions" />
           </menu_item_check>
           <menu_item_check
                    label="   SSAO and Shadow Smoothing"
@@ -3833,8 +4210,6 @@ function="World.EnvPreset"
             <menu_item_check.on_click
              function="ToggleControl"
              parameter="RenderDeferredSSAO" />
-            <menu_item_check.on_enable
-                 function="Advanced.EnableRenderDeferredOptions" />
           </menu_item_check>
           <menu_item_separator />
 
@@ -3877,16 +4252,6 @@ function="World.EnvPreset"
                 <menu_item_check.on_click
                  function="ToggleControl"
                  parameter="RenderAutoMaskAlphaNonDeferred" />
-            </menu_item_check>
-            <menu_item_check
-             label="Automatic Alpha Masks (RMSE)"
-             name="Automatic Alpha Masks (RMSE)">
-                <menu_item_check.on_check
-                 function="CheckControl"
-                 parameter="RenderAutoMaskAlphaUseRMSE" />
-                <menu_item_check.on_click
-                 function="ToggleControl"
-                 parameter="RenderAutoMaskAlphaUseRMSE" />
             </menu_item_check>
             <menu_item_check
              label="Animation Textures"
@@ -3938,6 +4303,46 @@ function="World.EnvPreset"
                  function="Advanced.HandleAttachedLightParticles"
                  parameter="RenderAttachedParticles" />
             </menu_item_check>
+            <menu_item_check
+             label="Hover Glow Objects"
+             name="Hover Glow Objects">
+                <menu_item_check.on_check
+                 function="CheckControl"
+                 parameter="RenderHoverGlowEnable" />
+                <menu_item_check.on_click
+                 function="ToggleControl"
+                 parameter="RenderHoverGlowEnable" />
+            </menu_item_check>
+            <menu_item_check
+              label="Render Avatar Cloth"
+             name="Render Avatar Cloth">
+                <menu_item_check.on_check
+                 function="CheckControl"
+                 parameter="RenderAvatarCloth" />
+                <menu_item_check.on_click
+                 function="ToggleControl"
+                 parameter="RenderAvatarCloth" />
+            </menu_item_check>
+            <menu_item_check
+             label="Collect Font Vertex Buffers"
+             name="Collect Font Vertex Buffers">
+                <menu_item_check.on_check
+                 function="CheckControl"
+                 parameter="CollectFontVertexBuffers" />
+                <menu_item_check.on_click
+                 function="ToggleControl"
+                 parameter="CollectFontVertexBuffers" />
+            </menu_item_check>
+            <menu_item_check
+             label="Collect UI Image Vertex Buffers"
+             name="Collect UI Image Vertex Buffers">
+                <menu_item_check.on_check
+                 function="CheckControl"
+                 parameter="CollectUIImageVertexBuffers" />
+                <menu_item_check.on_click
+                 function="ToggleControl"
+                 parameter="CollectUIImageVertexBuffers" />
+            </menu_item_check>
           <menu_item_separator />
           <menu_item_check
              label="Enable Shader Cache"
@@ -3956,13 +4361,6 @@ function="World.EnvPreset"
             <menu_item_call.on_click
              function="Advanced.ClearShaderCache" />
           </menu_item_call>
-          <menu_item_call
-            enabled="true"
-            label="Rebuild Terrain"
-            name="Rebuild Terrain">
-            <menu_item_call.on_click
-             function="Advanced.RebuildTerrain" />
-          </menu_item_call>
           <menu_item_separator />
           <menu_item_call
             enabled="true"
@@ -3971,6 +4369,7 @@ function="World.EnvPreset"
             <menu_item_call.on_click
              function="Develop.ClearCache" />
           </menu_item_call>
+
         </menu>
 
         <menu
@@ -4078,40 +4477,12 @@ function="World.EnvPreset"
          name="Dump Scripted Camera">
             <menu_item_call.on_click
              function="Advanced.DumpScriptedCamera" />
-        </menu_item_call>      
+        </menu_item_call>
         <menu
          create_jump_keys="true"
          label="Recorder"
          name="Recorder"
          tear_off="true">
-            <menu_item_call visible="false"
-             label="Start event recording"
-             name="Start event recording">
-	      <menu_item_call.on_visible
-		 function="displayViewerEventRecorderMenuItems" />
-                <menu_item_call.on_click
-                 function="Advanced.EventRecorder"
-                 parameter="start recording" />
-            </menu_item_call>
-            <menu_item_call visible="false"
-             label="Stop event recording"
-             name="Stop event recording">
-	      <menu_item_call.on_visible
-		 function="displayViewerEventRecorderMenuItems" />
-                <menu_item_call.on_click
-                 function="Advanced.EventRecorder"
-                 parameter="stop recording" />
-            </menu_item_call>
-            <menu_item_call visible="false"
-             label="Playback event recording"
-             name="Playback event recording">
-	      <menu_item_call.on_visible
-		 function="displayViewerEventRecorderMenuItems" />
-                <menu_item_call.on_click
-                 function="Advanced.EventRecorder"
-                 parameter="start playback" />
-            </menu_item_call>
-
             <menu_item_call
              label="Start Playback"
              name="Start Playback">
@@ -4206,6 +4577,38 @@ function="World.EnvPreset"
                  function="Advanced.ResetInterestLists" />
 			</menu_item_call>
 		</menu>
+        <!-- terrain -->
+        <menu
+         create_jump_keys="true"
+         label="Terrain"
+         name="DevelopTerrain"
+         tear_off="true">
+            <menu_item_call
+              enabled="true"
+              label="Rebuild Terrain"
+              name="Rebuild Terrain">
+              <menu_item_call.on_click
+               function="Advanced.RebuildTerrain" />
+            </menu_item_call>
+
+            <menu_item_separator/>
+
+            <menu_item_call
+              label="Create Local Paintmap"
+              name="Create Local Paintmap">
+              <menu_item_call.on_enable
+               function="EnableTerrainLocalPaintMap"/>
+              <menu_item_call.on_click
+               function="Advanced.TerrainCreateLocalPaintMap" />
+            </menu_item_call>
+            <menu_item_call
+              enabled="true"
+              label="Delete Local Paintmap"
+              name="Delete Local Paintmap">
+              <menu_item_call.on_click
+               function="Advanced.TerrainDeleteLocalPaintMap" />
+            </menu_item_call>
+		</menu>
         <menu
          create_jump_keys="true"
          label="UI"
@@ -4257,12 +4660,6 @@ function="World.EnvPreset"
              name="Dump Inventory">
                 <menu_item_call.on_click
                  function="Advanced.DumpInventory" />
-            </menu_item_call>
-            <menu_item_call
-             label="Dump Timers"
-             name="Dump Timers">
-                <menu_item_call.on_click
-                 function="Advanced.DumpTimers" />
             </menu_item_call>
             <menu_item_call
              label="Dump Focus Holder"
@@ -4374,18 +4771,25 @@ function="World.EnvPreset"
          name="XUI"
          tear_off="true">
             <menu_item_call
-             label="XUI Preview Tool"
-             name="UI Preview Tool">
+             label="XUI Studio"
+             name="XUI Studio">
              <menu_item_call.on_click
               function="Floater.Toggle"
-              parameter="ui_preview" />
+              parameter="xui_studio" />
             </menu_item_call>
             <menu_item_call
-             label="Color Settings"
-             name="Color Settings">
+             label="Script Studio"
+             name="Script Studio">
              <menu_item_call.on_click
               function="Floater.Toggle"
-              parameter="settings_color" />
+              parameter="script_studio" />
+            </menu_item_call>
+            <menu_item_call
+             label="Show Color settings"
+             name="Color Settings">
+                <menu_item_call.on_click
+                 function="Floater.Toggle"
+                 parameter="settings_color" />
             </menu_item_call>
             <menu_item_call
                label="Reload Color Settings"
@@ -4399,6 +4803,13 @@ function="World.EnvPreset"
                 <menu_item_call.on_click
                  function="Floater.Show"
                  parameter="font_test" />
+            </menu_item_call>
+            <menu_item_call
+             label="Show SLapps Test"
+             name="Show SLapps Test">
+                <menu_item_call.on_click
+                 function="Floater.Show"
+                 parameter="slapp_test" />
             </menu_item_call>
             <menu_item_check
              label="Show XUI Names"
@@ -4524,6 +4935,26 @@ function="World.EnvPreset"
                      function="ToggleControl"
                      parameter="AllowSelectAvatar" />
                 </menu_item_check>
+                <menu_item_check
+                 label="Disable Look At Animation"
+                 name="Disable Look At Animation">
+                    <menu_item_check.on_check
+                     function="CheckControl"
+                     parameter="DisableLookAtAnimation" />
+                    <menu_item_check.on_click
+                     function="ToggleControl"
+                     parameter="DisableLookAtAnimation" />
+                </menu_item_check>
+                <menu_item_check
+                 label="Render Only Friends"
+                 name="Render Only Friends">
+                    <menu_item_check.on_check
+                     function="CheckControl"
+                     parameter="RenderAvatarFriendsOnly" />
+                    <menu_item_check.on_click
+                     function="ToggleControl"
+                     parameter="RenderAvatarFriendsOnly" />
+                </menu_item_check>
             </menu>
             <menu
              create_jump_keys="true"
@@ -4594,15 +5025,6 @@ function="World.EnvPreset"
                  function="Advanced.ToggleShowPointAt" />
             </menu_item_check>
             <menu_item_check
-             label="Debug Joint Updates"
-             name="Debug Joint Updates">
-                <menu_item_check.on_check
-                 function="Advanced.CheckDebugJointUpdates"
-                 parameter="DebugJointUpdates" />
-                <menu_item_check.on_click
-                 function="Advanced.ToggleDebugJointUpdates" />
-            </menu_item_check>
-            <menu_item_check
              label="Disable LOD"
              name="Disable LOD">
                 <menu_item_check.on_check
@@ -4619,6 +5041,16 @@ function="World.EnvPreset"
                  parameter="DebugCharacterVis" />
                 <menu_item_check.on_click
                  function="Advanced.ToggleDebugCharacterVis" />
+            </menu_item_check>
+            <menu_item_check
+             label="Debug Character Rez State"
+             name="Debug Character Rez State">
+                <menu_item_check.on_check
+                 function="CheckControl"
+                 parameter="NameTagDebugAVRezState" />
+                <menu_item_check.on_click
+                 function="ToggleControl"
+                 parameter="NameTagDebugAVRezState" />
             </menu_item_check>
             <menu_item_check
              label="Show Collision Skeleton"
@@ -4694,6 +5126,7 @@ function="World.EnvPreset"
         </menu>
 
         <menu_item_separator/>
+
         <menu_item_call
          label="Compress Images"
          name="Compress Images">
@@ -4706,13 +5139,6 @@ function="World.EnvPreset"
         <menu_item_call.on_click
          function="Advanced.CompressFileTest" />
       </menu_item_call>
-
-      <menu_item_call
-         label="Enable Visual Leak Detector"
-         name="Enable Visual Leak Detector">
-        <menu_item_call.on_click
-           function="Advanced.ToggleVisualLeakDetector" />
-        </menu_item_call>
       
         <menu_item_check
          label="Output Debug Minidump"

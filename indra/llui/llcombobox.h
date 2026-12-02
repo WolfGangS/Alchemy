@@ -36,7 +36,6 @@
 #include "llrect.h"
 #include "llscrolllistctrl.h"
 #include "lllineeditor.h"
-#include <boost/function.hpp>
 
 // Classes
 
@@ -49,6 +48,8 @@ class LLComboBox
 , public ll::ui::SearchableControl
 {
 public:
+    AL_VIEW_TYPE(LLComboBox, LLUICtrl);
+
     typedef enum e_preferred_position
     {
         ABOVE,
@@ -94,7 +95,8 @@ public:
 
 
     virtual ~LLComboBox();
-    /*virtual*/ BOOL postBuild() override;
+
+    /*virtual*/ bool postBuild() override;
 
 protected:
     friend class LLUICtrlFactory;
@@ -102,53 +104,56 @@ protected:
     void    initFromParams(const Params&);
     void    prearrangeList(std::string filter = "");
 
-    std::string _getSearchText() const override;
-    void onSetHighlight() const override;
+    virtual std::string _getSearchText() const override;
+    virtual void onSetHighlight() const override;
 
     void imageLoaded();
 
 public:
     // LLView interface
-    void    onFocusLost() override;
+    virtual void    onFocusLost() override;
 
-    BOOL    handleToolTip(S32 x, S32 y, MASK mask) override;
-    BOOL    handleKeyHere(KEY key, MASK mask) override;
-    BOOL    handleUnicodeCharHere(llwchar uni_char) override;
-    BOOL    handleScrollWheel(S32 x, S32 y, S32 clicks) final override;
+    virtual bool    handleToolTip(S32 x, S32 y, MASK mask) override;
+    virtual bool    handleKeyHere(KEY key, MASK mask) override;
+    virtual bool    handleUnicodeCharHere(llwchar uni_char) override;
+    virtual bool    handleScrollWheel(S32 x, S32 y, LLScrollDelta delta) override;
 
     // LLUICtrl interface
-    void    clear() override;                   // select nothing
-    void    onCommit() override;
-    BOOL    acceptsTextInput() const override { return mAllowTextEntry; }
-    BOOL    isDirty() const override;           // Returns TRUE if the user has modified this control.
-    void    resetDirty() override;              // Clear dirty state
+    virtual void    clear() override;                    // select nothing
+    virtual void    onCommit() override;
+    virtual bool    acceptsTextInput() const override        { return mAllowTextEntry; }
+    virtual bool    isDirty() const override;            // Returns true if the user has modified this control.
+    virtual void    resetDirty() override;               // Clear dirty state
 
-    void    setFocus(BOOL b) override;
+    virtual void    setFocus(bool b) override;
 
     // Selects item by underlying LLSD value, using LLSD::asString() matching.
     // For simple items, this is just the name of the label.
-    void    setValue(const LLSD& value) override;
+    virtual void    setValue(const LLSD& value ) override;
 
     // Gets underlying LLSD value for currently selected items.  For simple
     // items, this is just the label.
-    LLSD    getValue() const override;
+    virtual LLSD    getValue() const override;
 
     void            setTextEntry(const LLStringExplicit& text);
-    void            setKeystrokeOnEsc(BOOL enable);
+    void            setKeystrokeOnEsc(bool enable);
 
-    LLScrollListItem*   add(const std::string& name, EAddPosition pos = ADD_BOTTOM, BOOL enabled = TRUE);   // add item "name" to menu
-    LLScrollListItem*   add(const std::string& name, const LLUUID& id, EAddPosition pos = ADD_BOTTOM, BOOL enabled = TRUE);
-    LLScrollListItem*   add(const std::string& name, void* userdata, EAddPosition pos = ADD_BOTTOM, BOOL enabled = TRUE);
-    LLScrollListItem*   add(const std::string& name, LLSD value, EAddPosition pos = ADD_BOTTOM, BOOL enabled = TRUE);
+    LLScrollListItem*   add(const std::string& name, EAddPosition pos = ADD_BOTTOM, bool enabled = true);   // add item "name" to menu
+    LLScrollListItem*   add(const std::string& name, const LLUUID& id, EAddPosition pos = ADD_BOTTOM, bool enabled = true);
+    LLScrollListItem*   add(const std::string& name, void* userdata, EAddPosition pos = ADD_BOTTOM, bool enabled = true);
+    LLScrollListItem*   add(const std::string& name, LLSD value, EAddPosition pos = ADD_BOTTOM, bool enabled = true);
     LLScrollListItem*   addSeparator(EAddPosition pos = ADD_BOTTOM);
-    BOOL            remove( S32 index );    // remove item by index, return TRUE if found and removed
+    bool            remove( S32 index );    // remove item by index, return true if found and removed
     void            removeall() { clearRows(); }
-    bool            itemExists(const std::string& name);
+    bool            itemExists(const std::string& name) const;
+    bool            valueExists(const std::string& value) const;
+    LLScrollListItem* findItemByValue(const std::string& value) const;
+    std::vector<LLScrollListItem*> getAllData() const;
 
-    void            sortByName(BOOL ascending = TRUE); // Sort the entries in the combobox by name
+    void            sortByName(bool ascending = true); // Sort the entries in the combobox by name
 
-    // Select current item by name using selectItemByLabel.  Returns FALSE if not found.
-    BOOL            setSimple(const LLStringExplicit& name);
+    // Select current item by name using selectItemByLabel.  Returns false if not found.
+    bool            setSimple(const LLStringExplicit& name);
     // Get name of current item. Returns an empty string if not found.
     const std::string   getSimple() const;
     // Get contents of column x of selected row
@@ -158,6 +163,13 @@ public:
     // This is probably a UI abuse.
 // [SL:KB] - Patch: Control-ComboBox | Checked: Catznip-6.4
     virtual void    setLabel(const LLStringExplicit& name);
+
+    // A value nobody chose here, shown as the value in force: the same
+    // distinction a spinner draws for an unset number, in the ink this
+    // control already keeps for a value it is not sure of. Set after the
+    // value, since setting a value the list has is a choice.
+    void            setUnset(bool unset);
+    bool            isUnset() const { return mUnset; }
 // [/SL:KB]
 //  void            setLabel(const LLStringExplicit& name);
 
@@ -167,44 +179,47 @@ public:
 // [/SL:KB]
 //  void            updateLabel();
 
-    BOOL            remove(const std::string& name);    // remove item "name", return TRUE if found and removed
+    bool            remove(const std::string& name);    // remove item "name", return true if found and removed
 
-    BOOL            setCurrentByIndex( S32 index );
+    bool            setCurrentByIndex(S32 index);
     S32             getCurrentIndex() const;
 
-    void            setEnabledByValue(const LLSD& value, BOOL enabled);
+    bool            selectNextItem();
+    bool            selectPrevItem();
+
+    void            setEnabledByValue(const LLSD& value, bool enabled);
 
     void            createLineEditor(const Params&);
 
     //========================================================================
-    LLCtrlSelectionInterface* getSelectionInterface() override  { return (LLCtrlSelectionInterface*)this; };
-    LLCtrlListInterface* getListInterface() override            { return (LLCtrlListInterface*)this; };
+    LLCtrlSelectionInterface* getSelectionInterface() override   { return (LLCtrlSelectionInterface*)this; };
+    LLCtrlListInterface* getListInterface() override             { return (LLCtrlListInterface*)this; };
 
     // LLCtrlListInterface functions
     // See llscrolllistctrl.h
-    S32     getItemCount() const override;
+    virtual S32     getItemCount() const override;
     // Overwrites the default column (See LLScrollListCtrl for format)
-    void    addColumn(const LLSD& column, EAddPosition pos = ADD_BOTTOM) override;
-    void    clearColumns() override;
-    void    setColumnLabel(std::string_view column, const std::string& label) override;
-    LLScrollListItem* addElement(const LLSD& value, EAddPosition pos = ADD_BOTTOM, void* userdata = NULL) override;
-    LLScrollListItem* addSimpleElement(const std::string& value, EAddPosition pos = ADD_BOTTOM, const LLSD& id = LLSD()) override;
-    void    clearRows() override;
-    void    sortByColumn(std::string_view name, BOOL ascending) override;
+    virtual void    addColumn(const LLSD& column, EAddPosition pos = ADD_BOTTOM) override;
+    virtual void    clearColumns() override;
+    virtual void    setColumnLabel(const std::string& column, const std::string& label) override;
+    virtual LLScrollListItem* addElement(const LLSD& value, EAddPosition pos = ADD_BOTTOM, void* userdata = NULL) override;
+    virtual LLScrollListItem* addSimpleElement(const std::string& value, EAddPosition pos = ADD_BOTTOM, const LLSD& id = LLSD()) override;
+    virtual void    clearRows() override;
+    virtual void    sortByColumn(const std::string& name, bool ascending) override;
 
     // LLCtrlSelectionInterface functions
-    BOOL    getCanSelect() const override               { return TRUE; }
-    BOOL    selectFirstItem() override                  { return setCurrentByIndex(0); }
-    BOOL    selectNthItem( S32 index ) override         { return setCurrentByIndex(index); }
-    BOOL    selectItemRange(S32 first, S32 last) override;
-    S32     getFirstSelectedIndex() const override      { return getCurrentIndex(); }
-    BOOL    setCurrentByID( const LLUUID& id ) override;
-    LLUUID  getCurrentID() const override;              // LLUUID::null if no items in menu
-    BOOL    setSelectedByValue(const LLSD& value, BOOL selected) override;
-    LLSD    getSelectedValue() override;
-    BOOL    isSelected(const LLSD& value) const override;
-    BOOL    operateOnSelection(EOperation op) override;
-    BOOL    operateOnAll(EOperation op) override;
+    virtual bool    getCanSelect() const override                { return true; }
+    virtual bool    selectFirstItem() override                   { return setCurrentByIndex(0); }
+    virtual bool    selectNthItem( S32 index ) override          { return setCurrentByIndex(index); }
+    virtual bool    selectItemRange( S32 first, S32 last ) override;
+    virtual S32     getFirstSelectedIndex() const override       { return getCurrentIndex(); }
+    virtual bool    setCurrentByID( const LLUUID& id ) override;
+    virtual LLUUID  getCurrentID() const override;               // LLUUID::null if no items in menu
+    virtual bool    setSelectedByValue(const LLSD& value, bool selected) override;
+    virtual LLSD    getSelectedValue() override;
+    virtual bool    isSelected(const LLSD& value) const override;
+    virtual bool    operateOnSelection(EOperation op) override;
+    virtual bool    operateOnAll(EOperation op) override;
 
     //========================================================================
 
@@ -221,7 +236,11 @@ public:
     */
     boost::signals2::connection setReturnCallback( const commit_signal_t::slot_type& cb ) { return mOnReturnSignal.connect(cb); }
 
-    void            setButtonVisible(BOOL visible);
+    void            setButtonVisible(bool visible);
+
+    // Populates the provided LLSD with combo box-specific information(list of items, item count, current selection label)
+    // also includes base LLUICtrl information via parent class
+    void addInfo(LLSD & info) override;
 
     void            onButtonMouseDown();
     void            onListMouseUp();
@@ -241,13 +260,14 @@ protected:
     EPreferredPosition  mListPosition;
     LLPointer<LLUIImage>    mArrowImage;
     LLUIString          mLabel;
-    BOOL                mHasAutocompletedText;
+    bool                mHasAutocompletedText;
 
 private:
-    BOOL                mAllowTextEntry;
-    BOOL                mAllowNewValues;
+    bool                mAllowTextEntry;
+    bool                mAllowNewValues;
     S32                 mMaxChars;
-    BOOL                mTextEntryTentative;
+    bool                mTextEntryTentative;
+    bool                mUnset { false };
     commit_callback_t   mPrearrangeCallback;
     commit_callback_t   mTextEntryCallback;
     commit_callback_t   mTextChangedCallback;
@@ -259,10 +279,12 @@ private:
 };
 
 // A combo box with icons for the list of items.
-class LLIconsComboBox
+class LLIconsComboBox final
 :   public LLComboBox
 {
 public:
+    AL_VIEW_TYPE(LLIconsComboBox, LLComboBox);
+
     struct Params
     :   public LLInitParam::Block<Params, LLComboBox::Params>
     {
@@ -282,7 +304,7 @@ private:
 
     friend class LLUICtrlFactory;
     LLIconsComboBox(const Params&);
-    virtual ~LLIconsComboBox() = default;
+    virtual ~LLIconsComboBox() {};
 
     S32         mIconColumnIndex;
     S32         mLabelColumnIndex;

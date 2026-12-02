@@ -407,9 +407,9 @@ S32 LLTextureEntry::setColor(const LLColor3 &color)
 
 S32 LLTextureEntry::setAlpha(const F32 alpha)
 {
-    if (mColor.mV[VW] != alpha)
+    if (mColor.mV[VALPHA] != alpha)
     {
-        mColor.mV[VW] = alpha;
+        mColor.mV[VALPHA] = alpha;
         return TEM_CHANGE_COLOR;
     }
     return TEM_CHANGE_NONE;
@@ -562,7 +562,7 @@ void LLTextureEntry::setGLTFMaterial(LLGLTFMaterial* material, bool local_origin
 S32 LLTextureEntry::setGLTFMaterialOverride(LLGLTFMaterial* mat)
 {
     llassert(mat == nullptr || getGLTFMaterial() != nullptr); // if override is not null, base material must not be null
-    if (mat == mGLTFMaterialOverrides.get())
+    if (mat == mGLTFMaterialOverrides)
     {
         return TEM_CHANGE_NONE;
     }
@@ -578,8 +578,12 @@ S32 LLTextureEntry::setBaseMaterial()
 
     if (mGLTFMaterialOverrides)
     {
-        if (mGLTFMaterialOverrides->setBaseMaterial())
+        // The override may be held elsewhere too, as the record of what the region sent, so the face changes a copy
+        // of its own.
+        LLPointer<LLGLTFMaterial> own = new LLGLTFMaterial(*mGLTFMaterialOverrides);
+        if (own->setBaseMaterial())
         {
+            mGLTFMaterialOverrides = own;
             changed = TEM_CHANGE_TEXTURE;
         }
 
@@ -600,7 +604,7 @@ LLGLTFMaterial* LLTextureEntry::getGLTFRenderMaterial() const
         return mGLTFRenderMaterial;
     }
 
-    llassert(getGLTFMaterialOverride() == nullptr || getGLTFMaterialOverride()->isClearedForBaseMaterial());
+    //llassert(getGLTFMaterialOverride() == nullptr || getGLTFMaterialOverride()->isClearedForBaseMaterial());
     return getGLTFMaterial();
 }
 

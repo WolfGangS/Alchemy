@@ -50,6 +50,7 @@ class LLRadioGroup;
 class LLParcelSelectionObserver;
 class LLSpinCtrl;
 class LLTabContainer;
+class LLTextBase;
 class LLTextBox;
 class LLTextEditor;
 class LLTextureCtrl;
@@ -74,6 +75,8 @@ class LLFloaterLand final
 {
     friend class LLFloaterReg;
 public:
+    AL_VIEW_TYPE(LLFloaterLand, LLFloater);
+
     static void refreshAll();
 
     static LLPanelLandObjects* getCurrentPanelLandObjects();
@@ -81,8 +84,8 @@ public:
 
     LLParcel* getCurrentSelectedParcel();
 
-    virtual void onOpen(const LLSD& key);
-    virtual BOOL postBuild();
+    virtual void onOpen(const LLSD& key) override;
+    virtual bool postBuild() override;
 
 private:
     // Does its own instance management, so clients not allowed
@@ -94,7 +97,7 @@ private:
 
 protected:
 
-    /*virtual*/ void refresh();
+    /*virtual*/ void refresh() override;
 
     static void* createPanelLandGeneral(void* data);
     static void* createPanelLandCovenant(void* data);
@@ -130,22 +133,23 @@ public:
     // we send an update to the simulator, it usually replies with the
     // parcel information, causing the land to be reselected.  This allows
     // us to suppress that behavior.
-    static BOOL sRequestReplyOnUpdate;
+    static bool sRequestReplyOnUpdate;
 };
 
 
-class LLPanelLandGeneral
+class LLPanelLandGeneral final
 :   public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelLandGeneral, LLPanel);
+
     LLPanelLandGeneral(LLSafeHandle<LLParcelSelection>& parcelp);
     virtual ~LLPanelLandGeneral();
-    /*virtual*/ void refresh();
+    /*virtual*/ void refresh() override;
     void refreshNames();
-    virtual void draw();
+    virtual void draw() override;
 
     void setGroup(const LLUUID& group_id);
-    void onClickProfile();
     void onClickSetGroup();
     static void onClickDeed(void*);
     static void onClickBuyLand(void* data);
@@ -153,7 +157,7 @@ public:
     static void onClickRelease(void*);
     static void onClickReclaim(void*);
     static void onClickBuyPass(void* deselect_when_done);
-    static BOOL enableBuyPass(void*);
+    static bool enableBuyPass(void*);
     static void onCommitAny(LLUICtrl* ctrl, void *userdata);
     static void finalizeCommit(void * userdata);
     static void onForSaleChange(LLUICtrl *ctrl, void * userdata);
@@ -175,10 +179,10 @@ public:
     static void confirmSaleChange(S32 landSize, S32 salePrice, std::string authorizedName, void(*callback)(void*), void* userdata);
     static void callbackConfirmSaleChange(S32 option, void* userdata);
 
-    virtual BOOL postBuild();
+    virtual bool postBuild() override;
 
 protected:
-    BOOL            mUncheckedSell; // True only when verifying land information when land is for sale on sale info change
+    bool            mUncheckedSell; // True only when verifying land information when land is for sale on sale info change
 
     LLTextBox*      mLabelName;
     LLLineEditor*   mEditName;
@@ -192,7 +196,6 @@ protected:
 
     LLTextBox*      mTextOwnerLabel;
     LLTextBox*      mTextOwner;
-    LLButton*       mBtnProfile;
 
     LLTextBox*      mContentRating;
     LLTextBox*      mLandType;
@@ -242,14 +245,16 @@ protected:
     static LLHandle<LLFloater> sBuyPassDialogHandle;
 };
 
-class LLPanelLandObjects
+class LLPanelLandObjects final
 :   public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelLandObjects, LLPanel);
+
     LLPanelLandObjects(LLSafeHandle<LLParcelSelection>& parcelp);
     virtual ~LLPanelLandObjects();
-    /*virtual*/ void refresh();
-    virtual void draw();
+    /*virtual*/ void refresh() override;
+    virtual void draw() override;
 
     bool callbackReturnOwnerObjects(const LLSD& notification, const LLSD& response);
     bool callbackReturnGroupObjects(const LLSD& notification, const LLSD& response);
@@ -274,7 +279,7 @@ public:
     static void onCommitClean(LLUICtrl* caller, void* user_data);
     static void processParcelObjectOwnersReply(LLMessageSystem *msg, void **);
 
-    virtual BOOL postBuild();
+    virtual bool postBuild() override;
 
 protected:
 
@@ -302,26 +307,28 @@ protected:
     LLPointer<LLUIImage>    mIconAvatarOffline;
     LLPointer<LLUIImage>    mIconGroup;
 
-    BOOL            mFirstReply;
+    bool            mFirstReply;
 
     uuid_list_t     mSelectedOwners;
     std::string     mSelectedName;
     S32             mSelectedCount;
-    BOOL            mSelectedIsGroup;
+    bool            mSelectedIsGroup;
 
     LLSafeHandle<LLParcelSelection>&    mParcel;
 };
 
 
-class LLPanelLandOptions
+class LLPanelLandOptions final
 :   public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelLandOptions, LLPanel);
+
     LLPanelLandOptions(LLSafeHandle<LLParcelSelection>& parcelp);
     virtual ~LLPanelLandOptions();
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void draw();
-    /*virtual*/ void refresh();
+    /*virtual*/ bool postBuild() override;
+    /*virtual*/ void draw() override;
+    /*virtual*/ void refresh() override;
 
 private:
     // Refresh the "show in search" checkbox and category selector.
@@ -337,7 +344,6 @@ private:
     LLCheckBoxCtrl* mCheckEditGroupObjects;
     LLCheckBoxCtrl* mCheckAllObjectEntry;
     LLCheckBoxCtrl* mCheckGroupObjectEntry;
-    LLCheckBoxCtrl* mCheckEditLand;
     LLCheckBoxCtrl* mCheckSafe;
     LLCheckBoxCtrl* mCheckFly;
     LLCheckBoxCtrl* mCheckGroupScripts;
@@ -362,27 +368,29 @@ private:
 };
 
 
-class LLPanelLandAccess
+class LLPanelLandAccess final
 :   public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelLandAccess, LLPanel);
+
     LLPanelLandAccess(LLSafeHandle<LLParcelSelection>& parcelp);
     virtual ~LLPanelLandAccess();
-    void refresh();
+    void refresh() override;
     void refresh_ui();
     void refreshNames();
-    virtual void draw();
+    virtual void draw() override;
 
     static void onCommitPublicAccess(LLUICtrl* ctrl, void *userdata);
     static void onCommitAny(LLUICtrl* ctrl, void *userdata);
     static void onCommitGroupCheck(LLUICtrl* ctrl, void *userdata);
-    static void onClickRemoveAccess(void*);
-    static void onClickRemoveBanned(void*);
 
-    virtual BOOL postBuild();
+    virtual bool postBuild() override;
 
     void onClickAddAccess();
     void onClickAddBanned();
+    void onClickRemoveAccess();
+    void onClickRemoveBanned();
     void callbackAvatarCBBanned(const uuid_vec_t& ids);
     void callbackAvatarCBBanned2(const uuid_vec_t& ids, S32 duration);
     void callbackAvatarCBAccess(const uuid_vec_t& ids);
@@ -390,19 +398,36 @@ public:
 protected:
     LLNameListCtrl*     mListAccess;
     LLNameListCtrl*     mListBanned;
+    LLUICtrl*           mAllowText = nullptr;
+    LLUICtrl*           mBanText = nullptr;
+    LLUICtrl*           mPublicAccessCheck = nullptr;
+    LLUICtrl*           mGroupAccessCheck = nullptr;
+    LLUICtrl*           mPaymentInfoCheck = nullptr;
+    LLUICtrl*           mAgeVerifiedCheck = nullptr;
+    LLUICtrl*           mTemporaryPassCheck = nullptr;
+    LLComboBox*         mTemporaryPassCombo = nullptr;
+    LLUICtrl*           mTemporaryPassPriceSpin = nullptr;
+    LLUICtrl*           mTemporaryPassHourSpin = nullptr;
+    LLButton*           mBtnAddAllowed = nullptr;
+    LLButton*           mBtnRemoveAllowed = nullptr;
+    LLButton*           mBtnAddBanned = nullptr;
+    LLButton*           mBtnRemoveBanned = nullptr;
 
     LLSafeHandle<LLParcelSelection>&    mParcel;
 };
 
 
-class LLPanelLandCovenant
+class LLPanelLandCovenant final
 :   public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelLandCovenant, LLPanel);
+
     LLPanelLandCovenant(LLSafeHandle<LLParcelSelection>& parcelp);
     virtual ~LLPanelLandCovenant();
-    virtual BOOL postBuild();
-    void refresh();
+    virtual bool postBuild() override;
+    void refresh() override;
+    static void updateCovenant(const LLTextBase* source);
     static void updateCovenantText(const std::string& string);
     static void updateEstateName(const std::string& name);
     static void updateLastModified(const std::string& text);

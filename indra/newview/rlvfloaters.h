@@ -1,5 +1,6 @@
 /**
  *
+ * $LicenseInfo:firstyear=2009&license=viewerlgpl$
  * Copyright (c) 2009-2011, Kitty Barnett
  *
  * The source code in this file is provided to you under the terms of the
@@ -41,6 +42,9 @@ enum class ERlvBehaviourFilter {
 
 class RlvFloaterBehaviours final : public LLFloater
 {
+public:
+    AL_VIEW_TYPE(RlvFloaterBehaviours, LLFloater);
+private:
     friend class LLFloaterReg;
 private:
     RlvFloaterBehaviours(const LLSD& sdKey) : LLFloater(sdKey) {}
@@ -49,9 +53,9 @@ private:
      * LLFloater overrides
      */
 public:
-    /*virtual*/ void onOpen(const LLSD& sdKey);
-    /*virtual*/ void onClose(bool fQuitting);
-    /*virtual*/ BOOL postBuild();
+    /*virtual*/ void onOpen(const LLSD& sdKey) override;
+    /*virtual*/ void onClose(bool fQuitting) override;
+    /*virtual*/ bool postBuild() override;
 
     /*
      * Member functions
@@ -77,6 +81,9 @@ protected:
 
 class RlvFloaterLocks final : public LLFloater
 {
+public:
+    AL_VIEW_TYPE(RlvFloaterLocks, LLFloater);
+private:
     friend class LLFloaterReg;
 private:
     RlvFloaterLocks(const LLSD& sdKey) : LLFloater(sdKey) {}
@@ -85,9 +92,9 @@ private:
      * LLFloater overrides
      */
 public:
-    /*virtual*/ void onOpen(const LLSD& sdKey);
-    /*virtual*/ void onClose(bool fQuitting);
-    /*virtual*/ BOOL postBuild();
+    /*virtual*/ void onOpen(const LLSD& sdKey) override;
+    /*virtual*/ void onClose(bool fQuitting) override;
+    /*virtual*/ bool postBuild() override;
 
     /*
      * Member functions
@@ -109,20 +116,23 @@ protected:
 
 class RlvFloaterStrings final : public LLFloater
 {
+public:
+    AL_VIEW_TYPE(RlvFloaterStrings, LLFloater);
+private:
     friend class LLFloaterReg;
 private:
     RlvFloaterStrings(const LLSD& sdKey);
 
     // LLFloater overrides
 public:
-    /*virtual*/ void onClose(bool fQuitting);
-    /*virtual*/ BOOL postBuild();
+    /*virtual*/ void onClose(bool fQuitting) override;
+    /*virtual*/ bool postBuild() override;
 
     // Member functions
 protected:
     void onStringRevertDefault();
     void checkDirty(bool fRefresh);
-    void refresh();
+    void refresh() override;
 
     // Member variables
 protected:
@@ -138,6 +148,9 @@ protected:
 
 class RlvFloaterConsole final : public LLFloater
 {
+public:
+    AL_VIEW_TYPE(RlvFloaterConsole, LLFloater);
+private:
     friend class LLFloaterReg;
     template<ERlvParamType> friend struct RlvCommandHandlerBaseImpl;
     friend class RlvHandler;
@@ -149,7 +162,7 @@ private:
      * LLFloater overrides
      */
 public:
-    BOOL postBuild() override;
+    bool postBuild() override;
     void onClose(bool fQuitting) override;
 
     /*

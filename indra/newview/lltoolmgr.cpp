@@ -57,10 +57,12 @@
 #include "llviewerjoystick.h"
 #include "llviewermenu.h"
 #include "llviewerparcelmgr.h"
+#include "lleventapi.h"
 // [RLVa:KB] - Checked: RLVa-2.1.0
 #include "llfloatertools.h"
 #include "rlvactions.h"
 // [/RLVa:KB]
+
 
 // Used when app not active to avoid processing hover.
 LLTool*         gToolNull   = NULL;
@@ -70,6 +72,68 @@ LLToolset*      gCameraToolset      = NULL;
 //LLToolset*        gLandToolset        = NULL;
 LLToolset*      gMouselookToolset   = NULL;
 LLToolset*      gFaceEditToolset    = NULL;
+LLToolset*      gPoserToolset    = nullptr;
+
+/////////////////////////////////////////////////////
+// LLToolMgrListener
+
+class LLToolMgrListener: public LLEventAPI
+{
+public:
+    LLToolMgrListener():
+        LLEventAPI("LLToolMgr",
+                   "LLToolMgr listener for tool management operations")
+    {
+        add("openBuildFloater",
+            "Open the build floater by toggling build mode",
+            &LLToolMgrListener::openFloater);
+        add("selectTool",
+            "Select the specified tool by [\"tool_name\"]. Valid tool names: Focus, Move, Edit, Create, Land",
+            &LLToolMgrListener::selectTool);
+    }
+
+private:
+    void openFloater(const LLSD& event) const
+    {
+        LLToolMgr::getInstance()->toggleBuildMode(LLSD("build"));
+    }
+
+    void selectTool(const LLSD& event) const
+    {
+        if (!event.has("tool_name"))
+        {
+            LL_WARNS() << "selectTool: called without tool_name" << LL_ENDL;
+            return;
+        }
+
+        static const std::unordered_map<std::string, S32> tool_indices = {
+            {"focus", 1},
+            {"move", 2},
+            {"edit", 3},
+            {"create", 4},
+            {"land", 5}
+        };
+
+        const std::string tool_name = utf8str_tolower(event["tool_name"].asString());
+        const auto it = tool_indices.find(tool_name);
+        if (it == tool_indices.end())
+        {
+            LL_WARNS() << "selectTool: unknown tool_name: " << std::quoted(tool_name) << LL_ENDL;
+            return;
+        }
+
+        LLToolset* current_toolset = LLToolMgr::getInstance()->getCurrentToolset();
+        if (!current_toolset)
+        {
+            LL_WARNS() << "selectTool: no current toolset available" << LL_ENDL;
+            return;
+        }
+
+        current_toolset->selectToolByIndex(it->second);
+    }
+};
+
+static LLToolMgrListener sToolMgrListener;
 
 /////////////////////////////////////////////////////
 // LLToolMgr
@@ -99,18 +163,20 @@ LLToolMgr::LLToolMgr()
 //  gLandToolset        = new LLToolset();
     gMouselookToolset   = new LLToolset();
     gFaceEditToolset    = new LLToolset();
+    gPoserToolset       = new LLToolset();
+    gPoserToolset->setShowFloaterTools(false);
     gMouselookToolset->setShowFloaterTools(false);
     gFaceEditToolset->setShowFloaterTools(false);
 }
 
 void LLToolMgr::initTools()
 {
-    static BOOL initialized = FALSE;
+    static bool initialized = false;
     if(initialized)
     {
         return;
     }
-    initialized = TRUE;
+    initialized = true;
     gBasicToolset->addTool( LLToolPie::getInstance() );
     gBasicToolset->addTool( LLToolCamera::getInstance() );
     gCameraToolset->addTool( LLToolCamera::getInstance() );
@@ -121,6 +187,8 @@ void LLToolMgr::initTools()
     gMouselookToolset->addTool( LLToolCompGun::getInstance() );
     gBasicToolset->addTool( LLToolCompInspect::getInstance() );
     gFaceEditToolset->addTool( LLToolCamera::getInstance() );
+    gPoserToolset->addTool( FSToolCompPose::getInstance() );
+    gPoserToolset->addTool( FSToolCompPoseTranslate::getInstance() );
 
     // On startup, use "select" tool
     setCurrentToolset(gBasicToolset);
@@ -146,14 +214,15 @@ LLToolMgr::~LLToolMgr()
     gToolNull = NULL;
 }
 
-BOOL LLToolMgr::usingTransientTool()
+bool LLToolMgr::usingTransientTool()
 {
-    return mTransientTool ? TRUE : FALSE;
+    return mTransientTool != nullptr;
 }
 
 void LLToolMgr::setCurrentToolset(LLToolset* current)
 {
-    if (!current) return;
+    if (!current)
+        return;
 
     // switching toolsets?
     if (current != mCurrentToolset)
@@ -167,6 +236,7 @@ void LLToolMgr::setCurrentToolset(LLToolset* current)
         // select first tool of new toolset only if toolset changed
         mCurrentToolset->selectFirstTool();
     }
+
     // update current tool based on new toolset
     setCurrentTool( mCurrentToolset->getSelectedTool() );
 }
@@ -191,7 +261,7 @@ void LLToolMgr::setCurrentTool( LLTool* tool )
 
 LLTool* LLToolMgr::getCurrentTool()
 {
-    MASK override_mask = gKeyboard ? gKeyboard->currentMask(TRUE) : 0;
+    MASK override_mask = gKeyboard ? gKeyboard->currentMask(true) : 0;
 
     LLTool* cur_tool = NULL;
     // always use transient tools if available
@@ -333,7 +403,7 @@ void LLToolMgr::enterBuildMode(bool verify_canedit /*=false*/)
             if (gAgentCamera.getFocusOnAvatar())
             {
                 // zoom in if we're looking at the avatar
-                gAgentCamera.setFocusOnAvatar(FALSE, ANIMATE);
+                gAgentCamera.setFocusOnAvatar(false, ANIMATE);
                 gAgentCamera.setFocusGlobal(gAgent.getPositionGlobal() + 2.0 * LLVector3d(gAgent.getAtAxis()));
                 gAgentCamera.cameraZoomIn(0.666f);
                 gAgentCamera.cameraOrbitOver( 30.f * DEG_TO_RAD );
@@ -504,7 +574,7 @@ void LLToolset::selectToolByIndex( S32 index )
     }
 }
 
-BOOL LLToolset::isToolSelected( S32 index )
+bool LLToolset::isToolSelected( S32 index )
 {
     LLTool *tool = (index >= 0 && index < (S32)mToolList.size()) ? mToolList[index] : NULL;
     return (tool == mSelectedTool);

@@ -1,28 +1,11 @@
 # -*- cmake -*-
-include(Linking)
-include(Prebuilt)
-
 include_guard()
-use_prebuilt_binary(dictionaries)
 
-add_library( ll::hunspell INTERFACE IMPORTED )
-use_system_binary(hunspell)
-use_prebuilt_binary(libhunspell)
-if (WINDOWS)
-    target_compile_definitions( ll::hunspell INTERFACE HUNSPELL_STATIC=1)
-    target_link_libraries( ll::hunspell INTERFACE
-        debug ${ARCH_PREBUILT_DIRS_DEBUG}/libhunspell.lib
-        optimized ${ARCH_PREBUILT_DIRS_RELEASE}/libhunspell.lib
-        )
-elseif(DARWIN)
-    target_link_libraries( ll::hunspell INTERFACE
-        debug ${ARCH_PREBUILT_DIRS_DEBUG}/libhunspell-1.7.a
-        optimized ${ARCH_PREBUILT_DIRS_RELEASE}/libhunspell-1.7.a
-        )
-elseif(LINUX)
-    target_link_libraries( ll::hunspell INTERFACE
-        debug ${ARCH_PREBUILT_DIRS_DEBUG}/libhunspell-1.7.a
-        optimized ${ARCH_PREBUILT_DIRS_RELEASE}/libhunspell-1.7.a
-        )
+add_library(ll::hunspell INTERFACE IMPORTED)
+
+if(NOT AL_USE_NSSPELLCHECKER AND NOT AL_USE_WINSPELLCHECK)
+  find_package(PkgConfig REQUIRED)
+
+  pkg_check_modules(hunspell REQUIRED IMPORTED_TARGET GLOBAL hunspell)
+  target_link_libraries(ll::hunspell INTERFACE PkgConfig::hunspell)
 endif()
-target_include_directories( ll::hunspell SYSTEM INTERFACE ${LIBS_PREBUILT_DIR}/include/hunspell)

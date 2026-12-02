@@ -37,6 +37,13 @@
 
 /**
  * Constructor.
+ */
+LLPluginMessage::LLPluginMessage()
+{
+}
+
+/**
+ * Constructor.
  *
  * @param[in] p Existing message
  */
@@ -54,6 +61,14 @@ LLPluginMessage::LLPluginMessage(const LLPluginMessage &p)
 LLPluginMessage::LLPluginMessage(const std::string &message_class, const std::string &message_name)
 {
     setMessage(message_class, message_name);
+}
+
+
+/**
+ * Destructor.
+ */
+LLPluginMessage::~LLPluginMessage()
+{
 }
 
 /**
@@ -345,13 +360,9 @@ std::string LLPluginMessage::generate(void) const
 {
     std::ostringstream result;
 
-#if LL_DEBUG
     // Pretty XML may be slightly easier to deal with while debugging...
-//  LLSDSerialize::toXML(mMessage, result);
-    LLSDSerialize::toPrettyXML(mMessage, result);
-#else
-    LLSDSerialize::toXML(mMessage, result);
-#endif
+//  LLSDSerialize::toPrettyXML(mMessage, result);
+    LLSDSerialize::toBinary(mMessage, result);
 
     return result.str();
 }
@@ -367,7 +378,11 @@ int LLPluginMessage::parse(const std::string &message)
     clear();
 
     boost::iostreams::stream<boost::iostreams::array_source> input(message.data(), message.size());
-    return LLSDSerialize::fromXML(mMessage, input);
+
+    //S32 parse_result = LLSDSerialize::fromXML(mMessage, input);
+    S32 parse_result = LLSDSerialize::fromBinary(mMessage, input, LLSDSerialize::SIZE_UNLIMITED);
+
+    return (int)parse_result;
 }
 
 
@@ -377,6 +392,15 @@ int LLPluginMessage::parse(const std::string &message)
 LLPluginMessageListener::~LLPluginMessageListener()
 {
     // TODO: should listeners have a way to ensure they're removed from dispatcher lists when deleted?
+}
+
+
+/**
+ * Destructor
+ */
+LLPluginMessageDispatcher::~LLPluginMessageDispatcher()
+{
+
 }
 
 /**

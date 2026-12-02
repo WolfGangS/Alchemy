@@ -31,8 +31,6 @@
 #include "v3math.h"
 #include "llvector4a.h"
 #include <vector>
-#include "fix_macros.h"
-#include <boost/pool/pool.hpp>
 
 #define OCT_ERRS LL_WARNS("OctreeErrors")
 
@@ -74,9 +72,12 @@ template <class T, typename T_PTR>
 class LLOctreeTraveler
 {
 public:
-    virtual ~LLOctreeTraveler() = default;
     virtual void traverse(const LLOctreeNode<T, T_PTR>* node);
     virtual void visit(const LLOctreeNode<T, T_PTR>* branch) = 0;
+
+protected:
+    // As traverse(), with each node's children taken nearest `eye` first.
+    void traverseNearFirst(const LLOctreeNode<T, T_PTR>* node, const LLVector4a& eye);
 };
 
 template <class T, typename T_PTR>
@@ -89,7 +90,6 @@ public:
 template <class T, typename T_PTR>
 class alignas(16) LLOctreeNode : public LLTreeNode<T>
 {
-    LL_ALIGN_NEW
 public:
 
     typedef LLOctreeTraveler<T, T_PTR>                          oct_traveler;
@@ -227,16 +227,15 @@ public:
     {
         const LLVector4a& pos = data->getPositionGroup();
 
-        LLVector4Logical gt = pos.greaterThan(center);
-
-        LLVector4a up;
-        up = _mm_and_ps(size, gt);
+        const LLVector4Logical gt = pos.greaterThan(center);
 
         LLVector4a down;
-        down = _mm_andnot_ps(gt, size);
+        down.setNeg(size);
 
-        center.add(up);
-        center.sub(down);
+        LLVector4a step;
+        step.setSelectWithMask(gt, size, down);
+
+        center.add(step);
     }
 
     void accept(oct_traveler* visitor)              { visitor->visit(this); }
@@ -252,6 +251,8 @@ public:
     U32 getChildCount() const                       { return mChildCount; }
     oct_node* getChild(U32 index)                   { return mChild[index]; }
     const oct_node* getChild(U32 index) const       { return mChild[index]; }
+    /// The index of the child in `octant`, or NO_CHILD_NODES.
+    U8 getChildIndex(U8 octant) const               { return mChildMap[octant]; }
     child_list& getChildren()                       { return mChild; }
     const child_list& getChildren() const           { return mChild; }
 
@@ -325,8 +326,16 @@ public:
         //is it here?
         if (isInside(data->getPositionGroup()))
         {
-            if ((((getElementCount() < gOctreeMaxCapacity || getSize()[0] <= gOctreeMinSize) && contains(data->getBinRadius())) ||
-                (data->getBinRadius() > getSize()[0] && parent && parent->getElementCount() >= gOctreeMaxCapacity)))
+            // It belongs here where its size is this node's, or where it is too big for this node and the node of its
+            // size, the parent, is full -- and either way, where this node has room. A node full of elements too big
+            // for it gives the next to a child in turn, so that no node that can still split holds more than
+            // gOctreeMaxCapacity: one at the minimum size, or within twice it, where a child would sit at its own
+            // centre (below), takes what comes. One that did not, of the small static prims a dense build crowds into
+            // a few metres, made a group with more faces than its rebuild draws (LLVolumeGeometryManager's
+            // MAX_FACE_COUNT).
+            const bool room = getElementCount() < gOctreeMaxCapacity || getSize()[0] <= gOctreeMinSize;
+            if (room && (contains(data->getBinRadius()) ||
+                         (data->getBinRadius() > getSize()[0] && parent && parent->getElementCount() >= gOctreeMaxCapacity)))
             { //it belongs here
                 mData.push_back(data);
                 data->setBinIndex(getElementCount() - 1);
@@ -398,6 +407,28 @@ public:
                 child->insert(data);
             }
         }
+        else if (parent)
+        {
+            //it's not in here, give it to the root
+            OCT_ERRS << "Octree insertion failed, starting over from root!" << LL_ENDL;
+
+            oct_node* node = this;
+
+            while (parent)
+            {
+                node = parent;
+                parent = node->getOctParent();
+            }
+
+            node->insert(data);
+        }
+        else
+        {
+            // It's not in here, and we are root.
+            // LLOctreeRoot::insert() should have expanded
+            // root by now, something is wrong
+            OCT_ERRS << "Octree insertion failed! Root expansion failed." << LL_ENDL;
+        }
 
         return false;
     }
@@ -434,7 +465,7 @@ public:
 
         S32 i = data->getBinIndex();
 
-        if (i >= 0 && i < getElementCount())
+        if (i >= 0 && i < (S32)getElementCount())
         {
             if (mData[i] == data)
             { //found it
@@ -529,7 +560,7 @@ public:
         }
     }
 
-    void addChild(oct_node* child, BOOL silent = FALSE)
+    void addChild(oct_node* child, bool silent = false)
     {
 #if LL_OCTREE_PARANOIA_CHECK
 
@@ -572,7 +603,7 @@ public:
         }
     }
 
-    void removeChild(S32 index, BOOL destroy = FALSE)
+    void removeChild(S32 index, bool destroy = false)
     {
         for (U32 i = 0; i < this->getListenerCount(); i++)
         {
@@ -619,7 +650,7 @@ public:
         {
             if (getChild(i) == node)
             {
-                removeChild(i, TRUE);
+                removeChild(i, true);
                 return;
             }
         }
@@ -688,7 +719,7 @@ public:
             //(don't notify listeners of addition)
             for (U32 i = 0; i < child->getChildCount(); i++)
             {
-                this->addChild(child->getChild(i), TRUE);
+                this->addChild(child->getChild(i), true);
             }
 
             //destroy child
@@ -704,7 +735,7 @@ public:
     // LLOctreeRoot::insert
     bool insert(T* data) override
     {
-        if (data == NULL)
+        if (data == nullptr)
         {
             OCT_ERRS << "!!! INVALID ELEMENT ADDED TO OCTREE ROOT !!!" << LL_ENDL;
             return false;
@@ -823,6 +854,36 @@ void LLOctreeTraveler<T, T_PTR>::traverse(const LLOctreeNode<T, T_PTR>* node)
     for (U32 i = 0; i < node->getChildCount(); i++)
     {
         traverse(node->getChild(i));
+    }
+}
+
+// The children in order of their octant's offset from the eye's, the one the eye is in first. Octant o ^ k lies
+// across the splits k's bits name, and a ray from the eye crosses each split at most once, so a child can only hide
+// one whose offset holds every bit of its own and more: a larger offset, visited later. The child map gives each
+// octant's child directly, so the order needs no sort.
+template <class T, typename T_PTR>
+void LLOctreeTraveler<T, T_PTR>::traverseNearFirst(const LLOctreeNode<T, T_PTR>* node, const LLVector4a& eye)
+{
+    node->accept(this);
+
+    const U32 count = node->getChildCount();
+    if (count < 2)
+    {
+        if (count == 1)
+        {
+            traverse(node->getChild(0));
+        }
+        return;
+    }
+
+    const U8 eye_octant = node->getOctant(eye);
+    for (U8 offset = 0; offset < 8; ++offset)
+    {
+        const U8 index = node->getChildIndex(eye_octant ^ offset);
+        if (index != LLOctreeNode<T, T_PTR>::NO_CHILD_NODES)
+        {
+            traverse(node->getChild(index));
+        }
     }
 }
 

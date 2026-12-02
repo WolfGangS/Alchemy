@@ -58,7 +58,7 @@ LLReliablePacket::LLReliablePacket(
     else
     {
         mRetries = 0;
-        mPingBasedRetry = TRUE;
+        mPingBasedRetry = true;
         mTimeout = F32Seconds(0.f);
         mCallback = NULL;
         mCallbackData = NULL;
@@ -66,9 +66,13 @@ LLReliablePacket::LLReliablePacket(
     }
 
     mExpirationTime = (F64Seconds)totalTime() + mTimeout;
-    U32 buf_packet_id = 0U;
-    memcpy(&buf_packet_id, buf_ptr + PHL_PACKET_ID, sizeof(buf_packet_id));
-    mPacketID = ntohl(buf_packet_id);
+    // Read the 4 packet-id bytes from the U8 buffer via memcpy rather
+    // than aliasing them as U32 (strict-aliasing UB).
+    {
+        U32 packet_id_net;
+        std::memcpy(&packet_id_net, &buf_ptr[PHL_PACKET_ID], sizeof(U32));
+        mPacketID = ntohl(packet_id_net);
+    }
 
     mSocket = socket;
     if (mRetries)

@@ -6,6 +6,9 @@
  * Second Life Viewer Source Code
  * Copyright (C) 2010, Linden Research, Inc.
  *
+ * Alchemy Viewer Source Code
+ * Copyright © 2026, Rye <rye@alchemyviewer.org>
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation;
@@ -27,14 +30,24 @@
 #include "llviewerprecompiledheaders.h"
 
 #include "pipeline.h"
+#include <algorithm>
+#include <sstream>
+
+#include <fmt/format.h>
 
 // library includes
-#include "alglmath.h"
+#include "llimagebmp.h"
+#include "llimagejpeg.h"
+#include "llimagepng.h"
+#include "llimagetga.h"
+#include "llimagewebp.h"
 #include "llaudioengine.h" // For debugging.
+#include "llavatarappearancedefines.h"
 #include "llerror.h"
+#include "llfocusmgr.h"
 #include "llviewercontrol.h"
-#include "llfasttimer.h"
 #include "llfontgl.h"
+#include "llfonttextcache.h"
 #include "llnamevalue.h"
 #include "llpointer.h"
 #include "llprimitive.h"
@@ -43,6 +56,18 @@
 #include "v3color.h"
 #include "llui.h"
 #include "llglheaders.h"
+#include "alcompact.h"
+#include "aldepthbounds.h"
+#include "allightmapblur.h"
+#include "alrenderisolation.h"
+#include "alsamplerstate.h"
+#include "aluniformbuffer.h"
+#include "alwhitebalancesolver.h"
+#include "alcurvemodel.h"
+#include "alfarplane.h"
+#include "alfarplaneoverlay.h"
+#include "alselectionoutline.h"
+#include "alwaterstencil.h"
 #include "llrender.h"
 #include "llstartup.h"
 #include "llwindow.h"   // swapBuffers()
@@ -62,7 +87,9 @@
 #include "lldrawpoolwater.h"
 #include "llface.h"
 #include "llfeaturemanager.h"
+#include "llfetchedgltfmaterial.h"
 #include "llfloatertelehub.h"
+#include "llgltfmaterialpreviewmgr.h"
 #include "llfloaterreg.h"
 #include "llhudmanager.h"
 #include "llhudnametag.h"
@@ -72,7 +99,6 @@
 #include "llpipelinelistener.h"
 #include "llresmgr.h"
 #include "llselectmgr.h"
-#include "llsky.h"
 #include "lltracker.h"
 #include "lltool.h"
 #include "lltoolmgr.h"
@@ -86,12 +112,9 @@
 #include "llviewerwindow.h" // For getSpinAxis
 #include "llvoavatarself.h"
 #include "llvocache.h"
-#include "llvosky.h"
-#include "llvowlsky.h"
 #include "llvotree.h"
 #include "llvovolume.h"
 #include "llvosurfacepatch.h"
-#include "llvowater.h"
 #include "llvotree.h"
 #include "llvopartgroup.h"
 #include "llworld.h"
@@ -113,7 +136,7 @@
 #include "llscenemonitor.h"
 #include "llprogressview.h"
 #include "llcleanup.h"
-#include "gltfscenemanager.h"
+#include "lutcube.h"
 // [RLVa:KB] - Checked: RLVa-2.0.0
 #include "llvisualeffect.h"
 #include "rlvactions.h"
@@ -123,27 +146,39 @@
 #include "llenvironment.h"
 #include "llsettingsvo.h"
 
-#include "SMAA/AreaTex.h"
-#include "SMAA/SearchTex.h"
-#include "llimagepng.h"
+#include "SMAAAreaTex.h"
+#include "SMAASearchTex.h"
+#include "llerror.h"
 
-extern BOOL gSnapshot;
+#if LL_CLANG
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wunused-variable"
+#elif LL_GNUC
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wrestrict"
+#endif
+#ifndef LL_WINDOWS
+#define A_GCC 1
+#endif
+#define A_CPU 1
+#include "app_settings/shaders/class1/deferred/CASF.glsl" // This is also C++
+#if LL_CLANG
+#pragma clang diagnostic pop
+#elif LL_GNUC
+#pragma GCC diagnostic pop
+#endif
+
+extern bool gSnapshot;
 bool gShiftFrame = false;
 
 //cached settings
 bool LLPipeline::WindLightUseAtmosShaders;
 bool LLPipeline::RenderDeferred;
 F32 LLPipeline::RenderDeferredSunWash;
-U32 LLPipeline::RenderFSAASamples;
-U32 LLPipeline::RenderResolutionDivisor;
-// [SL:KB] - Patch: Settings-RenderResolutionMultiplier | Checked: Catznip-5.4
-F32 LLPipeline::RenderResolutionMultiplier;
-// [/SL:KB]
-bool LLPipeline::RenderUIBuffer;
-S32 LLPipeline::RenderShadowDetail;
 S32 LLPipeline::RenderShadowSplits;
-bool LLPipeline::RenderDeferredSSAO;
-F32 LLPipeline::RenderShadowResolutionScale;
 bool LLPipeline::RenderDelayCreation;
 bool LLPipeline::RenderAnimateRes;
 bool LLPipeline::FreezeTime;
@@ -166,16 +201,10 @@ F32 LLPipeline::RenderGlowMaxExtractAlpha;
 F32 LLPipeline::RenderGlowWarmthAmount;
 LLVector3 LLPipeline::RenderGlowLumWeights;
 LLVector3 LLPipeline::RenderGlowWarmthWeights;
-S32 LLPipeline::RenderGlowResolutionPow;
 S32 LLPipeline::RenderGlowIterations;
 F32 LLPipeline::RenderGlowWidth;
 F32 LLPipeline::RenderGlowStrength;
-bool LLPipeline::RenderGlowNoise;
 bool LLPipeline::RenderDepthOfField;
-bool LLPipeline::RenderDepthOfFieldNearBlur;
-bool LLPipeline::RenderDepthOfFieldInEditMode;
-bool LLPipeline::RenderFocusPointLocked;
-bool LLPipeline::RenderFocusPointFollowsPointer;
 F32 LLPipeline::CameraFocusTransitionTime;
 F32 LLPipeline::CameraFNumber;
 F32 LLPipeline::CameraFocalLength;
@@ -186,8 +215,6 @@ F32 LLPipeline::RenderSSAOScale;
 U32 LLPipeline::RenderSSAOMaxScale;
 F32 LLPipeline::RenderSSAOFactor;
 LLVector3 LLPipeline::RenderSSAOEffect;
-F32 LLPipeline::RenderShadowOffsetError;
-F32 LLPipeline::RenderShadowBiasError;
 F32 LLPipeline::RenderShadowOffset;
 F32 LLPipeline::RenderShadowBias;
 F32 LLPipeline::RenderSpotShadowOffset;
@@ -207,7 +234,6 @@ bool LLPipeline::CameraOffset;
 F32 LLPipeline::CameraMaxCoF;
 F32 LLPipeline::CameraDoFResScale;
 F32 LLPipeline::RenderAutoHideSurfaceAreaLimit;
-bool LLPipeline::RenderScreenSpaceReflections;
 S32 LLPipeline::RenderScreenSpaceReflectionIterations;
 F32 LLPipeline::RenderScreenSpaceReflectionRayStep;
 F32 LLPipeline::RenderScreenSpaceReflectionDistanceBias;
@@ -215,13 +241,8 @@ F32 LLPipeline::RenderScreenSpaceReflectionDepthRejectBias;
 F32 LLPipeline::RenderScreenSpaceReflectionAdaptiveStepMultiplier;
 S32 LLPipeline::RenderScreenSpaceReflectionGlossySamples;
 S32 LLPipeline::RenderBufferVisualization;
-bool LLPipeline::RenderMirrors;
 S32 LLPipeline::RenderHeroProbeUpdateRate;
 S32 LLPipeline::RenderHeroProbeConservativeUpdateMultiplier;
-F32 LLPipeline::RenderNormalMapScale;
-LLTrace::EventStatHandle<S64> LLPipeline::sStatBatchSize("renderbatchsize");
-
-const U32 LLPipeline::MAX_BAKE_WIDTH = 1024;
 
 const F32 BACKLIGHT_DAY_MAGNITUDE_OBJECT = 0.1f;
 const F32 BACKLIGHT_NIGHT_MAGNITUDE_OBJECT = 0.08f;
@@ -229,27 +250,28 @@ const F32 ALPHA_BLEND_CUTOFF = 0.598f;
 const F32 DEFERRED_LIGHT_FALLOFF = 0.5f;
 const U32 DEFERRED_VB_MASK = LLVertexBuffer::MAP_VERTEX | LLVertexBuffer::MAP_TEXCOORD0 | LLVertexBuffer::MAP_TEXCOORD1;
 
+// The exposure meter. The grid's size is fixed so its cost does not grow with the window;
+// luminanceF.glsl box-filters each texel's patch of the scene whatever the patch's size. The
+// histogram's 64 bins span log2 luminance -16 to +12 (BINS in exposureHistogramV.glsl and
+// exposureF.glsl), and the exposure puts the metered mean at middle grey.
+constexpr U32 EXPOSURE_METER_WIDTH = ALRenderResourcePlan::EXPOSURE_METER_WIDTH;
+constexpr U32 EXPOSURE_METER_HEIGHT = ALRenderResourcePlan::EXPOSURE_METER_HEIGHT;
+constexpr U32 EXPOSURE_HISTOGRAM_BINS = ALRenderResourcePlan::EXPOSURE_HISTOGRAM_BINS;
+constexpr F32 EXPOSURE_HISTOGRAM_MIN_EV = -16.f;
+constexpr F32 EXPOSURE_HISTOGRAM_MAX_EV = 12.f;
+constexpr F32 EXPOSURE_KEY = 0.18f;
+
 extern S32 gBoxFrame;
-//extern BOOL gHideSelectedObjects;
-extern BOOL gDisplaySwapBuffers;
-extern BOOL gDebugGL;
-extern BOOL gCubeSnapshot;
-extern BOOL gSnapshotNoPost;
+extern bool gDisplaySwapBuffers;
+extern bool gDebugGL;
+extern bool gCubeSnapshot;
+extern bool gSnapshotNoPost;
 
 bool    gAvatarBacklight = false;
 
 bool    gDebugPipeline = false;
 LLPipeline gPipeline;
 const LLMatrix4a* gGLLastMatrix = NULL;
-
-static LLStaticHashedString sTint("tint");
-static LLStaticHashedString sAmbiance("ambiance");
-static LLStaticHashedString sAlphaScale("alpha_scale");
-static LLStaticHashedString sDelta("delta");
-static LLStaticHashedString sDistFactor("dist_factor");
-static LLStaticHashedString sKern("kern");
-static LLStaticHashedString sKernScale("kern_scale");
-static LLStaticHashedString sSmaaRTMetrics("SMAA_RT_METRICS");
 
 //----------------------------------------
 
@@ -260,6 +282,8 @@ LLVertexBuffer* ll_create_cube_vb(U32 type_mask);
 
 void display_update_camera();
 //----------------------------------------
+
+S32     LLPipeline::sCompiles = 0;
 
 bool    LLPipeline::sPickAvatar = true;
 bool    LLPipeline::sDynamicLOD = true;
@@ -283,10 +307,8 @@ bool    LLPipeline::sNoAlpha = false;
 bool    LLPipeline::sUseFarClip = true;
 bool    LLPipeline::sShadowRender = false;
 bool    LLPipeline::sRenderGlow = false;
-bool    LLPipeline::sReflectionRender = false;
-bool    LLPipeline::sDistortionRender = false;
 bool    LLPipeline::sImpostorRender = false;
-bool    LLPipeline::sImpostorRenderAlphaDepthPass = false;
+bool    LLPipeline::sCutoutRender = false;
 bool    LLPipeline::sUnderWaterRender = false;
 bool    LLPipeline::sTextureBindTest = false;
 bool    LLPipeline::sRenderAttachedLights = true;
@@ -302,73 +324,63 @@ bool    LLPipeline::sRenderTextures = true;
 // [RLVa:KB] - @setsphere
 bool    LLPipeline::sUseDepthTexture = false;
 // [/RLVa:KB]
+bool    LLPipeline::sScopeCapture = false;
+bool    LLPipeline::sGradeBypass = false;
+U32     LLPipeline::sGradeBypassMask = 0;
+
+// static
+bool LLPipeline::isMainWorldPass()
+{
+    return !sShadowRender && !sImpostorRender && !sRenderingHUDs && !gCubeSnapshot
+        && LLViewerCamera::sCurCameraID == LLViewerCamera::CAMERA_WORLD;
+}
+
+// static
+bool LLPipeline::suppressesLensAndPrintEffects()
+{
+    return gSnapshotNoPost || sCutoutRender;
+}
 
 // EventHost API LLPipeline listener.
 static LLPipelineListener sPipelineListener;
 
 static LLCullResult* sCull = NULL;
 
-void validate_framebuffer_object();
-
-// Add color attachments for deferred rendering
-// target -- RenderTarget to add attachments to
-bool addDeferredAttachments(LLRenderTarget& target, bool for_impostor = false)
+// The colour attachments after the first that the main G-buffer has, in its formats: an avatar's impostor holds the
+// G-buffer's channels (generateImpostor).
+bool addDeferredAttachments(LLRenderTarget& target)
 {
-    bool valid = true
-        && target.addColorAttachment(GL_RGBA) // frag-data[1] specular OR PBR ORM
-        && target.addColorAttachment(GL_RGBA16F)                              // frag_data[2] normal+fogmask, See: class1\deferred\materialF.glsl & softenlight
-        && target.addColorAttachment(GL_RGB16F);                  // frag_data[3] PBR emissive OR material env intensity
-    return valid;
-}
-
-glh::matrix4f gl_ortho(GLfloat left, GLfloat right, GLfloat bottom, GLfloat top, GLfloat znear, GLfloat zfar)
-{
-    glh::matrix4f ret(
-        2.f/(right-left), 0.f, 0.f, -(right+left)/(right-left),
-        0.f, 2.f/(top-bottom), 0.f, -(top+bottom)/(top-bottom),
-        0.f, 0.f, -2.f/(zfar-znear),  -(zfar+znear)/(zfar-znear),
-        0.f, 0.f, 0.f, 1.f);
-
-    return ret;
-}
-
-glh::matrix4f gl_perspective(GLfloat fovy, GLfloat aspect, GLfloat zNear, GLfloat zFar)
-{
-    GLfloat f = 1.f/tanf(DEG_TO_RAD*fovy/2.f);
-
-    return glh::matrix4f(f/aspect, 0, 0, 0,
-                         0, f, 0, 0,
-                         0, 0, (zFar+zNear)/(zNear-zFar), (2.f*zFar*zNear)/(zNear-zFar),
-                         0, 0, -1.f, 0);
-}
-
-glh::matrix4f gl_lookat(LLVector3 eye, LLVector3 center, LLVector3 up)
-{
-    LLVector3 f = center-eye;
-    f.normVec();
-    up.normVec();
-    LLVector3 s = f % up;
-    LLVector3 u = s % f;
-
-    return glh::matrix4f(s[0], s[1], s[2], 0,
-                      u[0], u[1], u[2], 0,
-                      -f[0], -f[1], -f[2], 0,
-                      0, 0, 0, 1);
-
+    const std::optional<ALRenderTargetDesc>& gbuffer = gPipeline.resourcePlan().desc(ALRenderResourcePlan::Id::MainGBuffer);
+    if (!gbuffer)
+    {
+        return false;
+    }
+    for (U32 attachment = 1; attachment < gbuffer->colorCount(); ++attachment)
+    {
+        if (!target.addColorAttachment(gbuffer->color[attachment]))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 LLPipeline::LLPipeline() :
     mBackfaceCull(false),
     mMatrixOpCount(0),
     mTextureMatrixOps(0),
+    mTextureMatrixOpsShadow(0),
+    mTextureMatrixOpsProbe(0),
+    mTextureMatrixOpsIdentity(0),
     mNumVisibleNodes(0),
+    mNumVisibleFaces(0),
     mPoissonOffset(0),
+
     mInitialized(false),
     mShadersLoaded(false),
     mRenderDebugFeatureMask(0),
     mRenderDebugMask(0),
     mOldRenderDebugMask(0),
-    mMeshDirtyQueryObject(0),
     mGroupQ1Locked(false),
     mResetVertexBuffers(false),
     mLastRebuildPool(NULL),
@@ -377,15 +389,40 @@ LLPipeline::LLPipeline() :
 {
     mNoiseMap = 0;
     mTrueNoiseMap = 0;
-    mLightFunc = 0;
-    mAreaMap      = 0;
-    mSearchMap    = 0;
-    mSampleMap    = 0;
 
     for(U32 i = 0; i < 8; i++)
     {
         mHWLightColors[i] = LLColor4::black;
     }
+
+#if !LL_RELEASE_FOR_DOWNLOAD
+    // Register the Deferred block's expected std140 layout for debug validation at shader
+    // load, offsetof()-derived from the very struct packDeferredUBO writes -- llrender carries
+    // no hand-copied offset table that can drift from it. shadow_matrix/ssao_effect_mat must
+    // introspect COLUMN-major (see DeferredUBOData). Registered here because gPipeline is a
+    // global: this runs during static init, before any shader load.
+#define LL_DEFERRED_LAYOUT(name_lit, m, is_matrix) \
+    { -1, name_lit, (U32)offsetof(DeferredUBOData, m), is_matrix }
+    LLGLSLShader::registerEngineBlockLayout("Deferred",
+    {
+        LL_DEFERRED_LAYOUT("shadow_matrix[0]",   shadow_matrix,      true),
+        LL_DEFERRED_LAYOUT("ssao_effect_mat",    ssao_effect_mat,    true),
+        LL_DEFERRED_LAYOUT("shadow_clip",        shadow_clip,        false),
+        LL_DEFERRED_LAYOUT("shadow_res",         shadow_res,         false),
+        LL_DEFERRED_LAYOUT("proj_shadow_res",    proj_shadow_res,    false),
+        LL_DEFERRED_LAYOUT("shadow_bias",        shadow_bias,        false),
+        LL_DEFERRED_LAYOUT("shadow_offset",      shadow_offset,      false),
+        LL_DEFERRED_LAYOUT("spot_shadow_bias",   spot_shadow_bias,   false),
+        LL_DEFERRED_LAYOUT("spot_shadow_offset", spot_shadow_offset, false),
+        LL_DEFERRED_LAYOUT("ssao_radius",        ssao_radius,        false),
+        LL_DEFERRED_LAYOUT("ssao_max_radius",    ssao_max_radius,    false),
+        LL_DEFERRED_LAYOUT("ssao_factor",        ssao_factor,        false),
+        LL_DEFERRED_LAYOUT("ssao_factor_inv",    ssao_factor_inv,    false),
+        LL_DEFERRED_LAYOUT("shadow_pcss_scale",  shadow_pcss_scale,  false),
+        LL_DEFERRED_LAYOUT("specular_exponent",  specular_exponent,  false),
+    });
+#undef LL_DEFERRED_LAYOUT
+#endif // !LL_RELEASE_FOR_DOWNLOAD
 }
 
 void LLPipeline::connectRefreshCachedSettingsSafe(const std::string name)
@@ -405,22 +442,37 @@ void LLPipeline::init()
 {
     refreshCachedSettings();
 
-    // Initialize Alchemy render stack
-    mALRenderUtil = std::make_unique<ALRenderUtil>();
-
     mRT = &mMainRT;
 
-    gOctreeMaxCapacity = gSavedSettings.getU32("OctreeMaxNodeCapacity");
-    gOctreeMinSize = gSavedSettings.getF32("OctreeMinimumNodeSize");
+    // Every target the plan names takes its name for debuggers: main.gbuffer, probe.shadow.sun0.
+    for (size_t i = 0; i < ALRenderResourcePlan::ID_COUNT; ++i)
+    {
+        if (LLRenderTarget* target = resourceTarget((ALRenderResourcePlan::Id)i))
+        {
+            target->setLabel(ALRenderResourcePlan::name((ALRenderResourcePlan::Id)i));
+        }
+    }
+    mLensDirtMap.setLabel("lens.dirt");
+    mScopeSample.setLabel("scopes.sample");
+    mReferenceStill.setLabel("reference.still");
+
+    // A node takes an element at the least, and stops splitting at a size above none: at 0 either, an insert of elements
+    // crowded together never stops descending.
+    gOctreeMaxCapacity = llmax(gSavedSettings.getU32("OctreeMaxNodeCapacity"), 1u);
+    gOctreeMinSize = llmax(gSavedSettings.getF32("OctreeMinimumNodeSize"), 0.001f);
     sDynamicLOD = gSavedSettings.getBOOL("RenderDynamicLOD");
     sRenderAttachedLights = gSavedSettings.getBOOL("RenderAttachedLights");
     sRenderAttachedParticles = gSavedSettings.getBOOL("RenderAttachedParticles");
+
+    mReflectionMapManager.refreshSettings();
 
     mInitialized = true;
 
     stop_glerror();
 
     //create render pass pools
+    getPool(LLDrawPool::POOL_WATEREXCLUSION);
+    getPool(LLDrawPool::POOL_WATER);
     getPool(LLDrawPool::POOL_ALPHA_PRE_WATER);
     getPool(LLDrawPool::POOL_ALPHA_POST_WATER);
     getPool(LLDrawPool::POOL_SIMPLE);
@@ -463,16 +515,16 @@ void LLPipeline::init()
     // disables non-object rendering (UI, sky, water, etc)
     if (gSavedSettings.getBOOL("RenderPerformanceTest"))
     {
-        gSavedSettings.setBOOL("RenderPerformanceTest", FALSE);
-        gSavedSettings.setBOOL("RenderPerformanceTest", TRUE);
+        gSavedSettings.setBOOL("RenderPerformanceTest", false);
+        gSavedSettings.setBOOL("RenderPerformanceTest", true);
     }
 
     mOldRenderDebugMask = mRenderDebugMask;
 
     mBackfaceCull = true;
 
-    // Enable features
-    LLViewerShaderMgr::instance()->setShaders();
+    // Every program and resource, from the inputs as they are now.
+    loadRenderInputs();
 
     for (U32 i = 0; i < 2; ++i)
     {
@@ -500,6 +552,24 @@ void LLPipeline::init()
         mScreenTriangleVB->unmapBuffer();
     }
 
+    {
+        // xy: the meter texel, z: 0 for its non-sky part, 1 for its sky
+        mExposureHistogramVB = new LLVertexBuffer(LLVertexBuffer::MAP_VERTEX);
+        mExposureHistogramVB->allocateBuffer(EXPOSURE_METER_WIDTH * EXPOSURE_METER_HEIGHT * 2, 0);
+        LLStrider<LLVector3> vert;
+        mExposureHistogramVB->getVertexStrider(vert);
+        U32 i = 0;
+        for (U32 y = 0; y < EXPOSURE_METER_HEIGHT; ++y)
+        {
+            for (U32 x = 0; x < EXPOSURE_METER_WIDTH; ++x)
+            {
+                vert[i++].set((F32)x, (F32)y, 0.f);
+                vert[i++].set((F32)x, (F32)y, 1.f);
+            }
+        }
+        mExposureHistogramVB->unmapBuffer();
+    }
+
     //
     // Update all settings to trigger a cached settings refresh
     //
@@ -511,17 +581,9 @@ void LLPipeline::init()
     // DEPRECATED -- connectRefreshCachedSettingsSafe("WindLightUseAtmosShaders");
     // DEPRECATED -- connectRefreshCachedSettingsSafe("RenderDeferred");
     connectRefreshCachedSettingsSafe("RenderDeferredSunWash");
-    connectRefreshCachedSettingsSafe("RenderFSAASamples");
-    connectRefreshCachedSettingsSafe("RenderResolutionDivisor");
-// [SL:KB] - Patch: Settings-RenderResolutionMultiplier | Checked: Catznip-5.4
-    connectRefreshCachedSettingsSafe("RenderResolutionMultiplier");
-// [/SL:KB]
-    connectRefreshCachedSettingsSafe("RenderUIBuffer");
-    connectRefreshCachedSettingsSafe("RenderShadowDetail");
     connectRefreshCachedSettingsSafe("RenderShadowSplits");
-    connectRefreshCachedSettingsSafe("RenderDeferredSSAO");
-    connectRefreshCachedSettingsSafe("RenderShadowResolutionScale");
     connectRefreshCachedSettingsSafe("RenderDelayCreation");
+    connectRefreshCachedSettingsSafe("RenderAnimateRes");
     connectRefreshCachedSettingsSafe("FreezeTime");
     connectRefreshCachedSettingsSafe("DebugBeaconLineWidth");
     connectRefreshCachedSettingsSafe("RenderHighlightBrightness");
@@ -542,13 +604,10 @@ void LLPipeline::init()
     connectRefreshCachedSettingsSafe("RenderGlowWarmthAmount");
     connectRefreshCachedSettingsSafe("RenderGlowLumWeights");
     connectRefreshCachedSettingsSafe("RenderGlowWarmthWeights");
-    connectRefreshCachedSettingsSafe("RenderGlowResolutionPow");
     connectRefreshCachedSettingsSafe("RenderGlowIterations");
     connectRefreshCachedSettingsSafe("RenderGlowWidth");
     connectRefreshCachedSettingsSafe("RenderGlowStrength");
-    connectRefreshCachedSettingsSafe("RenderGlowNoise");
     connectRefreshCachedSettingsSafe("RenderDepthOfField");
-    connectRefreshCachedSettingsSafe("RenderDepthOfFieldInEditMode");
     connectRefreshCachedSettingsSafe("CameraFocusTransitionTime");
     connectRefreshCachedSettingsSafe("CameraFNumber");
     connectRefreshCachedSettingsSafe("CameraFocalLength");
@@ -558,10 +617,7 @@ void LLPipeline::init()
     connectRefreshCachedSettingsSafe("RenderSSAOScale");
     connectRefreshCachedSettingsSafe("RenderSSAOMaxScale");
     connectRefreshCachedSettingsSafe("RenderSSAOFactor");
-    connectRefreshCachedSettingsSafe("RenderSSAOEffectValue");
-    connectRefreshCachedSettingsSafe("RenderSSAOEffectSat");
-    connectRefreshCachedSettingsSafe("RenderShadowOffsetError");
-    connectRefreshCachedSettingsSafe("RenderShadowBiasError");
+    connectRefreshCachedSettingsSafe("RenderSSAOEffect");
     connectRefreshCachedSettingsSafe("RenderShadowOffset");
     connectRefreshCachedSettingsSafe("RenderShadowBias");
     connectRefreshCachedSettingsSafe("RenderSpotShadowOffset");
@@ -580,7 +636,6 @@ void LLPipeline::init()
     connectRefreshCachedSettingsSafe("CameraMaxCoF");
     connectRefreshCachedSettingsSafe("CameraDoFResScale");
     connectRefreshCachedSettingsSafe("RenderAutoHideSurfaceAreaLimit");
-    connectRefreshCachedSettingsSafe("RenderScreenSpaceReflections");
     connectRefreshCachedSettingsSafe("RenderScreenSpaceReflectionIterations");
     connectRefreshCachedSettingsSafe("RenderScreenSpaceReflectionRayStep");
     connectRefreshCachedSettingsSafe("RenderScreenSpaceReflectionDistanceBias");
@@ -588,15 +643,43 @@ void LLPipeline::init()
     connectRefreshCachedSettingsSafe("RenderScreenSpaceReflectionAdaptiveStepMultiplier");
     connectRefreshCachedSettingsSafe("RenderScreenSpaceReflectionGlossySamples");
     connectRefreshCachedSettingsSafe("RenderBufferVisualization");
-    connectRefreshCachedSettingsSafe("RenderMirrors");
     connectRefreshCachedSettingsSafe("RenderHeroProbeUpdateRate");
     connectRefreshCachedSettingsSafe("RenderHeroProbeConservativeUpdateMultiplier");
-    connectRefreshCachedSettingsSafe("RenderNormalMapScale");
-    connectRefreshCachedSettingsSafe("RenderAttachedLights");
-    connectRefreshCachedSettingsSafe("RenderAttachedParticles");
-    connectRefreshCachedSettingsSafe("RenderFocusPointLocked");
-    connectRefreshCachedSettingsSafe("RenderFocusPointFollowsPointer");
-    connectRefreshCachedSettingsSafe("RenderDepthOfFieldNearBlur");
+
+    LLPointer<LLControlVariable> cntrl_ptr = gSavedSettings.getControl("CollectFontVertexBuffers");
+    if (cntrl_ptr.notNull())
+    {
+        cntrl_ptr->getCommitSignal()->connect([](LLControlVariable* control, const LLSD& value, const LLSD& previous)
+        {
+            bool enable_buffers = control->getValue().asBoolean();
+            LLFontTextCache::enableBufferCollection(enable_buffers);
+        });
+    }
+
+    cntrl_ptr = gSavedSettings.getControl("CollectUIImageVertexBuffers");
+    if (cntrl_ptr.notNull())
+    {
+        cntrl_ptr->getCommitSignal()->connect([](LLControlVariable* control, const LLSD& value, const LLSD& previous)
+        {
+            bool enable_buffers = control->getValue().asBoolean();
+            LLUIImage::enableDisplayListsCollection(enable_buffers);
+        });
+    }
+
+    gSavedSettings.getControl("RenderColorGrade")->getCommitSignal()->connect(boost::bind(&LLPipeline::setupGradingLUT, this));
+    gSavedSettings.getControl("RenderColorGradeLUT")->getCommitSignal()->connect(boost::bind(&LLPipeline::setupGradingLUT, this));
+
+    // Tone curve: a commit only marks the lookup row dirty. The bake itself
+    // runs from colorCorrect -- see bakeToneCurveLut for why not here.
+    for (S32 c = 0; c < ALToneCurveSet::CH_COUNT; ++c)
+    {
+        cntrl_ptr = gSavedSettings.getControl(ALToneCurveSet::settingName(static_cast<ALToneCurveSet::EChannel>(c)));
+        if (cntrl_ptr.notNull())
+        {
+            cntrl_ptr->getCommitSignal()->connect(
+                [this](LLControlVariable*, const LLSD&, const LLSD&) { mToneCurveLutDirty = true; });
+        }
+    }
 }
 
 LLPipeline::~LLPipeline()
@@ -608,8 +691,6 @@ void LLPipeline::cleanup()
     assertInitialized();
 
     mGroupQ1.clear() ;
-    mGroupSaveQ1.clear();
-    mMeshDirtyGroup.clear();
 
     for(pool_set_t::iterator iter = mPools.begin();
         iter != mPools.end(); )
@@ -647,8 +728,6 @@ void LLPipeline::cleanup()
     mAlphaPoolPreWater = nullptr;
     delete mAlphaPoolPostWater;
     mAlphaPoolPostWater = nullptr;
-    delete mSkyPool;
-    mSkyPool = NULL;
     delete mTerrainPool;
     mTerrainPool = NULL;
     delete mWaterPool;
@@ -661,11 +740,11 @@ void LLPipeline::cleanup()
     mGlowPool = NULL;
     delete mBumpPool;
     mBumpPool = NULL;
-    // don't delete wl sky pool it was handled above in the for loop
-    //delete mWLSkyPool;
-    mWLSkyPool = NULL;
+    delete mWaterExclusionPool;
+    mWaterExclusionPool = nullptr;
 
-    releaseGLBuffers();
+    releaseAllGLResources();
+    mSky.cleanup();
 
     mFaceSelectImagep = NULL;
 
@@ -677,10 +756,9 @@ void LLPipeline::cleanup()
 
     mDeferredVB = NULL;
     mScreenTriangleVB = nullptr;
+    mExposureHistogramVB = nullptr;
 
     mCubeVB = NULL;
-
-    mALRenderUtil.reset();
 
     mReflectionMapManager.cleanup();
     mHeroProbeManager.cleanup();
@@ -696,344 +774,667 @@ void LLPipeline::destroyGL()
 
     resetDrawOrders();
 
-    releaseGLBuffers();
+    releaseAllGLResources();
+}
 
-    if (mMeshDirtyQueryObject)
+void LLPipeline::markRenderInputsDirty(ALRenderInputRequests::Change change)
+{
+    mRenderInputRequests.mark(change);
+}
+
+void LLPipeline::applyRenderInputs()
+{
+    // A frame starts here, with every transient target the last one acquired back in the pool. Debug GL poisons each
+    // as it is released, and names each for whoever acquires it. Nothing is trimmed until the user is logged in: the
+    // login's frames draw no world, and the world's first frame takes what the reconcile readied for it rather than
+    // building it mid-pass.
+    mTransientTargets.setValidation(gDebugGL);
+    mTransientTargets.holdTrimming(LLStartUp::getStartupState() < STATE_STARTED);
+    mTransientTargets.beginFrame();
+    if (mTransientTargets.namesRecorded())
     {
-        glDeleteQueries(1, &mMeshDirtyQueryObject);
-        mMeshDirtyQueryObject = 0;
+        LL_INFOS("RenderResources") << "Transient targets over the frame after the reconcile, "
+                                    << (mTransientTargets.lastFrame().mBytes >> 20) << " MiB:\n"
+                                    << mTransientTargets.describe() << LL_ENDL;
+    }
+
+    // Nothing is applied to resources that are not there. Before the pipeline's first load, and while a context is
+    // lost, the load that comes next (loadRenderInputs) applies whatever was marked until then.
+    if (!mInitialized || !mGLResourcesLive)
+    {
+        return;
+    }
+    if (const std::optional<ALRenderInputRequests::Application> taken = mRenderInputRequests.take())
+    {
+        applyRenderInputs(*taken);
     }
 }
 
-void LLPipeline::requestResizeScreenTexture()
+void LLPipeline::loadRenderInputs()
 {
-    gResizeScreenTexture = TRUE;
+    ALRenderInputRequests::Application taken = mRenderInputRequests.take().value_or(ALRenderInputRequests::Application{});
+    taken.mRebuildPrograms = true;
+    applyRenderInputs(taken);
 }
 
-void LLPipeline::requestResizeShadowTexture()
+void LLPipeline::applyRenderInputs(const ALRenderInputRequests::Application& taken)
 {
-    gResizeShadowTexture = TRUE;
-}
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
+    using Programs = ALRenderApplication::Programs;
 
-void LLPipeline::resizeShadowTexture()
-{
-    releaseSunShadowTargets();
-    releaseSpotShadowTargets();
-    allocateShadowBuffer(mRT->width, mRT->height);
-    gResizeShadowTexture = FALSE;
-}
+    latchRenderInputs();
 
-void LLPipeline::resizeScreenTexture()
-{
-    if (gPipeline.shadersLoaded())
+    LLViewerShaderMgr* shaders = LLViewerShaderMgr::instance();
+    const ALRenderApplication steps = ALRenderApplication::make(
+        taken.mRebuildPrograms, mShadersLoaded ? std::optional<ALShaderInputs>(shaders->inputs()) : std::nullopt,
+        mLatchedShaderInputs, mGLResourcesLive ? std::optional<ALRenderResourceInputs>(mRequestedInputs) : std::nullopt,
+        mLatchedInputs);
+    if (steps.idle())
     {
-        GLuint resX = gViewerWindow->getWorldViewWidthRaw();
-        GLuint resY = gViewerWindow->getWorldViewHeightRaw();
+        return;
+    }
 
-// [SL:KB] - Patch: Settings-RenderResolutionMultiplier | Checked: Catznip-5.4
-        GLuint scaledResX = resX;
-        GLuint scaledResY = resY;
-        if ( (RenderResolutionDivisor > 1) && (RenderResolutionDivisor < resX) && (RenderResolutionDivisor < resY) )
-        {
-            scaledResX /= RenderResolutionDivisor;
-            scaledResY /= RenderResolutionDivisor;
-        }
-        else if (RenderResolutionMultiplier != 1.f)
-        {
-            scaledResX *= RenderResolutionMultiplier;
-            scaledResY *= RenderResolutionMultiplier;
-        }
-// [/SL:KB]
+    mApplyingChanges = taken.mChanges;
+    const bool reload = steps.mPrograms != Programs::Kept;
+    // Programs first: the resources' plan takes the normal layout and the depth convention they compile for.
+    if (reload && !shaders->setShaders(mLatchedShaderInputs, steps))
+    {
+        mApplyingChanges = 0;
+        return;
+    }
+    if (steps.mReconcile)
+    {
+        rebuildGLBuffers(mLatchedInputs, reload             ? RebuildCause::ShaderReload
+                                         : taken.mSkipFrame ? RebuildCause::Resize
+                                                            : RebuildCause::Setting);
+    }
+    else if (reload)
+    {
+        programsReloaded();
+    }
+    mApplyingChanges = 0;
+}
 
-//      if (gResizeScreenTexture || (resX != mRT->screen.getWidth()) || (resY != mRT->screen.getHeight()))
-// [SL:KB] - Patch: Settings-RenderResolutionMultiplier | Checked: Catznip-5.4
-        if (gResizeScreenTexture || (scaledResX != mRT->screen.getWidth()) || (scaledResY != mRT->screen.getHeight()))
-// [/SL:KB]
+bool LLPipeline::beginSizeOverride(U32 width, U32 height)
+{
+    llassert(!mRenderInputRequests.overriding());
+    mRenderInputRequests.overrideBegins();
+
+    ALRenderResourceInputs requested = mLatchedInputs;
+    requested.mWidth  = width;
+    requested.mHeight = height;
+    // The size the last snapshot built, which its end left in place: a 360 capture's next face.
+    if (mGLResourcesLive && requested == mRequestedInputs)
+    {
+        return mResourcesFullSize;
+    }
+    return rebuildGLBuffers(requested, RebuildCause::Snapshot);
+}
+
+void LLPipeline::endSizeOverride()
+{
+    mRenderInputRequests.overrideEnds();
+}
+
+void LLPipeline::latchRenderInputs()
+{
+    mLatchedShaderInputs = shaderInputsFromSettings();
+    mLatchedInputs       = resourceInputsFromSettings(mLatchedShaderInputs);
+
+    sReflectionProbesEnabled = mLatchedInputs.mProbes;
+    sRenderTransparentWater  = mLatchedInputs.mTransparentWater;
+
+    mMaxFramesAhead  = gSavedSettings.getU32("AlchemyRenderMaxFramesAhead");
+    mPacingSlackWork = gSavedSettings.getBOOL("AlchemyRenderPacingSlackWork");
+    // Where the GPU writes the query results, which is where a fence's poll waits on the driver's own thread.
+    gGL.frameFences().setStamps(gSavedSettings.getBOOL("AlchemyRenderFrameStamps") && gGLManager.mWritesQueryResults);
+    gGL.stagingRing().setEnabled(gSavedSettings.getBOOL("AlchemyRenderStagedUploads"));
+    gGL.queries().setMinResultAge(gSavedSettings.getU32("AlchemyRenderQueryResultAge"));
+}
+
+const ALShaderInputs& LLPipeline::shaderInputs() const
+{
+    return LLViewerShaderMgr::instance()->inputs();
+}
+
+// static
+void LLPipeline::scaleToRenderResolution(U32& resX, U32& resY)
+{
+    ALRenderResourceInputs::scaleToRenderResolution(resX, resY, gPipeline.mLatchedInputs.mResolutionDivisor,
+                                                    gPipeline.mLatchedInputs.mResolutionMultiplier);
+}
+
+LLRenderTarget* LLPipeline::resourceTarget(ALRenderResourcePlan::Id id)
+{
+    using Plan = ALRenderResourcePlan;
+    using Id   = Plan::Id;
+    using Slot = Plan::Slot;
+
+    // The pool's, acquired by the passes that use them.
+    if (Plan::isTransient(id))
+    {
+        return nullptr;
+    }
+
+    if (const std::optional<Plan::Pack> pack = Plan::packOf(id))
+    {
+        RenderTargetPack& rt = *pack == Plan::Pack::Main ? mMainRT : (*pack == Plan::Pack::Probe ? mAuxillaryRT : mHeroProbeRT);
+        const Slot slot = Plan::slotOf(id);
+        switch (slot)
         {
-            releaseScreenBuffers();
-            releaseSunShadowTargets();
-            releaseSpotShadowTargets();
-            allocateScreenBuffer(resX,resY);
-            gResizeScreenTexture = FALSE;
+            case Slot::GBuffer:  return &rt.deferredScreen;
+            case Slot::Screen:   return &rt.screen;
+            default:
+                break;
         }
+        return &rt.shadow[(U32)slot - (U32)Slot::Sun0];
+    }
+
+    switch (id)
+    {
+        case Id::SpotShadow0:       return &mSpotShadow[0];
+        case Id::SpotShadow1:       return &mSpotShadow[1];
+        case Id::SSRScene:          return &mSceneMap;
+        case Id::DownRes:           return &mDownResMap;
+        case Id::BrdfLut:           return &mPbrBrdfLut;
+        case Id::ExposureMeter:     return &mLuminanceMap;
+        case Id::ExposureHistogram: return &mExposureHistogram;
+        case Id::Exposure:          return &mExposureMap;
+        case Id::ExposureLast:      return &mLastExposure;
+        case Id::LensFlareA:        return &mLensFlareState[0];
+        case Id::LensFlareB:        return &mLensFlareState[1];
+        default:
+            return nullptr;
     }
 }
 
-bool LLPipeline::allocateScreenBuffer(U32 resX, U32 resY)
+U32* LLPipeline::resourceTexture(ALRenderResourcePlan::Id id)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
-    eFBOStatus ret = doAllocateScreenBuffer(resX, resY);
-
-    return ret == FBO_SUCCESS_FULLRES;
+    using Id = ALRenderResourcePlan::Id;
+    switch (id)
+    {
+        case Id::Noise:      return &mNoiseMap;
+        case Id::TrueNoise:  return &mTrueNoiseMap;
+        case Id::SMAAArea:   return &mSMAAAreaMap;
+        case Id::SMAASearch: return &mSMAASearchMap;
+        case Id::SMAASample: return &mSMAASampleMap;
+        case Id::ToneCurve:  return &mToneCurveLut;
+        case Id::EnvironmentCube: return mSky.environmentCubeTexture();
+        default:
+            return nullptr;
+    }
 }
 
-
-LLPipeline::eFBOStatus LLPipeline::doAllocateScreenBuffer(U32 resX, U32 resY)
+void LLPipeline::ensureResources(const ALRenderResourcePlan& plan, const ALRenderResourcePlan::IdSet& ids,
+                                 ResourceChanges& changes)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
-    // try to allocate screen buffers at requested resolution and samples
-    // - on failure, shrink number of samples and try again
-    // - if not multisampled, shrink resolution and try again (favor X resolution over Y)
-    // Make sure to call "releaseScreenBuffers" after each failure to cleanup the partially loaded state
+    using Plan = ALRenderResourcePlan;
+    using Id   = Plan::Id;
 
-    // refresh cached settings here to protect against inconsistent event handling order
-    refreshCachedSettings();
-
-    U32 samples = RenderFSAASamples;
-
-    eFBOStatus ret = FBO_SUCCESS_FULLRES;
-    if (!allocateScreenBuffer(resX, resY, samples))
+    // Owners first: a target sharing depth attaches the depth its owner holds once the owner is what the plan says.
+    for (const bool sharers : { false, true })
     {
-        //failed to allocate at requested specification, return false
-        ret = FBO_FAILURE;
-
-        releaseScreenBuffers();
-        releaseShadowBuffers();
-        //reduce number of samples
-        while (samples > 0)
+        for (size_t i = 0; i < Plan::ID_COUNT; ++i)
         {
-            samples /= 2;
-            if (allocateScreenBuffer(resX, resY, samples))
-            { //success
-                return FBO_SUCCESS_LOWRES;
-            }
-            releaseScreenBuffers();
-            releaseShadowBuffers();
-        }
-
-        samples = 0;
-
-        //reduce resolution
-        while (resY > 0 && resX > 0)
-        {
-            resY /= 2;
-            if (allocateScreenBuffer(resX, resY, samples))
+            const Id              id       = (Id)i;
+            const Plan::Resource& resource = plan[id];
+            if (!ids.test(i) || resource.mDepthFrom.has_value() != sharers || Plan::isTransient(id))
             {
-                return FBO_SUCCESS_LOWRES;
+                continue;
             }
-            releaseScreenBuffers();
-            releaseShadowBuffers();
 
-            resX /= 2;
-            if (allocateScreenBuffer(resX, resY, samples))
+            if (U32* texture = resourceTexture(id))
             {
-                return FBO_SUCCESS_LOWRES;
+                if (resource.mDesc && !*texture)
+                {
+                    // A texture whose contents have no source (the SMAA sample image, without a SamplePath) is left
+                    // unmade without failing anything.
+                    createResourceTexture(id);
+                    if (*texture)
+                    {
+                        changes.mBuilt.set(i);
+                    }
+                }
+                else if (!resource.mDesc && *texture)
+                {
+                    LLImageGL::deleteTextures(1, texture);
+                    *texture = 0;
+                    changes.mFreed.set(i);
+                }
+                else if (*texture)
+                {
+                    changes.mKept.set(i);
+                }
+                continue;
             }
-            releaseScreenBuffers();
-            releaseShadowBuffers();
-        }
 
-        LL_WARNS() << "Unable to allocate screen buffer at any resolution!" << LL_ENDL;
+            LLRenderTarget& target = *resourceTarget(id);
+            if (!resource.mDesc)
+            {
+                if (target.desc() != ALRenderTargetDesc{})
+                {
+                    target.release();
+                    changes.mFreed.set(i);
+                }
+                continue;
+            }
+
+            const LLRenderTarget::EnsureResult result = resource.mDepthFrom
+                ? target.ensure(*resource.mDesc, *resourceTarget(*resource.mDepthFrom))
+                : target.ensure(*resource.mDesc);
+            switch (result)
+            {
+                case LLRenderTarget::EnsureResult::Kept:
+                    changes.mKept.set(i);
+                    break;
+                case LLRenderTarget::EnsureResult::Built:
+                    changes.mBuilt.set(i);
+                    break;
+                case LLRenderTarget::EnsureResult::Failed:
+                    changes.mFailed.set(i);
+                    break;
+            }
+        }
     }
 
-    return ret;
+    gGL.getTextureSlot(0)->unbind();
 }
 
-bool LLPipeline::allocateScreenBuffer(U32 resX, U32 resY, U32 samples)
+void LLPipeline::prewarmTransients(const ALRenderResourcePlan& plan, const ALRenderResourcePlan::IdSet& ids,
+                                   ResourceChanges& changes)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
-    if (mRT == &mMainRT)
-    { // hacky -- allocate auxillary buffer
+    using Plan = ALRenderResourcePlan;
+    using Id   = Plan::Id;
 
-        gCubeSnapshot = TRUE;
-        if (sReflectionProbesEnabled)
+    // Nearly every target the pool holds is the main view's size, and a pooled target over a depth the reconcile built
+    // again could be matched by nothing.
+    const std::optional<ALRenderTargetDesc>& gbuffer = plan.desc(Id::MainGBuffer);
+    mTransientTargets.setMainSize(gbuffer ? gbuffer->width : 0, gbuffer ? gbuffer->height : 0);
+    mTransientTargets.dropStaleDepth();
+
+    // Each is given back before the next is asked for, so a description several resources share is built once. One
+    // whose depth another transient resource shares is held until that one has it.
+    Plan::IdSet owners;
+    for (size_t i = 0; i < Plan::ID_COUNT; ++i)
+    {
+        const Plan::Resource& resource = plan[(Id)i];
+        if (Plan::isPrewarmed((Id)i) && resource.mDesc && resource.mDepthFrom && Plan::isTransient(*resource.mDepthFrom))
         {
-            mReflectionMapManager.initReflectionMaps();
+            owners.set((size_t)*resource.mDepthFrom);
         }
-
-        mRT = &mAuxillaryRT;
-        U32 res = mReflectionMapManager.mProbeResolution * 4;  //multiply by 4 because probes will be 16x super sampled
-        allocateScreenBuffer(res, res, samples);
-
-        if (RenderMirrors)
-        {
-            mHeroProbeManager.initReflectionMaps();
-            res = mHeroProbeManager.mProbeResolution;  // We also scale the hero probe RT to the probe res since we don't super sample it.
-            mRT = &mHeroProbeRT;
-            allocateScreenBuffer(res, res, samples);
-        }
-
-        mRT = &mMainRT;
-        gCubeSnapshot = FALSE;
     }
 
-    if(!gCubeSnapshot)
+    ALTransientTargets                          scope(mTransientTargets);
+    std::array<LLRenderTarget*, Plan::ID_COUNT> held{};
+    for (const bool sharers : { false, true })
     {
-        U32 res_mod = RenderResolutionDivisor;
+        for (size_t i = 0; i < Plan::ID_COUNT; ++i)
+        {
+            const Id              id       = (Id)i;
+            const Plan::Resource& resource = plan[id];
+            if (!ids.test(i) || !Plan::isPrewarmed(id) || !resource.mDesc || resource.mDepthFrom.has_value() != sharers)
+            {
+                continue;
+            }
 
-        if (res_mod > 1 && res_mod < resX && res_mod < resY)
-        {
-            resX /= res_mod;
-            resY /= res_mod;
+            LLRenderTarget* target = nullptr;
+            if (!resource.mDepthFrom)
+            {
+                target = scope.acquire(*resource.mDesc, Plan::name(id));
+            }
+            else if (LLRenderTarget* owner = Plan::isTransient(*resource.mDepthFrom) ? held[(size_t)*resource.mDepthFrom]
+                                                                                    : resourceTarget(*resource.mDepthFrom))
+            {
+                target = scope.acquire(*resource.mDesc, *owner, Plan::name(id));
+            }
+
+            if (!target)
+            {
+                changes.mFailed.set(i);
+                continue;
+            }
+            changes.mPooled.set(i);
+            if (owners.test(i))
+            {
+                held[i] = target;
+            }
+            else
+            {
+                scope.release(target);
+            }
         }
-        // [SL:KB] - Patch: Settings-RenderResolutionMultiplier | Checked: Catznip-5.4
-        else if (RenderResolutionMultiplier != 1.f)
+    }
+}
+
+LLRenderTarget* LLPipeline::acquireResource(ALTransientTargets& scope, ALRenderResourcePlan::Id id, std::string_view name,
+                                            LLRenderTarget* depth_from)
+{
+    const ALRenderResourcePlan::Resource& resource = mResourcePlan[id];
+    if (!resource.mDesc)
+    {
+        return nullptr;
+    }
+    if (name.empty())
+    {
+        name = ALRenderResourcePlan::name(id);
+    }
+    if (!resource.mDepthFrom)
+    {
+        return scope.acquire(*resource.mDesc, name);
+    }
+    // Nothing over an owner left unbuilt, as a render size that fits nothing leaves the G-buffer.
+    LLRenderTarget* owner = ALRenderResourcePlan::isTransient(*resource.mDepthFrom) ? depth_from
+                                                                                     : resourceTarget(*resource.mDepthFrom);
+    return owner && owner->getDepth() ? scope.acquire(*resource.mDesc, *owner, name) : nullptr;
+}
+
+// static
+ALShaderInputs LLPipeline::shaderInputsFromSettings()
+{
+    static_assert(ALShaderInputs::MAX_INDEXED_GLTF_CHANNELS == LLGLSLShader::MAX_INDEXED_GLTF_CHANNELS);
+
+    ALShaderSettings s;
+    const S32 glsl = gGLManager.mGLSLVersionMajor * 100 + gGLManager.mGLSLVersionMinor;
+    s.mTextureImageUnits = gGLManager.mNumTextureImageUnits;
+    s.mHasClipControl    = gGLManager.mHasClipControl;
+    // Intel's legacy drivers are held back from compute (LLGLManager::isIntelLegacy).
+    s.mHasCompute = gGLManager.mHasCompute && glsl >= 430 && !gGLManager.isIntelLegacy();
+    s.mIsD3D12    = gGLManager.mIsD3D12;
+    s.mHasBufferStorage = ALGPUBuffer::canMapPersistently();
+
+    s.mReverseZ                 = gSavedSettings.getBOOL("AlchemyRenderReverseZ");
+    s.mHDR                      = gSavedSettings.getBOOL("RenderHDREnabled");
+    s.mEmissive                 = gSavedSettings.getBOOL("RenderEnableEmissiveBuffer");
+    s.mLightingMaxLevel         = gSavedSettings.getS32("RenderShaderLightingMaxLevel");
+    s.mReservedTextureIndices   = gSavedSettings.getS32("RenderReservedTextureIndices");
+    s.mSSR                      = gSavedSettings.getBOOL("RenderScreenSpaceReflections");
+    s.mMirrors                  = gSavedSettings.getBOOL("RenderMirrors");
+    s.mProbes                   = LLFeatureManager::getInstance()->isFeatureAvailable("RenderReflectionsEnabled") &&
+                                  gSavedSettings.getBOOL("RenderReflectionsEnabled");
+    s.mProbeLevel               = gSavedSettings.getS32("RenderReflectionProbeLevel");
+    s.mShadowDetail             = gSavedSettings.getS32("RenderShadowDetail");
+    s.mShadowFilterQuality      = gSavedSettings.getU32("AlchemyRenderShadowFilterQuality");
+    s.mTerrainPlanarSampleCount = gSavedSettings.getS32("RenderTerrainPBRPlanarSampleCount");
+    s.mTerrainPBRDetail         = gSavedSettings.getS32("RenderTerrainPBRDetail");
+    s.mTerrainHexTiling         = gSavedSettings.getBOOL("AlchemyRenderTerrainHexTiling");
+    s.mTerrainPBRNormals        = gSavedSettings.getBOOL("RenderTerrainPBRNormalsEnabled");
+    s.mDynamicLOD               = gSavedSettings.getBOOL("RenderDynamicLOD");
+    s.mWaterHextile             = gSavedSettings.getU32("AlchemyRenderWaterHextile");
+    s.mWaterWaves               = gSavedSettings.getBOOL("AlchemyRenderWaterWaves");
+    s.mDisableCompute           = gSavedSettings.getBOOL("AlchemyRenderDisableCompute");
+    s.mTransparentWater         = gSavedSettings.getBOOL("RenderTransparentWater");
+    s.mSSAO                     = gSavedSettings.getBOOL("RenderDeferredSSAO");
+    s.mAvatarCloth              = gSavedSettings.getBOOL("RenderAvatarCloth");
+    s.mGlowNoise                = gSavedSettings.getBOOL("RenderGlowNoise");
+    s.mBloomHalation            = gSavedSettings.getBOOL("RenderBloomHalation");
+    s.mSMAAPredication          = gSavedSettings.getBOOL("RenderSMAAPredication");
+    s.mSunBloom                 = gSavedSettings.getBOOL("AlchemyRenderSunBloom");
+    s.mLocalTerrainPaint        = gSavedSettings.getBOOL("LocalTerrainPaintEnabled");
+    s.mTerrainPaintBitDepth     = gSavedSettings.getU32("TerrainPaintBitDepth");
+
+    const ALShaderInputs in = ALShaderInputs::make(s);
+    const S32 requested_detail =
+        std::clamp(s.mTerrainPBRDetail, (S32)TERRAIN_PBR_DETAIL_MIN, (S32)TERRAIN_PBR_DETAIL_MAX);
+    if (in.mGlobal.mTerrainPBRDetail < requested_detail)
+    {
+        LL_INFOS_ONCE("ShaderLoading") << "RenderTerrainPBRDetail " << s.mTerrainPBRDetail << " clamped to "
+                                       << in.mGlobal.mTerrainPBRDetail
+                                       << ": full detail needs more fragment texture units than the "
+                                       << s.mTextureImageUnits << " this GL implementation provides." << LL_ENDL;
+    }
+    return in;
+}
+
+// static
+ALRenderResourceInputs LLPipeline::resourceInputsFromSettings(const ALShaderInputs& shaders)
+{
+    ALRenderResourceInputs in;
+
+    if (gViewerWindow)
+    {
+        in.mWidth  = (U32)gViewerWindow->getWorldViewWidthRaw();
+        in.mHeight = (U32)gViewerWindow->getWorldViewHeightRaw();
+    }
+    in.mResolutionDivisor    = gSavedSettings.getU32("RenderResolutionDivisor");
+    in.mResolutionMultiplier = gSavedSettings.getF32("RenderResolutionMultiplier");
+
+    in.mHDR      = gSavedSettings.getBOOL("RenderHDREnabled");
+    in.mEmissive = gSavedSettings.getBOOL("RenderEnableEmissiveBuffer");
+    in.mGBufferNormHDR = shaders.mGlobal.mGBufferNormHDR;
+    in.mReverseZ       = shaders.mGlobal.mReverseZ;
+    in.mCompute        = shaders.mLocal.mCompute;
+    in.mTextureBarrier = gGLManager.mHasTextureBarrier;
+
+    in.mShadowDetail     = gSavedSettings.getS32("RenderShadowDetail");
+    in.mShadowScale      = gSavedSettings.getF32("RenderShadowResolutionScale");
+    in.mSpotShadowMaxResolution = gSavedSettings.getU32("AlchemyRenderSpotShadowMaxResolution");
+    in.mShadowDepth32F   = gSavedSettings.getBOOL("AlchemyRenderShadowDepth32F");
+    in.mSSAO             = gSavedSettings.getBOOL("RenderDeferredSSAO");
+    in.mSSAOBlurDispatched =
+        ALLightMapBlur::apron(ALLightMapBlur::kernel(gSavedSettings.getVector3("RenderShadowGaussian"),
+                                                     gSavedSettings.getF32("RenderShadowBlurSize"),
+                                                     gSavedSettings.getF32("RenderShadowBlurDistFactor"))) >= 0;
+    in.mSSR              = gSavedSettings.getBOOL("RenderScreenSpaceReflections");
+    in.mTransparentWater = gSavedSettings.getBOOL("RenderTransparentWater");
+
+    in.mProbes = LLFeatureManager::getInstance()->isFeatureAvailable("RenderReflectionsEnabled") &&
+                 gSavedSettings.getBOOL("RenderReflectionsEnabled");
+    in.mProbeResolution  = ALRenderResourceInputs::probeResolution(gSavedSettings.getU32("RenderReflectionProbeResolution"));
+    in.mProbeSuperSample = ALRenderResourceInputs::probeSuperSample(gSavedSettings.getS32("ALProbeSuperSample"));
+    in.mProbeAllCascades = gSavedSettings.getBOOL("AlchemyRenderProbeAllShadowCascades");
+    in.mMirrors          = gSavedSettings.getBOOL("RenderMirrors");
+    in.mMaterialPreview  = LLGLTFPreviewTexture::liveCount() > 0;
+    in.mHeroResolution   = (U32)llmax(gSavedSettings.getS32("RenderHeroProbeResolution"), 1);
+
+    in.mFSAAType          = gSavedSettings.getU32("RenderFSAAType");
+    in.mSMAAStencil       = gSavedSettings.getBOOL("RenderSMAAUseStencil");
+    in.mBloomMips         = gSavedSettings.getS32("RenderBloomMipCount");
+    in.mBloomScale        = gSavedSettings.getS32("RenderBloomResolutionScale");
+    in.mBloomHalation     = gSavedSettings.getBOOL("RenderBloomHalation");
+    in.mGlowResolutionPow = gSavedSettings.getS32("RenderGlowResolutionPow");
+    in.mGlowHDR           = gSavedSettings.getBOOL("RenderGlowHDR");
+    in.mDeferredNoise     = gSavedSettings.getF32("RenderDeferredNoise");
+
+    in.mBakeWidth  = (U32)LLAvatarAppearanceDefines::SCRATCH_TEX_WIDTH;
+    in.mBakeHeight = (U32)LLAvatarAppearanceDefines::SCRATCH_TEX_HEIGHT;
+
+    return in;
+}
+
+LLPipeline::ResourceChanges LLPipeline::reconcileResources(const ALRenderResourceInputs& requested)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
+    using Plan  = ALRenderResourcePlan;
+    using Id    = Plan::Id;
+    using IdSet = Plan::IdSet;
+
+    ALRenderResourceInputs inputs = requested;
+    Plan                   plan   = Plan::make(inputs);
+
+    ResourceChanges changes;
+    ensureResources(plan, IdSet().set(), changes);
+    prewarmTransients(plan, IdSet().set(), changes);
+
+    // Storage kept whose contents an input makes is filled again where that input changed; storage built just now was
+    // filled as it was built.
+    const IdSet refill = Plan::refilled(mResourceInputs, inputs) & changes.mKept;
+    for (size_t i = 0; i < Plan::ID_COUNT; ++i)
+    {
+        if (U32* texture = refill.test(i) ? resourceTexture((Id)i) : nullptr)
         {
-            resX *= RenderResolutionMultiplier;
-            resY *= RenderResolutionMultiplier;
+            LLImageGL::deleteTextures(1, texture);
+            *texture = 0;
+            createResourceTexture((Id)i);
+            changes.mKept.reset(i);
+            changes.mBuilt.set(i, *texture != 0);
         }
-        // [/SL:KB]
+    }
+    if (refill.any())
+    {
+        gGL.getTextureSlot(0)->unbind();
     }
 
-    // remember these dimensions
-    mRT->width = resX;
-    mRT->height = resY;
+    // A target the render size sizes that cannot be built at it halves the size, the height first and then the width,
+    // until they can be or there is no size left: any but a bloom level or a shadow map, which are left unbuilt. Only
+    // the targets the size sizes are freed and built again at each size: the rest neither drive the size nor follow it.
+    const IdSet required = Plan::idsWhere(Plan::drivesRenderSize);
+    const IdSet retried  = Plan::idsWhere(Plan::followsRenderSize);
 
-    if (RenderUIBuffer && !gCubeSnapshot)
+    static LLCachedControl<bool> simulate_failure(gSavedSettings, "SimulateFBOFailure", false);
+    const auto short_of_size = [&]() { return simulate_failure() || (changes.mFailed & required).any(); };
+    const auto release_render_sized = [&]()
     {
-        if (!mRT->uiScreen.allocate(resX, resY, GL_RGBA))
+        for (size_t i = 0; i < Plan::ID_COUNT; ++i)
+        {
+            if (LLRenderTarget* target = retried.test(i) ? resourceTarget((Id)i) : nullptr)
+            {
+                target->release();
+            }
+        }
+        mTransientTargets.clear();
+    };
+    const auto retry_at = [&](U32 width, U32 height)
+    {
+        release_render_sized();
+        if (width == 0 || height == 0)
         {
             return false;
         }
+        inputs.mWidth  = width;
+        inputs.mHeight = height;
+        plan           = Plan::make(inputs);
+        changes.mBuilt &= ~retried;
+        changes.mKept &= ~retried;
+        changes.mFailed &= ~retried;
+        changes.mPooled &= ~retried;
+        ensureResources(plan, retried, changes);
+        prewarmTransients(plan, retried, changes);
+        return !short_of_size();
+    };
+
+    if (short_of_size())
+    {
+        changes.mFullSize = false;
+
+        U32  width  = inputs.mWidth;
+        U32  height = inputs.mHeight;
+        bool fitted = false;
+        while (!fitted && width > 0 && height > 0)
+        {
+            height /= 2;
+            fitted = retry_at(width, height);
+            if (!fitted)
+            {
+                width /= 2;
+                fitted = retry_at(width, height);
+            }
+        }
+
+        if (!fitted)
+        {
+            // Nothing the size sizes is kept, whatever the last attempt managed.
+            release_render_sized();
+            changes.mFailed |= (changes.mBuilt | changes.mKept | changes.mPooled) & retried;
+            changes.mBuilt &= ~retried;
+            changes.mKept &= ~retried;
+            changes.mPooled &= ~retried;
+            LL_WARNS() << "Unable to allocate screen buffer at any resolution!" << LL_ENDL;
+        }
+
+        // Each attempt emptied the pool, a change of the main size freeing every target in it, the capture packs'
+        // with the rest: they are readied again, so that one that cannot be built is known now and not mid-capture.
+        changes.mPooled &= retried;
+        prewarmTransients(plan, ~retried, changes);
     }
 
-    //S32 shadow_detail = RenderShadowDetail;
-    //bool ssao = RenderDeferredSSAO;
-
-    //allocate deferred rendering color buffers
-    if (!mRT->deferredScreen.allocate(resX, resY, GL_RGBA, true)) return false;
-    if (!addDeferredAttachments(mRT->deferredScreen)) return false;
-
-    GLuint screenFormat = GL_RGBA16F;
-
-    if (!mRT->screen.allocate(resX, resY, screenFormat)) return false;
-
-    mRT->deferredScreen.shareDepthBuffer(mRT->screen);
-
-    if (!mRT->deferredLight.allocate(resX, resY, screenFormat)) return false;
-
-    allocateShadowBuffer(resX, resY);
-
-    if (!gCubeSnapshot)
+    // What each pack's passes keep about its targets.
+    const auto pack_of = [this](Plan::Pack pack) -> RenderTargetPack&
     {
-        //water reflection texture (always needed as scratch space whether or not transparent water is enabled)
-        if (!mWaterDis.allocate(resX, resY, GL_RGBA16F, true)) return false;
+        return pack == Plan::Pack::Main ? mMainRT : (pack == Plan::Pack::Probe ? mAuxillaryRT : mHeroProbeRT);
+    };
+    for (Plan::Pack pack : { Plan::Pack::Main, Plan::Pack::Probe, Plan::Pack::Hero })
+    {
+        RenderTargetPack& rt = pack_of(pack);
 
-        if (!mSceneMap.allocate(resX, resY, GL_RGB16F, true)) return false;
-
-        if (!mPostMap.allocate(resX, resY, GL_RGBA)) return false;
-        if (!mPostFXMap.allocate(resX, resY, GL_RGBA)) return false;
-//      if (RenderDepthOfField || samples > 0)
-// [RLVa:KB] - @setsphere
-        if (RenderDepthOfField || samples > 0 || RlvActions::hasPostProcess())
-// [/RLVa:KB]
-        { //only need mPostHelperMap for dof OR fxaa
-            if (!mPostHelperMap.allocate(resX, resY, GL_RGBA)) return false;
+        // The size the pack renders for: the main view's before the resolution scale, which the snapshots read back,
+        // and a capture pack's its own.
+        const std::optional<ALRenderTargetDesc>& gbuffer = plan.desc(Plan::inPack(pack, Plan::Slot::GBuffer));
+        if (pack == Plan::Pack::Main)
+        {
+            rt.width  = inputs.mWidth;
+            rt.height = inputs.mHeight;
         }
         else
         {
-            mPostHelperMap.release();
+            rt.width  = gbuffer ? gbuffer->width : 0;
+            rt.height = gbuffer ? gbuffer->height : 0;
+        }
+
+        // The pyramid is as deep as the levels the pool could build, from the first.
+        rt.bloomMipCount = 0;
+        while (rt.bloomMipCount < BLOOM_MAX_MIPS && changes.mPooled.test((size_t)Plan::bloomMip(pack, rt.bloomMipCount)))
+        {
+            ++rt.bloomMipCount;
         }
     }
-    //HACK make screenbuffer allocations start failing after 30 seconds
-    if (gSavedSettings.getBOOL("SimulateFBOFailure"))
+
+    // The reflections march through last frame's scene, which a new target does not hold.
+    if (changes.mBuilt.test((size_t)Id::SSRScene))
     {
-        return false;
+        clearSceneMap();
+    }
+    // New storage holds no history.
+    if (changes.mBuilt.test((size_t)Id::Exposure) || changes.mBuilt.test((size_t)Id::LensFlareA) ||
+        changes.mBuilt.test((size_t)Id::LensFlareB))
+    {
+        resetExposureHistory();
+    }
+    if (changes.mBuilt.test((size_t)Id::BrdfLut))
+    {
+        createBrdfLut();
     }
 
-    gGL.getTexUnit(0)->disable();
+    // The probe managers' own resources, planned beside their packs. They are freed here once nothing renders through
+    // them, and built by initReflectionMaps: the reflection probes' below, once this plan is the pipeline's, and the
+    // mirrors' by the hero manager's update, which runs in the frame before the world is drawn.
+    if (!plan.reflectionProbes())
+    {
+        changes.mReflectionProbesFreed = mReflectionMapManager.freeResources();
+    }
+    if (!plan.heroProbes())
+    {
+        changes.mHeroProbesFreed = mHeroProbeManager.holdsResources();
+        mHeroProbeManager.cleanup();
+    }
+
+    // What the state derived from the resources depends on, against what they were reconciled to before.
+    const std::optional<ALRenderTargetDesc>& gbuffer_before = mResourcePlan.desc(Id::MainGBuffer);
+    const std::optional<ALRenderTargetDesc>& gbuffer_after  = plan.desc(Id::MainGBuffer);
+    const ALRenderTargetDesc before = gbuffer_before.value_or(ALRenderTargetDesc{});
+    const ALRenderTargetDesc after  = gbuffer_after.value_or(ALRenderTargetDesc{});
+    const IdSet changed             = Plan::changed(mResourcePlan, plan);
+    changes.mMainSize       = before.width != after.width || before.height != after.height;
+    changes.mGBufferFormats = before.color != after.color;
+    changes.mDepthFormat    = before.depth != after.depth;
+    changes.mHDR            = mResourceInputs.mHDR != inputs.mHDR;
+    changes.mProbePack      = (changed & Plan::idsOf(Plan::Pack::Probe) & ~Plan::idsWhere(Plan::forMaterialPreview)).any();
+    changes.mHeroPack       = (changed & Plan::idsOf(Plan::Pack::Hero)).any();
+
+    mRequestedInputs = requested;
+    mResourceInputs  = inputs;
+    mResourcePlan    = plan;
+
+    // The reflection manager's update runs after the frame is drawn, so the frame after probes come on would draw
+    // through programs that read probes, with no cube array or coefficients to bind. Its update keeps them from then on.
+    if (plan.reflectionProbes())
+    {
+        mReflectionMapManager.initReflectionMaps();
+    }
 
     stop_glerror();
-
-    return true;
-}
-
-// must be even to avoid a stripe in the horizontal shadow blur
-inline U32 BlurHappySize(U32 x, F32 scale) { return U32( x * scale + 16.0f) & ~0xF; }
-
-bool LLPipeline::allocateShadowBuffer(U32 resX, U32 resY)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
-    S32 shadow_detail = RenderShadowDetail;
-
-    F32 scale = gCubeSnapshot ? 1.0 : llmax(0.f, RenderShadowResolutionScale); // hack to not scale probe shadowmaps
-    U32 sun_shadow_map_width = BlurHappySize(resX, scale);
-    U32 sun_shadow_map_height = BlurHappySize(resY, scale);
-
-    if (shadow_detail > 0)
-    { //allocate 4 sun shadow maps
-        for (U32 i = 0; i < 4; i++)
-        {
-            if (!mRT->shadow[i].allocate(sun_shadow_map_width, sun_shadow_map_height, 0, true))
-            {
-                return false;
-            }
-        }
-    }
-    else
-    {
-        for (U32 i = 0; i < 4; i++)
-        {
-            releaseSunShadowTarget(i);
-        }
-    }
-
-    if (!gCubeSnapshot) // hack to not allocate spot shadow maps during ReflectionMapManager init
-    {
-        U32 width = (U32)(resX * scale);
-        U32 height = width;
-
-        if (shadow_detail > 1)
-        { //allocate two spot shadow maps
-            U32 spot_shadow_map_width = width;
-            U32 spot_shadow_map_height = height;
-            for (U32 i = 0; i < 2; i++)
-            {
-                if (!mSpotShadow[i].allocate(spot_shadow_map_width, spot_shadow_map_height, 0, true))
-                {
-                    return false;
-                }
-            }
-        }
-        else
-        {
-            releaseSpotShadowTargets();
-        }
-    }
-
-
-    // set up shadow map filtering and compare modes
-    if (shadow_detail > 0)
-    {
-        for (U32 i = 0; i < 4; i++)
-        {
-            LLRenderTarget* shadow_target = getSunShadowTarget(i);
-            if (shadow_target)
-            {
-                gGL.getTexUnit(0)->bind(getSunShadowTarget(i), TRUE);
-                gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_ANISOTROPIC);
-                gGL.getTexUnit(0)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
-
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_R_TO_TEXTURE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
-            }
-        }
-    }
-
-    if (shadow_detail > 1 && !gCubeSnapshot)
-    {
-        for (U32 i = 0; i < 2; i++)
-        {
-            LLRenderTarget* shadow_target = getSpotShadowTarget(i);
-            if (shadow_target)
-            {
-                gGL.getTexUnit(0)->bind(shadow_target, TRUE);
-                gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_ANISOTROPIC);
-                gGL.getTexUnit(0)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
-
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_R_TO_TEXTURE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
-            }
-        }
-    }
-
-    return true;
-}
-
-//static
-void LLPipeline::updateRenderTransparentWater()
-{
-    sRenderTransparentWater = gSavedSettings.getBOOL("RenderTransparentWater");
+    return changes;
 }
 
 // static
@@ -1045,28 +1446,18 @@ void LLPipeline::refreshCachedSettings()
     LLPipeline::sUseFarClip = gSavedSettings.getBOOL("RenderUseFarClip");
     LLVOAvatar::sMaxNonImpostors = gSavedSettings.getU32("RenderAvatarMaxNonImpostors");
     LLVOAvatar::updateImpostorRendering(LLVOAvatar::sMaxNonImpostors);
-    LLPipeline::sRenderAttachedLights = gSavedSettings.getBOOL("RenderAttachedLights");
-    LLPipeline::sRenderAttachedParticles = gSavedSettings.getBOOL("RenderAttachedParticles");
 
     LLPipeline::sUseOcclusion =
             (!gUseWireframe
             && LLFeatureManager::getInstance()->isFeatureAvailable("UseOcclusion")
             && gSavedSettings.getBOOL("UseOcclusion")) ? 2 : 0;
 
-    WindLightUseAtmosShaders = TRUE; // DEPRECATED -- gSavedSettings.getBOOL("WindLightUseAtmosShaders");
-    RenderDeferred = TRUE; // DEPRECATED -- gSavedSettings.getBOOL("RenderDeferred");
+    WindLightUseAtmosShaders = true; // DEPRECATED -- gSavedSettings.getBOOL("WindLightUseAtmosShaders");
+    RenderDeferred = true; // DEPRECATED -- gSavedSettings.getBOOL("RenderDeferred");
     RenderDeferredSunWash = gSavedSettings.getF32("RenderDeferredSunWash");
-    RenderFSAASamples = LLFeatureManager::getInstance()->isFeatureAvailable("RenderFSAASamples") ? gSavedSettings.getU32("RenderFSAASamples") : 0;
-    RenderResolutionDivisor = gSavedSettings.getU32("RenderResolutionDivisor");
-// [SL:KB] - Patch: Settings-RenderResolutionMultiplier | Checked: Catznip-5.4
-    RenderResolutionMultiplier = gSavedSettings.getF32("RenderResolutionMultiplier");
-// [/SL:KB]
-    RenderUIBuffer = gSavedSettings.getBOOL("RenderUIBuffer");
-    RenderShadowDetail = gSavedSettings.getS32("RenderShadowDetail");
     RenderShadowSplits = gSavedSettings.getS32("RenderShadowSplits");
-    RenderDeferredSSAO = gSavedSettings.getBOOL("RenderDeferredSSAO");
-    RenderShadowResolutionScale = gSavedSettings.getF32("RenderShadowResolutionScale");
     RenderDelayCreation = gSavedSettings.getBOOL("RenderDelayCreation");
+    RenderAnimateRes = gSavedSettings.getBOOL("RenderAnimateRes");
     FreezeTime = gSavedSettings.getBOOL("FreezeTime");
     DebugBeaconLineWidth = gSavedSettings.getS32("DebugBeaconLineWidth");
     RenderHighlightBrightness = gSavedSettings.getF32("RenderHighlightBrightness");
@@ -1087,16 +1478,10 @@ void LLPipeline::refreshCachedSettings()
     RenderGlowWarmthAmount = gSavedSettings.getF32("RenderGlowWarmthAmount");
     RenderGlowLumWeights = gSavedSettings.getVector3("RenderGlowLumWeights");
     RenderGlowWarmthWeights = gSavedSettings.getVector3("RenderGlowWarmthWeights");
-    RenderGlowResolutionPow = gSavedSettings.getS32("RenderGlowResolutionPow");
     RenderGlowIterations = gSavedSettings.getS32("RenderGlowIterations");
     RenderGlowWidth = gSavedSettings.getF32("RenderGlowWidth");
     RenderGlowStrength = gSavedSettings.getF32("RenderGlowStrength");
-    RenderGlowNoise = gSavedSettings.getBOOL("RenderGlowNoise");
     RenderDepthOfField = gSavedSettings.getBOOL("RenderDepthOfField");
-    RenderDepthOfFieldInEditMode = gSavedSettings.getBOOL("RenderDepthOfFieldInEditMode");
-    RenderDepthOfFieldNearBlur = gSavedSettings.getBool("RenderDepthOfFieldNearBlur");
-    RenderFocusPointLocked = gSavedSettings.getBOOL("RenderFocusPointLocked");
-    RenderFocusPointFollowsPointer = gSavedSettings.getBOOL("RenderFocusPointFollowsPointer");
     CameraFocusTransitionTime = gSavedSettings.getF32("CameraFocusTransitionTime");
     CameraFNumber = gSavedSettings.getF32("CameraFNumber");
     CameraFocalLength = gSavedSettings.getF32("CameraFocalLength");
@@ -1106,9 +1491,7 @@ void LLPipeline::refreshCachedSettings()
     RenderSSAOScale = gSavedSettings.getF32("RenderSSAOScale");
     RenderSSAOMaxScale = gSavedSettings.getU32("RenderSSAOMaxScale");
     RenderSSAOFactor = gSavedSettings.getF32("RenderSSAOFactor");
-    RenderSSAOEffect = LLVector3(gSavedSettings.getF32("RenderSSAOEffectValue"), gSavedSettings.getF32("RenderSSAOEffectSat"), 0.0f);
-    RenderShadowOffsetError = gSavedSettings.getF32("RenderShadowOffsetError");
-    RenderShadowBiasError = gSavedSettings.getF32("RenderShadowBiasError");
+    RenderSSAOEffect = gSavedSettings.getVector3("RenderSSAOEffect");
     RenderShadowOffset = gSavedSettings.getF32("RenderShadowOffset");
     RenderShadowBias = gSavedSettings.getF32("RenderShadowBias");
     RenderSpotShadowOffset = gSavedSettings.getF32("RenderSpotShadowOffset");
@@ -1124,10 +1507,11 @@ void LLPipeline::refreshCachedSettings()
     RenderShadowErrorCutoff = gSavedSettings.getF32("RenderShadowErrorCutoff");
     RenderShadowFOVCutoff = gSavedSettings.getF32("RenderShadowFOVCutoff");
     CameraOffset = gSavedSettings.getBOOL("CameraOffset");
-    CameraMaxCoF = gSavedSettings.getF32("CameraMaxCoF");
+    // The Lightbox's range: the depth of field gather takes about 11 * CoF^2 taps a pixel, so a typed value past it
+    // could stall the GPU until the driver resets it.
+    CameraMaxCoF = llclamp(gSavedSettings.getF32("CameraMaxCoF"), 1.f, 32.f);
     CameraDoFResScale = gSavedSettings.getF32("CameraDoFResScale");
     RenderAutoHideSurfaceAreaLimit = gSavedSettings.getF32("RenderAutoHideSurfaceAreaLimit");
-    RenderScreenSpaceReflections = gSavedSettings.getBOOL("RenderScreenSpaceReflections");
     RenderScreenSpaceReflectionIterations = gSavedSettings.getS32("RenderScreenSpaceReflectionIterations");
     RenderScreenSpaceReflectionRayStep = gSavedSettings.getF32("RenderScreenSpaceReflectionRayStep");
     RenderScreenSpaceReflectionDistanceBias = gSavedSettings.getF32("RenderScreenSpaceReflectionDistanceBias");
@@ -1135,12 +1519,9 @@ void LLPipeline::refreshCachedSettings()
     RenderScreenSpaceReflectionAdaptiveStepMultiplier = gSavedSettings.getF32("RenderScreenSpaceReflectionAdaptiveStepMultiplier");
     RenderScreenSpaceReflectionGlossySamples = gSavedSettings.getS32("RenderScreenSpaceReflectionGlossySamples");
     RenderBufferVisualization = gSavedSettings.getS32("RenderBufferVisualization");
-    RenderMirrors = gSavedSettings.getBOOL("RenderMirrors");
     RenderHeroProbeUpdateRate = gSavedSettings.getS32("RenderHeroProbeUpdateRate");
     RenderHeroProbeConservativeUpdateMultiplier = gSavedSettings.getS32("RenderHeroProbeConservativeUpdateMultiplier");
 
-    sReflectionProbesEnabled = LLFeatureManager::getInstance()->isFeatureAvailable("RenderReflectionsEnabled") && gSavedSettings.getBOOL("RenderReflectionsEnabled");
-    RenderNormalMapScale = gSavedSettings.getF32("RenderNormalMapScale");
     RenderSpotLight = nullptr;
 
     if (gNonInteractive)
@@ -1148,242 +1529,428 @@ void LLPipeline::refreshCachedSettings()
         LLVOAvatar::sMaxNonImpostors = 1;
         LLVOAvatar::updateImpostorRendering(LLVOAvatar::sMaxNonImpostors);
     }
+
+    bool enable_buffers = gSavedSettings.getBOOL("CollectFontVertexBuffers");
+    LLFontTextCache::enableBufferCollection(enable_buffers);
+    enable_buffers = gSavedSettings.getBOOL("CollectUIImageVertexBuffers");
+    LLUIImage::enableDisplayListsCollection(enable_buffers);
 }
 
-void LLPipeline::releaseGLBuffers()
+void LLPipeline::releaseAllGLResources()
 {
     assertInitialized();
 
-    if (mNoiseMap)
-    {
-        LLImageGL::deleteTextures(1, &mNoiseMap);
-        mNoiseMap = 0;
-    }
+    releaseRenderTargets();
+    releaseDepthDependents();
+    mSky.releaseGL();
 
-    if (mTrueNoiseMap)
-    {
-        LLImageGL::deleteTextures(1, &mTrueNoiseMap);
-        mTrueNoiseMap = 0;
-    }
-
-    if (mAreaMap)
-    {
-        LLImageGL::deleteTextures(1, &mAreaMap);
-        mAreaMap = 0;
-    }
-
-    if (mSearchMap)
-    {
-        LLImageGL::deleteTextures(1, &mSearchMap);
-        mSearchMap = 0;
-    }
-
-    if (mSampleMap)
-    {
-        LLImageGL::deleteTextures(1, &mSampleMap);
-        mSampleMap = 0;
-    }
-
-    mALRenderUtil->releaseGLBuffers();
-
-    releaseLUTBuffers();
-
-    mBake.release();
-
-    mSceneMap.release();
-
-    for (U32 i = 0; i < 3; i++)
-    {
-        mGlow[i].release();
-    }
-
-    releaseScreenBuffers();
-    releaseShadowBuffers();
-
-    gBumpImageList.destroyGL();
     LLVOAvatar::resetImpostors();
-}
-
-void LLPipeline::releaseLUTBuffers()
-{
-    if (mLightFunc)
-    {
-        LLImageGL::deleteTextures(1, &mLightFunc);
-        mLightFunc = 0;
-    }
-
-    mPbrBrdfLut.release();
-
-    mExposureMap.release();
-    mLuminanceMap.release();
-    mLastExposure.release();
-
-}
-
-void LLPipeline::releaseShadowBuffers()
-{
-    releaseSunShadowTargets();
-    releaseSpotShadowTargets();
-}
-
-void LLPipeline::releaseScreenBuffers()
-{
-    mRT->uiScreen.release();
-    mRT->screen.release();
-    mRT->deferredScreen.release();
-    mRT->deferredLight.release();
-    mAuxillaryRT.uiScreen.release();
-    mAuxillaryRT.screen.release();
-    mAuxillaryRT.deferredScreen.release();
-    mAuxillaryRT.deferredLight.release();
-    mHeroProbeRT.uiScreen.release();
-    mHeroProbeRT.screen.release();
-    mHeroProbeRT.deferredScreen.release();
-    mHeroProbeRT.deferredLight.release();
-    mPostMap.release();
-    mPostFXMap.release();
-    mPostHelperMap.release();
-    mSceneMap.release();
-    mWaterDis.release();
-
+    gBumpImageList.destroyGL();
+    // The probes themselves stay, to render again into what the reconcile on the next context builds.
+    mReflectionMapManager.freeResources();
     mHeroProbeManager.cleanup();
-}
 
-void LLPipeline::releaseSunShadowTarget(U32 index)
-{
-    llassert(index < 4);
-    mRT->shadow[index].release();
-}
+    // Clearing the recorded parameters matters as much as the release: they are
+    // what generateLensDirt compares against, so leaving them set would make it
+    // decide nothing had changed and skip rebuilding the plate it no longer has.
+    mLensDirtMap.release();
+    mLensDirtParams = LensDirtParams();
 
-void LLPipeline::releaseSunShadowTargets()
-{
-    for (U32 i = 0; i < 4; i++)
-    {
-        releaseSunShadowTarget(i);
+    mCGLut = nullptr;
+
+    releaseScopeBuffers();
+    clearReferenceStill();
+
+    mDeferredUBO.release(); // shared shadow/SSAO block (UB_DEFERRED); re-created lazily on next use
+    mDeferredUBODirty = true;
+
+    if (LLEnvironment::instanceExists())
+    {   // shared environment block (UB_ENVIRONMENT); re-created lazily on next bind
+        LLEnvironment::instance().releaseGLBuffers();
     }
+
+    // Spans of gGL's query pool, whose queries go with the context.
+    mTerrainPrimitives.release();
+    mWaterPrimitives.release();
+    mWaterPatchPrimitives.release();
+    mAttachmentSpans.clear();
+
+    mGLResourcesLive = false;
 }
 
-void LLPipeline::releaseSpotShadowTargets()
+void LLPipeline::releaseRenderTargets()
 {
-    if (!gCubeSnapshot) // hack to avoid freeing spot shadows during ReflectionMapManager init
+    using Plan = ALRenderResourcePlan;
+    mTransientTargets.clear();
+    for (size_t i = 0; i < Plan::ID_COUNT; ++i)
     {
-        for (U32 i = 0; i < 2; i++)
+        const Plan::Id id = (Plan::Id)i;
+        if (LLRenderTarget* target = resourceTarget(id))
         {
-            mSpotShadow[i].release();
+            target->release();
+        }
+        else if (U32* texture = resourceTexture(id); texture && *texture)
+        {
+            LLImageGL::deleteTextures(1, texture);
+            *texture = 0;
         }
     }
+
+    for (RenderTargetPack* rt : { &mMainRT, &mAuxillaryRT, &mHeroProbeRT })
+    {
+        rt->bloomMipCount = 0;
+    }
+
+    mWaterSeen           = {};
+    mWaterSeenFrame      = 0;
+    mLensFlareStateValid = false;
+    mToneCurveLutDirty   = true;
+
+    mResourcePlan = {};
 }
 
-void LLPipeline::createGLBuffers()
+void LLPipeline::releaseDepthDependents()
+{
+    mWaterSurface.release();
+    mDepthPyramid.release();
+
+    ALFarPlaneOverlay::release();
+    if (ALSelectionOutline::instanceExists())
+    {
+        ALSelectionOutline::instance().release();
+    }
+}
+
+namespace
+{
+    // How many changes the frame's application gathered into one reload or reconcile, for its log line.
+    std::string applyingChanges(U32 changes)
+    {
+        return changes > 0 ? fmt::format(", applying {} {}", changes, changes == 1 ? "change" : "changes") : std::string();
+    }
+
+    // The names of a set of resources, comma-separated, for the log line.
+    std::string resource_names(const ALRenderResourcePlan::IdSet& ids)
+    {
+        std::string list;
+        for (size_t i = 0; i < ALRenderResourcePlan::ID_COUNT; ++i)
+        {
+            if (ids.test(i))
+            {
+                if (!list.empty())
+                {
+                    list += ", ";
+                }
+                list += ALRenderResourcePlan::name((ALRenderResourcePlan::Id)i);
+            }
+        }
+        return list.empty() ? std::string("nothing") : list;
+    }
+}
+
+// Whether a rebuild for a resize built every target at the size it was asked for, the rebuild a window dragged by its
+// edge makes every frame.
+static bool resized_as_asked(LLPipeline::RebuildCause cause, const LLPipeline::ResourceChanges& changes)
+{
+    return cause == LLPipeline::RebuildCause::Resize && changes.mFullSize && changes.mFailed.none();
+}
+
+bool LLPipeline::rebuildGLBuffers(const ALRenderResourceInputs& requested, RebuildCause cause)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
-    stop_glerror();
     assertInitialized();
 
-    // Use FBO for bake tex
-    mBake.allocate(1024, 1024, GL_RGBA, true); // SL-12781 Build > Upload > Model; 3D Preview
-
-    stop_glerror();
-
-    GLuint resX = gViewerWindow->getWorldViewWidthRaw();
-    GLuint resY = gViewerWindow->getWorldViewHeightRaw();
-
-    // allocate screen space glow buffers
-    const U32 glow_res = llmax(1, llmin(512, 1 << gSavedSettings.getS32("RenderGlowResolutionPow")));
-    const bool glow_hdr = gSavedSettings.getBOOL("RenderGlowHDR");
-    const U32 glow_color_fmt = glow_hdr ? GL_RGBA16F : GL_RGBA;
-    for (U32 i = 0; i < 3; i++)
+    // Comma-separated, for the log line.
+    const auto add = [](std::string& list, std::string_view what)
     {
-        mGlow[i].allocate(512, glow_res, glow_color_fmt);
+        if (!list.empty())
+        {
+            list += ", ";
+        }
+        list += what;
+    };
+    std::string invalidated;
+
+    const bool new_context = !mGLResourcesLive;
+    const ResourceChanges changes = reconcileResources(requested);
+    mGLResourcesLive   = true;
+    mResourcesFullSize = changes.mFullSize;
+
+    // A spot map built again, or not there, holds nothing its last draw left in it.
+    ALRenderResourcePlan::IdSet spot_maps;
+    spot_maps.set((size_t)ALRenderResourcePlan::Id::SpotShadow0).set((size_t)ALRenderResourcePlan::Id::SpotShadow1);
+    const bool spot_maps_lost = new_context || ((changes.mBuilt | changes.mFreed | changes.mFailed) & spot_maps).any();
+    if (spot_maps_lost)
+    {
+        mSpotShadowCache.invalidate();
+    }
+    // Which resource each pooled target serves over the next whole frame, for the log; not for a resize that built what
+    // it asked, which is logged at debug level alone and comes every frame of a window's drag.
+    if (!resized_as_asked(cause, changes))
+    {
+        mTransientTargets.recordNames();
     }
 
-    allocateScreenBuffer(resX, resY);
-    //mRT->width = 0;
-    //mRT->height = 0;
-
-    mALRenderUtil->refreshState();
-
-
-    if (!mNoiseMap)
+    std::string changed;
+    if (new_context)
     {
-        const U32 noiseRes = 128;
-        LLVector3 noise[noiseRes*noiseRes];
-
-        F32 scaler = gSavedSettings.getF32("RenderDeferredNoise")/100.f;
-        for (U32 i = 0; i < noiseRes*noiseRes; ++i)
+        // releaseAllGLResources dropped everything derived with the context's resources; what is not restored here
+        // is rebuilt where it is next wanted.
+        add(changed, "new context");
+        gBumpImageList.restoreGL();
+        // Read again otherwise only when RenderColorGrade or RenderColorGradeLUT changes (LLPipeline::init).
+        setupGradingLUT();
+    }
+    else
+    {
+        if (changes.mMainSize)
         {
-            noise[i] = LLVector3(ll_frand()-0.5f, ll_frand()-0.5f, 0.f);
-            noise[i].normVec();
-            noise[i].mV[2] = ll_frand()*scaler+1.f-scaler/2.f;
+            add(changed, "main size");
+        }
+        if (changes.mGBufferFormats)
+        {
+            add(changed, "G-buffer formats");
+        }
+        if (changes.mDepthFormat)
+        {
+            add(changed, "depth format");
+        }
+        if (changes.mHDR)
+        {
+            add(changed, "HDR");
+        }
+        if (changes.mProbePack)
+        {
+            add(changed, "probe pack");
+        }
+        if (changes.mHeroPack)
+        {
+            add(changed, "hero pack");
         }
 
-        LLImageGL::generateTextures(1, &mNoiseMap);
-
-        gGL.getTexUnit(0)->bindManual(LLTexUnit::TT_TEXTURE, mNoiseMap);
-        LLImageGL::setManualImage(LLTexUnit::getInternalType(LLTexUnit::TT_TEXTURE), 0, GL_RGB16F, noiseRes, noiseRes, GL_RGB, GL_FLOAT, noise, false);
-        gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_POINT);
-    }
-
-    if (!mTrueNoiseMap)
-    {
-        const U32 noiseRes = 128;
-        F32 noise[noiseRes*noiseRes*3];
-        for (U32 i = 0; i < noiseRes*noiseRes*3; i++)
+        // The table is what gDeferredGenBrdfLutProgram draws, so it is drawn again whenever that is relinked; a table
+        // built just now was drawn as it was built.
+        if (cause == RebuildCause::ShaderReload && brdfLutStale())
         {
-            noise[i] = ll_frand()*2.0-1.0;
+            createBrdfLut();
+            add(invalidated, "BRDF LUT");
         }
 
-        LLImageGL::generateTextures(1, &mTrueNoiseMap);
-        gGL.getTexUnit(0)->bindManual(LLTexUnit::TT_TEXTURE, mTrueNoiseMap);
-        LLImageGL::setManualImage(LLTexUnit::getInternalType(LLTexUnit::TT_TEXTURE), 0, GL_RGB16F, noiseRes, noiseRes, GL_RGB,GL_FLOAT, noise, false);
-        gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_POINT);
-    }
-
-    if (!mAreaMap)
-    {
-        std::vector<unsigned char> tempBuffer(AREATEX_SIZE);
-        for (unsigned int y = 0; y < AREATEX_HEIGHT; y++)
+        // The exposure adapts in the HDR scene's units, and the flare's history is measured in them.
+        if (changes.mHDR)
         {
-            unsigned int srcY = AREATEX_HEIGHT - 1 - y;
-            // unsigned int srcY = y;
-            memcpy(&tempBuffer[y * AREATEX_PITCH], areaTexBytes + srcY * AREATEX_PITCH, AREATEX_PITCH);
+            resetExposureHistory();
+            add(invalidated, "exposure and flare history");
         }
 
-        LLImageGL::generateTextures(1, &mAreaMap);
-        gGL.getTexUnit(0)->bindManual(LLTexUnit::TT_TEXTURE, mAreaMap);
-        LLImageGL::setManualImage(LLTexUnit::getInternalType(LLTexUnit::TT_TEXTURE), 0, GL_RG8, AREATEX_WIDTH, AREATEX_HEIGHT, GL_RG,
-                                  GL_UNSIGNED_BYTE, tempBuffer.data(), false);
-        gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_BILINEAR);
-        gGL.getTexUnit(0)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
-    }
-
-    if (!mSearchMap)
-    {
-        std::vector<unsigned char> tempBuffer(SEARCHTEX_SIZE);
-        for (unsigned int y = 0; y < SEARCHTEX_HEIGHT; y++)
+        // generateLensDirt rebuilds the plate itself when the frame's size or the plate's parameters move, and
+        // captureReferenceStill drops a still of another size; the scopes resize their sample without losing it.
+        if (changes.mMainSize && mLensDirtMap.isComplete())
         {
-            unsigned int srcY = SEARCHTEX_HEIGHT - 1 - y;
-            // unsigned int srcY = y;
-            memcpy(&tempBuffer[y * SEARCHTEX_PITCH], searchTexBytes + srcY * SEARCHTEX_PITCH, SEARCHTEX_PITCH);
+            add(invalidated, "lens dirt (next frame)");
+        }
+        if (changes.mMainSize && mReferenceStill.isComplete())
+        {
+            add(invalidated, "reference still (next frame)");
         }
 
-        LLImageGL::generateTextures(1, &mSearchMap);
-        gGL.getTexUnit(0)->bindManual(LLTexUnit::TT_TEXTURE, mSearchMap);
-        LLImageGL::setManualImage(LLTexUnit::getInternalType(LLTexUnit::TT_TEXTURE), 0, GL_R8, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT,
-                                  GL_RED, GL_UNSIGNED_BYTE, tempBuffer.data(), false);
-        gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_BILINEAR);
-        gGL.getTexUnit(0)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
-    }
-    if (!mSampleMap)
-    {
-        LLPointer<LLImageRaw>               raw_image = new LLImageRaw;
-        LLPointer<LLImagePNG>               png_image = new LLImagePNG;
-        static LLCachedControl<std::string> sample_path(gSavedSettings, "SamplePath", "");
-        if (png_image->load(sample_path()) && png_image->decode(raw_image, 0.0f))
+        if (changes.mDepthFormat)
         {
-            U32 format = 0;
-            switch (raw_image->getComponents())
+            releaseDepthDependents();
+            add(invalidated, "depth pyramid, water surface maps, selection outline, far-plane overlay");
+        }
+
+        if (spot_maps_lost)
+        {
+            add(invalidated, "spot shadows");
+        }
+
+        // An impostor is G-buffer channels and depth in the main G-buffer's formats (generateImpostor), so those
+        // are what make one stale; its size is its own.
+        if (changes.mGBufferFormats || changes.mDepthFormat)
+        {
+            U32 baked = 0;
+            for (LLCharacter* character : LLCharacter::sInstances)
             {
+                baked += ((LLVOAvatar*)character)->mImpostor.isComplete() ? 1 : 0;
+            }
+            LLVOAvatar::resetImpostors();
+            add(invalidated, fmt::format("avatar impostors ({} baked)", baked));
+        }
+    }
+
+    std::string_view why;
+    switch (cause)
+    {
+        case RebuildCause::Setting:
+            why = " for a setting";
+            break;
+        case RebuildCause::ShaderReload:
+            why = " after a shader reload";
+            break;
+        case RebuildCause::Resize:
+            why = " for a resize";
+            break;
+        case RebuildCause::Snapshot:
+            why = " for a snapshot";
+            break;
+    }
+
+    // A new context builds everything, which its count says better than sixty names.
+    const std::string built = new_context ? fmt::format("{} resources", changes.mBuilt.count())
+                                          : resource_names(changes.mBuilt);
+    std::string freed = changes.mFreed.any() ? resource_names(changes.mFreed) : std::string();
+    if (changes.mReflectionProbesFreed)
+    {
+        add(freed, "reflection probes");
+    }
+    if (changes.mHeroProbesFreed)
+    {
+        add(freed, "hero probes");
+    }
+    const std::string applying = applyingChanges(mApplyingChanges);
+    std::ostringstream line;
+    line << "Render resources reconciled at " << mMainRT.deferredScreen.getWidth() << "x"
+         << mMainRT.deferredScreen.getHeight() << why << applying
+         << (changes.mFullSize                         ? std::string_view()
+             : mMainRT.deferredScreen.isComplete() ? std::string_view(", halved for want of memory")
+                                                   : std::string_view(", built at no size"))
+         << "; changed: " << (changed.empty() ? std::string_view("nothing") : changed)
+         << "; built: " << built << "; freed: " << (freed.empty() ? std::string_view("nothing") : freed) << "; kept "
+         << changes.mKept.count() << "; pooled " << changes.mPooled.count() << ", "
+         << (mTransientTargets.stats().mBytes >> 20) << " MiB"
+         << (changes.mFailed.any() ? "; failed: " + resource_names(changes.mFailed) : std::string())
+         << "; invalidated: " << (invalidated.empty() ? std::string_view("nothing") : invalidated);
+    // A window dragged by its edge, or a panel sliding beside the world view, resizes it every frame: a resize that
+    // built everything at the size asked is logged at debug level, so the log is not written every frame of it.
+    if (resized_as_asked(cause, changes))
+    {
+        LL_DEBUGS("RenderResources") << line.str() << LL_ENDL;
+    }
+    else
+    {
+        LL_INFOS("RenderResources") << line.str() << LL_ENDL;
+    }
+
+    // A shadow map that cannot be built leaves its shadows undrawn rather than the view smaller.
+    const ALRenderResourcePlan::IdSet shadows_failed =
+        changes.mFailed & ALRenderResourcePlan::idsWhere(ALRenderResourcePlan::isShadowMap);
+    if (shadows_failed.any())
+    {
+        LL_WARNS("RenderResources") << "Shadow maps not built, their shadows not drawn: " << resource_names(shadows_failed)
+                                    << LL_ENDL;
+    }
+
+    return changes.mFullSize;
+}
+
+void LLPipeline::programsReloaded()
+{
+    // The table is what gDeferredGenBrdfLutProgram draws, so it is drawn again whenever that is relinked.
+    const bool brdf_lut = brdfLutStale();
+    if (brdf_lut)
+    {
+        createBrdfLut();
+    }
+    LL_INFOS("RenderResources") << "Programs reloaded" << applyingChanges(mApplyingChanges)
+                                << "; render resources kept; invalidated: "
+                                << (brdf_lut ? std::string_view("BRDF LUT") : std::string_view("nothing")) << LL_ENDL;
+}
+
+bool LLPipeline::brdfLutStale() const
+{
+    return mPbrBrdfLut.isComplete() && gDeferredGenBrdfLutProgram.linkCount() != mBrdfLutLinks;
+}
+
+void LLPipeline::createResourceTexture(ALRenderResourcePlan::Id id)
+{
+    using Id = ALRenderResourcePlan::Id;
+    constexpr U32 noise_res = ALRenderResourcePlan::NOISE_SIZE;
+
+    switch (id)
+    {
+        case Id::EnvironmentCube:
+            // Allocated neutral, and baked when the sky next takes the frame's environment.
+            mSky.allocateEnvironmentCube();
+            break;
+
+        case Id::Noise:
+        {
+            std::vector<LLVector3> noise(noise_res * noise_res);
+            F32 scaler = gSavedSettings.getF32("RenderDeferredNoise") / 100.f;
+            for (LLVector3& texel : noise)
+            {
+                texel = LLVector3(ll_frand() - 0.5f, ll_frand() - 0.5f, 0.f);
+                texel.normVec();
+                texel.mV[2] = ll_frand() * scaler + 1.f - scaler / 2.f;
+            }
+
+            LLImageGL::generateTextures(1, &mNoiseMap);
+            gGL.getTextureSlot(0)->bindManual(ALTextureSlot::TT_TEXTURE, mNoiseMap);
+            LLImageGL::allocateTexture2D(ALTextureSlot::getInternalType(ALTextureSlot::TT_TEXTURE), GL_RGB16F, noise_res,
+                                         noise_res, GL_RGB, GL_FLOAT, noise.data());
+            break;
+        }
+
+        case Id::TrueNoise:
+        {
+            std::vector<F32> noise(noise_res * noise_res * 3);
+            for (F32& value : noise)
+            {
+                value = ll_frand() * 2.0f - 1.0f;
+            }
+
+            LLImageGL::generateTextures(1, &mTrueNoiseMap);
+            gGL.getTextureSlot(0)->bindManual(ALTextureSlot::TT_TEXTURE, mTrueNoiseMap);
+            LLImageGL::allocateTexture2D(ALTextureSlot::getInternalType(ALTextureSlot::TT_TEXTURE), GL_RGB16F, noise_res,
+                                         noise_res, GL_RGB, GL_FLOAT, noise.data());
+            break;
+        }
+
+        case Id::SMAAArea:
+        {
+            std::vector<U8> tempBuffer(AREATEX_SIZE);
+            for (U32 y = 0; y < AREATEX_HEIGHT; y++)
+            {
+                U32 srcY = AREATEX_HEIGHT - 1 - y;
+                // unsigned int srcY = y;
+                memcpy(&tempBuffer[y * AREATEX_PITCH], areaTexBytes + srcY * AREATEX_PITCH, AREATEX_PITCH);
+            }
+
+            LLImageGL::generateTextures(1, &mSMAAAreaMap);
+            gGL.getTextureSlot(0)->bindManual(ALTextureSlot::TT_TEXTURE, mSMAAAreaMap);
+            LLImageGL::allocateTexture2D(ALTextureSlot::getInternalType(ALTextureSlot::TT_TEXTURE), GL_RG8, AREATEX_WIDTH,
+                                         AREATEX_HEIGHT, GL_RG, GL_UNSIGNED_BYTE, tempBuffer.data());
+            break;
+        }
+
+        case Id::SMAASearch:
+        {
+            std::vector<U8> tempBuffer(SEARCHTEX_SIZE);
+            for (U32 y = 0; y < SEARCHTEX_HEIGHT; y++)
+            {
+                U32 srcY = SEARCHTEX_HEIGHT - 1 - y;
+                // unsigned int srcY = y;
+                memcpy(&tempBuffer[y * SEARCHTEX_PITCH], searchTexBytes + srcY * SEARCHTEX_PITCH, SEARCHTEX_PITCH);
+            }
+
+            LLImageGL::generateTextures(1, &mSMAASearchMap);
+            gGL.getTextureSlot(0)->bindManual(ALTextureSlot::TT_TEXTURE, mSMAASearchMap);
+            LLImageGL::allocateTexture2D(ALTextureSlot::getInternalType(ALTextureSlot::TT_TEXTURE), GL_R8, SEARCHTEX_WIDTH,
+                                         SEARCHTEX_HEIGHT, GL_RED, GL_UNSIGNED_BYTE, tempBuffer.data());
+            break;
+        }
+
+        case Id::SMAASample:
+        {
+            LLPointer<LLImageRaw>               raw_image = new LLImageRaw;
+            LLPointer<LLImagePNG>               png_image = new LLImagePNG;
+            static LLCachedControl<std::string> sample_path(gSavedSettings, "SamplePath", "");
+            if (gDirUtilp->fileExists(sample_path()) && png_image->load(sample_path()) && png_image->decode(raw_image, 0.0f))
+            {
+                U32 format = 0;
+                switch (raw_image->getComponents())
+                {
                 case 1:
                     format = GL_RED;
                     break;
@@ -1398,20 +1965,36 @@ void LLPipeline::createGLBuffers()
                     break;
                 default:
                     return;
-            };
-            LLImageGL::generateTextures(1, &mSampleMap);
-            gGL.getTexUnit(0)->bindManual(LLTexUnit::TT_TEXTURE, mSampleMap);
-            LLImageGL::setManualImage(LLTexUnit::getInternalType(LLTexUnit::TT_TEXTURE), 0, GL_RGB, raw_image->getWidth(),
-                                      raw_image->getHeight(), format, GL_UNSIGNED_BYTE, raw_image->getData(), false);
-            stop_glerror();
-            gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_BILINEAR);
-            gGL.getTexUnit(0)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
+                };
+                LLImageGL::generateTextures(1, &mSMAASampleMap);
+                gGL.getTextureSlot(0)->bindManual(ALTextureSlot::TT_TEXTURE, mSMAASampleMap);
+                LLImageGL::allocateTexture2D(ALTextureSlot::getInternalType(ALTextureSlot::TT_TEXTURE), GL_RGB8, raw_image->getWidth(),
+                    raw_image->getHeight(), format, GL_UNSIGNED_BYTE, raw_image->getData());
+                stop_glerror();
+            }
+            break;
         }
+
+        case Id::ToneCurve:
+        {
+            // Allocated empty; bakeToneCurveLut fills it on the next colorCorrect,
+            // and nothing samples it before then because uToneCurveAmount stays 0
+            // until a bake reports a non-identity curve. RGBA16 rather than RGBA8
+            // so the filter interpolates 16-bit samples instead of banding an
+            // 8-bit display, and a sized format because allocateTexture2D takes
+            // nothing else. One-shot: re-bakes go through setManualSubImage.
+            LLImageGL::generateTextures(1, &mToneCurveLut);
+            gGL.getTextureSlot(0)->bindManual(ALTextureSlot::TT_TEXTURE, mToneCurveLut);
+            LLImageGL::allocateTexture2D(ALTextureSlot::getInternalType(ALTextureSlot::TT_TEXTURE), GL_RGBA16,
+                                         ALToneCurveSet::LUT_SIZE, 1, GL_RGBA, GL_UNSIGNED_SHORT, nullptr);
+            stop_glerror();
+            mToneCurveLutDirty = true;   // fresh storage holds nothing
+            break;
+        }
+
+        default:
+            break;
     }
-
-    createLUTBuffers();
-
-    gBumpImageList.restoreGL();
 }
 
 F32 lerpf(F32 a, F32 b, F32 w)
@@ -1419,86 +2002,470 @@ F32 lerpf(F32 a, F32 b, F32 w)
     return a + w * (b - a);
 }
 
-void LLPipeline::createLUTBuffers()
+void LLPipeline::createBrdfLut()
 {
-    if (!mLightFunc)
+    if (!mPbrBrdfLut.isComplete())
     {
-        U32 lightResX = gSavedSettings.getU32("RenderSpecularResX");
-        U32 lightResY = gSavedSettings.getU32("RenderSpecularResY");
-        F32* ls = new F32[lightResX*lightResY];
-        F32 specExp = gSavedSettings.getF32("RenderSpecularExponent");
-        // Calculate the (normalized) blinn-phong specular lookup texture. (with a few tweaks)
-        for (U32 y = 0; y < lightResY; ++y)
-        {
-            for (U32 x = 0; x < lightResX; ++x)
-            {
-                ls[y*lightResX+x] = 0;
-                F32 sa = (F32) x/(lightResX-1);
-                F32 spec = (F32) y/(lightResY-1);
-                F32 n = spec * spec * specExp;
-
-                // Nothing special here.  Just your typical blinn-phong term.
-                spec = powf(sa, n);
-
-                // Apply our normalization function.
-                // Note: This is the full equation that applies the full normalization curve, not an approximation.
-                // This is fine, given we only need to create our LUT once per buffer initialization.
-                spec *= (((n + 2) * (n + 4)) / (8 * F_PI * (powf(2, -n/2) + n)));
-
-                // Since we use R16F, we no longer have a dynamic range issue we need to work around here.
-                // Though some older drivers may not like this, newer drivers shouldn't have this problem.
-                ls[y*lightResX+x] = spec;
-            }
-        }
-
-        U32 pix_format = GL_R16F;
-        LLImageGL::generateTextures(1, &mLightFunc);
-        gGL.getTexUnit(0)->bindManual(LLTexUnit::TT_TEXTURE, mLightFunc);
-        LLImageGL::setManualImage(LLTexUnit::getInternalType(LLTexUnit::TT_TEXTURE), 0, pix_format, lightResX, lightResY, GL_RED, GL_FLOAT, ls, false);
-        gGL.getTexUnit(0)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
-        gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_TRILINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-
-        delete [] ls;
+        return;
     }
-
-    mPbrBrdfLut.allocate(512, 512, GL_RG16F);
+    mBrdfLutLinks = gDeferredGenBrdfLutProgram.linkCount();
     mPbrBrdfLut.bindTarget();
-    gDeferredGenBrdfLutProgram.bind();
 
-    gGL.begin(LLRender::TRIANGLE_STRIP);
-    gGL.vertex2f(-1, -1);
-    gGL.vertex2f(-1, 1);
-    gGL.vertex2f(1, -1);
-    gGL.vertex2f(1, 1);
-    gGL.end();
-    gGL.flush();
+    if (gDeferredGenBrdfLutProgram.isComplete())
+    {
+        gDeferredGenBrdfLutProgram.bind();
+        llassert_always(LLGLSLShader::sCurBoundShaderPtr != nullptr);
+
+        // State this draw needs, rather than inheriting whatever the caller left live. It
+        // runs outside any render pass, so nothing upstream has established it, and the
+        // failure is silent in both directions: culling would drop the quad and leave the
+        // table as whatever the allocation happened to contain, and a blend function would
+        // fold that same garbage into the integral. Every PBR surface reads this texture.
+        LLGLDisable cull_face(GL_CULL_FACE);
+        LLGLDisable blend(GL_BLEND);
+
+        // Counter-clockwise, so the quad is front-facing under the default winding. The
+        // guard above already covers it -- this is so the draw does not depend on the guard.
+        gGL.begin(LLRender::TRIANGLE_STRIP);
+        gGL.vertex2f(-1, -1);
+        gGL.vertex2f(1, -1);
+        gGL.vertex2f(-1, 1);
+        gGL.vertex2f(1, 1);
+        gGL.end();
+        gGL.flush();
+    }
+    else
+    {
+        LL_WARNS("Brad") << gDeferredGenBrdfLutProgram.mName << " failed to load, cannot be used!" << LL_ENDL;
+    }
 
     gDeferredGenBrdfLutProgram.unbind();
     mPbrBrdfLut.flush();
-
-    mExposureMap.allocate(1, 1, GL_R16F);
-    mExposureMap.bindTarget();
-    glClearColor(1, 1, 1, 0);
-    mExposureMap.clear();
-    glClearColor(0, 0, 0, 0);
-    mExposureMap.flush();
-
-    mLuminanceMap.allocate(256, 256, GL_R16F, false, LLTexUnit::TT_TEXTURE, LLTexUnit::TMG_AUTO);
-
-    mLastExposure.allocate(1, 1, GL_R16F);
 }
 
+void LLPipeline::resetExposureHistory()
+{
+    // Scale 1 at EV 0: the first frame adapts from no exposure at all. Zero is the lens flare's history: no drive, no
+    // instability, no reference luminance.
+    if (mExposureMap.isComplete())
+    {
+        mExposureMap.bindTarget();
+        gGL.setClearColor(LLColor4::red);
+        mExposureMap.clear();
+        gGL.setClearColor(LLColor4::transparent);
+        mExposureMap.flush();
+    }
+    if (mLensFlareState[0].isComplete())
+    {
+        clearLensFlareState();
+    }
+}
+
+// Lens dirt plate generator.
+//
+// Generated rather than loaded from a bundled image: a plate built at the
+// frame's own aspect keeps a mote round on an ultrawide with no cover-fit, and
+// puts the grime itself on sliders instead of shipping fixed looks and hoping
+// one fits the shot.
+//
+// This is not a per-frame pass. It runs when a parameter moves or the window
+// resizes, and that budget is what lets the shader afford four cellular layers,
+// two fBm fields and up to LENS_DIRT_MAX_LINES segment distance fields per
+// pixel. The per-frame cost of the effect is still the one texture fetch in
+// colorCorrect.
+void LLPipeline::generateLensDirt()
+{
+    static LLCachedControl<F32> dirt_strength(gSavedSettings, "RenderLensDirtStrength", 0.f);
+    static LLCachedControl<S32> dirt_seed(gSavedSettings, "RenderLensDirtSeed", 7);
+    static LLCachedControl<F32> dirt_grime(gSavedSettings, "RenderLensDirtGrime", 1.f);
+    static LLCachedControl<F32> dirt_mote_scale(gSavedSettings, "RenderLensDirtMoteScale", 1.f);
+    static LLCachedControl<F32> dirt_smudge(gSavedSettings, "RenderLensDirtSmudge", 1.f);
+    static LLCachedControl<S32> dirt_scratches(gSavedSettings, "RenderLensDirtScratches", 0);
+    static LLCachedControl<F32> dirt_toe(gSavedSettings, "RenderLensDirtToe", 1.6f);
+    static LLCachedControl<F32> dirt_gain(gSavedSettings, "RenderLensDirtGain", 1.f);
+
+    // Deliberately not gated on gSnapshotNoPost. That flag is true for the one
+    // frame a no-post snapshot is taken, so releasing the plate for it would
+    // buy a full regeneration on the very next frame -- a hitch every time
+    // someone takes one. colorCorrect already forces the strength uniform to 0
+    // under a clean plate, which is the gate that actually matters.
+    const bool dirt_on = (dirt_strength() > 0.f) && gLensDirtGenProgram.isComplete();
+
+    if (!dirt_on)
+    {
+        // Release rather than merely skip, the same way the cross filter does:
+        // allocating lazily is only worth anything if switching the effect off
+        // gives the memory back. Doing it here rather than from a commit signal
+        // keeps one teardown path, inside the render loop where the target is
+        // owned, and lets the strength control stay a live slider -- wiring a
+        // slider to a reallocation handler would fire on every mouse-move.
+        if (mLensDirtMap.isComplete() || mLensDirtParams != LensDirtParams())
+        {
+            mLensDirtMap.release();
+            mLensDirtParams = LensDirtParams();
+        }
+        return;
+    }
+
+    // The frame's own resolution. There is no fitting to do when the plate is
+    // made at the shape it will be read at, and at GL_R8 even a 4K plate is
+    // about 8 MB -- cheap for something only allocated while the effect is on.
+    //
+    // Generating at full resolution is only affordable because the rebuild is
+    // debounced below. Capping the plate instead would bound the cost of one
+    // rebuild but not the number of them, which is the part that hurts.
+    const U32 gen_w = llmax(1u, mRT->screen.getWidth());
+    const U32 gen_h = llmax(1u, mRT->screen.getHeight());
+
+    LensDirtParams want;
+    want.width      = gen_w;
+    want.height     = gen_h;
+    want.seed       = (F32)llclamp(dirt_seed(), 0, 999);
+    want.grime      = llclamp(dirt_grime(), 0.f, 2.f);
+    want.mote_scale = llclamp(dirt_mote_scale(), 0.5f, 2.f);
+    want.smudge     = llclamp(dirt_smudge(), 0.f, 2.f);
+    want.scratches  = llclamp(dirt_scratches(), 0, LENS_DIRT_MAX_LINES);
+    want.toe        = llclamp(dirt_toe(), 0.6f, 4.f);
+    want.gain       = llclamp(dirt_gain(), 0.5f, 2.5f);
+
+    // Compared before the target is inspected, so a plate that failed to
+    // allocate is not retried -- and this warning not repeated -- every frame
+    // while VRAM stays exhausted. The next attempt happens when something
+    // actually moves, and the bind site keeps the effect off through
+    // isComplete() until one succeeds.
+    if (want == mLensDirtParams)
+    {
+        return;
+    }
+
+    // Hold off while a generation slider is being dragged. A drag changes a
+    // parameter every frame, and at full resolution rebuilding on each one is a
+    // stutter rather than a preview -- the slower the machine, the more of the
+    // drag it stutters through, which is backwards. The rebuild instead lands
+    // once, on release, which is where the result is being looked for anyway.
+    //
+    // Only a drag is held off, which is the whole reason this is a UI signal
+    // rather than a settle timer: a typed value, a reset button, applying a
+    // Look, undo, and a window resize all arrive here with no slider down and
+    // rebuild on the spot, where a timer would have made every one of them wait
+    // for no reason. The first plate is never held off either -- until one
+    // exists the effect is simply absent, and a pause reads as a bug.
+    //
+    // The capture test is a failsafe rather than part of the logic. LLSlider
+    // raises the flag from handleMouseDown and lowers it from handleMouseUp,
+    // but it implements no onMouseCaptureLost, so a capture stolen mid-drag
+    // would otherwise leave the flag stuck and the plate frozen until something
+    // else moved. No captor means no drag, whatever the flag says.
+    if (mLensDirtSliderHeld && gFocusMgr.getMouseCapture() != nullptr)
+    {
+        return;
+    }
+
+    mLensDirtParams = want;
+
+    // Everything above is a comparison; the zone starts where the work does.
+    LL_PROFILE_GPU_ZONE("lens dirt generate");
+
+    if (mLensDirtMap.getWidth() != gen_w || mLensDirtMap.getHeight() != gen_h)
+    {
+        mLensDirtMap.release();
+        if (!mLensDirtMap.allocate(gen_w, gen_h, GL_R8))
+        {
+            LL_WARNS() << "Could not allocate the lens dirt plate; effect disabled until the parameters change" << LL_ENDL;
+            return;
+        }
+        LL_DEBUGS("Pipeline") << "Lens dirt plate at " << gen_w << "x" << gen_h << LL_ENDL;
+    }
+
+    gLensDirtGenProgram.bind();
+
+    gLensDirtGenProgram.uniform2f(LLShaderMgr::LENS_DIRT_RESOLUTION, (F32)gen_w, (F32)gen_h);
+    gLensDirtGenProgram.uniform1f(LLShaderMgr::LENS_DIRT_SEED, want.seed);
+    gLensDirtGenProgram.uniform1f(LLShaderMgr::LENS_DIRT_GRIME, want.grime);
+    gLensDirtGenProgram.uniform1f(LLShaderMgr::LENS_DIRT_MOTE_SCALE, want.mote_scale);
+    gLensDirtGenProgram.uniform1f(LLShaderMgr::LENS_DIRT_SMUDGE, want.smudge);
+    gLensDirtGenProgram.uniform1i(LLShaderMgr::LENS_DIRT_SCRATCHES, want.scratches);
+    gLensDirtGenProgram.uniform1f(LLShaderMgr::LENS_DIRT_TOE, want.toe);
+    gLensDirtGenProgram.uniform1f(LLShaderMgr::LENS_DIRT_GAIN, want.gain);
+
+    // No clear: the fullscreen triangle writes every texel with blending off,
+    // so clearing first would be pure redundant fill.
+    {
+        LLGLDisable blend(GL_BLEND);
+
+        mLensDirtMap.bindTarget();
+        mScreenTriangleVB->setBuffer();
+        mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+        mLensDirtMap.flush();
+    }
+
+    gLensDirtGenProgram.unbind();
+    stop_glerror();
+}
+
+void LLPipeline::setupGradingLUT()
+{
+    mCGLut = nullptr;
+
+    std::string lut_name = gSavedSettings.getString("RenderColorGradeLUT");
+    if (gSavedSettings.getBOOL("RenderColorGrade") && !lut_name.empty())
+    {
+        std::string lut_path = gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, "colorlut", lut_name);
+
+        if (!LLFile::isfile(lut_path))
+        {
+            lut_path = gDirUtilp->getExpandedFilename(LL_PATH_APP_SETTINGS, "colorlut", lut_name);
+        }
+
+        if (LLFile::isfile(lut_path))
+        {
+            std::string temp_exten = gDirUtilp->getExtension(lut_path);
+            bool decode_success = false;
+            LLPointer<LLImageRaw> raw_image;
+            bool flip_green = true;
+            bool swap_bluegreen = true;
+            if (temp_exten == "cube")
+            {
+                LutCube lutCube(lut_path);
+                if (lutCube.colorCube.empty())
+                {
+                    LL_WARNS() << "Failed to decode color grading LUT: " << lut_path << LL_ENDL;
+                    return;
+                }
+
+                if (lutCube.size > gGLManager.mGLMaxTextureSize)
+                {
+                    LL_WARNS() << "Color LUT of side " << lutCube.size << " exceeds the maximum texture size at path "
+                               << lut_path << LL_ENDL;
+                    return;
+                }
+
+                // The .cube path does not go through LLImageRaw: that class is
+                // 8 bits per channel, and flattening a cube of floats to 256
+                // levels before the hardware interpolates between them is where
+                // LUT banding comes from. LutCube already lays its entries out
+                // with x varying fastest, which is the order glTexSubImage3D
+                // wants, and a cube needs neither of the axis fixups an image
+                // strip does -- hence the two zeroes below.
+                mCGLutSize = LLVector4((F32)lutCube.size, 0.f, 0.f);
+
+                mCGLut = new ALTexture3D();
+                if (!mCGLut->allocate(lutCube.size, lutCube.size, lutCube.size,
+                                      GL_RGBA16, GL_RGBA, GL_UNSIGNED_SHORT,
+                                      lutCube.colorCube.data()))
+                {
+                    LL_WARNS() << "Failed to allocate color grading LUT texture." << LL_ENDL;
+                    mCGLut = nullptr;
+                }
+                return;
+            }
+            else
+            {
+                enum class ELutExt
+                {
+                    EXT_IMG_TGA = 0,
+                    EXT_IMG_PNG,
+                    EXT_IMG_JPEG,
+                    EXT_IMG_BMP,
+                    EXT_IMG_WEBP,
+                    EXT_NONE
+                };
+
+                ELutExt extension = ELutExt::EXT_NONE;
+                if (temp_exten == "tga")
+                {
+                    extension = ELutExt::EXT_IMG_TGA;
+                }
+                else if (temp_exten == "png")
+                {
+                    extension = ELutExt::EXT_IMG_PNG;
+                }
+                else if (temp_exten == "jpg" || temp_exten == "jpeg")
+                {
+                    extension = ELutExt::EXT_IMG_JPEG;
+                }
+                else if (temp_exten == "bmp")
+                {
+                    extension = ELutExt::EXT_IMG_BMP;
+                }
+                else if (temp_exten == "webp")
+                {
+                    extension = ELutExt::EXT_IMG_WEBP;
+                }
+
+                raw_image = new LLImageRaw;
+
+                switch (extension)
+                {
+                    default:
+                        break;
+                    case ELutExt::EXT_IMG_TGA:
+                    {
+                        LLPointer<LLImageTGA> tga_image = new LLImageTGA;
+                        if (tga_image->load(lut_path) && tga_image->decode(raw_image, 0.0f))
+                        {
+                            decode_success = true;
+                        }
+                        break;
+                    }
+                    case ELutExt::EXT_IMG_PNG:
+                    {
+                        LLPointer<LLImagePNG> png_image = new LLImagePNG;
+                        if (png_image->load(lut_path) && png_image->decode(raw_image, 0.0f))
+                        {
+                            decode_success = true;
+                        }
+                        break;
+                    }
+                    case ELutExt::EXT_IMG_JPEG:
+                    {
+                        LLPointer<LLImageJPEG> jpg_image = new LLImageJPEG;
+                        if (jpg_image->load(lut_path) && jpg_image->decode(raw_image, 0.0f))
+                        {
+                            decode_success = true;
+                        }
+                        break;
+                    }
+                    case ELutExt::EXT_IMG_BMP:
+                    {
+                        LLPointer<LLImageBMP> bmp_image = new LLImageBMP;
+                        if (bmp_image->load(lut_path) && bmp_image->decode(raw_image, 0.0f))
+                        {
+                            decode_success = true;
+                        }
+                        break;
+                    }
+                    case ELutExt::EXT_IMG_WEBP:
+                    {
+                        LLPointer<LLImageWebP> webp_image = new LLImageWebP;
+                        if (webp_image->load(lut_path) && webp_image->decode(raw_image, 0.0f))
+                        {
+                            decode_success = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (decode_success && raw_image)
+            {
+                U32 primary_format = 0;
+                U32 int_format = 0;
+                switch (raw_image->getComponents())
+                {
+                    case 3:
+                    {
+                        primary_format = GL_RGB;
+                        int_format = GL_RGB8;
+                        break;
+                    }
+                    case 4:
+                    {
+                        primary_format = GL_RGBA;
+                        int_format = GL_RGBA8;
+                        break;
+                    }
+                    default:
+                    {
+                        LL_WARNS() << "Color LUT has invalid number of color components: " << raw_image->getComponents() << LL_ENDL;
+                        return;
+                    }
+                };
+
+                S32 image_height = raw_image->getHeight();
+                S32 image_width  = raw_image->getWidth();
+                if ((image_height > 0 && image_height <= gGLManager.mGLMaxTextureSize) // within dimension limit
+                    && ((image_height * image_height) == image_width))                 // width is height * height
+                {
+                    mCGLutSize = LLVector4((F32)image_height, (F32)flip_green, (F32)swap_bluegreen);
+
+                    // The LUT is a cube of side image_height, stored in the raw image
+                    // as image_height slices laid out horizontally.
+                    mCGLut = new ALTexture3D();
+                    if (!mCGLut->allocate(image_height, image_height, image_height,
+                                          int_format, primary_format, GL_UNSIGNED_BYTE,
+                                          raw_image->getData()))
+                    {
+                        LL_WARNS() << "Failed to allocate color grading LUT texture." << LL_ENDL;
+                        mCGLut = nullptr;
+                    }
+                }
+                else
+                {
+                    LL_WARNS() << "Color LUT is invalid width or height: " << image_height << " x " << image_width << " at path "
+                                << lut_path << LL_ENDL;
+                }
+            }
+            else
+            {
+                LL_WARNS() << "Failed to decode color grading LUT: " << lut_path << LL_ENDL;
+            }
+        }
+    }
+}
+
+
+// Runs lazily from colorCorrect rather than from the settings signal for
+// three reasons. A new context's reconcile recreates the texture behind the
+// settings' back, and only a bake that runs on the way to drawing can refill
+// it. A Look apply or an undo writes four curve settings in a row and a drag
+// on the graph commits per mouse move, so one bake per rendered frame is the
+// natural rate and the dirty flag coalesces the rest. And colorCorrect is the
+// one place guaranteed a current context with nothing of its own bound yet --
+// the upload borrows texture slot 0.
+void LLPipeline::bakeToneCurveLut()
+{
+    LL_PROFILE_ZONE_SCOPED;
+    mToneCurveLutDirty = false;
+
+    // Once per change, so a name lookup is fine and no cached control is
+    // needed. controlExists keeps a build whose settings lag behind from
+    // asserting inside LLControlGroup.
+    ALToneCurveSet curves;
+    for (S32 c = 0; c < ALToneCurveSet::CH_COUNT; ++c)
+    {
+        const ALToneCurveSet::EChannel channel = static_cast<ALToneCurveSet::EChannel>(c);
+        const char* name = ALToneCurveSet::settingName(channel);
+        if (gSavedSettings.controlExists(name))
+        {
+            curves.setCurveFromLLSD(channel, gSavedSettings.getLLSD(name));
+        }
+    }
+
+    mToneCurveIdentity = curves.isIdentity();
+    if (mToneCurveIdentity || !mToneCurveLut)
+    {
+        // Identity never reaches the shader (colorCorrect uploads amount 0), so
+        // stale texels are harmless; and with no texture there is nowhere to
+        // bake. The flag stays clear either way: a recreated texture sets it
+        // again itself.
+        return;
+    }
+
+    std::vector<U16> texels;
+    curves.bake(texels, ALToneCurveSet::LUT_SIZE);
+
+    // setManualSubImage writes whatever is bound on the active unit. Slot 0 is
+    // the convention every raw-name upload in this file uses.
+    gGL.getTextureSlot(0)->bindManual(ALTextureSlot::TT_TEXTURE, mToneCurveLut);
+    LLImageGL::setManualSubImage(ALTextureSlot::getInternalType(ALTextureSlot::TT_TEXTURE), 0,
+                                 ALToneCurveSet::LUT_SIZE, 1, GL_RGBA, GL_UNSIGNED_SHORT, texels.data());
+    gGL.getTextureSlot(0)->unbind();
+    stop_glerror();
+}
 
 void LLPipeline::restoreGL()
 {
     assertInitialized();
 
-    LLViewerShaderMgr::instance()->setShaders();
+    // The new context's programs and resources, from the inputs as they are now.
+    loadRenderInputs();
+    mSky.restoreGL();
 
-    for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+    for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
+            iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
     {
+        LLViewerRegion* region = *iter;
         for (U32 i = 0; i < LLViewerRegion::NUM_PARTITIONS; i++)
         {
             LLSpatialPartition* part = region->getSpatialPartition(i);
@@ -1587,8 +2554,9 @@ void LLPipeline::dirtyPoolObjectTextures(const std::set<LLViewerFetchedTexture*>
     // *TODO: This is inefficient and causes frame spikes; need a better way to do this
     //        Most of the time is spent in dirty.traverse.
 
-    for (LLDrawPool* poolp : mPools)
+    for (pool_set_t::iterator iter = mPools.begin(); iter != mPools.end(); ++iter)
     {
+        LLDrawPool *poolp = *iter;
         if (poolp->isFacePool())
         {
             ((LLFacePool*) poolp)->dirtyTextures(textures);
@@ -1596,8 +2564,10 @@ void LLPipeline::dirtyPoolObjectTextures(const std::set<LLViewerFetchedTexture*>
     }
 
     LLOctreeDirtyTexture dirty(textures);
-    for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+    for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
+            iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
     {
+        LLViewerRegion* region = *iter;
         for (U32 i = 0; i < LLViewerRegion::NUM_PARTITIONS; i++)
         {
             LLSpatialPartition* part = region->getSpatialPartition(i);
@@ -1665,16 +2635,8 @@ LLDrawPool *LLPipeline::findPool(const U32 type, LLViewerTexture *tex0)
     case LLDrawPool::POOL_CONTROL_AV:
         break; // Do nothing
 
-    case LLDrawPool::POOL_SKY:
-        poolp = mSkyPool;
-        break;
-
     case LLDrawPool::POOL_WATER:
         poolp = mWaterPool;
-        break;
-
-    case LLDrawPool::POOL_WL_SKY:
-        poolp = mWLSkyPool;
         break;
 
     case LLDrawPool::POOL_GLTF_PBR:
@@ -1682,6 +2644,10 @@ LLDrawPool *LLPipeline::findPool(const U32 type, LLViewerTexture *tex0)
         break;
     case LLDrawPool::POOL_GLTF_PBR_ALPHA_MASK:
         poolp = mPBRAlphaMaskPool;
+        break;
+
+    case LLDrawPool::POOL_WATEREXCLUSION:
+        poolp = mWaterExclusionPool;
         break;
 
     default:
@@ -1793,7 +2759,7 @@ void LLPipeline::allocDrawable(LLViewerObject *vobj)
     {
         drawable->setState(LLDrawable::FORCE_INVISIBLE);
     }
-    drawable->updateXform(TRUE);
+    drawable->updateXform(true);
 }
 
 
@@ -1805,15 +2771,9 @@ void LLPipeline::unlinkDrawable(LLDrawable *drawable)
 
     LLPointer<LLDrawable> drawablep = drawable; // make sure this doesn't get deleted before we are done
 
-    // Based on flags, remove the drawable from the queues that it's on.
-    if (drawablep->isState(LLDrawable::ON_MOVE_LIST))
-    {
-        LLDrawable::drawable_vector_t::iterator iter = std::find(mMovedList.begin(), mMovedList.end(), drawablep);
-        if (iter != mMovedList.end())
-        {
-            mMovedList.erase(iter);
-        }
-    }
+    // Based on flags, remove the drawable from the queues that it's on. Not the moved list: finding it there and erasing
+    // it is a walk of the list, for each drawable unlinked, and an unlink can come in the middle of the list's own walk
+    // (updateMovedList), which drops it, dead, in its turn.
 
     if (drawablep->getSpatialGroup())
     {
@@ -1940,6 +2900,15 @@ void LLPipeline::createObject(LLViewerObject* vobj)
     }
 
     markRebuild(drawablep, LLDrawable::REBUILD_ALL);
+
+    if (drawablep->getVOVolume() && RenderAnimateRes)
+    {
+        // fun animated res
+        drawablep->updateXform(true);
+        drawablep->clearState(LLDrawable::MOVE_UNDAMPED);
+        drawablep->setScale(LLVector3(0,0,0));
+        drawablep->makeActive();
+    }
 }
 
 
@@ -1947,6 +2916,11 @@ void LLPipeline::resetFrameStats()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     assertInitialized();
+
+    sCompiles        = 0;
+    mNumVisibleFaces = 0;
+    LLRender::sDrawCalls    = 0;
+    LLRender::sDrawElements = 0;
 
     if (mOldRenderDebugMask != mRenderDebugMask)
     {
@@ -2021,49 +2995,49 @@ void LLPipeline::updateMoveNormalAsync(LLDrawable* drawablep)
 void LLPipeline::updateMovedList(LLDrawable::drawable_vector_t& moved_list)
 {
     LL_PROFILE_ZONE_SCOPED;
-    LLDrawable::drawable_vector_t newList; // removing elements in the middle of a vector is a really bad idea. I'll just create a new one and swap it at the end.
-
-    for (LLDrawable::drawable_vector_t::iterator iter = moved_list.begin();
-         iter != moved_list.end(); )
+    // In one pass, keeping what is still moving: erasing each drawable done from the middle of the list took time
+    // growing with the square of the drawables moving. A move can mark others moved, appending to the list as it is
+    // walked, which al_compact walks in turn. A drawable unlinked since it was listed is left in the list
+    // (unlinkDrawable) and dropped here.
+    al_compact(moved_list, [this](const LLPointer<LLDrawable>& drawablep)
     {
-        LLDrawable::drawable_vector_t::iterator curiter = iter++;
-        LLDrawable *drawablep = *curiter;
         if (!drawablep)
         {
-            iter = moved_list.erase(curiter);
-            continue;
+            return false;
+        }
+        if (drawablep->isDead())
+        {
+            drawablep->clearState(LLDrawable::EARLY_MOVE | LLDrawable::MOVE_UNDAMPED | LLDrawable::ON_MOVE_LIST |
+                                  LLDrawable::ANIMATED_CHILD);
+            return false;
         }
         bool done = true;
-        if (!drawablep->isDead() && (!drawablep->isState(LLDrawable::EARLY_MOVE)))
+        if (!drawablep->isState(LLDrawable::EARLY_MOVE))
         {
             done = drawablep->updateMove();
         }
         drawablep->clearState(LLDrawable::EARLY_MOVE | LLDrawable::MOVE_UNDAMPED);
-        if (done)
+        if (!done)
         {
-            if (drawablep->isRoot() && !drawablep->isState(LLDrawable::ACTIVE))
+            return true;
+        }
+        if (drawablep->isRoot() && !drawablep->isState(LLDrawable::ACTIVE))
+        {
+            drawablep->makeStatic();
+        }
+        drawablep->clearState(LLDrawable::ON_MOVE_LIST);
+        if (drawablep->isState(LLDrawable::ANIMATED_CHILD))
+        { //will likely not receive any future world matrix updates
+            // -- this keeps attachments from getting stuck in space and falling off your avatar
+            drawablep->clearState(LLDrawable::ANIMATED_CHILD);
+            markRebuild(drawablep, LLDrawable::REBUILD_VOLUME);
+            if (drawablep->getVObj())
             {
-                drawablep->makeStatic();
-            }
-            drawablep->clearState(LLDrawable::ON_MOVE_LIST);
-            if (drawablep->isState(LLDrawable::ANIMATED_CHILD))
-            { //will likely not receive any future world matrix updates
-                // -- this keeps attachments from getting stuck in space and falling off your avatar
-                drawablep->clearState(LLDrawable::ANIMATED_CHILD);
-                markRebuild(drawablep, LLDrawable::REBUILD_VOLUME);
-                if (drawablep->getVObj())
-                {
-                    drawablep->getVObj()->dirtySpatialGroup();
-                }
+                drawablep->getVObj()->dirtySpatialGroup();
             }
         }
-        else
-        {
-            newList.push_back( drawablep );
-        }
-    }
-
-    moved_list.swap( newList );
+        return false;
+    });
 }
 
 void LLPipeline::updateMove()
@@ -2072,13 +3046,27 @@ void LLPipeline::updateMove()
 
     if (FreezeTime)
     {
+        // Nothing moves while time is frozen, but a drawable unlinked since it was listed (unlinkDrawable) still goes,
+        // rather than the freeze keeping every object the simulator kills alive until it ends.
+        al_compact(mMovedList, [](const LLPointer<LLDrawable>& drawablep)
+        {
+            if (drawablep && drawablep->isDead())
+            {
+                drawablep->clearState(LLDrawable::EARLY_MOVE | LLDrawable::MOVE_UNDAMPED | LLDrawable::ON_MOVE_LIST |
+                                      LLDrawable::ANIMATED_CHILD);
+                return false;
+            }
+            return drawablep.notNull();
+        });
         return;
     }
 
     assertInitialized();
 
-    for (LLDrawable* drawablep : mRetexturedList)
+    for (LLDrawable::drawable_set_t::iterator iter = mRetexturedList.begin();
+            iter != mRetexturedList.end(); ++iter)
     {
+        LLDrawable* drawablep = *iter;
         if (drawablep && !drawablep->isDead())
         {
             drawablep->updateTexture();
@@ -2089,8 +3077,10 @@ void LLPipeline::updateMove()
     updateMovedList(mMovedList);
 
     //balance octrees
-    for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+    for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
+        iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
     {
+        LLViewerRegion* region = *iter;
         for (U32 i = 0; i < LLViewerRegion::NUM_PARTITIONS; i++)
         {
             LLSpatialPartition* part = region->getSpatialPartition(i);
@@ -2155,9 +3145,9 @@ F32 LLPipeline::calcPixelArea(const LLVector4a& center, const LLVector4a& size, 
     }
 
     //get area of circle around node
-    F32 app_angle = atanf(size.getLength3().getF32()/dist);
-    F32 radius = app_angle*LLDrawable::sCurPixelAngle;
-    return radius*radius * F_PI;
+    F32 app_angle = atanf(size.getLength3().getF32() / dist);
+    F32 radius = app_angle * LLDrawable::sCurPixelAngle;
+    return radius * radius * F_PI;
 }
 
 void LLPipeline::grabReferences(LLCullResult& result)
@@ -2174,7 +3164,7 @@ void LLPipeline::clearReferences()
 
 void check_references(LLSpatialGroup* group, LLDrawable* drawable)
 {
-    for (LLSpatialGroup::element_iter i = group->getDataBegin(), i_end = group->getDataEnd(); i != i_end; ++i)
+    for (LLSpatialGroup::element_iter i = group->getDataBegin(); i != group->getDataEnd(); ++i)
     {
         LLDrawable* drawablep = (LLDrawable*)(*i)->getDrawable();
         if (drawable == drawablep)
@@ -2197,7 +3187,7 @@ void check_references(LLDrawable* drawable, LLFace* face)
 
 void check_references(LLSpatialGroup* group, LLFace* face)
 {
-    for (LLSpatialGroup::element_iter i = group->getDataBegin(), i_end = group->getDataEnd(); i != i_end; ++i)
+    for (LLSpatialGroup::element_iter i = group->getDataBegin(); i != group->getDataEnd(); ++i)
     {
         LLDrawable* drawable = (LLDrawable*)(*i)->getDrawable();
         if(drawable)
@@ -2351,8 +3341,11 @@ void LLPipeline::checkReferences(LLSpatialGroup* group)
 
 bool LLPipeline::visibleObjectsInFrustum(LLCamera& camera)
 {
-    for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+    for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
+            iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
     {
+        LLViewerRegion* region = *iter;
+
         for (U32 i = 0; i < LLViewerRegion::NUM_PARTITIONS; i++)
         {
             LLSpatialPartition* part = region->getSpatialPartition(i);
@@ -2372,7 +3365,13 @@ bool LLPipeline::visibleObjectsInFrustum(LLCamera& camera)
     return false;
 }
 
-bool LLPipeline::getVisibleExtents(LLCamera& camera, LLVector3& min, LLVector3& max)
+bool LLPipeline::waterReceivesShadows(LLCamera& camera)
+{
+    return hasRenderType(LLPipeline::RENDER_TYPE_WATER) && mWaterSurface.inView(camera) &&
+           mWaterSurface.drawnFrom(*LLViewerCamera::getInstance());
+}
+
+bool LLPipeline::getVisibleExtents(LLCamera& camera, LLVector3& min, LLVector3& max, bool water)
 {
     const F32 X = 65536.f;
 
@@ -2384,8 +3383,11 @@ bool LLPipeline::getVisibleExtents(LLCamera& camera, LLVector3& min, LLVector3& 
 
     bool res = true;
 
-    for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+    for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
+            iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
     {
+        LLViewerRegion* region = *iter;
+
         for (U32 i = 0; i < LLViewerRegion::NUM_PARTITIONS; i++)
         {
             LLSpatialPartition* part = region->getSpatialPartition(i);
@@ -2402,11 +3404,18 @@ bool LLPipeline::getVisibleExtents(LLCamera& camera, LLVector3& min, LLVector3& 
         }
     }
 
+    // The water has no partition: its field, whole, with its lowest and highest water, and a receiver wherever the
+    // camera meets it. Left out, a view of open sea, or a shadow split holding nothing but water, finds no receivers
+    // and its split is left empty. Not from where the water is not drawn at all.
+    if (water && waterReceivesShadows(camera))
+    {
+        mWaterSurface.addExtents(min, max);
+        res = false;
+    }
+
     LLViewerCamera::sCurCameraID = saved_camera_id;
     return res;
 }
-
-static LLTrace::BlockTimerStatHandle FTM_CULL("Object Culling");
 
 // static
 bool LLPipeline::isWaterClip()
@@ -2415,9 +3424,71 @@ bool LLPipeline::isWaterClip()
     return (gPipeline.mHeroProbeManager.isMirrorPass()) ? false : (!sRenderTransparentWater || gCubeSnapshot) && !sRenderingHUDs;
 }
 
+// static
+// static
+bool LLPipeline::hdrEnabled()
+{
+    return gPipeline.mLatchedInputs.mHDR;
+}
+
+LLRenderTarget::eDepthFormat LLPipeline::mainDepthFormat()
+{
+    return LLRender::sReverseZ ? LLRenderTarget::DEPTH_FMT_32F : LLRenderTarget::DEPTH_FMT_24;
+}
+
+// static
+void LLPipeline::updateReverseZ(bool reverse_z)
+{
+    // The setting where the context has clip control (ALShaderInputs). On a GPU without it the
+    // setting can stay on but is inert, and every branch below then resolves to the forward
+    // constants, so the forward path is never perturbed.
+    const bool effective = reverse_z;
+    const bool changed   = (effective != LLRender::sReverseZ);
+
+    LLRender::sReverseZ = effective;
+
+    // The draw distance ceiling follows the depth convention, for every consumer, and controls already shown take it.
+    if (changed && LLStartUp::getStartupState() >= STATE_STARTED)
+    {
+        gAgentCamera.mDrawDistance = ALFarPlane::clampDrawDistance(gSavedSettings.getF32("RenderFarClip"), effective);
+        LLWorld::getInstance()->setLandFarClip(gAgentCamera.mDrawDistance);
+    }
+    if (changed)
+    {
+        recap_draw_distance_controls();
+    }
+
+    // Issued unconditionally, not just on a change. If GL is ever reset underneath us -- a
+    // context restore, an external state reset -- a change-gated latch would have no path back
+    // and would leave reversed projections rasterizing against a [-1,1] clip volume. Four GL
+    // calls once per setShaders() is not worth gating. Safe when the cap is absent: sReverseZ is
+    // then false, and the forward constants are what GL already has.
+    LLRender::applyDepthConvention();
+
+    // The ambient depth func and polygon offset are tracked in the semantic convention, so the
+    // physical state has to be re-derived through the current translation.
+    LLGLDepthTest::rebase();
+    gGL.rebasePolygonOffset();
+
+    if (changed)
+    {
+        // Rebuild the sampler objects so the shadow compare func (LEQUAL<->GEQUAL) re-derives.
+        // clearSamplers() MUST be followed by warmupSamplers(): the enum overload of
+        // ALSamplerCache::get() indexes a flat table with no lazy path, so a cleared cache
+        // hands out name 0 (asserting in debug) until warmup refills it. Only on a real flip --
+        // rebuilding all 48 objects is not free.
+        gGL.clearSamplers();
+        gGL.warmupSamplers();
+
+        LL_INFOS("RenderInit") << "Reverse-Z depth " << (effective ? "ENABLED" : "disabled")
+                               << " (setting=" << gSavedSettings.getBOOL("AlchemyRenderReverseZ")
+                               << ", clip control=" << gGLManager.mHasClipControl << ")" << LL_ENDL;
+    }
+}
+
 void LLPipeline::updateCull(LLCamera& camera, LLCullResult& result)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE; //LL_RECORD_BLOCK_TIME(FTM_CULL);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     LL_PROFILE_GPU_ZONE("updateCull"); // should always be zero GPU time, but drop a timer to flush stuff out
 
     bool water_clip = isWaterClip();
@@ -2459,14 +3530,54 @@ void LLPipeline::updateCull(LLCamera& camera, LLCullResult& result)
     {
         LLViewerRegion* region = *iter;
 
+        // A region whose partitions hold nothing in the camera's frustum, its far plane aside, has none of them culled.
+        // No partition's cull tests its root less strictly than that test of every root's bounds together, so each
+        // would find its root outside; and a frame culls every region's NUM_PARTITIONS for each camera it draws from,
+        // the main view's, the shadows', a probe's faces. The object cache's cull is not a frustum's: it picks the
+        // cached objects behind the camera too.
+        // A root whose bounds are not finite, a corrupt drawable's, bounds nothing: its region is not culled as one, and
+        // each partition's own cull takes it. Merged in with the others, a NaN would be dropped by the next root's
+        // bounds, the box shrunk to theirs, and the corrupt root's finite children with it.
+        LLSpatialPartition* parts[LLViewerRegion::NUM_PARTITIONS];
+        U32 count = 0;
+        bool holds = false;
+        bool bounded = true;
+        LLVector4a lo;
+        LLVector4a hi;
+        lo.splat(F32_MAX);
+        hi.splat(-F32_MAX);
         for (U32 i = 0; i < LLViewerRegion::NUM_PARTITIONS; i++)
         {
             LLSpatialPartition* part = region->getSpatialPartition(i);
-            if (part)
+            if (part && hasRenderType(part->mDrawableType))
             {
-                if (hasRenderType(part->mDrawableType))
+                parts[count++] = part;
+                LLVector4a part_lo;
+                LLVector4a part_hi;
+                part_lo.splat(F32_MAX);
+                part_hi.splat(-F32_MAX);
+                if (part->addRootBounds(part_lo, part_hi))
                 {
-                    part->cull(camera);
+                    holds = true;
+                    bounded = bounded && part_lo.isFinite3() && part_hi.isFinite3();
+                    lo.setMin(lo, part_lo);
+                    hi.setMax(hi, part_hi);
+                }
+            }
+        }
+        if (holds)
+        {
+            LLVector4a centre;
+            LLVector4a half;
+            centre.setAdd(lo, hi);
+            centre.mul(0.5f);
+            half.setSub(hi, lo);
+            half.mul(0.5f);
+            if (!bounded || camera.AABBInFrustumNoFarClip(centre, half))
+            {
+                for (U32 i = 0; i < count; ++i)
+                {
+                    parts[i]->cull(camera);
                 }
             }
         }
@@ -2477,25 +3588,6 @@ void LLPipeline::updateCull(LLCamera& camera, LLCullResult& result)
         {
             vo_part->cull(camera, sUseOcclusion > 0);
         }
-    }
-
-    if (hasRenderType(LLPipeline::RENDER_TYPE_SKY) &&
-        gSky.mVOSkyp.notNull() &&
-        gSky.mVOSkyp->mDrawable.notNull())
-    {
-        gSky.mVOSkyp->mDrawable->setVisible(camera);
-        sCull->pushDrawable(gSky.mVOSkyp->mDrawable);
-        gSky.updateCull();
-        stop_glerror();
-    }
-
-    if (hasRenderType(LLPipeline::RENDER_TYPE_WL_SKY) &&
-        gPipeline.canUseWindLightShaders() &&
-        gSky.mVOWLSkyp.notNull() &&
-        gSky.mVOWLSkyp->mDrawable.notNull())
-    {
-        gSky.mVOWLSkyp->mDrawable->setVisible(camera);
-        sCull->pushDrawable(gSky.mVOWLSkyp->mDrawable);
     }
 }
 
@@ -2519,8 +3611,12 @@ void LLPipeline::markNotCulled(LLSpatialGroup* group, LLCamera& camera)
     { //render by drawable
         sCull->pushDrawableGroup(group);
     }
-    else
+    else if (!cullingToCutoutSubject() || ALRenderIsolation::includes(group))
     {   //render by group
+        // A cutout frame's main pass draws only its subject's groups. The rest
+        // were marked visible above all the same: what one snapshot leaves out
+        // must not read as out of view to object-cache eviction, LOD or
+        // texture priority.
         sCull->pushVisibleGroup(group);
     }
 
@@ -2545,12 +3641,18 @@ void LLPipeline::markOccluder(LLSpatialGroup* group)
             sCull->pushOcclusionGroup(group);
             group->setOcclusionState(LLSpatialGroup::ACTIVE_OCCLUSION);
 
+            // An empty parent's bounds are its children's, so one query can cull them all; with one child they are that
+            // child's (LLViewerOctreeGroup::rebound), and the query would be the child's again. Never the root, which
+            // the cull never culls (LLOctreeCull::earlyFail): its children would take its OCCLUDED, and only an
+            // earlyFail re-queries an occluded group, so nothing would bring the partition back.
             if (parent &&
+                parent->getParent() &&
                 !parent->isOcclusionState(LLSpatialGroup::ACTIVE_OCCLUSION) &&
                 parent->getElementCount() == 0 &&
+                parent->getOctreeNode()->getChildCount() > 1 &&
                 parent->needsUpdate())
             {
-                sCull->pushOcclusionGroup(group);
+                sCull->pushOcclusionGroup(parent);
                 parent->setOcclusionState(LLSpatialGroup::ACTIVE_OCCLUSION);
             }
         }
@@ -2563,9 +3665,33 @@ void LLPipeline::doOcclusion(LLCamera& camera)
     LL_PROFILE_GPU_ZONE("doOcclusion");
     llassert(!gCubeSnapshot);
 
-    if (sReflectionProbesEnabled && sUseOcclusion > 1 && !LLPipeline::sShadowRender && !gCubeSnapshot)
+    // Not while a shader profile holds the occlusion targets, which would refuse every box drawn for a query. The
+    // groups the cull marked to be asked are let go, so that the next cull marks them again: one left marked is never
+    // marked, and so never asked, again.
+    if (!gGL.queries().canBegin(ALQueryKind::Occlusion))
     {
-        gGL.setColorMask(false, false);
+        for (LLCullResult::sg_iterator iter = sCull->beginOcclusionGroups(); iter != sCull->endOcclusionGroups(); ++iter)
+        {
+            (*iter)->clearOcclusionState(LLSpatialGroup::ACTIVE_OCCLUSION);
+        }
+        // The object cache's are the world camera's, which a shadow pass leaves to the main one.
+        for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+        {
+            LLVOCachePartition* vo_part = region->getVOCachePartition();
+            if (vo_part && LLViewerCamera::sCurCameraID == LLViewerCamera::CAMERA_WORLD)
+            {
+                vo_part->resetOccluders();
+            }
+        }
+        return;
+    }
+
+    // Not from a snapshot's camera: a tile of a snapshot larger than the window sees part of the view, and a probe off
+    // it would read as occluded, dropping it from the reflections of the tiles after and of the frames after the
+    // snapshot. A snapshot keeps the main view's occlusion instead (LLReflectionMapManager::getReflectionMaps).
+    if (sReflectionProbesEnabled && sUseOcclusion > 1 && !LLPipeline::sShadowRender && !gCubeSnapshot && !gSnapshot)
+    {
+        LLGLSColorMask color_mask(false, false);
         LLGLDepthTest depth(GL_TRUE, GL_FALSE);
         LLGLDisable cull(GL_CULL_FACE);
 
@@ -2578,29 +3704,8 @@ void LLPipeline::doOcclusion(LLCamera& camera)
         mCubeVB->setBuffer();
 
         mReflectionMapManager.doOcclusion();
-        gOcclusionCubeProgram.unbind();
-
-        gGL.setColorMask(true, true);
-    }
-
-    if (sReflectionProbesEnabled && sUseOcclusion > 1 && !LLPipeline::sShadowRender && !gCubeSnapshot)
-    {
-        gGL.setColorMask(false, false);
-        LLGLDepthTest depth(GL_TRUE, GL_FALSE);
-        LLGLDisable cull(GL_CULL_FACE);
-
-        gOcclusionCubeProgram.bind();
-
-        if (mCubeVB.isNull())
-        { //cube VB will be used for issuing occlusion queries
-            mCubeVB = ll_create_cube_vb(LLVertexBuffer::MAP_VERTEX);
-        }
-        mCubeVB->setBuffer();
-
         mHeroProbeManager.doOcclusion();
         gOcclusionCubeProgram.unbind();
-
-        gGL.setColorMask(true, true);
     }
 
     if (LLPipeline::sUseOcclusion > 1 &&
@@ -2608,10 +3713,10 @@ void LLPipeline::doOcclusion(LLCamera& camera)
     {
         LLVertexBuffer::unbind();
 
-        gGL.setColorMask(false, false);
+        LLGLSColorMask color_mask(false, false);
 
         LLGLDisable blend(GL_BLEND);
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+        gGL.getTextureSlot(0)->unbind();
         LLGLDepthTest depth(GL_TRUE, GL_FALSE);
 
         LLGLDisable cull(GL_CULL_FACE);
@@ -2644,8 +3749,6 @@ void LLPipeline::doOcclusion(LLCamera& camera)
                 vo_part->processOccluders(&camera);
             }
         }
-
-        gGL.setColorMask(true, true);
     }
 }
 
@@ -2667,7 +3770,7 @@ void LLPipeline::updateGL()
         {
             LLGLUpdate* glu = LLGLUpdate::sGLQ.front();
             glu->updateGL();
-            glu->mInQ = FALSE;
+            glu->mInQ = false;
             LLGLUpdate::sGLQ.pop_front();
         }
     }
@@ -2680,8 +3783,15 @@ void LLPipeline::clearRebuildGroups()
 
     mGroupQ1Locked = true;
     // Iterate through all drawables on the priority build queue,
-    for (LLSpatialGroup* group : mGroupQ1)
+    for (LLSpatialGroup::sg_vector_t::iterator iter = mGroupQ1.begin();
+         iter != mGroupQ1.end(); ++iter)
     {
+        LLSpatialGroup* group = *iter;
+
+        if (!group || group->isDead())
+        {
+            continue;
+        }
         // If the group contains HUD objects, save the group
         if (group->isHUDGroup())
         {
@@ -2705,8 +3815,10 @@ void LLPipeline::clearRebuildGroups()
 void LLPipeline::clearRebuildDrawables()
 {
     // Clear all drawables on the priority build queue,
-    for (LLDrawable* drawablep : mBuildQ1)
+    for (LLDrawable::drawable_list_t::iterator iter = mBuildQ1.begin();
+         iter != mBuildQ1.end(); ++iter)
     {
+        LLDrawable* drawablep = *iter;
         if (drawablep && !drawablep->isDead())
         {
             drawablep->clearState(LLDrawable::IN_REBUILD_Q);
@@ -2715,15 +3827,19 @@ void LLPipeline::clearRebuildDrawables()
     mBuildQ1.clear();
 
     //clear all moving bridges
-    for (LLDrawable* drawablep : mMovedBridge)
+    for (LLDrawable::drawable_vector_t::iterator iter = mMovedBridge.begin();
+         iter != mMovedBridge.end(); ++iter)
     {
+        LLDrawable *drawablep = *iter;
         drawablep->clearState(LLDrawable::EARLY_MOVE | LLDrawable::MOVE_UNDAMPED | LLDrawable::ON_MOVE_LIST | LLDrawable::ANIMATED_CHILD);
     }
     mMovedBridge.clear();
 
     //clear all moving drawables
-    for (LLDrawable* drawablep : mMovedList)
+    for (LLDrawable::drawable_vector_t::iterator iter = mMovedList.begin();
+         iter != mMovedList.end(); ++iter)
     {
+        LLDrawable *drawablep = *iter;
         drawablep->clearState(LLDrawable::EARLY_MOVE | LLDrawable::MOVE_UNDAMPED | LLDrawable::ON_MOVE_LIST | LLDrawable::ANIMATED_CHILD);
     }
     mMovedList.clear();
@@ -2749,13 +3865,15 @@ void LLPipeline::rebuildPriorityGroups()
 
     mGroupQ1Locked = true;
     // Iterate through all drawables on the priority build queue,
-    for (LLSpatialGroup* group : mGroupQ1)
+    for (LLSpatialGroup::sg_vector_t::iterator iter = mGroupQ1.begin();
+         iter != mGroupQ1.end(); ++iter)
     {
+        LLSpatialGroup* group = *iter;
         group->rebuildGeom();
         group->clearState(LLSpatialGroup::IN_BUILD_Q1);
     }
 
-    mGroupSaveQ1 = mGroupQ1;
+    mGroupSaveQ1 = std::move(mGroupQ1);
     mGroupQ1.clear();
     mGroupQ1Locked = false;
 
@@ -2763,10 +3881,8 @@ void LLPipeline::rebuildPriorityGroups()
 
 void LLPipeline::updateGeom(F32 max_dtime)
 {
-    LLTimer update_timer;
-    LLPointer<LLDrawable> drawablep;
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
 
-    LL_PROFILE_ZONE_NAMED_CATEGORY_DRAWABLE("updateGeom") //LL_RECORD_BLOCK_TIME(FTM_GEO_UPDATE);
     if (gCubeSnapshot)
     {
         return;
@@ -2811,6 +3927,15 @@ void LLPipeline::markVisible(LLDrawable *drawablep, LLCamera& camera)
 {
     if(drawablep && !drawablep->isDead())
     {
+        if (cullingToCutoutSubject() && !ALRenderIsolation::includes(drawablep))
+        {
+            // Left out of a cutout's frame, but seen, for the same reason as in
+            // markNotCulled. A bridge culls its own octree here, and each of its
+            // groups is turned away there in turn.
+            drawablep->setVisible(camera);
+            return;
+        }
+
         if (drawablep->isSpatialBridge())
         {
             const LLDrawable* root = ((LLSpatialBridge*) drawablep)->mDrawable;
@@ -2883,9 +4008,16 @@ void LLPipeline::markMoved(LLDrawable *drawablep, bool damped_motion)
         }
         drawablep->setState(LLDrawable::ON_MOVE_LIST);
     }
+    // The last request this frame wins. This used to be labelled "UNDAMPED trumps DAMPED", which is
+    // not what it does: a damped call clears the flag an earlier undamped one set. That is relied
+    // on -- LLSelectMgr::selectionMove, the joystick edit path, moves a selected object (which marks
+    // itself undamped) and then asks for a damped move so a noisy analog device eases rather than
+    // snaps. A caller that needs a snap to survive must not be followed by a damped call for the
+    // same drawable; LLViewerObject::updateDrawable, the common one, only ever upgrades a drawable
+    // that is already queued. updateMovedList clears the flag once the move is processed.
     if (! damped_motion)
     {
-        drawablep->setState(LLDrawable::MOVE_UNDAMPED); // UNDAMPED trumps DAMPED
+        drawablep->setState(LLDrawable::MOVE_UNDAMPED);
     }
     else if (drawablep->isState(LLDrawable::MOVE_UNDAMPED))
     {
@@ -2895,7 +4027,7 @@ void LLPipeline::markMoved(LLDrawable *drawablep, bool damped_motion)
 
 void LLPipeline::markShift(LLDrawable *drawablep)
 {
-    if (!drawablep || drawablep->isDead())
+    if (!drawablep || drawablep->isDead() || !drawablep->getVObj())
     {
         return;
     }
@@ -2904,7 +4036,7 @@ void LLPipeline::markShift(LLDrawable *drawablep)
 
     if (!drawablep->isState(LLDrawable::ON_SHIFT_LIST))
     {
-        drawablep->getVObj()->setChanged(LLXform::SHIFTED | LLXform::SILHOUETTE);
+        drawablep->getVObj()->setChanged(LLXform::SHIFTED);
         if (drawablep->getParent())
         {
             markShift(drawablep->getParent());
@@ -2919,15 +4051,17 @@ void LLPipeline::shiftObjects(const LLVector3 &offset)
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     assertInitialized();
 
-    glClear(GL_DEPTH_BUFFER_BIT);
+    gGL.clear(GL_DEPTH_BUFFER_BIT);
     gDepthDirty = true;
 
     LLVector4a offseta;
     offseta.load3(offset.mV);
 
-    for (LLDrawable* drawablep : mShiftList)
+    for (LLDrawable::drawable_vector_t::iterator iter = mShiftList.begin();
+            iter != mShiftList.end(); iter++)
     {
-        if (drawablep->isDead())
+        LLDrawable *drawablep = *iter;
+        if (drawablep->isDead() || !drawablep->getVObj())
         {
             continue;
         }
@@ -2936,8 +4070,10 @@ void LLPipeline::shiftObjects(const LLVector3 &offset)
     }
     mShiftList.resize(0);
 
-    for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+    for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
+            iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
     {
+        LLViewerRegion* region = *iter;
         for (U32 i = 0; i < LLViewerRegion::NUM_PARTITIONS; i++)
         {
             LLSpatialPartition* part = region->getSpatialPartition(i);
@@ -2964,12 +4100,29 @@ void LLPipeline::markTextured(LLDrawable *drawablep)
     }
 }
 
+void LLPipeline::countTextureMatrixOp(const LLMatrix4& mat)
+{
+    ++mTextureMatrixOps;
+    if (sShadowRender)
+    {
+        ++mTextureMatrixOpsShadow;
+    }
+    else if (gCubeSnapshot)
+    {
+        ++mTextureMatrixOpsProbe;
+    }
+    if (mat.isIdentity())
+    {
+        ++mTextureMatrixOpsIdentity;
+    }
+}
+
 void LLPipeline::markGLRebuild(LLGLUpdate* glu)
 {
     if (glu && !glu->mInQ)
     {
         LLGLUpdate::sGLQ.push_back(glu);
-        glu->mInQ = TRUE;
+        glu->mInQ = true;
     }
 }
 
@@ -2986,8 +4139,9 @@ void LLPipeline::markPartitionMove(LLDrawable* drawable)
 void LLPipeline::processPartitionQ()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
-    for (LLDrawable* drawable : mPartitionQ)
+    for (LLDrawable::drawable_list_t::iterator iter = mPartitionQ.begin(); iter != mPartitionQ.end(); ++iter)
     {
+        LLDrawable* drawable = *iter;
         if (!drawable->isDead())
         {
             drawable->updateBinRadius();
@@ -3028,10 +4182,6 @@ void LLPipeline::markRebuild(LLDrawable *drawablep, LLDrawable::EDrawableFlags f
             drawablep->setState(LLDrawable::IN_REBUILD_Q); // mark drawable as being in priority queue
         }
 
-        if ((flag & (LLDrawable::REBUILD_VOLUME | LLDrawable::REBUILD_POSITION)) && drawablep->getVObj().notNull())
-        {
-            drawablep->getVObj()->setChanged(LLXform::SILHOUETTE);
-        }
         drawablep->setState(flag);
     }
 }
@@ -3045,7 +4195,6 @@ void LLPipeline::stateSort(LLCamera& camera, LLCullResult &result)
                       LLPipeline::RENDER_TYPE_CONTROL_AV,
                       LLPipeline::RENDER_TYPE_TERRAIN,
                       LLPipeline::RENDER_TYPE_TREE,
-                      LLPipeline::RENDER_TYPE_SKY,
                       LLPipeline::RENDER_TYPE_VOIDWATER,
                       LLPipeline::RENDER_TYPE_WATER,
                       LLPipeline::END_RENDER_TYPES))
@@ -3057,7 +4206,7 @@ void LLPipeline::stateSort(LLCamera& camera, LLCullResult &result)
     //LLVertexBuffer::unbind();
 
     grabReferences(result);
-    for (LLCullResult::sg_iterator iter = sCull->beginDrawableGroups(), iter_end = sCull->endDrawableGroups(); iter != iter_end; ++iter)
+    for (LLCullResult::sg_iterator iter = sCull->beginDrawableGroups(); iter != sCull->endDrawableGroups(); ++iter)
     {
         LLSpatialGroup* group = *iter;
         if (group->isDead())
@@ -3072,7 +4221,7 @@ void LLPipeline::stateSort(LLCamera& camera, LLCullResult &result)
         else
         {
             group->setVisible();
-            for (LLSpatialGroup::element_iter i = group->getDataBegin(), i_end = group->getDataEnd(); i != i_end; ++i)
+            for (LLSpatialGroup::element_iter i = group->getDataBegin(); i != group->getDataEnd(); ++i)
             {
                 LLDrawable* drawablep = (LLDrawable*)(*i)->getDrawable();
                 markVisible(drawablep, camera);
@@ -3087,8 +4236,8 @@ void LLPipeline::stateSort(LLCamera& camera, LLCullResult &result)
     if (LLViewerCamera::sCurCameraID == LLViewerCamera::CAMERA_WORLD && !gCubeSnapshot)
     {
         LLSpatialGroup* last_group = NULL;
-        BOOL fov_changed = LLViewerCamera::getInstance()->isDefaultFOVChanged();
-        for (LLCullResult::bridge_iterator i = sCull->beginVisibleBridge(), i_end = sCull->endVisibleBridge(); i != i_end; ++i)
+        bool fov_changed = LLViewerCamera::getInstance()->isDefaultFOVChanged();
+        for (LLCullResult::bridge_iterator i = sCull->beginVisibleBridge(); i != sCull->endVisibleBridge(); ++i)
         {
             LLCullResult::bridge_iterator cur_iter = i;
             LLSpatialBridge* bridge = *cur_iter;
@@ -3120,7 +4269,7 @@ void LLPipeline::stateSort(LLCamera& camera, LLCullResult &result)
         }
     }
 
-    for (LLCullResult::sg_iterator iter = sCull->beginVisibleGroups(), iter_end = sCull->endVisibleGroups(); iter != iter_end; ++iter)
+    for (LLCullResult::sg_iterator iter = sCull->beginVisibleGroups(); iter != sCull->endVisibleGroups(); ++iter)
     {
         LLSpatialGroup* group = *iter;
         if (group->isDead())
@@ -3144,9 +4293,9 @@ void LLPipeline::stateSort(LLCamera& camera, LLCullResult &result)
     }
 
     {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_DRAWABLE("stateSort"); // LL_RECORD_BLOCK_TIME(FTM_STATESORT_DRAWABLE);
-        for (LLCullResult::drawable_iterator iter = sCull->beginVisibleList(), iter_end = sCull->endVisibleList();
-             iter != iter_end; ++iter)
+        LL_PROFILE_ZONE_NAMED_CATEGORY_DRAWABLE("stateSort");
+        for (LLCullResult::drawable_iterator iter = sCull->beginVisibleList();
+             iter != sCull->endVisibleList(); ++iter)
         {
             LLDrawable *drawablep = *iter;
             if (!drawablep->isDead())
@@ -3163,7 +4312,7 @@ void LLPipeline::stateSort(LLSpatialGroup* group, LLCamera& camera)
 {
     if (group->changeLOD())
     {
-        for (LLSpatialGroup::element_iter i = group->getDataBegin(), i_end = group->getDataEnd(); i != i_end; ++i)
+        for (LLSpatialGroup::element_iter i = group->getDataBegin(); i != group->getDataEnd(); ++i)
         {
             LLDrawable* drawablep = (LLDrawable*)(*i)->getDrawable();
             stateSort(drawablep, camera);
@@ -3176,7 +4325,7 @@ void LLPipeline::stateSort(LLSpatialGroup* group, LLCamera& camera)
     }
 }
 
-void LLPipeline::stateSort(LLSpatialBridge* bridge, LLCamera& camera, BOOL fov_changed)
+void LLPipeline::stateSort(LLSpatialBridge* bridge, LLCamera& camera, bool fov_changed)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     if (bridge->getSpatialGroup()->changeLOD() || fov_changed)
@@ -3186,12 +4335,35 @@ void LLPipeline::stateSort(LLSpatialBridge* bridge, LLCamera& camera, BOOL fov_c
     }
 }
 
+// The test a terrain patch's octree group passed (LLSpatialPartition::cull), put to the patch. A group holds up to
+// OctreeMaxNodeCapacity patches, a quarter of its region or more, and every patch drawn is tessellated whole, so a
+// camera that sees a corner of the group would draw all of it: a shadow cascade a few metres across would tessellate
+// the near field at its highest levels. The main view's reach is left to the group's test.
+static bool terrain_patch_in_frustum(const LLDrawable* drawablep, LLCamera& camera)
+{
+    const LLVector4a* extents = drawablep->getSpatialExtents();
+    LLVector4a center;
+    center.setAdd(extents[0], extents[1]);
+    center.mul(0.5f);
+    LLVector4a radius;
+    radius.setSub(extents[1], extents[0]);
+    radius.mul(0.5f);
+    return (LLPipeline::sShadowRender ? camera.AABBInFrustum(center, radius) : camera.AABBInFrustumNoFarClip(center, radius)) != 0;
+}
+
 void LLPipeline::stateSort(LLDrawable* drawablep, LLCamera& camera)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     if (!drawablep
         || drawablep->isDead()
         || !hasRenderType(drawablep->getRenderType()))
+    {
+        return;
+    }
+
+    // markVisible turned everything else away; this is the backstop for
+    // anything that reaches the visible list some other way.
+    if (cullingToCutoutSubject() && !ALRenderIsolation::includes(drawablep))
     {
         return;
     }
@@ -3241,7 +4413,7 @@ void LLPipeline::stateSort(LLDrawable* drawablep, LLCamera& camera)
     {
         if (!drawablep->isState(LLDrawable::INVISIBLE|LLDrawable::FORCE_INVISIBLE))
         {
-            drawablep->setVisible(camera, NULL, FALSE);
+            drawablep->setVisible(camera, NULL, false);
         }
     }
 
@@ -3262,10 +4434,18 @@ void LLPipeline::stateSort(LLDrawable* drawablep, LLCamera& camera)
         }
     }
 
+    if (drawablep->getRenderType() == RENDER_TYPE_TERRAIN && !terrain_patch_in_frustum(drawablep, camera))
+    {
+        return;
+    }
+
     if (!drawablep->getVOVolume())
     {
-        for (LLFace* facep : drawablep->mFaces)
+        for (LLDrawable::face_list_t::iterator iter = drawablep->mFaces.begin();
+                iter != drawablep->mFaces.end(); iter++)
         {
+            LLFace* facep = *iter;
+
             if (facep->hasGeometry())
             {
                 if (facep->getPool())
@@ -3279,6 +4459,8 @@ void LLPipeline::stateSort(LLDrawable* drawablep, LLCamera& camera)
             }
         }
     }
+
+    mNumVisibleFaces += drawablep->getNumFaces();
 }
 
 
@@ -3494,8 +4676,6 @@ void LLPipeline::postSort(LLCamera &camera)
 
     assertInitialized();
 
-    LL_PUSH_CALLSTACKS();
-
     if (!gCubeSnapshot)
     {
         // rebuild drawable geometry
@@ -3511,14 +4691,11 @@ void LLPipeline::postSort(LLCamera &camera)
                 group->rebuildGeom();
             }
         }
-        LL_PUSH_CALLSTACKS();
         // rebuild groups
         sCull->assertDrawMapsEmpty();
 
         rebuildPriorityGroups();
     }
-
-    LL_PUSH_CALLSTACKS();
 
     // build render map
     for (LLCullResult::sg_iterator i = sCull->beginVisibleGroups(); i != sCull->endVisibleGroups(); ++i)
@@ -3555,7 +4732,7 @@ void LLPipeline::postSort(LLCamera &camera)
                 LLDrawInfo *info = *k;
 
                 sCull->pushDrawInfo(j->first, info);
-                if (!sShadowRender && !sReflectionRender && !gCubeSnapshot)
+                if (!sShadowRender && !gCubeSnapshot)
                 {
                     addTrianglesDrawn(info->mCount);
                 }
@@ -3600,21 +4777,6 @@ void LLPipeline::postSort(LLCamera &camera)
         }
     }
 
-    /*bool use_transform_feedback = gTransformPositionProgram.mProgramObject && !mMeshDirtyGroup.empty();
-
-    if (use_transform_feedback)
-    { //place a query around potential transform feedback code for synchronization
-        mTransformFeedbackPrimitives = 0;
-
-        if (!mMeshDirtyQueryObject)
-        {
-            glGenQueries(1, &mMeshDirtyQueryObject);
-        }
-
-
-        glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, mMeshDirtyQueryObject);
-    }*/
-
     // pack vertex buffers for groups that chose to delay their updates
     {
         LL_PROFILE_GPU_ZONE("rebuildMesh");
@@ -3624,14 +4786,13 @@ void LLPipeline::postSort(LLCamera &camera)
         }
     }
 
-    /*if (use_transform_feedback)
-    {
-        glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
-    }*/
-
     mMeshDirtyGroup.clear();
 
-    if (!sShadowRender)
+    // An impostor bake sets sShadowRender too, but it draws blended alpha for real and
+    // therefore needs it sorted -- a depth-only shadow pass is the only thing that does not.
+    // Skipping the sort here left layered transparents on an impostored avatar (hair over a
+    // visor, a skirt over stockings) blending in octree order instead of back-to-front.
+    if (!sShadowRender || sImpostorRender)
     {
         // order alpha groups by distance
         std::sort(sCull->beginAlphaGroups(), sCull->endAlphaGroups(), LLSpatialGroup::CompareDepthGreater());
@@ -3640,7 +4801,6 @@ void LLPipeline::postSort(LLCamera &camera)
         std::sort(sCull->beginRiggedAlphaGroups(), sCull->endRiggedAlphaGroups(), LLSpatialGroup::CompareRenderOrder());
     }
 
-    LL_PUSH_CALLSTACKS();
     // only render if the flag is set. The flag is only set if we are in edit mode or the toggle is set in the menus
     if (LLFloaterReg::instanceVisible("beacons") && !sShadowRender && !gCubeSnapshot)
     {
@@ -3693,7 +4853,7 @@ void LLPipeline::postSort(LLCamera &camera)
             forAllVisibleDrawables(renderSoundHighlights);
         }
     }
-    LL_PUSH_CALLSTACKS();
+
     // If managing your telehub, draw beacons at telehub and currently selected spawnpoint.
     if (LLFloaterTelehub::renderBeacons() && !sShadowRender && !gCubeSnapshot)
     {
@@ -3704,9 +4864,12 @@ void LLPipeline::postSort(LLCamera &camera)
     {
         mSelectedFaces.clear();
 
+        bool tex_index_changed = false;
         if (!gNonInteractive)
         {
-            LLPipeline::setRenderHighlightTextureChannel(gFloaterTools->getPanelFace()->getTextureChannelToEdit());
+            LLRender::eTexIndex tex_index = sRenderHighlightTextureChannel;
+            setRenderHighlightTextureChannel(gFloaterTools->getPanelFace()->getTextureChannelToEdit());
+            tex_index_changed = sRenderHighlightTextureChannel != tex_index;
         }
 
         // Draw face highlights for selected faces.
@@ -3728,17 +4891,35 @@ void LLPipeline::postSort(LLCamera &camera)
                 }
             } func;
             LLSelectMgr::getInstance()->getSelection()->applyToTEs(&func);
+
+            if (tex_index_changed)
+            {
+                // Rebuild geometry for all selected faces with PBR textures
+                for (const LLFace* face : gPipeline.mSelectedFaces)
+                {
+                    if (const LLViewerObject* vobj = face->getViewerObject())
+                    {
+                        if (const LLTextureEntry* tep = vobj->getTE(face->getTEOffset()))
+                        {
+                            if (tep->getGLTFRenderMaterial())
+                            {
+                                gPipeline.markRebuild(face->getDrawable(), LLDrawable::REBUILD_VOLUME);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
-    // LLSpatialGroup::sNoDelete = FALSE;
-    LL_PUSH_CALLSTACKS();
+    LLVertexBuffer::flushBuffers();
+    // LLSpatialGroup::sNoDelete = false;
 }
 
 
 void render_hud_elements()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI; //LL_RECORD_BLOCK_TIME(FTM_RENDER_UI);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
     gPipeline.disableLights();
 
     LLGLSUIDefault gls_ui;
@@ -3752,9 +4933,9 @@ void render_hud_elements()
     gGL.color4f(1, 1, 1, 1);
     LLGLDepthTest depth(GL_TRUE, GL_FALSE);
 
-    if (!LLPipeline::sReflectionRender && gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
+    if (gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
     {
-        gViewerWindow->renderSelections(FALSE, FALSE, FALSE); // For HUD version in render_ui_3d()
+        gViewerWindow->renderSelections(false, false, false); // For HUD version in render_ui_3d()
 
         // Draw the tracking overlays
         LLTracker::render3D();
@@ -3780,6 +4961,53 @@ void render_hud_elements()
     gUIProgram.unbind();
 }
 
+static inline void bindHighlightProgram(LLGLSLShader& program)
+{
+    if ((LLViewerShaderMgr::instance()->getShaderLevel(LLViewerShaderMgr::SHADER_INTERFACE) > 0))
+    {
+        program.bind();
+        gGL.diffuseColor4f(1, 1, 1, 0.5f);
+    }
+}
+
+static inline void unbindHighlightProgram(LLGLSLShader& program)
+{
+    if (LLViewerShaderMgr::instance()->getShaderLevel(LLViewerShaderMgr::SHADER_INTERFACE) > 0)
+    {
+        program.unbind();
+    }
+}
+
+void LLPipeline::renderSelectedFaces(const LLColor4& color)
+{
+    if (!mFaceSelectImagep)
+    {
+        mFaceSelectImagep = LLViewerTextureManager::getFetchedTexture(IMG_FACE_SELECT);
+    }
+
+    if (mFaceSelectImagep)
+    {
+        // Make sure the selection image gets downloaded and decoded
+        mFaceSelectImagep->addTextureStats((F32)MAX_IMAGE_AREA);
+
+        for (auto facep : mSelectedFaces)
+        {
+            if (!facep || !facep->getViewerObject())
+            {
+                LLSelectMgr::getInstance()->clearSelections();
+                return;
+            }
+            if (!facep->getDrawable() || facep->getDrawable()->isDead())
+            {
+                LL_ERRS() << "Bad face on selection" << LL_ENDL;
+                return;
+            }
+
+            facep->renderSelected(mFaceSelectImagep, color);
+        }
+    }
+}
+
 void LLPipeline::renderHighlights()
 {
     assertInitialized();
@@ -3787,119 +5015,52 @@ void LLPipeline::renderHighlights()
     // Draw 3D UI elements here (before we clear the Z buffer in POOL_HUD)
     // Render highlighted faces.
     LLGLSPipelineAlpha gls_pipeline_alpha;
-    LLColor4 color(1.f, 1.f, 1.f, 0.5f);
     disableLights();
-
-    if ((LLViewerShaderMgr::instance()->getShaderLevel(LLViewerShaderMgr::SHADER_INTERFACE) > 0))
-    {
-        gHighlightProgram.bind();
-        gGL.diffuseColor4f(1,1,1,0.5f);
-    }
-
-    if (hasRenderDebugFeatureMask(RENDER_DEBUG_FEATURE_SELECTED) && !mFaceSelectImagep)
-        {
-            mFaceSelectImagep = LLViewerTextureManager::getFetchedTexture(IMG_FACE_SELECT);
-        }
-
-    if (hasRenderDebugFeatureMask(RENDER_DEBUG_FEATURE_SELECTED) && (sRenderHighlightTextureChannel == LLRender::DIFFUSE_MAP))
-    {
-        // Make sure the selection image gets downloaded and decoded
-        mFaceSelectImagep->addTextureStats((F32)MAX_IMAGE_AREA);
-
-        U32 count = mSelectedFaces.size();
-        for (U32 i = 0; i < count; i++)
-        {
-            LLFace *facep = mSelectedFaces[i];
-            if (!facep || !facep->getDrawable() || facep->getDrawable()->isDead())
-            {
-                LL_WARNS() << "Bad face on selection" << LL_ENDL;
-                continue;
-            }
-
-            facep->renderSelected(mFaceSelectImagep, color);
-        }
-    }
 
     if (hasRenderDebugFeatureMask(RENDER_DEBUG_FEATURE_SELECTED))
     {
-        // Paint 'em red!
-        color.setVec(1.f, 0.f, 0.f, 0.5f);
+        bindHighlightProgram(gHighlightProgram);
 
-        int count = mHighlightFaces.size();
-        for (S32 i = 0; i < count; i++)
+        if (sRenderHighlightTextureChannel == LLRender::DIFFUSE_MAP ||
+            sRenderHighlightTextureChannel == LLRender::BASECOLOR_MAP ||
+            sRenderHighlightTextureChannel == LLRender::METALLIC_ROUGHNESS_MAP ||
+            sRenderHighlightTextureChannel == LLRender::GLTF_NORMAL_MAP ||
+            sRenderHighlightTextureChannel == LLRender::EMISSIVE_MAP ||
+            sRenderHighlightTextureChannel == LLRender::NUM_TEXTURE_CHANNELS)
         {
-            LLFace* facep = mHighlightFaces[i];
-            facep->renderSelected(LLViewerTexture::sNullImagep, color);
+            static const LLColor4 highlight_selected_color(1.f, 1.f, 1.f, 0.5f);
+            renderSelectedFaces(highlight_selected_color);
         }
+
+        // Paint 'em red!
+        static const LLColor4 highlight_face_color(1.f, 0.f, 0.f, 0.5f);
+        for (auto facep : mHighlightFaces)
+        {
+            facep->renderSelected(LLViewerTexture::sNullImagep, highlight_face_color);
+        }
+
+        unbindHighlightProgram(gHighlightProgram);
     }
 
     // Contains a list of the faces of objects that are physical or
     // have touch-handlers.
     mHighlightFaces.clear();
 
-    if (LLViewerShaderMgr::instance()->getShaderLevel(LLViewerShaderMgr::SHADER_INTERFACE) > 0)
+    if (hasRenderDebugFeatureMask(RENDER_DEBUG_FEATURE_SELECTED))
     {
-        gHighlightProgram.unbind();
-    }
-
-
-    if (hasRenderDebugFeatureMask(RENDER_DEBUG_FEATURE_SELECTED) && (sRenderHighlightTextureChannel == LLRender::NORMAL_MAP))
-    {
-        color.setVec(1.0f, 0.5f, 0.5f, 0.5f);
-        if ((LLViewerShaderMgr::instance()->getShaderLevel(LLViewerShaderMgr::SHADER_INTERFACE) > 0))
+        if (sRenderHighlightTextureChannel == LLRender::NORMAL_MAP)
         {
-            gHighlightNormalProgram.bind();
-            gGL.diffuseColor4f(1,1,1,0.5f);
+            static const LLColor4 highlight_normal_color(1.0f, 0.5f, 0.5f, 0.5f);
+            bindHighlightProgram(gHighlightNormalProgram);
+            renderSelectedFaces(highlight_normal_color);
+            unbindHighlightProgram(gHighlightNormalProgram);
         }
-
-        mFaceSelectImagep->addTextureStats((F32)MAX_IMAGE_AREA);
-
-        U32 count = mSelectedFaces.size();
-        for (U32 i = 0; i < count; i++)
+        else if (sRenderHighlightTextureChannel == LLRender::SPECULAR_MAP)
         {
-            LLFace *facep = mSelectedFaces[i];
-            if (!facep || !facep->getDrawable() || facep->getDrawable()->isDead())
-            {
-                LL_WARNS() << "Bad face on selection" << LL_ENDL;
-                continue;
-            }
-
-            facep->renderSelected(mFaceSelectImagep, color);
-        }
-
-        if ((LLViewerShaderMgr::instance()->getShaderLevel(LLViewerShaderMgr::SHADER_INTERFACE) > 0))
-        {
-            gHighlightNormalProgram.unbind();
-        }
-    }
-
-    if (hasRenderDebugFeatureMask(RENDER_DEBUG_FEATURE_SELECTED) && (sRenderHighlightTextureChannel == LLRender::SPECULAR_MAP))
-    {
-        color.setVec(0.0f, 0.3f, 1.0f, 0.8f);
-        if ((LLViewerShaderMgr::instance()->getShaderLevel(LLViewerShaderMgr::SHADER_INTERFACE) > 0))
-        {
-            gHighlightSpecularProgram.bind();
-            gGL.diffuseColor4f(1,1,1,0.5f);
-        }
-
-        mFaceSelectImagep->addTextureStats((F32)MAX_IMAGE_AREA);
-
-        U32 count = mSelectedFaces.size();
-        for (U32 i = 0; i < count; i++)
-        {
-            LLFace *facep = mSelectedFaces[i];
-            if (!facep || !facep->getDrawable() || facep->getDrawable()->isDead())
-            {
-                LL_WARNS() << "Bad face on selection" << LL_ENDL;
-                continue;
-            }
-
-            facep->renderSelected(mFaceSelectImagep, color);
-        }
-
-        if ((LLViewerShaderMgr::instance()->getShaderLevel(LLViewerShaderMgr::SHADER_INTERFACE) > 0))
-        {
-            gHighlightSpecularProgram.unbind();
+            static const LLColor4 highlight_specular_color(0.0f, 0.3f, 1.0f, 0.8f);
+            bindHighlightProgram(gHighlightSpecularProgram);
+            renderSelectedFaces(highlight_specular_color);
+            unbindHighlightProgram(gHighlightSpecularProgram);
         }
     }
 }
@@ -3910,36 +5071,43 @@ U32 LLPipeline::sCurRenderPoolType = 0 ;
 void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion)
 {
     LLAppViewer::instance()->pingMainloopTimeout("Pipeline:RenderGeomDeferred");
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL; //LL_RECORD_BLOCK_TIME(FTM_RENDER_GEOMETRY);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
     LL_PROFILE_GPU_ZONE("renderGeomDeferred");
 
     llassert(!sRenderingHUDs);
 
     if (gUseWireframe)
     {
-        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        gGL.setPolygonMode(GL_LINE);
     }
 
     if (&camera == LLViewerCamera::getInstance())
-    {   // a bit hacky, this is the start of the main render frame, figure out delta between last modelview matrix and
-        // current modelview matrix
-        LLMatrix4a last_modelview(gGLLastModelView);
-        LLMatrix4a cur_modelview(gGLModelView);
+    {   // the start of the main render frame: from the last frame's camera
+        // space to this one's
+        LLViewerCamera::getInstance()->calcDeltaModelview();
 
-        // goal is to have a matrix here that goes from the last frame's camera space to the current frame's camera space
-        last_modelview.invert();
-        last_modelview.setMul(cur_modelview, last_modelview);
-
-        LLMatrix4a n = last_modelview;
-        n.invert();
-
+        // Probe and mirror captures move the camera singleton and come through here too; the frame starts with the
+        // main view. The water's field was laid out as the frame began (display).
+        if (!gCubeSnapshot)
         {
-            gGLDeltaModelView = last_modelview;
-            gGLInverseDeltaModelView = n;
+            mTerrainPrimitives.plot();
+            mWaterPrimitives.plot();
+            mWaterPatchPrimitives.plot();
+            LL_PROFILE_PLOT("water draws", (int64_t)mWaterDraws);
+            mWaterDraws = 0;
+            // The waves this frame: their patches before the cull, and A in centimetres.
+            LL_PROFILE_PLOT("water patches", (int64_t)mWaterSurface.patchCount());
+            LL_PROFILE_PLOT("water waves cm", (int64_t)(mWaterSurface.maxDisplacement() * 100.f));
+            // The transient pool's share of the render targets ("VRAM render targets MB"), and how the last frame's
+            // acquisitions found it.
+            LL_PROFILE_PLOT("transient target MB", (int64_t)(mTransientTargets.lastFrame().mBytes >> 20));
+            LL_PROFILE_PLOT("transient target hits", (int64_t)mTransientTargets.lastFrame().mHits);
+            LL_PROFILE_PLOT("transient target misses", (int64_t)mTransientTargets.lastFrame().mMisses);
         }
     }
 
-    bool occlude = LLPipeline::sUseOcclusion > 1 && do_occlusion && !LLGLSLShader::sProfileEnabled;
+    // doOcclusion() stands down itself while a shader profile holds the occlusion targets.
+    bool occlude = LLPipeline::sUseOcclusion > 1 && do_occlusion;
 
     setupHWLights();
 
@@ -3948,8 +5116,19 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion)
 
         LLGLEnable cull(GL_CULL_FACE);
 
-        for (LLDrawPool* poolp : mPools)
+        // The G-buffer writers shade in linear (colour textures decode on the sampler) and
+        // rely on this to re-encode into the sRGB albedo attachment; it is inert on the
+        // other attachments and on depth-only targets. Enabled ONCE here rather than per
+        // pool -- each real FRAMEBUFFER_SRGB toggle costs a gGL.flush() plus a GL state
+        // change, and the per-pool scopes toggled it off and on again at every pool
+        // boundary. The writers that still store display-encoded values raw opt OUT
+        // locally: the stars (ALSky::renderStars) and the avatar pool's impostor/rigid
+        // passes (LLDrawPoolAvatar::renderDeferred).
+        LLGLEnable srgb(GL_FRAMEBUFFER_SRGB);
+
+        for (pool_set_t::iterator iter = mPools.begin(); iter != mPools.end(); ++iter)
         {
+            LLDrawPool *poolp = *iter;
             if (hasRenderType(poolp->getType()))
             {
                 poolp->prerender();
@@ -3965,6 +5144,10 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion)
             //update reflection probe uniform
             mReflectionMapManager.updateUniforms();
             mHeroProbeManager.updateUniforms();
+
+            // Upload (if changed) and bind the shared sky/water constant block (UB_ENVIRONMENT)
+            // for this pass, same cadence as the reflection-probe UBO.
+            LLEnvironment::instance().bindEnvironmentUBO();
         }
 
         U32 cur_type = 0;
@@ -3972,9 +5155,8 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion)
         gGL.setColorMask(true, true);
 
         pool_set_t::iterator iter1 = mPools.begin();
-        pool_set_t::iterator pools_end = mPools.end();
 
-        while ( iter1 != pools_end )
+        while ( iter1 != mPools.end() )
         {
             LLDrawPool *poolp = *iter1;
 
@@ -3985,7 +5167,7 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion)
                 llassert(!gCubeSnapshot); // never do occlusion culling on cube snapshots
                 occlude = false;
                 gGLLastMatrix = NULL;
-                gGL.loadMatrix(gGLModelView);
+                gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
                 doOcclusion(camera);
             }
 
@@ -3995,13 +5177,13 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion)
                 LL_PROFILE_ZONE_NAMED_CATEGORY_DRAWPOOL("deferred pool render");
 
                 gGLLastMatrix = NULL;
-                gGL.loadMatrix(gGLModelView);
+                gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
 
                 for( S32 i = 0; i < poolp->getNumDeferredPasses(); i++ )
                 {
                     LLVertexBuffer::unbind();
                     poolp->beginDeferredPass(i);
-                    for (iter2 = iter1; iter2 != pools_end; ++iter2)
+                    for (iter2 = iter1; iter2 != mPools.end(); iter2++)
                     {
                         LLDrawPool *p = *iter2;
                         if (p->getType() != cur_type)
@@ -4020,7 +5202,7 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion)
             else
             {
                 // Skip all pools of this type
-                for (iter2 = iter1; iter2 != pools_end; ++iter2)
+                for (iter2 = iter1; iter2 != mPools.end(); iter2++)
                 {
                     LLDrawPool *p = *iter2;
                     if (p->getType() != cur_type)
@@ -4035,7 +5217,15 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion)
 
         gGLLastMatrix = NULL;
         gGL.matrixMode(LLRender::MM_MODELVIEW);
-        gGL.loadMatrix(gGLModelView);
+        gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
+
+        // The stars, the one layer of the sky the G-buffer takes, after every opaque pool, so the depth test spares
+        // all they cover. No pool after the opaque ones draws into the G-buffer (glow, alpha and water draw after the
+        // lighting), so the sky's pixels hold here what they held when a pool drew the stars there.
+        if (drawsSky())
+        {
+            mSky.renderStars();
+        }
 
         gGL.setColorMask(true, false);
 
@@ -4043,26 +5233,34 @@ void LLPipeline::renderGeomDeferred(LLCamera& camera, bool do_occlusion)
 
     if (gUseWireframe)
     {
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        gGL.setPolygonMode(GL_FILL);
     }
 }
 
+// Render all of our geometry that's required after our deferred pass.
+// This is gonna be stuff like alpha, water, etc.
 void LLPipeline::renderGeomPostDeferred(LLCamera& camera)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
     LL_PROFILE_GPU_ZONE("renderGeomPostDeferred");
-
-    if (gUseWireframe)
-    {
-        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-    }
 
     U32 cur_type = 0;
 
     LLGLEnable cull(GL_CULL_FACE);
 
     bool done_atmospherics = LLPipeline::sRenderingHUDs; //skip atmospherics on huds
-    bool done_water_haze = done_atmospherics;
+
+    // The water haze and the exclusion serve the water this view draws: from above, the haze fogs what lies under the
+    // surface and the exclusion cuts the surface, so neither runs where none is drawn -- the Water render type off, or
+    // the view missing the sea (LLDrawPoolWater::getNumPostDeferredPasses). From below, the haze fills the screen.
+    const bool water_drawn = mWaterPool && hasRenderType(LLPipeline::RENDER_TYPE_WATER) && mWaterPool->getNumPostDeferredPasses() > 0;
+    bool done_water_haze = done_atmospherics || (!sUnderWaterRender && !water_drawn);
+    // and the water exclusion mask: the water pool and water haze, which read it, do not run
+    // on huds, and every pass that runs them builds the mask first
+    bool done_water_exclusion = LLPipeline::sRenderingHUDs || !water_drawn;
+
+    // do water exclusion just before water pass.
+    U32 water_exclusion_pass = LLDrawPool::POOL_WATEREXCLUSION;
 
     // do atmospheric haze just before post water alpha
     U32 atmospherics_pass = LLDrawPool::POOL_ALPHA_POST_WATER;
@@ -4075,6 +5273,13 @@ void LLPipeline::renderGeomPostDeferred(LLCamera& camera)
     // do water haze just before pre water alpha
     U32 water_haze_pass = LLDrawPool::POOL_ALPHA_PRE_WATER;
 
+    // A cutout's coverage is seeded once every opaque pool has laid down its
+    // depth -- fullbright, shiny and alpha-masked fullbright draw here, after
+    // lighting, and would otherwise be left uncovered -- and before the first
+    // blended pool adds to it.
+    U32 cutout_seed_pass = LLDrawPool::POOL_ALPHA_PRE_WATER;
+    bool done_cutout_seed = !cullingToCutoutSubject();
+
     calcNearbyLights(camera);
     setupHWLights();
 
@@ -4082,23 +5287,46 @@ void LLPipeline::renderGeomPostDeferred(LLCamera& camera)
     gGL.setColorMask(true, false);
 
     pool_set_t::iterator iter1 = mPools.begin();
-    pool_set_t::iterator pools_end = mPools.end();
 
     if (gDebugGL || gDebugPipeline)
     {
         LLGLState::checkStates(GL_FALSE);
     }
 
-    while ( iter1 != pools_end)
+    // turn off atmospherics and water haze for low detail reflection probe
+    bool low_detail_probe = shaderInputs().mGlobal.mProbeLevel == 0 && gCubeSnapshot;
+    done_atmospherics = done_atmospherics || low_detail_probe;
+    done_water_haze   = done_water_haze || low_detail_probe;
+
+    // Underwater, the water haze is a full-screen pass, and it would fog the
+    // empty background of a cutout frame -- which then bleeds into whatever
+    // blended geometry is composited over it. Above water it has nothing to
+    // draw there, the water being left out.
+    done_water_haze = done_water_haze || cullingToCutoutSubject();
+
+
+    while ( iter1 != mPools.end() )
     {
         LLDrawPool *poolp = *iter1;
 
         cur_type = poolp->getType();
 
+        if (cur_type >= water_exclusion_pass && !done_water_exclusion)
+        { // do water exclusion against depth buffer before rendering alpha
+            doWaterExclusion();
+            done_water_exclusion = true;
+        }
+
         if (cur_type >= atmospherics_pass && !done_atmospherics)
         { // do atmospherics against depth buffer before rendering alpha
             doAtmospherics();
             done_atmospherics = true;
+        }
+
+        if (cur_type >= cutout_seed_pass && !done_cutout_seed)
+        {
+            seedCutoutCoverageFromDepth();
+            done_cutout_seed = true;
         }
 
         if (cur_type >= water_haze_pass && !done_water_haze)
@@ -4112,14 +5340,22 @@ void LLPipeline::renderGeomPostDeferred(LLCamera& camera)
         {
             LL_PROFILE_ZONE_NAMED_CATEGORY_DRAWPOOL("deferred poolrender");
 
+            // Wireframe is for the pools' geometry alone. The passes run between pools above
+            // are full-screen triangles, which in line mode shade only their edges, and the
+            // water exclusion would stencil only the outlines of its prims.
+            if (gUseWireframe)
+            {
+                gGL.setPolygonMode(GL_LINE);
+            }
+
             gGLLastMatrix = NULL;
-            gGL.loadMatrix(gGLModelView);
+            gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
 
             for( S32 i = 0; i < poolp->getNumPostDeferredPasses(); i++ )
             {
                 LLVertexBuffer::unbind();
                 poolp->beginPostDeferredPass(i);
-                for (iter2 = iter1; iter2 != pools_end; ++iter2)
+                for (iter2 = iter1; iter2 != mPools.end(); iter2++)
                 {
                     LLDrawPool *p = *iter2;
                     if (p->getType() != cur_type)
@@ -4127,7 +5363,7 @@ void LLPipeline::renderGeomPostDeferred(LLCamera& camera)
                         break;
                     }
 
-                    if (!p->getSkipRenderFlag()) { p->renderPostDeferred(i); }
+                    p->renderPostDeferred(i);
                 }
                 poolp->endPostDeferredPass(i);
                 LLVertexBuffer::unbind();
@@ -4137,11 +5373,16 @@ void LLPipeline::renderGeomPostDeferred(LLCamera& camera)
                     LLGLState::checkStates(GL_FALSE);
                 }
             }
+
+            if (gUseWireframe)
+            {
+                gGL.setPolygonMode(GL_FILL);
+            }
         }
         else
         {
             // Skip all pools of this type
-            for (iter2 = iter1; iter2 != pools_end; ++iter2)
+            for (iter2 = iter1; iter2 != mPools.end(); iter2++)
             {
                 LLDrawPool *p = *iter2;
                 if (p->getType() != cur_type)
@@ -4154,22 +5395,30 @@ void LLPipeline::renderGeomPostDeferred(LLCamera& camera)
         stop_glerror();
     }
 
+    if (!done_cutout_seed)
+    {
+        seedCutoutCoverageFromDepth();
+    }
+
     gGLLastMatrix = NULL;
     gGL.matrixMode(LLRender::MM_MODELVIEW);
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
 
-    if (!gCubeSnapshot)
+    // An impostor is a billboard: baking selection highlights or debug geometry into its
+    // texture freezes them there for the life of the impostor and replays them into the scene
+    // G-buffer, which is not what either is for. They belong to the frame that draws the
+    // billboard, where they are already drawn. Nor are they part of a cutout's subject.
+    if (!gCubeSnapshot && !sImpostorRender && !sCutoutRender)
     {
         // debug displays
         renderHighlights();
         mHighlightFaces.clear();
 
         renderDebug();
-    }
-
-    if (gUseWireframe)
-    {
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        if (!hasRenderType(LLPipeline::RENDER_TYPE_HUD))
+        {
+            ALFarPlaneOverlay::render();
+        }
     }
 }
 
@@ -4184,9 +5433,8 @@ void LLPipeline::renderGeomShadow(LLCamera& camera)
     LLVertexBuffer::unbind();
 
     pool_set_t::iterator iter1 = mPools.begin();
-    pool_set_t::iterator pools_end = mPools.end();
 
-    while ( iter1 != pools_end )
+    while ( iter1 != mPools.end() )
     {
         LLDrawPool *poolp = *iter1;
 
@@ -4198,13 +5446,13 @@ void LLPipeline::renderGeomShadow(LLCamera& camera)
             poolp->prerender() ;
 
             gGLLastMatrix = NULL;
-            gGL.loadMatrix(gGLModelView);
+            gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
 
             for( S32 i = 0; i < poolp->getNumShadowPasses(); i++ )
             {
                 LLVertexBuffer::unbind();
                 poolp->beginShadowPass(i);
-                for (iter2 = iter1; iter2 != pools_end; ++iter2)
+                for (iter2 = iter1; iter2 != mPools.end(); iter2++)
                 {
                     LLDrawPool *p = *iter2;
                     if (p->getType() != cur_type)
@@ -4212,7 +5460,7 @@ void LLPipeline::renderGeomShadow(LLCamera& camera)
                         break;
                     }
 
-                    if ( !p->getSkipRenderFlag() ) { p->renderShadow(i); }
+                    p->renderShadow(i);
                 }
                 poolp->endShadowPass(i);
                 LLVertexBuffer::unbind();
@@ -4221,7 +5469,7 @@ void LLPipeline::renderGeomShadow(LLCamera& camera)
         else
         {
             // Skip all pools of this type
-            for (iter2 = iter1; iter2 != pools_end; ++iter2)
+            for (iter2 = iter1; iter2 != mPools.end(); iter2++)
             {
                 LLDrawPool *p = *iter2;
                 if (p->getType() != cur_type)
@@ -4235,7 +5483,7 @@ void LLPipeline::renderGeomShadow(LLCamera& camera)
     }
 
     gGLLastMatrix = NULL;
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
 }
 
 
@@ -4264,9 +5512,15 @@ void LLPipeline::renderPhysicsDisplay()
     gGL.flush();
     gDebugProgram.bind();
 
-    LLGLEnable(GL_POLYGON_OFFSET_LINE);
-    glPolygonOffset(3.f, 3.f);
-    glLineWidth(3.f);
+    // The passes below set their own masks; this hands the caller's back.
+    LLGLSColorMask color_mask(true, false);
+
+    // Toward the camera: pass 0 lays the shapes' own depth down unoffset, and an outline
+    // pushed behind it fails the depth test everywhere the fill covers. setPolygonOffset
+    // flips the sign under reverse-Z itself.
+    LLGLEnable polygon_offset_line(GL_POLYGON_OFFSET_LINE);
+    gGL.setPolygonOffset(-3.f, -3.f);
+    gGL.setLineWidth(3.f);
     LLGLEnable blend(GL_BLEND);
     gGL.setSceneBlendType(LLRender::BT_ALPHA);
 
@@ -4282,7 +5536,7 @@ void LLPipeline::renderPhysicsDisplay()
 
         if (wireframe)
         {
-            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            gGL.setPolygonMode(GL_LINE);
         }
 
         for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
@@ -4305,10 +5559,10 @@ void LLPipeline::renderPhysicsDisplay()
 
         if (wireframe)
         {
-            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            gGL.setPolygonMode(GL_FILL);
         }
     }
-    glLineWidth(1.f);
+    gGL.setLineWidth(1.f);
     gDebugProgram.unbind();
 
 }
@@ -4339,9 +5593,9 @@ void LLPipeline::renderDebug()
                 if ( pathfindingCharacter->getVisible() || gAgentCamera.cameraMouselook() )
                 {
                     gPathfindingProgram.bind();
-                    gPathfindingProgram.uniform1f(sTint, 1.f);
-                    gPathfindingProgram.uniform1f(sAmbiance, 1.f);
-                    gPathfindingProgram.uniform1f(sAlphaScale, 1.f);
+                    gPathfindingProgram.uniform1f(LLShaderMgr::TINT, 1.f);
+                    gPathfindingProgram.uniform1f(LLShaderMgr::AMBIANCE, 1.f);
+                    gPathfindingProgram.uniform1f(LLShaderMgr::ALPHA_SCALE, 1.f);
 
                     //Requried character physics capsule render parameters
                     LLUUID id;
@@ -4355,7 +5609,7 @@ void LLPipeline::renderDebug()
                         llPathingLibInstance->renderSimpleShapeCapsuleID( gGL, id, pos, rot );
                         gGL.setColorMask(true, false);
                         LLGLEnable blend(GL_BLEND);
-                        gPathfindingProgram.uniform1f(sAlphaScale, 0.90f);
+                        gPathfindingProgram.uniform1f(LLShaderMgr::ALPHA_SCALE, 0.90f);
                         llPathingLibInstance->renderSimpleShapeCapsuleID( gGL, id, pos, rot );
                         gPathfindingProgram.bind();
                     }
@@ -4375,24 +5629,23 @@ void LLPipeline::renderDebug()
 
                     gPathfindingProgram.bind();
 
-                    gPathfindingProgram.uniform1f(sTint, 1.f);
-                    gPathfindingProgram.uniform1f(sAmbiance, ambiance);
-                    gPathfindingProgram.uniform1f(sAlphaScale, 1.f);
+                    gPathfindingProgram.uniform1f(LLShaderMgr::TINT, 1.f);
+                    gPathfindingProgram.uniform1f(LLShaderMgr::AMBIANCE, ambiance);
+                    gPathfindingProgram.uniform1f(LLShaderMgr::ALPHA_SCALE, 1.f);
 
                     if ( !pathfindingConsole->isRenderWorld() )
                     {
                         const LLColor4 clearColor = gSavedSettings.getColor4("PathfindingNavMeshClear");
                         gGL.setColorMask(true, true);
-                        glClearColor(clearColor.mV[0],clearColor.mV[1],clearColor.mV[2],0);
-                        glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT); // no stencil -- deprecated | GL_STENCIL_BUFFER_BIT);
+                        gGL.setClearColor(LLColor4(clearColor.mV[0], clearColor.mV[1], clearColor.mV[2], 0.f));
+                        gGL.clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT); // no stencil -- deprecated | GL_STENCIL_BUFFER_BIT);
                         gGL.setColorMask(true, false);
-                        glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+                        gGL.setPolygonMode(GL_FILL);
                     }
 
                     //NavMesh
                     if ( pathfindingConsole->isRenderNavMesh() )
                     {
-                        gGL.flush();
                         gGL.setLineWidth(2.0f);
                         LLGLEnable cull(GL_CULL_FACE);
                         LLGLDisable blend(GL_BLEND);
@@ -4400,7 +5653,7 @@ void LLPipeline::renderDebug()
                         if ( pathfindingConsole->isRenderWorld() )
                         {
                             LLGLEnable blend(GL_BLEND);
-                            gPathfindingProgram.uniform1f(sAlphaScale, 0.66f);
+                            gPathfindingProgram.uniform1f(LLShaderMgr::ALPHA_SCALE, 0.66f);
                             llPathingLibInstance->renderNavMesh();
                         }
                         else
@@ -4410,13 +5663,13 @@ void LLPipeline::renderDebug()
 
                         //render edges
                         gPathfindingNoNormalsProgram.bind();
-                        gPathfindingNoNormalsProgram.uniform1f(sTint, 1.f);
-                        gPathfindingNoNormalsProgram.uniform1f(sAlphaScale, 1.f);
+                        gPathfindingNoNormalsProgram.uniform1f(LLShaderMgr::TINT, 1.f);
+                        gPathfindingNoNormalsProgram.uniform1f(LLShaderMgr::ALPHA_SCALE, 1.f);
                         llPathingLibInstance->renderNavMeshEdges();
                         gPathfindingProgram.bind();
 
                         gGL.flush();
-                        glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+                        gGL.setPolygonMode(GL_FILL);
                         gGL.setLineWidth(1.0f);
                         gGL.flush();
                     }
@@ -4425,7 +5678,7 @@ void LLPipeline::renderDebug()
                     {
                         //The path
                         gUIProgram.bind();
-                        gGL.getTexUnit(0)->bind(LLViewerFetchedTexture::sWhiteImagep);
+                        gGL.getTextureSlot(0)->bindSampled(LLViewerFetchedTexture::sWhiteImagep, ALSamplers::AnisoWrap);
                         llPathingLibInstance->renderPath();
                         gPathfindingProgram.bind();
 
@@ -4438,7 +5691,7 @@ void LLPipeline::renderDebug()
                         gGL.setColorMask(true, false);
                         //render the bookends
                         LLGLEnable blend(GL_BLEND);
-                        gPathfindingProgram.uniform1f(sAlphaScale, 0.90f);
+                        gPathfindingProgram.uniform1f(LLShaderMgr::ALPHA_SCALE, 0.90f);
                         llPathingLibInstance->renderPathBookend( gGL, LLPathingLib::LLPL_START );
                         llPathingLibInstance->renderPathBookend( gGL, LLPathingLib::LLPL_END );
                         gPathfindingProgram.bind();
@@ -4447,7 +5700,7 @@ void LLPipeline::renderDebug()
                     if ( pathfindingConsole->isRenderWaterPlane() )
                     {
                         LLGLEnable blend(GL_BLEND);
-                        gPathfindingProgram.uniform1f(sAlphaScale, 0.90f);
+                        gPathfindingProgram.uniform1f(LLShaderMgr::ALPHA_SCALE, 0.90f);
                         llPathingLibInstance->renderSimpleShapes( gGL, gAgent.getRegion()->getWaterHeight() );
                     }
                 //physics/exclusion shapes
@@ -4473,11 +5726,11 @@ void LLPipeline::renderDebug()
                             LLGLDisable cull(i >= 2 ? GL_CULL_FACE : 0);
 
                             gGL.flush();
-                            glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+                            gGL.setPolygonMode(GL_FILL);
 
                             //get rid of some z-fighting
                             LLGLEnable polyOffset(GL_POLYGON_OFFSET_FILL);
-                            glPolygonOffset(1.0f, 1.0f);
+                            gGL.setPolygonOffset(1.0f, 1.0f);
 
                             //render to depth first to avoid blending artifacts
                             gGL.setColorMask(false, false);
@@ -4485,12 +5738,12 @@ void LLPipeline::renderDebug()
                             gGL.setColorMask(true, false);
 
                             //get rid of some z-fighting
-                            glPolygonOffset(0.f, 0.f);
+                            gGL.setPolygonOffset(0.f, 0.f);
 
                             LLGLEnable blend(GL_BLEND);
 
                             {
-                                gPathfindingProgram.uniform1f(sAmbiance, ambiance);
+                                gPathfindingProgram.uniform1f(LLShaderMgr::AMBIANCE, ambiance);
 
                                 { //draw solid overlay
                                     LLGLDepthTest depth(GL_TRUE, GL_FALSE, GL_LEQUAL);
@@ -4499,38 +5752,38 @@ void LLPipeline::renderDebug()
                                 }
 
                                 LLGLEnable lineOffset(GL_POLYGON_OFFSET_LINE);
-                                glPolygonMode( GL_FRONT_AND_BACK, GL_LINE );
+                                gGL.setPolygonMode(GL_LINE);
 
                                 F32 offset = gSavedSettings.getF32("PathfindingLineOffset");
 
                                 if (pathfindingConsole->isRenderXRay())
                                 {
-                                    gPathfindingProgram.uniform1f(sTint, gSavedSettings.getF32("PathfindingXRayTint"));
-                                    gPathfindingProgram.uniform1f(sAlphaScale, gSavedSettings.getF32("PathfindingXRayOpacity"));
+                                    gPathfindingProgram.uniform1f(LLShaderMgr::TINT, gSavedSettings.getF32("PathfindingXRayTint"));
+                                    gPathfindingProgram.uniform1f(LLShaderMgr::ALPHA_SCALE, gSavedSettings.getF32("PathfindingXRayOpacity"));
                                     LLGLEnable blend(GL_BLEND);
                                     LLGLDepthTest depth(GL_TRUE, GL_FALSE, GL_GREATER);
 
-                                    glPolygonOffset(offset, -offset);
+                                    gGL.setPolygonOffset(offset, -offset);
 
                                     if (gSavedSettings.getBOOL("PathfindingXRayWireframe"))
                                     { //draw hidden wireframe as darker and less opaque
-                                        gPathfindingProgram.uniform1f(sAmbiance, 1.f);
+                                        gPathfindingProgram.uniform1f(LLShaderMgr::AMBIANCE, 1.f);
                                         llPathingLibInstance->renderNavMeshShapesVBO( render_order[i] );
                                     }
                                     else
                                     {
-                                        glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
-                                        gPathfindingProgram.uniform1f(sAmbiance, ambiance);
+                                        gGL.setPolygonMode(GL_FILL);
+                                        gPathfindingProgram.uniform1f(LLShaderMgr::AMBIANCE, ambiance);
                                         llPathingLibInstance->renderNavMeshShapesVBO( render_order[i] );
-                                        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+                                        gGL.setPolygonMode(GL_LINE);
                                     }
                                 }
 
                                 { //draw visible wireframe as brighter, thicker and more opaque
-                                    glPolygonOffset(offset, offset);
-                                    gPathfindingProgram.uniform1f(sAmbiance, 1.f);
-                                    gPathfindingProgram.uniform1f(sTint, 1.f);
-                                    gPathfindingProgram.uniform1f(sAlphaScale, 1.f);
+                                    gGL.setPolygonOffset(offset, offset);
+                                    gPathfindingProgram.uniform1f(LLShaderMgr::AMBIANCE, 1.f);
+                                    gPathfindingProgram.uniform1f(LLShaderMgr::TINT, 1.f);
+                                    gPathfindingProgram.uniform1f(LLShaderMgr::ALPHA_SCALE, 1.f);
 
                                     gGL.setLineWidth(gSavedSettings.getF32("PathfindingLineWidth"));
                                     LLGLDisable blendOut(GL_BLEND);
@@ -4539,12 +5792,12 @@ void LLPipeline::renderDebug()
                                     gGL.setLineWidth(1.f);
                                 }
 
-                                glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+                                gGL.setPolygonMode(GL_FILL);
                             }
                         }
                     }
 
-                    glPolygonOffset(0.f, 0.f);
+                    gGL.setPolygonOffset(0.f, 0.f);
 
                     if ( pathfindingConsole->isRenderNavMesh() && pathfindingConsole->isRenderXRay() )
                     {   //render navmesh xray
@@ -4554,7 +5807,7 @@ void LLPipeline::renderDebug()
                         LLGLEnable polyOffset(GL_POLYGON_OFFSET_FILL);
 
                         F32 offset = gSavedSettings.getF32("PathfindingLineOffset");
-                        glPolygonOffset(offset, -offset);
+                        gGL.setPolygonOffset(offset, -offset);
 
                         LLGLEnable blend(GL_BLEND);
                         LLGLDepthTest depth(GL_TRUE, GL_FALSE, GL_GREATER);
@@ -4562,26 +5815,26 @@ void LLPipeline::renderDebug()
                         gGL.setLineWidth(2.0f);
                         LLGLEnable cull(GL_CULL_FACE);
 
-                        gPathfindingProgram.uniform1f(sTint, gSavedSettings.getF32("PathfindingXRayTint"));
-                        gPathfindingProgram.uniform1f(sAlphaScale, gSavedSettings.getF32("PathfindingXRayOpacity"));
+                        gPathfindingProgram.uniform1f(LLShaderMgr::TINT, gSavedSettings.getF32("PathfindingXRayTint"));
+                        gPathfindingProgram.uniform1f(LLShaderMgr::ALPHA_SCALE, gSavedSettings.getF32("PathfindingXRayOpacity"));
 
                         if (gSavedSettings.getBOOL("PathfindingXRayWireframe"))
                         { //draw hidden wireframe as darker and less opaque
-                            glPolygonMode( GL_FRONT_AND_BACK, GL_LINE );
-                            gPathfindingProgram.uniform1f(sAmbiance, 1.f);
+                            gGL.setPolygonMode(GL_LINE);
+                            gPathfindingProgram.uniform1f(LLShaderMgr::AMBIANCE, 1.f);
                             llPathingLibInstance->renderNavMesh();
-                            glPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
+                            gGL.setPolygonMode(GL_FILL);
                         }
                         else
                         {
-                            gPathfindingProgram.uniform1f(sAmbiance, ambiance);
+                            gPathfindingProgram.uniform1f(LLShaderMgr::AMBIANCE, ambiance);
                             llPathingLibInstance->renderNavMesh();
                         }
 
                         //render edges
                         gPathfindingNoNormalsProgram.bind();
-                        gPathfindingNoNormalsProgram.uniform1f(sTint, gSavedSettings.getF32("PathfindingXRayTint"));
-                        gPathfindingNoNormalsProgram.uniform1f(sAlphaScale, gSavedSettings.getF32("PathfindingXRayOpacity"));
+                        gPathfindingNoNormalsProgram.uniform1f(LLShaderMgr::TINT, gSavedSettings.getF32("PathfindingXRayTint"));
+                        gPathfindingNoNormalsProgram.uniform1f(LLShaderMgr::ALPHA_SCALE, gSavedSettings.getF32("PathfindingXRayOpacity"));
                         llPathingLibInstance->renderNavMeshEdges();
                         gPathfindingProgram.bind();
 
@@ -4589,7 +5842,7 @@ void LLPipeline::renderDebug()
                         gGL.setLineWidth(1.0f);
                     }
 
-                    glPolygonOffset(0.f, 0.f);
+                    gGL.setPolygonOffset(0.f, 0.f);
 
                     gGL.flush();
                     gPathfindingProgram.unbind();
@@ -4599,7 +5852,7 @@ void LLPipeline::renderDebug()
     }
 
     gGLLastMatrix = NULL;
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
     gGL.setColorMask(true, false);
 
 
@@ -4608,9 +5861,9 @@ void LLPipeline::renderDebug()
         gUIProgram.bind();
         gGL.color4f(1, 1, 1, 1);
 
-        gGL.getTexUnit(0)->bind(LLViewerFetchedTexture::sWhiteImagep, true);
+        gGL.getTextureSlot(0)->bindSampled(LLViewerFetchedTexture::sWhiteImagep, ALSamplers::AnisoWrap, true);
 
-        glPointSize(8.f);
+        gGL.setPointSize(8.f);
         LLGLDepthTest depth(GL_TRUE, GL_TRUE, GL_ALWAYS);
 
         gGL.begin(LLRender::POINTS);
@@ -4635,39 +5888,57 @@ void LLPipeline::renderDebug()
         }
         gGL.end();
         gGL.flush();
-        glPointSize(1.f);
+        gGL.setPointSize(1.f);
     }
 
     // Debug stuff.
-    for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+    if (gPipeline.hasRenderDebugMask(LLPipeline::RENDER_DEBUG_OCTREE |
+        LLPipeline::RENDER_DEBUG_OCCLUSION |
+        LLPipeline::RENDER_DEBUG_LIGHTS |
+        LLPipeline::RENDER_DEBUG_BATCH_SIZE |
+        LLPipeline::RENDER_DEBUG_UPDATE_TYPE |
+        LLPipeline::RENDER_DEBUG_BBOXES |
+        LLPipeline::RENDER_DEBUG_NORMALS |
+        LLPipeline::RENDER_DEBUG_POINTS |
+        LLPipeline::RENDER_DEBUG_TEXTURE_AREA |
+        LLPipeline::RENDER_DEBUG_TEXTURE_ANIM |
+        LLPipeline::RENDER_DEBUG_RAYCAST |
+        LLPipeline::RENDER_DEBUG_AVATAR_VOLUME |
+        LLPipeline::RENDER_DEBUG_AVATAR_JOINTS |
+        LLPipeline::RENDER_DEBUG_AGENT_TARGET |
+        LLPipeline::RENDER_DEBUG_SHADOW_FRUSTA |
+        LLPipeline::RENDER_DEBUG_TEXEL_DENSITY))
     {
-        for (U32 i = 0; i < LLViewerRegion::NUM_PARTITIONS; i++)
+        LL_PROFILE_ZONE_NAMED_CATEGORY_DISPLAY("render debug bridges");
+
+        for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
         {
-            LLSpatialPartition* part = region->getSpatialPartition(i);
-            if (part)
+            for (U32 i = 0; i < LLViewerRegion::NUM_PARTITIONS; i++)
             {
-                if ( (hud_only && (part->mDrawableType == RENDER_TYPE_HUD || part->mDrawableType == RENDER_TYPE_HUD_PARTICLES)) ||
-                     (!hud_only && hasRenderType(part->mDrawableType)) )
+                LLSpatialPartition* part = region->getSpatialPartition(i);
+                if (part)
                 {
-                    part->renderDebug();
+                    if ((hud_only && (part->mDrawableType == RENDER_TYPE_HUD || part->mDrawableType == RENDER_TYPE_HUD_PARTICLES)) ||
+                        (!hud_only && hasRenderType(part->mDrawableType)))
+                    {
+                        part->renderDebug();
+                    }
                 }
             }
         }
-    }
 
-    for (LLCullResult::bridge_iterator i = sCull->beginVisibleBridge(), i_end = sCull->endVisibleBridge(); i != i_end; ++i)
-    {
-        LLSpatialBridge* bridge = *i;
-        if (!bridge->isDead() && hasRenderType(bridge->mDrawableType))
+        for (LLCullResult::bridge_iterator i = sCull->beginVisibleBridge(); i != sCull->endVisibleBridge(); ++i)
         {
-            gGL.pushMatrix();
-            gGL.multMatrix(bridge->mDrawable->getRenderMatrix());
-            bridge->renderDebug();
-            gGL.popMatrix();
+            LLSpatialBridge* bridge = *i;
+            if (!bridge->isDead() && hasRenderType(bridge->mDrawableType))
+            {
+                gGL.pushMatrix();
+                gGL.multMatrix(bridge->mDrawable->getRenderMatrix().getF32ptr());
+                bridge->renderDebug();
+                gGL.popMatrix();
+            }
         }
     }
-
-    LL::GLTFSceneManager::instance().renderDebug();
 
     if (gPipeline.hasRenderDebugMask(LLPipeline::RENDER_DEBUG_OCCLUSION))
     { //render visible selected group occlusion geometry
@@ -4697,8 +5968,8 @@ void LLPipeline::renderDebug()
         mReflectionMapManager.renderDebug();
     }
 
-    static LLCachedControl<bool> render_ref_probe_vol(gSavedSettings, "RenderReflectionProbeVolumes", false);
-    if (render_ref_probe_vol && !hud_only)
+    static LLCachedControl<bool> render_ref_probe_volumes(gSavedSettings, "RenderReflectionProbeVolumes");
+    if (render_ref_probe_volumes && !hud_only)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("probe debug display");
 
@@ -4721,7 +5992,7 @@ void LLPipeline::renderDebug()
         {
             gDebugProgram.bind();
 
-            gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+            gGL.getTextureSlot(0)->unbind();
 
             LLVector3 center(gDebugRaycastParticleIntersection.getF32ptr());
             LLVector3 size(0.1f, 0.1f, 0.1f);
@@ -4753,11 +6024,11 @@ void LLPipeline::renderDebug()
         LLVertexBuffer::unbind();
 
         LLGLEnable blend(GL_BLEND);
-        LLGLDepthTest depth(TRUE, FALSE);
+        LLGLDepthTest depth(true, false);
         LLGLDisable cull(GL_CULL_FACE);
 
         gGL.color4f(1,1,1,1);
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+        gGL.getTextureSlot(0)->unbind();
 
         F32 a = 0.1f;
 
@@ -4819,7 +6090,7 @@ void LLPipeline::renderDebug()
                 {
                     //render visible point cloud
                     gGL.flush();
-                    glPointSize(8.f);
+                    gGL.setPointSize(8.f);
                     gGL.begin(LLRender::POINTS);
 
                     F32* c = col+i*4;
@@ -4833,7 +6104,7 @@ void LLPipeline::renderDebug()
                     gGL.end();
 
                     gGL.flush();
-                    glPointSize(1.f);
+                    gGL.setPointSize(1.f);
 
                     LLVector3* ext = mShadowExtents[i];
                     LLVector3 pos = (ext[0]+ext[1])*0.5f;
@@ -4859,7 +6130,7 @@ void LLPipeline::renderDebug()
             }
 
             /*gGL.flush();
-            gGL.setLineWidth(16-i*2);
+             gGL.setLineWidth(16-i*2);
             for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
                     iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
             {
@@ -4877,7 +6148,7 @@ void LLPipeline::renderDebug()
                 }
             }
             gGL.flush();
-            gGL.setLineWidth(1.f);*/
+             gGL.setLineWidth(1.f);*/
         }
     }
 
@@ -4891,7 +6162,7 @@ void LLPipeline::renderDebug()
         // Debug composition layers
         F32 x, y;
 
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+        gGL.getTextureSlot(0)->unbind();
 
         if (gAgent.getRegion())
         {
@@ -4929,7 +6200,7 @@ void LLPipeline::rebuildPools()
 
     assertInitialized();
 
-    S32 max_count = mPools.size();
+    auto max_count = mPools.size();
     pool_set_t::iterator iter1 = mPools.upper_bound(mLastRebuildPool);
     while(max_count > 0 && mPools.size() > 0) // && num_rebuilds < MAX_REBUILDS)
     {
@@ -5095,18 +6366,6 @@ void LLPipeline::addToQuickLookup( LLDrawPool* new_poolp )
     case LLDrawPool::POOL_CONTROL_AV:
         break; // Do nothing
 
-    case LLDrawPool::POOL_SKY:
-        if( mSkyPool )
-        {
-            llassert(0);
-            LL_WARNS() << "LLPipeline::addPool(): Ignoring duplicate Sky pool" << LL_ENDL;
-        }
-        else
-        {
-            mSkyPool = new_poolp;
-        }
-        break;
-
     case LLDrawPool::POOL_WATER:
         if( mWaterPool )
         {
@@ -5116,18 +6375,6 @@ void LLPipeline::addToQuickLookup( LLDrawPool* new_poolp )
         else
         {
             mWaterPool = new_poolp;
-        }
-        break;
-
-    case LLDrawPool::POOL_WL_SKY:
-        if( mWLSkyPool )
-        {
-            llassert(0);
-            LL_WARNS() << "LLPipeline::addPool(): Ignoring duplicate WLSky Pool" << LL_ENDL;
-        }
-        else
-        {
-            mWLSkyPool = new_poolp;
         }
         break;
 
@@ -5155,6 +6402,17 @@ void LLPipeline::addToQuickLookup( LLDrawPool* new_poolp )
         }
         break;
 
+    case LLDrawPool::POOL_WATEREXCLUSION:
+        if (mWaterExclusionPool)
+        {
+            llassert(0);
+            LL_WARNS() << "LLPipeline::addPool(): Ignoring duplicate Water Exclusion Pool" << LL_ENDL;
+        }
+        else
+        {
+            mWaterExclusionPool = new_poolp;
+        }
+        break;
 
     default:
         llassert(0);
@@ -5201,36 +6459,17 @@ void LLPipeline::removeFromQuickLookup( LLDrawPool* poolp )
         mFullbrightPool = NULL;
         break;
 
-    case LLDrawPool::POOL_WL_SKY:
-        llassert(mWLSkyPool == poolp);
-        mWLSkyPool = NULL;
-        break;
-
     case LLDrawPool::POOL_GLOW:
         llassert(mGlowPool == poolp);
         mGlowPool = NULL;
         break;
 
     case LLDrawPool::POOL_TREE:
-        #ifdef _DEBUG
-            {
-                bool found = mTreePools.erase( (uintptr_t)poolp->getTexture() );
-                llassert( found );
-            }
-        #else
-            mTreePools.erase( (uintptr_t)poolp->getTexture() );
-        #endif
+        mTreePools.erase( (uintptr_t)poolp->getTexture() );
         break;
 
     case LLDrawPool::POOL_TERRAIN:
-        #ifdef _DEBUG
-            {
-                bool found = mTerrainPools.erase( (uintptr_t)poolp->getTexture() );
-                llassert( found );
-            }
-        #else
-            mTerrainPools.erase( (uintptr_t)poolp->getTexture() );
-        #endif
+        mTerrainPools.erase( (uintptr_t)poolp->getTexture() );
         break;
 
     case LLDrawPool::POOL_BUMP:
@@ -5257,11 +6496,6 @@ void LLPipeline::removeFromQuickLookup( LLDrawPool* poolp )
     case LLDrawPool::POOL_CONTROL_AV:
         break; // Do nothing
 
-    case LLDrawPool::POOL_SKY:
-        llassert( poolp == mSkyPool );
-        mSkyPool = NULL;
-        break;
-
     case LLDrawPool::POOL_WATER:
         llassert( poolp == mWaterPool );
         mWaterPool = NULL;
@@ -5277,6 +6511,11 @@ void LLPipeline::removeFromQuickLookup( LLDrawPool* poolp )
         mPBRAlphaMaskPool = NULL;
         break;
 
+    case LLDrawPool::POOL_WATEREXCLUSION:
+        llassert(poolp == mWaterExclusionPool);
+        mWaterExclusionPool = nullptr;
+        break;
+
     default:
         llassert(0);
         LL_WARNS() << "Invalid Pool Type in  LLPipeline::removeFromQuickLookup() type=" << poolp->getType() << LL_ENDL;
@@ -5289,9 +6528,9 @@ void LLPipeline::resetDrawOrders()
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     assertInitialized();
     // Iterate through all of the draw pools and rebuild them.
-    for (LLDrawPool* poolp : mPools)
+    for (pool_set_t::iterator iter = mPools.begin(); iter != mPools.end(); ++iter)
     {
-
+        LLDrawPool *poolp = *iter;
         poolp->resetDrawOrders();
     }
 }
@@ -5305,20 +6544,21 @@ void LLPipeline::setupAvatarLights(bool for_edit)
     assertInitialized();
 
     LLEnvironment& environment = LLEnvironment::instance();
+    LLSettingsSky::ptr_t psky = environment.getCurrentSky();
+
     bool sun_up = environment.getIsSunUp();
+
 
     if (for_edit)
     {
         LLColor4 diffuse(1.f, 1.f, 1.f, 0.f);
-        LLVector4a light_pos_cam(-8.f, 0.25f, 10.f, 0.f);  // w==0 => directional light
-        LLMatrix4a camera_rot = LLViewerCamera::getInstance()->getModelview();
-        camera_rot.extractRotation_affine();
+        LLVector4 light_pos_cam(-8.f, 0.25f, 10.f, 0.f);  // w==0 => directional light
+        LLMatrix4 camera_mat = LLViewerCamera::getInstance()->frameModelview().toMatrix4();
+        LLMatrix4 camera_rot(camera_mat.getMat3());
         camera_rot.invert();
-        LLVector4a light_pos;
+        LLVector4 light_pos = light_pos_cam * camera_rot;
 
-        camera_rot.rotate(light_pos_cam,light_pos);
-
-        light_pos.normalize3fast();
+        light_pos.normalize();
 
         LLLightState* light = gGL.getLight(1);
 
@@ -5327,7 +6567,7 @@ void LLPipeline::setupAvatarLights(bool for_edit)
         light->setDiffuse(diffuse);
         light->setAmbient(LLColor4::black);
         light->setSpecular(LLColor4::black);
-        light->setPosition(LLVector4(light_pos.getF32ptr()));
+        light->setPosition(light_pos);
         light->setConstantAttenuation(1.f);
         light->setLinearAttenuation(0.f);
         light->setQuadraticAttenuation(0.f);
@@ -5354,7 +6594,7 @@ void LLPipeline::setupAvatarLights(bool for_edit)
             }
         }
         F32 backlight_mag;
-        if (sun_up)
+        if (LLEnvironment::instance().getIsSunUp())
         {
             backlight_mag = BACKLIGHT_DAY_MAGNITUDE_OBJECT;
         }
@@ -5409,9 +6649,55 @@ static F32 calc_light_dist(LLVOVolume* light, const LLVector3& cam_pos, F32 max_
     if (light->mDrawable.notNull() && light->mDrawable->isState(LLDrawable::ACTIVE))
     {
         // moving lights get a little higher priority (too much causes artifacts)
-        dist = llmax(dist - light->getLightRadius()*0.25f, 0.f);
+        dist = llmax(dist - radius * 0.25f, 0.f);
     }
     return dist;
+}
+
+// How much of a nearby light shows for its fade clock (see calcNearbyLights): none at 0
+// rising to all of it at LIGHT_FADE_TIME, and all of it at -0 falling to none at
+// -LIGHT_FADE_TIME.
+static F32 light_fade_brightness(F32 fade)
+{
+    if (fade >= LIGHT_FADE_TIME)
+    {
+        return 1.f;
+    }
+    return llclamp(fade >= 0.f ? fade / LIGHT_FADE_TIME : 1.f + fade / LIGHT_FADE_TIME, 0.f, 1.f);
+}
+
+// The stored depths a view-space span of lit points can hold, from ALDepthBounds::viewSpan's: under forward-Z the 24-bit
+// depth stores the step nearest a point's depth, as much as half a step past the span's ends, which far off is more than
+// any margin in view space (a step is about 15 cm at 500 m), so the span is let out by two steps, kept off the
+// clear. A float depth's rounding lies far inside the view-space margin.
+static void widen_for_storage(F64& zmin, F64& zmax)
+{
+    if (!LLRender::sReverseZ)
+    {
+        constexpr F64 STEP = 1.0 / 16777215.0;
+        F64 drawn_min, drawn_max;
+        ALDepthBounds::drawn(drawn_min, drawn_max);
+        zmin = llmax(zmin - 2.0 * STEP, drawn_min);
+        zmax = llmin(zmax + 2.0 * STEP, drawn_max);
+    }
+}
+
+// Holds a light's draw to the stored depths its light reaches: its sphere, `size` around its view-space centre (the
+// light shaders' cutoff), widened a little for what reconstruction loses and for the depth's storage. To everything
+// drawn where the projection cannot say.
+static void bound_to_light(ALDepthBounds& bounds, const LLMatrix4a& proj, F32 view_z, F32 size)
+{
+    const F32 reach = size * 1.01f + 0.01f;
+    F64 zmin, zmax;
+    if (ALDepthBounds::viewSpan(proj, view_z + reach, view_z - reach, zmin, zmax))
+    {
+        widen_for_storage(zmin, zmax);
+    }
+    else
+    {
+        ALDepthBounds::drawn(zmin, zmax);
+    }
+    bounds.set(zmin, zmax);
 }
 
 void LLPipeline::calcNearbyLights(LLCamera& camera)
@@ -5419,7 +6705,11 @@ void LLPipeline::calcNearbyLights(LLCamera& camera)
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
     assertInitialized();
 
-    if (LLPipeline::sReflectionRender || gCubeSnapshot || LLPipeline::sRenderingHUDs)
+    // The nearby set is the frame camera's, and its fade clock runs once a frame. Probe faces
+    // and impostor bakes render from cameras of their own and take the set as the frame left
+    // it: a bake runs before the frame's deferred lighting, which would otherwise draw the
+    // set in the bake camera's order.
+    if (gCubeSnapshot || LLPipeline::sImpostorRender || LLPipeline::sRenderingHUDs || LLApp::isExiting())
     {
         return;
     }
@@ -5430,53 +6720,67 @@ void LLPipeline::calcNearbyLights(LLCamera& camera)
     {
         // mNearbyLight (and all light_set_t's) are sorted such that
         // begin() == the closest light and rbegin() == the farthest light
-        const S32 MAX_LOCAL_LIGHTS = 6;
-        LLVector3 cam_pos = camera.getOrigin();
+        const LLVector3& cam_pos = camera.getOrigin();
 
         F32 max_dist;
+        // The draw distance, which the depth convention holds the setting to.
         if (LLPipeline::sRenderDeferred)
         {
-            max_dist = RenderFarClip;
+            max_dist = gAgentCamera.mDrawDistance;
         }
         else
         {
-            max_dist = llmin(RenderFarClip, LIGHT_MAX_RADIUS * 4.f);
+            max_dist = llmin(gAgentCamera.mDrawDistance, LIGHT_MAX_RADIUS * 4.f);
         }
 
         // UPDATE THE EXISTING NEARBY LIGHTS
-        light_set_t cur_nearby_lights;
-        for (const Light& light : mNearbyLights)
+        // Distance is the set's sort key, so a light cannot be updated where it stands: each
+        // one is lifted out by its node, given its new distance and fade, and dropped into
+        // updated_lights in its new order. The node moves with it, so nothing is reallocated.
+        light_set_t updated_lights;
+        const F32 frame_interval = gFrameIntervalSeconds.value();
+        for (light_set_t::iterator iter = mNearbyLights.begin();
+            iter != mNearbyLights.end();)
         {
-            LLDrawable* drawable = light.drawable;
-            LLVOVolume* volight = drawable->getVOVolume();
-            if (!volight || !drawable->isState(LLDrawable::LIGHT))
+            const Light* light = &(*iter);
+            LLDrawable* drawable = light->drawable;
+            const LLViewerObject *vobj = light->drawable->getVObj();
+            if(vobj && vobj->isAttachment())
             {
-                drawable->clearState(LLDrawable::NEARBY_LIGHT);
-                continue;
-            }
-            if (light.fade <= -LIGHT_FADE_TIME)
-            {
-                drawable->clearState(LLDrawable::NEARBY_LIGHT);
-                continue;
-            }
-            if (!sRenderAttachedLights && volight->isAttachment())
-            {
-                drawable->clearState(LLDrawable::NEARBY_LIGHT);
-                continue;
-            }
-            else if(volight->isAttachment())
-            {
-                LLVOAvatar* avatarp = volight->getAvatar();
-                if (avatarp && avatarp->isVisuallyMuted())
+                if (!sRenderAttachedLights)
                 {
                     drawable->clearState(LLDrawable::NEARBY_LIGHT);
+                    iter = mNearbyLights.erase(iter);
+                    continue;
+                }
+
+                LLVOAvatar *avatar = vobj->getAvatar();
+                if (avatar && (avatar->isTooComplex() || avatar->isInMuteList() || avatar->isTooSlow()))
+                {
+                    drawable->clearState(LLDrawable::NEARBY_LIGHT);
+                    iter = mNearbyLights.erase(iter);
                     continue;
                 }
             }
 
+            LLVOVolume* volight = drawable->getVOVolume();
+            if (!volight || !drawable->isState(LLDrawable::LIGHT))
+            {
+                drawable->clearState(LLDrawable::NEARBY_LIGHT);
+                iter = mNearbyLights.erase(iter);
+                continue;
+            }
+            if (light->fade <= -LIGHT_FADE_TIME)
+            {
+                drawable->clearState(LLDrawable::NEARBY_LIGHT);
+                iter = mNearbyLights.erase(iter);
+                continue;
+            }
+
             F32 dist = calc_light_dist(volight, cam_pos, max_dist);
-            F32 fade = light.fade;
-            // actual fade gets decreased/increased by setupHWLights
+            F32 fade = light->fade;
+            // actual fade gets decreased/increased below, once a frame for every light;
+            // setupHWLights only reads it
             // light->fade value is 'time'.
             // >=0 and light will become visible as value increases
             // <0 and light will fade out
@@ -5505,12 +6809,22 @@ void LLPipeline::calcNearbyLights(LLCamera& camera)
                     fade -= LIGHT_FADE_TIME;
                 }
             }
-            cur_nearby_lights.emplace(drawable, dist, fade);
+
+            // advance the fade in whichever direction it now runs; a fully visible light
+            // holds, and one that reaches -LIGHT_FADE_TIME is erased next frame
+            if (fade < LIGHT_FADE_TIME)
+            {
+                fade += (fade >= 0.f) ? frame_interval : -frame_interval;
+            }
+
+            light_set_t::node_type node = mNearbyLights.extract(iter++);
+            node.value().dist = dist;
+            node.value().fade = fade;
+            updated_lights.insert(std::move(node));
         }
-        mNearbyLights = std::move(cur_nearby_lights);
+        mNearbyLights.swap(updated_lights);
 
         // FIND NEW LIGHTS THAT ARE IN RANGE
-        light_set_t new_nearby_lights;
         for (LLDrawable::ordered_drawable_set_t::iterator iter = mLights.begin();
              iter != mLights.end(); ++iter)
         {
@@ -5524,78 +6838,35 @@ void LLPipeline::calcNearbyLights(LLCamera& camera)
             {
                 continue; // no lighting from HUD objects
             }
-            if (!sRenderAttachedLights && light->isAttachment())
+            if (light->isAttachment())
             {
-                continue;
-            }
-            else if (light->isAttachment())
-            {
+                if (!sRenderAttachedLights)
+                {
+                    continue;
+                }
                 LLVOAvatar* av = light->getAvatar();
-                if (av && av->isVisuallyMuted())
+                if (av && (av->isTooComplex() || av->isInMuteList() || av->isTooSlow()))
                 {
                     // avatars that are already in the list will be removed by removeMutedAVsLights
                     continue;
                 }
             }
-
             F32 dist = calc_light_dist(light, cam_pos, max_dist);
             if (dist >= max_dist)
             {
                 continue;
             }
-            new_nearby_lights.emplace(drawable, dist, 0.f);
-            if (!LLPipeline::sRenderDeferred && new_nearby_lights.size() > (U32)MAX_LOCAL_LIGHTS)
-            {
-                new_nearby_lights.erase(--new_nearby_lights.end());
-                const Light& last = *new_nearby_lights.rbegin();
-                max_dist = last.dist;
-            }
-        }
 
-        // INSERT ANY NEW LIGHTS
-        for (const Light& light : new_nearby_lights)
-        {
-            if (LLPipeline::sRenderDeferred || mNearbyLights.size() < (U32)MAX_LOCAL_LIGHTS)
-            {
-                mNearbyLights.insert(light);
-                ((LLDrawable*) light.drawable)->setState(LLDrawable::NEARBY_LIGHT);
-            }
-            else
-            {
-                // crazy cast so that we can overwrite the fade value
-                // even though gcc enforces sets as const
-                // (fade value doesn't affect sort so this is safe)
-                Light* farthest_light = (const_cast<Light*>(&(*(mNearbyLights.rbegin()))));
-                if (light.dist < farthest_light->dist)
-                {
-                    // mark light to fade out
-                    // visibility goes down from -0 to -LIGHT_FADE_TIME.
-                    //
-                    // This is a mess, but for now it needs to be in sync
-                    // with fade code above. Ex: code above detects distance < max,
-                    // sets fade time to positive, this code then detects closer
-                    // lights and sets fade time negative, fully compensating
-                    // for the code above
-                    if (farthest_light->fade >= LIGHT_FADE_TIME)
-                    {
-                        farthest_light->fade = -0.0001f; // was fully visible
-                    }
-                    else if (farthest_light->fade >= 0)
-                    {
-                        farthest_light->fade -= LIGHT_FADE_TIME;
-                    }
-                }
-                else
-                {
-                    break; // none of the other lights are closer
-                }
-            }
+            mNearbyLights.insert(Light(drawable, dist, 0.f));
+            drawable->setState(LLDrawable::NEARBY_LIGHT);
         }
 
         //mark nearby lights not-removable.
-        for (const Light& light : mNearbyLights)
+        for (light_set_t::iterator iter = mNearbyLights.begin();
+             iter != mNearbyLights.end(); iter++)
         {
-            ((LLViewerOctreeEntryData*) light.drawable)->setVisible();
+            const Light* light = &(*iter);
+            ((LLViewerOctreeEntryData*) light->drawable)->setVisible();
         }
     }
 }
@@ -5624,7 +6895,7 @@ void LLPipeline::setupHWLights()
 
 
     LLEnvironment& environment = LLEnvironment::instance();
-    const LLSettingsSky::ptr_t& psky = environment.getCurrentSky();
+    LLSettingsSky::ptr_t psky = environment.getCurrentSky();
 
     // Ambient
     LLColor4 ambient = psky->getTotalAmbient();
@@ -5642,28 +6913,17 @@ void LLPipeline::setupHWLights()
         mSunDir.setVec(sun_dir);
         mMoonDir.setVec(moon_dir);
 
-        mSunDiffuse.setVec(psky->getSunlightColor());
-        mMoonDiffuse.setVec(psky->getMoonlightColor());
-
-        F32 max_color = llmax(mSunDiffuse.mV[0], mSunDiffuse.mV[1], mSunDiffuse.mV[2]);
-        if (max_color > 1.f)
-        {
-            mSunDiffuse *= 1.f/max_color;
-        }
-        mSunDiffuse.clamp();
-
-        max_color = llmax(mMoonDiffuse.mV[0], mMoonDiffuse.mV[1], mMoonDiffuse.mV[2]);
-        if (max_color > 1.f)
-        {
-            mMoonDiffuse *= 1.f/max_color;
-        }
-        mMoonDiffuse.clamp();
+        // The same light the Environment block's atmospheric terms take (LLSettingsVOSky::applySpecial),
+        // black while neither body is up.
+        LLColor3 sun_diffuse;
+        LLColor3 moon_diffuse;
+        psky->getLitLightColors(sun_diffuse, moon_diffuse);
+        mSunDiffuse.set(sun_diffuse, 1.f);
+        mMoonDiffuse.set(moon_diffuse, 1.f);
 
         // prevent underlighting from having neither lightsource facing us
         if (!sun_up && !moon_up)
         {
-            mSunDiffuse.setVec(LLColor4(0.0, 0.0, 0.0, 1.0));
-            mMoonDiffuse.setVec(LLColor4(0.0, 0.0, 0.0, 1.0));
             mSunDir.setVec(LLVector4(0.0, 1.0, 0.0, 0.0));
             mMoonDir.setVec(LLVector4(0.0, 1.0, 0.0, 0.0));
         }
@@ -5727,23 +6987,8 @@ void LLPipeline::setupHWLights()
             LLColor4  light_color = light->getLightLinearColor() * light_scale;
             light_color.mV[3] = 0.0f;
 
-            F32 fade = iter->fade;
-            if (fade < LIGHT_FADE_TIME)
-            {
-                // fade in/out light
-                if (fade >= 0.f)
-                {
-                    fade = fade / LIGHT_FADE_TIME;
-                    ((Light*) (&(*iter)))->fade += gFrameIntervalSeconds.value();
-                }
-                else
-                {
-                    fade = 1.f + fade / LIGHT_FADE_TIME;
-                    ((Light*) (&(*iter)))->fade -= gFrameIntervalSeconds.value();
-                }
-                fade = llclamp(fade,0.f,1.f);
-                light_color *= fade;
-            }
+            // fade in/out light
+            light_color *= light_fade_brightness(iter->fade);
 
             if (light_color.magVecSquared() < 0.001f)
             {
@@ -5890,7 +7135,7 @@ void LLPipeline::enableLightsDynamic()
 void LLPipeline::enableLightsAvatar()
 {
     U32 mask = 0xff; // All lights
-    setupAvatarLights(FALSE);
+    setupAvatarLights(false);
     enableLights(mask);
 }
 
@@ -5954,7 +7199,7 @@ void LLPipeline::enableLightsPreview()
 void LLPipeline::enableLightsAvatarEdit(const LLColor4& color)
 {
     U32 mask = 0x2002; // Avatar backlight only, set ambient
-    setupAvatarLights(TRUE);
+    setupAvatarLights(true);
     enableLights(mask);
 
     gGL.setAmbientLightColor(color);
@@ -6019,8 +7264,9 @@ bool LLPipeline::verify()
     bool ok = assertInitialized();
     if (ok)
     {
-        for (LLDrawPool* poolp : mPools)
+        for (pool_set_t::iterator iter = mPools.begin(); iter != mPools.end(); ++iter)
         {
+            LLDrawPool *poolp = *iter;
             if (!poolp->verify())
             {
                 ok = false;
@@ -6064,7 +7310,10 @@ bool LLPipeline::verify()
  */
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 //#define RAYAABB_EPSILON 0.00001f
-#define IR(x)   ((U32&)x)
+// Read a float's IEEE-754 bit pattern as U32. The previous (U32&)x form
+// was a strict-aliasing violation; std::bit_cast lowers to the same load
+// without UB.
+#define IR(x)   (std::bit_cast<U32>(x))
 
 bool LLRayAABB(const LLVector3 &center, const LLVector3 &size, const LLVector3& origin, const LLVector3& dir, LLVector3 &coord, F32 epsilon)
 {
@@ -6083,9 +7332,7 @@ bool LLRayAABB(const LLVector3 &center, const LLVector3 &size, const LLVector3& 
             Inside      = false;
 
             // Calculate T distances to candidate planes
-            U32 tmp;
-            memcpy(&tmp, &dir.mV[i], sizeof(tmp));
-            if(tmp) MaxT.mV[i] = (MinB.mV[i] - origin.mV[i]) / dir.mV[i];
+            if(IR(dir.mV[i]))   MaxT.mV[i] = (MinB.mV[i] - origin.mV[i]) / dir.mV[i];
         }
         else if(origin.mV[i] > MaxB.mV[i])
         {
@@ -6093,9 +7340,7 @@ bool LLRayAABB(const LLVector3 &center, const LLVector3 &size, const LLVector3& 
             Inside      = false;
 
             // Calculate T distances to candidate planes
-            U32 tmp;
-            memcpy(&tmp, &dir.mV[i], sizeof(tmp));
-            if(tmp) MaxT.mV[i] = (MaxB.mV[i] - origin.mV[i]) / dir.mV[i];
+            if(IR(dir.mV[i]))   MaxT.mV[i] = (MaxB.mV[i] - origin.mV[i]) / dir.mV[i];
         }
     }
 
@@ -6112,9 +7357,7 @@ bool LLRayAABB(const LLVector3 &center, const LLVector3 &size, const LLVector3& 
     if(MaxT.mV[2] > MaxT.mV[WhichPlane])    WhichPlane = 2;
 
     // Check final candidate actually inside box
-    U32 tmp_val;
-    memcpy(&tmp_val, &MaxT.mV[WhichPlane], sizeof(tmp_val));
-    if(tmp_val&0x80000000) return false;
+    if(IR(MaxT.mV[WhichPlane])&0x80000000) return false;
 
     for(U32 i=0;i<3;i++)
     {
@@ -6395,7 +7638,10 @@ bool LLPipeline::getRenderHighlights()
 // static
 void LLPipeline::setRenderHighlightTextureChannel(LLRender::eTexIndex channel)
 {
-    sRenderHighlightTextureChannel = channel;
+    if (channel != sRenderHighlightTextureChannel)
+    {
+        sRenderHighlightTextureChannel = channel;
+    }
 }
 
 LLVOPartGroup* LLPipeline::lineSegmentIntersectParticle(const LLVector4a& start, const LLVector4a& end, LLVector4a* intersection,
@@ -6404,16 +7650,18 @@ LLVOPartGroup* LLPipeline::lineSegmentIntersectParticle(const LLVector4a& start,
     LLVector4a local_end = end;
 
     LLVector4a position;
-    position.clear();
 
     LLDrawable* drawable = NULL;
 
-    for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+    for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
+            iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
     {
+        LLViewerRegion* region = *iter;
+
         LLSpatialPartition* part = region->getSpatialPartition(LLViewerRegion::PARTITION_PARTICLE);
         if (part && hasRenderType(part->mDrawableType))
         {
-            LLDrawable* hit = part->lineSegmentIntersect(start, local_end, TRUE, FALSE, TRUE, FALSE, face_hit, &position, NULL, NULL, NULL);
+            LLDrawable* hit = part->lineSegmentIntersect(start, local_end, true, false, true, false, face_hit, &position, NULL, NULL, NULL);
             if (hit)
             {
                 drawable = hit;
@@ -6444,8 +7692,6 @@ LLViewerObject* LLPipeline::lineSegmentIntersectInWorld(const LLVector4a& start,
                                                         bool pick_unselectable,
                                                         bool pick_reflection_probe,
                                                         S32* face_hit,
-                                                        S32* gltf_node_hit,
-                                                        S32* gltf_primitive_hit,
                                                         LLVector4a* intersection,         // return the intersection point
                                                         LLVector2* tex_coord,            // return the texture coordinates of the intersection point
                                                         LLVector4a* normal,               // return the surface normal at the intersection point
@@ -6457,12 +7703,14 @@ LLViewerObject* LLPipeline::lineSegmentIntersectInWorld(const LLVector4a& start,
     LLVector4a local_end = end;
 
     LLVector4a position;
-    position.clear();
 
     sPickAvatar = false; //! LLToolMgr::getInstance()->inBuildMode();
 
-    for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+    for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
+            iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
     {
+        LLViewerRegion* region = *iter;
+
         for (U32 j = 0; j < LLViewerRegion::NUM_PARTITIONS; j++)
         {
             if ((j == LLViewerRegion::PARTITION_VOLUME) ||
@@ -6525,8 +7773,11 @@ LLViewerObject* LLPipeline::lineSegmentIntersectInWorld(const LLVector4a& start,
 
         //check against avatars
         sPickAvatar = true;
-        for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+        for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
+                iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
         {
+            LLViewerRegion* region = *iter;
+
             LLSpatialPartition* part = region->getSpatialPartition(LLViewerRegion::PARTITION_AVATAR);
             if (part && hasRenderType(part->mDrawableType))
             {
@@ -6570,37 +7821,16 @@ LLViewerObject* LLPipeline::lineSegmentIntersectInWorld(const LLVector4a& start,
         }
     }
 
-    //check all avatar nametags (silly, isn't it?)
-    for (std::vector< LLCharacter* >::iterator iter = LLCharacter::sInstances.begin();
-        iter != LLCharacter::sInstances.end();
-        ++iter)
+    // check all avatar nametags (silly, isn't it?)
+    for (LLCharacter* character : LLCharacter::sInstances)
     {
-        LLVOAvatar* av = (LLVOAvatar*) *iter;
-        if (av->mNameText.notNull()
-            && av->mNameText->lineSegmentIntersect(start, local_end, position))
+        LLVOAvatar* avatar = (LLVOAvatar*)character;
+        if (avatar->mNameText.notNull() &&
+            avatar->mNameText->lineSegmentIntersect(start, local_end, position))
         {
-            drawable = av->mDrawable;
+            drawable = avatar->mDrawable;
             local_end = position;
         }
-    }
-
-    S32 node_hit = -1;
-    S32 primitive_hit = -1;
-    LLDrawable* hit = LL::GLTFSceneManager::instance().lineSegmentIntersect(start, local_end, pick_transparent, pick_rigged, pick_unselectable, pick_reflection_probe, &node_hit, &primitive_hit, &position, tex_coord, normal, tangent);
-    if (hit)
-    {
-        drawable = hit;
-        local_end = position;
-    }
-
-    if (gltf_node_hit)
-    {
-        *gltf_node_hit = node_hit;
-    }
-
-    if (gltf_primitive_hit)
-    {
-        *gltf_primitive_hit = primitive_hit;
     }
 
     if (intersection)
@@ -6622,8 +7852,11 @@ LLViewerObject* LLPipeline::lineSegmentIntersectInHUD(const LLVector4a& start, c
 {
     LLDrawable* drawable = NULL;
 
-    for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+    for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
+            iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
     {
+        LLViewerRegion* region = *iter;
+
         bool toggle = false;
         if (!hasRenderType(LLPipeline::RENDER_TYPE_HUD))
         {
@@ -6634,7 +7867,7 @@ LLViewerObject* LLPipeline::lineSegmentIntersectInHUD(const LLVector4a& start, c
         LLSpatialPartition* part = region->getSpatialPartition(LLViewerRegion::PARTITION_HUD);
         if (part)
         {
-            LLDrawable* hit = part->lineSegmentIntersect(start, end, pick_transparent, FALSE, TRUE, FALSE, face_hit, intersection, tex_coord, normal, tangent);
+            LLDrawable* hit = part->lineSegmentIntersect(start, end, pick_transparent, false, true, false, face_hit, intersection, tex_coord, normal, tangent);
             if (hit)
             {
                 drawable = hit;
@@ -6682,7 +7915,7 @@ void LLPipeline::resetVertexBuffers(LLDrawable* drawable)
 void LLPipeline::renderObjects(U32 type, bool texture, bool batch_texture, bool rigged)
 {
     assertInitialized();
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
     gGLLastMatrix = NULL;
 
     if (rigged)
@@ -6694,14 +7927,14 @@ void LLPipeline::renderObjects(U32 type, bool texture, bool batch_texture, bool 
         mSimplePool->pushBatches(type, texture, batch_texture);
     }
 
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
     gGLLastMatrix = NULL;
 }
 
 void LLPipeline::renderGLTFObjects(U32 type, bool texture, bool rigged)
 {
     assertInitialized();
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
     gGLLastMatrix = NULL;
 
     if (rigged)
@@ -6713,17 +7946,8 @@ void LLPipeline::renderGLTFObjects(U32 type, bool texture, bool rigged)
         mSimplePool->pushGLTFBatches(type, texture);
     }
 
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
     gGLLastMatrix = NULL;
-
-    if (!rigged)
-    {
-        LL::GLTFSceneManager::instance().renderOpaque();
-    }
-    else
-    {
-        LL::GLTFSceneManager::instance().render(true, true);
-    }
 }
 
 // Currently only used for shadows -Cosmic,2023-04-19
@@ -6731,15 +7955,45 @@ void LLPipeline::renderAlphaObjects(bool rigged)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     assertInitialized();
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
     gGLLastMatrix = NULL;
     S32 sun_up = LLEnvironment::instance().getIsSunUp() ? 1 : 0;
     U32 target_width = LLRenderTarget::sCurResX;
     U32 type = LLRenderPass::PASS_ALPHA;
-    LLVOAvatar* lastAvatar = nullptr;
+    // for gDeferredShadowAlphaMaskProgram
+    const LLVOAvatar* lastAvatar = nullptr;
     U64 lastMeshId = 0;
+    bool skipLastSkin;
+    // for gDeferredShadowGLTFAlphaBlendProgram
+    const LLVOAvatar* lastAvatarGLTF = nullptr;
+    U64 lastMeshIdGLTF = 0;
+    bool skipLastSkinGLTF;
+    // GLTF material bind cache; invalidated in the non-GLTF branches below since
+    // mSimplePool->pushBatch rebinds texture units and would clobber the material
+    LLFetchedGLTFMaterial* lastMatGLTF = nullptr;
+    LLViewerTexture* lastTexGLTF = nullptr;
     auto* begin = gPipeline.beginRenderMap(type);
     auto* end = gPipeline.endRenderMap(type);
+
+    // The caster's uniforms, set when a draw binds a different program from the last draw's: nothing
+    // the batches push between them changes these.
+    LLGLSLShader* configured = nullptr;
+    const auto bind_caster = [&](LLGLSLShader& program, bool legacy)
+    {
+        program.bind(rigged);
+        LLGLSLShader* bound = LLGLSLShader::sCurBoundShaderPtr;
+        if (bound != configured)
+        {
+            configured = bound;
+            bound->uniform1i(LLShaderMgr::SUN_UP_FACTOR, sun_up);
+            bound->uniform1f(LLShaderMgr::DEFERRED_SHADOW_TARGET_WIDTH, (float)target_width);
+            if (legacy)
+            {
+                bound->uniform1f(LLShaderMgr::DEFERRED_SHADOW_STIPPLE, 1.f); // blended
+            }
+            bound->setMinimumAlpha(ALPHA_BLEND_CUTOFF);
+        }
+    };
 
     for (LLCullResult::drawinfo_iterator i = begin; i != end; )
     {
@@ -6757,50 +8011,38 @@ void LLPipeline::renderAlphaObjects(bool rigged)
         {
             if (pparams->mGLTFMaterial)
             {
-                gDeferredShadowGLTFAlphaBlendProgram.bind(rigged);
-                LLGLSLShader::sCurBoundShaderPtr->uniform1i(LLShaderMgr::SUN_UP_FACTOR, sun_up);
-                LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_TARGET_WIDTH, (float)target_width);
-                LLGLSLShader::sCurBoundShaderPtr->setMinimumAlpha(ALPHA_BLEND_CUTOFF);
-                LLRenderPass::pushRiggedGLTFBatch(*pparams, lastAvatar, lastMeshId);
+                bind_caster(gDeferredShadowGLTFAlphaBlendProgram, false);
+                LLRenderPass::pushRiggedGLTFBatch(*pparams, lastAvatarGLTF, lastMeshIdGLTF, skipLastSkinGLTF, lastMatGLTF, lastTexGLTF);
             }
             else
             {
-                gDeferredShadowAlphaMaskProgram.bind(rigged);
-                LLGLSLShader::sCurBoundShaderPtr->uniform1i(LLShaderMgr::SUN_UP_FACTOR, sun_up);
-                LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_TARGET_WIDTH, (float)target_width);
-                LLGLSLShader::sCurBoundShaderPtr->setMinimumAlpha(ALPHA_BLEND_CUTOFF);
-                if (lastAvatar != pparams->mAvatar.get() || lastMeshId != pparams->mSkinInfo->mHash)
+                bind_caster(gDeferredShadowAlphaMaskProgram, true);
+                lastMatGLTF = nullptr; // pushBatch clobbers texture units
+                lastTexGLTF = nullptr;
+                if (mSimplePool->uploadMatrixPalette(pparams->mAvatar, pparams->mSkinInfo, lastAvatar, lastMeshId, skipLastSkin))
                 {
-                    mSimplePool->uploadMatrixPalette(*pparams);
-                    lastAvatar = pparams->mAvatar;
-                    lastMeshId = pparams->mSkinInfo->mHash;
+                    mSimplePool->pushBatch(*pparams, true, true);
                 }
-
-                mSimplePool->pushBatch(*pparams, true, true);
             }
         }
         else
         {
             if (pparams->mGLTFMaterial)
             {
-                gDeferredShadowGLTFAlphaBlendProgram.bind(rigged);
-                LLGLSLShader::sCurBoundShaderPtr->uniform1i(LLShaderMgr::SUN_UP_FACTOR, sun_up);
-                LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_TARGET_WIDTH, (float)target_width);
-                LLGLSLShader::sCurBoundShaderPtr->setMinimumAlpha(ALPHA_BLEND_CUTOFF);
-                LLRenderPass::pushGLTFBatch(*pparams);
+                bind_caster(gDeferredShadowGLTFAlphaBlendProgram, false);
+                LLRenderPass::pushGLTFBatch(*pparams, lastMatGLTF, lastTexGLTF);
             }
             else
             {
-                gDeferredShadowAlphaMaskProgram.bind(rigged);
-                LLGLSLShader::sCurBoundShaderPtr->uniform1i(LLShaderMgr::SUN_UP_FACTOR, sun_up);
-                LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_TARGET_WIDTH, (float)target_width);
-                LLGLSLShader::sCurBoundShaderPtr->setMinimumAlpha(ALPHA_BLEND_CUTOFF);
+                bind_caster(gDeferredShadowAlphaMaskProgram, true);
+                lastMatGLTF = nullptr; // pushBatch clobbers texture units
+                lastTexGLTF = nullptr;
                 mSimplePool->pushBatch(*pparams, true, true);
             }
         }
     }
 
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
     gGLLastMatrix = NULL;
 }
 
@@ -6808,7 +8050,7 @@ void LLPipeline::renderAlphaObjects(bool rigged)
 void LLPipeline::renderMaskedObjects(U32 type, bool texture, bool batch_texture, bool rigged)
 {
     assertInitialized();
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
     gGLLastMatrix = NULL;
     if (rigged)
     {
@@ -6818,7 +8060,7 @@ void LLPipeline::renderMaskedObjects(U32 type, bool texture, bool batch_texture,
     {
         mAlphaMaskPool->pushMaskBatches(type, texture, batch_texture);
     }
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
     gGLLastMatrix = NULL;
 }
 
@@ -6826,7 +8068,7 @@ void LLPipeline::renderMaskedObjects(U32 type, bool texture, bool batch_texture,
 void LLPipeline::renderFullbrightMaskedObjects(U32 type, bool texture, bool batch_texture, bool rigged)
 {
     assertInitialized();
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
     gGLLastMatrix = NULL;
     if (rigged)
     {
@@ -6836,34 +8078,35 @@ void LLPipeline::renderFullbrightMaskedObjects(U32 type, bool texture, bool batc
     {
         mFullbrightAlphaMaskPool->pushMaskBatches(type, texture, batch_texture);
     }
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
     gGLLastMatrix = NULL;
 }
 
-void validate_framebuffer_object()
+void apply_cube_face_rotation(U32 face)
 {
-    GLenum status;
-    status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    switch(status)
+    switch (face)
     {
-        case GL_FRAMEBUFFER_COMPLETE:
-            //framebuffer OK, no error.
-            break;
-        case GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT:
-            // frame buffer not OK: probably means unsupported depth buffer format
-            LL_ERRS() << "Framebuffer Incomplete Missing Attachment." << LL_ENDL;
-            break;
-        case GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT:
-            // frame buffer not OK: probably means unsupported depth buffer format
-            LL_ERRS() << "Framebuffer Incomplete Attachment." << LL_ENDL;
-            break;
-        case GL_FRAMEBUFFER_UNSUPPORTED:
-            /* choose different formats */
-            LL_ERRS() << "Framebuffer unsupported." << LL_ENDL;
-            break;
-        default:
-            LL_ERRS() << "Unknown framebuffer status." << LL_ENDL;
-            break;
+        case 0:
+            gGL.rotatef(90.f, 0, 1, 0);
+            gGL.rotatef(180.f, 1, 0, 0);
+        break;
+        case 2:
+            gGL.rotatef(-90.f, 1, 0, 0);
+        break;
+        case 4:
+            gGL.rotatef(180.f, 0, 1, 0);
+            gGL.rotatef(180.f, 0, 0, 1);
+        break;
+        case 1:
+            gGL.rotatef(-90.f, 0, 1, 0);
+            gGL.rotatef(180.f, 1, 0, 0);
+        break;
+        case 3:
+            gGL.rotatef(90, 1, 0, 0);
+        break;
+        case 5:
+            gGL.rotatef(180, 0, 0, 1);
+        break;
     }
 }
 
@@ -6872,19 +8115,20 @@ void LLPipeline::bindScreenToTexture()
 
 }
 
-static LLTrace::BlockTimerStatHandle FTM_RENDER_BLOOM("Bloom");
-
 void LLPipeline::visualizeBuffers(LLRenderTarget* src, LLRenderTarget* dst, U32 bufferIndex)
 {
     dst->bindTarget();
     gDeferredBufferVisualProgram.bind();
-    gDeferredBufferVisualProgram.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, src, false, LLTexUnit::TFO_BILINEAR, bufferIndex);
+    // Attachment 0 of deferredScreen is sRGB, so match what the lighting pass sees; the
+    // other attachments and the other targets this visualises are not, where the bit is inert.
+    gDeferredBufferVisualProgram.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, src,
+                                             ALSamplers::BilinearMirror | ALSampler::SRGBDecode,
+                                             bufferIndex);
 
-    static LLStaticHashedString mipLevel("mipLevel");
     if (RenderBufferVisualization != 4)
-        gDeferredBufferVisualProgram.uniform1f(mipLevel, 0);
+        gDeferredBufferVisualProgram.uniform1f(LLShaderMgr::MIP_LEVEL, 0);
     else
-        gDeferredBufferVisualProgram.uniform1f(mipLevel, 8);
+        gDeferredBufferVisualProgram.uniform1f(LLShaderMgr::MIP_LEVEL, 8);
 
     mScreenTriangleVB->setBuffer();
     mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
@@ -6892,188 +8136,1193 @@ void LLPipeline::visualizeBuffers(LLRenderTarget* src, LLRenderTarget* dst, U32 
     dst->flush();
 }
 
-void LLPipeline::generateLuminance(LLRenderTarget* src, LLRenderTarget* dst)
+void LLPipeline::requestScenePixel(S32 x, S32 y, scene_pixel_cb_t callback)
 {
-    // luminance sample and mipmap generation
+    if (!callback)
     {
-        LL_PROFILE_GPU_ZONE("luminance sample");
-
-        dst->bindTarget();
-
-        LLGLDepthTest depth(GL_FALSE, GL_FALSE);
-
-        gLuminanceProgram.bind();
-
-        static LLCachedControl<F32> diffuse_luminance_scale(gSavedSettings, "RenderDiffuseLuminanceScale", 1.0f);
-
-        S32 channel = 0;
-        channel = gLuminanceProgram.enableTexture(LLShaderMgr::DEFERRED_DIFFUSE);
-        if (channel > -1)
-        {
-            src->bindTexture(0, channel, LLTexUnit::TFO_POINT);
-        }
-
-        channel = gLuminanceProgram.enableTexture(LLShaderMgr::DEFERRED_EMISSIVE);
-        if (channel > -1)
-        {
-            mGlow[1].bindTexture(0, channel);
-        }
-
-        channel = gLuminanceProgram.enableTexture(LLShaderMgr::DEFERRED_NORMAL);
-        if (channel > -1)
-        {
-            // bind the normal map to get the environment mask
-            mRT->deferredScreen.bindTexture(2, channel, LLTexUnit::TFO_POINT);
-        }
-
-        static LLStaticHashedString diffuse_luminance_scale_s("diffuse_luminance_scale");
-        gLuminanceProgram.uniform1f(diffuse_luminance_scale_s, diffuse_luminance_scale);
-
-        mScreenTriangleVB->setBuffer();
-        mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-        dst->flush();
-
-        // note -- unbind AFTER the glGenerateMipMap so time in generatemipmap can be profiled under "Luminance"
-        // also note -- keep an eye on the performance of glGenerateMipmap, might need to replace it with a mip generation shader
-        gLuminanceProgram.unbind();
+        return;
     }
+    mScenePixelX = x;
+    mScenePixelY = y;
+    mScenePixelCallback = std::move(callback);
+    mScenePixelPending = true;
 }
 
-void LLPipeline::generateExposure(LLRenderTarget* src, LLRenderTarget* dst, bool use_history) {
-    // exposure sample
+void LLPipeline::serviceScenePixelProbe(LLRenderTarget* src)
+{
+    if (!mScenePixelPending || !src || gCubeSnapshot)
     {
-        LL_PROFILE_GPU_ZONE("exposure sample");
+        return;
+    }
 
-        if (use_history)
+    // Cleared before the callback runs, not after: the callback is free to ask
+    // for another sample, and swallowing that request would make a tool that
+    // stays armed sample exactly once.
+    mScenePixelPending = false;
+    scene_pixel_cb_t callback;
+    callback.swap(mScenePixelCallback);
+
+    // glReadPixels upsets nSight, which is why every other readback in the
+    // tree is gated the same way. Nothing to report, so nothing is reported --
+    // the caller has already been told the answer comes later, and a tool that
+    // simply does not fire beats one that fires with a lie in it.
+    if (LLRender::sNsightDebugSupport)
+    {
+        return;
+    }
+
+    // The mouse arrives in scaled window coordinates; the buffer is in raw
+    // pixels, is only the world view rather than the whole window, and may be
+    // rendered at a fraction of that again under resolution scaling. All three
+    // conversions live in worldViewUV, in one place, because the scopes'
+    // cursor readout needs exactly the same walk -- and the first version of
+    // that one skipped the scaled-to-raw step, which is invisible on a machine
+    // where the two spaces happen to match.
+    F32 u = 0.f, v = 0.f;
+    if (!worldViewUV(mScenePixelX, mScenePixelY, u, v))
+    {
+        // Clicked outside the 3D view. Nothing there to sample.
+        return;
+    }
+
+    const S32 px = llclamp((S32)(u * (F32)src->getWidth()),  0, (S32)src->getWidth()  - 1);
+    const S32 py = llclamp((S32)(v * (F32)src->getHeight()), 0, (S32)src->getHeight() - 1);
+
+    F32 texel[4] = { 0.f, 0.f, 0.f, 0.f };
+    src->bindTarget();
+    gGL.readPixels(px, py, 1, 1, GL_RGBA, GL_FLOAT, texel);
+    src->flush();
+
+    // A synchronous read stalls the pipe. That is the right trade here: it
+    // happens once, on a click, and a PBO round trip would mean holding the
+    // request across frames for a result no one is waiting on but the person
+    // who just clicked.
+    callback(LLColor3(texel[0], texel[1], texel[2]));
+}
+
+void LLPipeline::releaseScopeBuffers()
+{
+    mScopeCaptures.release();
+    mScopeSample.release();
+    mScopeData.clear();
+}
+
+// static
+bool LLPipeline::worldViewUV(S32 scaled_x, S32 scaled_y, F32& u, F32& v)
+{
+    // Everything here stays in scaled window space, and the answer comes out as
+    // a fraction of the world view -- which is all a buffer covering that view
+    // needs, whatever resolution it happens to be rendered at.
+    //
+    // The previous version converted the mouse to raw pixels by the *window's*
+    // raw/scaled ratio and then measured it against the *world view's* raw
+    // rect. Those are two different scalings, and mixing them leaves an error
+    // proportional to the distance from the origin: dead on in one corner and
+    // visibly adrift in the far one. Staying in one space cannot express that
+    // mistake. It is also what the viewer itself does when it asks whether the
+    // cursor is over the world (llviewerwindow.cpp, getWorldViewRectScaled
+    // against mCurrentMousePoint).
+    const LLRect world = gViewerWindow->getWorldViewRectScaled();
+    if (world.getWidth() <= 0 || world.getHeight() <= 0)
+    {
+        return false;
+    }
+
+    u = (F32)(scaled_x - world.mLeft)   / (F32)world.getWidth();
+    v = (F32)(scaled_y - world.mBottom) / (F32)world.getHeight();
+    return (u >= 0.f && u <= 1.f && v >= 0.f && v <= 1.f);
+}
+
+bool LLPipeline::getScopePixel(S32 scaled_x, S32 scaled_y, LLColor4U& out) const
+{
+    const S32 width  = mScopeSample.getWidth();
+    const S32 height = mScopeSample.getHeight();
+    if (width <= 0 || height <= 0 || mScopeReadback.size() < (size_t)width * height * 4)
+    {
+        return false;
+    }
+
+    F32 u = 0.f, v = 0.f;
+    if (!worldViewUV(scaled_x, scaled_y, u, v))
+    {
+        return false;
+    }
+
+    // The sample is a point decimation of the whole world view, so this is a
+    // plain rescale with no letterboxing or crop to undo. Row 0 is the bottom:
+    // glReadPixels fills bottom-up and the world rect counts y upwards too, so
+    // v == 0 is the bottom on both sides and there is no flip.
+    const S32 sx = llclamp((S32)(u * (F32)width),  0, width  - 1);
+    const S32 sy = llclamp((S32)(v * (F32)height), 0, height - 1);
+
+    const size_t at = ((size_t)sy * width + sx) * 4;
+    out.set(mScopeReadback[at], mScopeReadback[at + 1], mScopeReadback[at + 2], 255);
+    return true;
+}
+
+void LLPipeline::clearReferenceStill()
+{
+    mReferenceStill.release();
+    mReferenceStillWanted = false;
+}
+
+void LLPipeline::captureReferenceStill(LLRenderTarget* src)
+{
+    if (!src || gCubeSnapshot)
+    {
+        return;
+    }
+
+    // A still taken at one resolution cannot honestly be compared against a
+    // frame at another: sampled by UV it would stretch, and a reference you
+    // cannot trust geometrically is worse than no reference at all. Drop it
+    // and let the user grab again -- which is what a resize does to every
+    // other full-resolution target here anyway.
+    if (mReferenceStill.getWidth() != src->getWidth() ||
+        mReferenceStill.getHeight() != src->getHeight())
+    {
+        mReferenceStill.release();
+    }
+
+    if (!mReferenceStillWanted)
+    {
+        return;
+    }
+    mReferenceStillWanted = false;
+
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
+    LL_PROFILE_GPU_ZONE("reference still");
+
+    if (mReferenceStill.getWidth() == 0)
+    {
+        // GL_RGB10_A2 whether or not HDR is on. It is what the post chain uses
+        // in HDR and the same four bytes per pixel as the GL_RGBA8 it uses
+        // otherwise, so this copy is exact in the first case and lossless in
+        // the second, without having to track which one the source was.
+        if (!mReferenceStill.allocate(src->getWidth(), src->getHeight(), GL_RGB10_A2))
         {
-            // copy last frame's exposure into mLastExposure
-            mLastExposure.bindTarget();
-            gCopyProgram.bind();
-            gGL.getTexUnit(0)->bind(dst);
+            LL_WARNS("Pipeline") << "Could not allocate the reference still target." << LL_ENDL;
+            mReferenceStill.release();
+            return;
+        }
+    }
 
-            mScreenTriangleVB->setBuffer();
-            mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+    mReferenceStill.copyContents(*src, 0, 0, src->getWidth(), src->getHeight(),
+                                 0, 0, mReferenceStill.getWidth(), mReferenceStill.getHeight(),
+                                 GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
 
-            mLastExposure.flush();
+void LLPipeline::captureScopeSample(LLRenderTarget* src)
+{
+    if (!sScopeCapture || !src || gCubeSnapshot)
+    {
+        return;
+    }
+
+    // Scopes are read, not watched. Sampling every frame would multiply the
+    // cost by six for a display no one can follow that fast; hardware scopes
+    // update at about this rate for the same reason.
+    static LLCachedControl<F32> interval(gSavedSettings, "AlchemyScopeSampleInterval", 0.1f);
+    if (mScopeSampleTimer.getStarted() && mScopeSampleTimer.getElapsedTimeF32() < llmax(interval(), 0.f))
+    {
+        return;
+    }
+    mScopeSampleTimer.reset();
+    mScopeSampleTimer.start();
+
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
+    LL_PROFILE_GPU_ZONE("scope sample");
+
+    static LLCachedControl<S32> sample_width(gSavedSettings, "AlchemyScopeSampleWidth", 320);
+    const S32 width = llclamp(sample_width(), 32, 1024);
+    const F32 aspect = (F32)llmax(1U, src->getHeight()) / (F32)llmax(1U, src->getWidth());
+    const S32 height = llclamp(ll_round((F32)width * aspect), 16, 1024);
+    const S32 pixels = width * height;
+    const size_t bytes = (size_t)pixels * 4;
+
+    if (mScopeSample.getWidth() != (U32)width || mScopeSample.getHeight() != (U32)height)
+    {
+        // Resolution changed under us (window resize, or the debug key moved).
+        // Anything in flight was measured against the old size, so drop it --
+        // and the readback slots with it, since they were sized to that old
+        // frame. Left alone, a grown sample would be read into slots too small
+        // for it. The block below rebuilds them at the new size, exactly as it
+        // built them the first time.
+        mScopeSample.release();
+        mScopeCaptures.release();
+        // The last readback was laid out at the old stride. getScopePixel
+        // indexes it against the target's dimensions, which are about to be
+        // the new ones, so a shrink would read the wrong pixel until the next
+        // collect. mScopeData stays: its bins are shares, still a true
+        // measurement of the same scene, and clearing it would blank the plot.
+        mScopeReadback.clear();
+        if (!mScopeSample.allocate(width, height, GL_RGBA8))
+        {
+            sScopeCapture = false;
+            LL_WARNS("Pipeline") << "Could not allocate the scope sample target; scopes disabled." << LL_ENDL;
+            return;
+        }
+    }
+
+    if (!mScopeCaptures.isAllocated() && !mScopeCaptures.allocate(bytes, 2, "Scope readback"))
+    {
+        sScopeCapture = false;
+        LL_WARNS("Pipeline") << "Could not allocate the scope readback; scopes disabled." << LL_ENDL;
+        return;
+    }
+
+    // Collect the previous capture first. It was issued a whole sample
+    // interval ago -- many frames -- so it has all but always landed, and
+    // collecting it waits on nothing. One that has not is left for the next
+    // sample, and nothing is captured meanwhile: the plot can wait.
+    if (mScopeCaptures.getPending() > 0)
+    {
+        const bool new_size = mScopeReadback.size() != bytes;
+        mScopeReadback.resize(bytes);
+        if (!mScopeCaptures.collect(mScopeReadback.data(), bytes))
+        {
+            // Nothing was written: what it held stays, and a store just sized
+            // for the new frame holds nothing yet.
+            if (new_size)
+            {
+                mScopeReadback.clear();
+            }
+            return;
         }
 
-        dst->bindTarget();
+        ALScopeData fresh;
+        fresh.accumulate(mScopeReadback.data(), width, height);
 
-        LLGLDepthTest depth(GL_FALSE, GL_FALSE);
+        // Ease towards the new measurement. A point sample of ~57k pixels
+        // spread over 256 bins carries visible shot noise; without this
+        // the plot shimmers even on a still frame.
+        static LLCachedControl<F32> smoothing(gSavedSettings, "AlchemyScopeSmoothing", 0.5f);
+        mScopeData.blendToward(fresh, llclamp(smoothing(), 0.f, 1.f));
+    }
 
-        LLGLSLShader* shader;
-        if (use_history)
+    // GL_NEAREST on a downscaling blit picks one source texel per destination
+    // texel: a point decimation of the frame, not an average of it. That
+    // distinction is the whole point. A box filter would pull every value
+    // toward the local mean, narrowing the histogram and erasing both tails --
+    // so a small blown highlight, the thing a photographer most wants to be
+    // warned about, would simply vanish into its neighbours.
+    mScopeSample.copyContents(*src, 0, 0, src->getWidth(), src->getHeight(),
+                              0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+    // No capture is in flight here, so one of the two slots is free and the
+    // request is never refused.
+    mScopeSample.bindTarget();
+    mScopeCaptures.requestPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, bytes);
+    mScopeSample.flush();
+}
+
+void LLPipeline::generateLuminance(LLRenderTarget* src, LLRenderTarget* dst)
+{
+    // The exposure meter's grid (luminanceF.glsl), from the scene before bloom: metering a
+    // buffer the exposure already shaped would feed the exposure back into itself.
+    LL_PROFILE_GPU_ZONE("exposure meter grid");
+
+    // Where the water lies over the sky, which the meter takes as sky (luminanceF.glsl): the G-buffer's normals copied
+    // under the water's stencil (ALWaterStencil::SURFACE_BIT), and nothing elsewhere. The target shares the G-buffer's
+    // depth and stencil, and is the light map's description, whose storage the lighting has let go of by now. The
+    // water is the main view's alone, and only where it was drawn (drawsWater) does any pixel carry its stencil.
+    LLRenderTarget& gbuffer = mRT->deferredScreen;
+    ALTransientTargets water_scope(mTransientTargets);
+    LLRenderTarget* water = water_scope.acquire(
+        ALRenderTargetDesc{ .width = gbuffer.getWidth(), .height = gbuffer.getHeight(), .color = { GL_RGBA8 } }, gbuffer,
+        "exposure.meter.water");
+    if (water)
+    {
+        water->bindTarget();
+        const LLColor4 clear_color = gGL.getClearColor();
+        gGL.setClearColor(LLColor4::transparent);
+        water->clear(GL_COLOR_BUFFER_BIT);
+        gGL.setClearColor(clear_color);
+        if (mRT == &mMainRT && drawsWater() && gCopyProgram.isComplete())
         {
-            shader = &gExposureProgram;
+            LLGLDepthTest no_depth(GL_FALSE, GL_FALSE);
+            LLGLDisable   no_blend(GL_BLEND);
+            ALWaterStencil::OnWater on_water;
+            gCopyProgram.bind();
+            gCopyProgram.bindTexture(LLShaderMgr::DIFFUSE_MAP, &gbuffer, ALSamplers::PointClamp, 2);
+            mScreenTriangleVB->setBuffer();
+            mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+            gCopyProgram.unbindTexture(LLShaderMgr::DIFFUSE_MAP);
+            gCopyProgram.unbind();
+        }
+        water->flush();
+    }
+
+    dst->bindTarget();
+
+    LLGLDepthTest depth(GL_FALSE, GL_FALSE);
+
+    gLuminanceProgram.bind();
+
+    S32 channel = gLuminanceProgram.enableTexture(LLShaderMgr::DEFERRED_DIFFUSE);
+    if (channel > -1)
+    {
+        src->bindTexture(0, channel, ALSamplers::BilinearClamp);
+    }
+
+    // The sky is what the world leaves at the far plane, and the water over it. Without the water's map the unit holds
+    // nothing, which the meter reads as no water.
+    const S32 depth_channel = gLuminanceProgram.bindDepthTexture(LLShaderMgr::DEFERRED_DEPTH, &gbuffer);
+    const S32 water_channel = gLuminanceProgram.enableTexture(LLShaderMgr::METER_WATER_MAP);
+    if (water_channel > -1)
+    {
+        if (water)
+        {
+            water->bindTexture(0, water_channel, ALSamplers::PointClamp);
         }
         else
         {
-            shader = &gExposureProgramNoFade;
+            gGL.getTextureSlot(water_channel)->unbind();
+        }
+    }
+
+    // A bilinear tap averages a 2x2 block, so taps two texels apart cover a patch.
+    const F32 patch_w = (F32)src->getWidth() / (F32)dst->getWidth();
+    const F32 patch_h = (F32)src->getHeight() / (F32)dst->getHeight();
+    gLuminanceProgram.uniform4f(LLShaderMgr::METER_PARAMS, patch_w, patch_h,
+                                (F32)llmax(1, llceil(patch_w * 0.5f)), (F32)llmax(1, llceil(patch_h * 0.5f)));
+
+    mScreenTriangleVB->setBuffer();
+    mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+
+    if (depth_channel > -1)
+    {
+        gGL.getTextureSlot(depth_channel)->unbind();
+    }
+    if (water_channel > -1)
+    {
+        gGL.getTextureSlot(water_channel)->unbind();
+    }
+    gLuminanceProgram.unbind();
+    dst->flush();
+}
+
+void LLPipeline::generateExposure(LLRenderTarget* src, LLRenderTarget* dst, bool use_history)
+{
+    LL_PROFILE_GPU_ZONE("exposure");
+
+    static LLCachedControl<bool> dynamic_exposure_enabled(gSavedSettings, "RenderDynamicExposureEnabled", true);
+    static LLCachedControl<F32> compensation(gSavedSettings, "AlchemyExposureCompensation", 0.f);
+    static LLCachedControl<F32> min_ev(gSavedSettings, "AlchemyExposureMinEV", -3.f);
+    static LLCachedControl<F32> max_ev(gSavedSettings, "AlchemyExposureMaxEV", 4.f);
+    static LLCachedControl<F32> low_percent(gSavedSettings, "AlchemyExposureLowPercent", 10.f);
+    static LLCachedControl<F32> high_percent(gSavedSettings, "AlchemyExposureHighPercent", 95.f);
+    static LLCachedControl<F32> speed_up(gSavedSettings, "AlchemyExposureSpeedUp", 3.f);
+    static LLCachedControl<F32> speed_down(gSavedSettings, "AlchemyExposureSpeedDown", 1.f);
+    static LLCachedControl<U32> metering_mode(gSavedSettings, "AlchemyExposureMeteringMode", 1);
+    static LLCachedControl<F32> sky_weight(gSavedSettings, "AlchemyExposureSkyWeight", 1.f);
+
+    // A classic sky reproduces pre-PBR lighting, which assumed a fixed exposure.
+    const bool meter = dynamic_exposure_enabled && !LLRender::sClassicMode;
+
+    if (meter)
+    {
+        // The histogram (exposureHistogramV.glsl): the meter grid's points, summed per bin.
+        LL_PROFILE_GPU_ZONE("exposure histogram");
+
+        mExposureHistogram.bindTarget();
+        mExposureHistogram.clear();
+
+        LLGLDepthTest depth(GL_FALSE, GL_FALSE);
+        LLGLEnable blend(GL_BLEND);
+        gGL.setSceneBlendType(LLRender::BT_ADD);
+
+        gExposureHistogramProgram.bind();
+        S32 channel = gExposureHistogramProgram.enableTexture(LLShaderMgr::METER_MAP);
+        if (channel > -1)
+        {
+            src->bindTexture(0, channel, ALSamplers::PointClamp);
+        }
+
+        const F32 bins_per_ev = (F32)EXPOSURE_HISTOGRAM_BINS / (EXPOSURE_HISTOGRAM_MAX_EV - EXPOSURE_HISTOGRAM_MIN_EV);
+        gExposureHistogramProgram.uniform4f(LLShaderMgr::METER_PARAMS, (F32)metering_mode(), llmax(sky_weight(), 0.f),
+                                            EXPOSURE_HISTOGRAM_MIN_EV, bins_per_ev);
+
+        mExposureHistogramVB->setBuffer();
+        mExposureHistogramVB->drawArrays(LLRender::POINTS, 0, mExposureHistogramVB->getNumVerts());
+
+        gExposureHistogramProgram.unbind();
+        gGL.setSceneBlendType(LLRender::BT_ALPHA);
+        mExposureHistogram.flush();
+    }
+
+    if (use_history && dst->isComplete() && mLastExposure.isComplete())
+    {
+        // Last frame's exposure, which this one adapts from, is what the target holds: the two trade their storage, and
+        // this frame's is drawn whole into what was the frame before's.
+        dst->swapFBORefs(mLastExposure);
+    }
+
+    dst->bindTarget();
+
+    LLGLDepthTest depth(GL_FALSE, GL_FALSE);
+
+    LLGLSLShader* shader = use_history ? &gExposureProgram : &gExposureProgramNoFade;
+    shader->bind();
+
+    S32 channel = shader->enableTexture(LLShaderMgr::EXPOSURE_HISTOGRAM);
+    if (channel > -1)
+    {
+        mExposureHistogram.bindTexture(0, channel, ALSamplers::PointClamp);
+    }
+
+    S32 history_channel = -1;
+    if (use_history)
+    {
+        history_channel = shader->enableTexture(LLShaderMgr::EXPOSURE_MAP);
+        if (history_channel > -1)
+        {
+            mLastExposure.bindTexture(0, history_channel);
+        }
+    }
+
+    // At least a percent of the weight between the trims, or nothing would be kept.
+    const F32 low = llclamp(low_percent() * 0.01f, 0.f, 0.99f);
+    const F32 high = llclamp(high_percent() * 0.01f, low + 0.01f, 1.f);
+    shader->uniform1f(LLShaderMgr::DT, gFrameIntervalSeconds);
+    shader->uniform4f(LLShaderMgr::DYNAMIC_EXPOSURE_PARAMS, log2f(EXPOSURE_KEY) + compensation(), llmin(min_ev(), max_ev()),
+                      llmax(min_ev(), max_ev()), meter ? 1.f : 0.f);
+    shader->uniform4f(LLShaderMgr::DYNAMIC_EXPOSURE_PARAMS2, low, high, llmax(speed_up(), 0.f), llmax(speed_down(), 0.f));
+
+    mScreenTriangleVB->setBuffer();
+    mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+
+    if (history_channel > -1)
+    {
+        gGL.getTextureSlot(history_channel)->unbind();
+    }
+    shader->unbind();
+    dst->flush();
+}
+
+void LLPipeline::clearLensFlareState()
+{
+    // Only [0] is ever read as history: the swap in generateLensFlareState
+    // makes it last frame's target before anything samples it, and [1] is
+    // fully overwritten by the draw before it is read.
+    mLensFlareState[0].bindTarget();
+    mLensFlareState[0].clear();
+    mLensFlareState[0].flush();
+    mLensFlareStateValid = false;
+}
+
+// Sun coverage, colour and the temporally filtered flare drive, into a 2x1
+// target the colour-correct programs read through uLensFlareStateMap. The
+// only place the flare's visibility changes, at a bounded rate; the filter
+// and the reasons for it are in lensFlareStateF.glsl. Runs right before
+// colorCorrect, against the frame's final depth, in both the HDR and
+// non-HDR paths.
+void LLPipeline::generateLensFlareState(LLRenderTarget* src)
+{
+    static LLCachedControl<F32> lens_flare_strength(gSavedSettings, "RenderLensFlareStrength", 0.f);
+    static LLCachedControl<F32> lens_flare_occlusion_scale(gSavedSettings, "RenderLensFlareOcclusionScale", 1.f);
+    static LLCachedControl<F32> lens_flare_fade_time(gSavedSettings, "RenderLensFlareFadeTime", 0.35f);
+
+    if (suppressesLensAndPrintEffects())
+    {
+        // A clean-plate render: colorCorrect zeroes the strength for this
+        // frame, so hold the history rather than clear it, or the flare would
+        // blink out and fade back in after every no-post snapshot.
+        return;
+    }
+
+    if (lens_flare_strength() <= 0.f || !gLensFlareStateProgram.isComplete())
+    {
+        // Switched off, or nothing to run it with: leave no history behind,
+        // or a stale drive would flash back on the frame the flare returns.
+        if (mLensFlareStateValid)
+        {
+            clearLensFlareState();
+        }
+        return;
+    }
+
+    LL_PROFILE_GPU_ZONE("lens flare state");
+
+    // Sun (or moon) direction to screen UV, with a soft fade over a margin
+    // beyond the frame so the streak survives a sun just out of view.
+    // Gate/divide on clip w, not z: w is convention-independent (reverse-Z
+    // rewrites only the projection's z row), so w > 0 == "sun in front" and
+    // xy/w == ndc under both conventions; z would flip sign under reverse-Z.
+    LLEnvironment& environment = LLEnvironment::instance();
+    const bool sun_up = environment.getIsSunUp();
+    if (sun_up != mLensFlareSunUp)
+    {
+        // The history holds the old body's colour while the anchor moves to
+        // the new one this frame; a sun flare fading out on the moon is wrong,
+        // so start over.
+        mLensFlareSunUp = sun_up;
+        if (mLensFlareStateValid)
+        {
+            clearLensFlareState();
+        }
+    }
+    const LLVector4 light_dir = sun_up ? mSunDir : mMoonDir;
+    LLVector4a sun_eye, sun_clip;
+    LLViewerCamera::getCurrent().getModelview().rotate(LLVector4a(light_dir.mV[0], light_dir.mV[1], light_dir.mV[2], 0.f), sun_eye);
+    LLViewerCamera::getCurrent().getProjection().transform4(sun_eye, sun_clip);
+    F32 edge_fade = 0.f;
+    if (sun_clip[3] > 0.f)
+    {
+        const LLVector2 sun_ndc(sun_clip[0] / sun_clip[3], sun_clip[1] / sun_clip[3]);
+        const LLVector2 sun_uv = sun_ndc * 0.5f + LLVector2(0.5f, 0.5f);
+        constexpr F32 margin = 0.2f;
+        edge_fade = llclamp((sun_uv.mV[VX] + margin) / margin, 0.f, 1.f)
+                  * llclamp(((1.f + margin) - sun_uv.mV[VX]) / margin, 0.f, 1.f)
+                  * llclamp((sun_uv.mV[VY] + margin) / margin, 0.f, 1.f)
+                  * llclamp(((1.f + margin) - sun_uv.mV[VY]) / margin, 0.f, 1.f);
+        mLensFlareSunUV = sun_uv;
+    }
+
+    // Probe radius as a fraction of screen height: the body's own angular
+    // radius through the current vertical FOV, times the setting. The radius is
+    // the quad the sky draws the body in (LLHeavenBody::angularHalfSize), so it
+    // follows zoom, the sky's scale and the quad's growth toward the horizon,
+    // and an occluder narrower than the disc dims the flare instead of cutting it.
+    const F32 half_tan = (sun_up ? mSky.getSun() : mSky.getMoon()).angularHalfSize();
+    const LLViewerCamera* camera = LLViewerCamera::getInstance();
+    const F32 fov_y       = llclamp(camera->getView(), 0.01f, F_PI - 0.01f);
+    // A tiled snapshot zooms the projection without touching the FOV, and the
+    // radius has to follow the projection the centre was put through. Capped
+    // so a wide sky sun scale at a narrow FOV cannot probe half the frame.
+    const F32 radius_uv   = llmin(0.5f * half_tan / tanf(fov_y * 0.5f) * llmax(camera->getZoomFactor(), 1.f)
+                                  * llclamp(lens_flare_occlusion_scale(), 0.25f, 2.f), 0.3f);
+
+    // The shader derives its time constants and slew from FadeTime itself, so
+    // the filter is defined in one file and its mirror can check it.
+    const F32 fade = llclamp(lens_flare_fade_time(), 0.1f, 1.f);
+
+    // Ping-pong by swapping handles: [1] becomes last frame's state, the
+    // history this frame reads, and [0] is fully overwritten below.
+    mLensFlareState[0].swapFBORefs(mLensFlareState[1]);
+
+    mLensFlareState[0].bindTarget();
+    LLGLDepthTest depth(GL_FALSE, GL_FALSE);
+
+    LLGLSLShader& shader = gLensFlareStateProgram;
+    shader.bind();
+    const S32 diffuse_channel = shader.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, src, ALSamplers::PointMirror);
+    const S32 depth_channel   = shader.bindDepthTexture(LLShaderMgr::DEFERRED_DEPTH, &mRT->deferredScreen);
+    const S32 state_channel   = shader.bindTexture(LLShaderMgr::LENS_FLARE_STATE_MAP, &mLensFlareState[1], ALSamplers::PointClamp);
+
+    shader.uniform1f(LLShaderMgr::DT, gFrameIntervalSeconds);
+    shader.uniform2f(LLShaderMgr::SCREEN_RESOLUTION, (GLfloat)src->getWidth(), (GLfloat)src->getHeight());
+    shader.uniform2f(LLShaderMgr::LENS_FLARE_SUN_POS, mLensFlareSunUV.mV[VX], mLensFlareSunUV.mV[VY]);
+    shader.uniform1f(LLShaderMgr::LENS_FLARE_SUN_VISIBILITY, edge_fade);
+    shader.uniform1f(LLShaderMgr::LENS_FLARE_OCCLUSION_RADIUS, radius_uv);
+    shader.uniform1f(LLShaderMgr::LENS_FLARE_FADE_TIME, fade);
+
+    mScreenTriangleVB->setBuffer();
+    mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+
+    if (state_channel > -1)
+    {
+        gGL.getTextureSlot(state_channel)->unbind();
+    }
+    if (depth_channel > -1)
+    {
+        gGL.getTextureSlot(depth_channel)->unbind();
+    }
+    if (diffuse_channel > -1)
+    {
+        gGL.getTextureSlot(diffuse_channel)->unbind();
+    }
+    shader.unbind();
+    mLensFlareState[0].flush();
+    mLensFlareStateValid = true;
+}
+
+void LLPipeline::colorCorrect(LLRenderTarget* src, LLRenderTarget* dst, bool apply_tonemap, bool apply_color_grade,
+                              const Bloom* bloom)
+{
+    LL_PROFILE_GPU_ZONE("colorcorrect");
+
+    if (mToneCurveLutDirty)
+    {
+        // Borrows slot 0, so it has to run before anything below is bound.
+        bakeToneCurveLut();
+    }
+
+    dst->bindTarget();
+    {
+        LLGLDepthTest depth(GL_FALSE, GL_FALSE);
+
+        // Apply gamma correction to the frame here.
+        static LLCachedControl<bool> color_grade_cc(gSavedSettings, "RenderColorGrade", false);
+        static LLCachedControl<bool> should_auto_adjust(gSavedSettings, "RenderSkyAutoAdjustLegacy", false);
+        static LLCachedControl<bool> buildNoPost(gSavedSettings, "RenderDisablePostProcessing", false);
+
+        LLSettingsSky::ptr_t psky = LLEnvironment::instance().getCurrentSky();
+
+        // sGradeBypass is the hold-to-compare key. Both shader variants are
+        // already built and bound by this same branch, so suppressing the
+        // grade is a rebind rather than a recompile -- free, and instant on
+        // the frame the key goes down.
+        // gSnapshotNoPost is the snapshot floater's "No post-processing" box,
+        // and it only ever selected a non-tonemap variant -- leaving the grade,
+        // which is the most post-processing thing in the whole chain, running
+        // on a frame that had asked for none of it.
+        //
+        // legacy_gamma deliberately does not do this. A legacy sky drops
+        // tonemapping because it predates it, not because anybody asked for a
+        // clean plate, and the user's grade still applies there.
+        bool color_grade = apply_color_grade && color_grade_cc && !sGradeBypass && !gSnapshotNoPost;
+        bool legacy_gamma = psky->getReflectionProbeAmbiance(should_auto_adjust) == 0.f;
+        bool no_post = gSnapshotNoPost || legacy_gamma || (buildNoPost && gFloaterTools && gFloaterTools->isAvailable());
+        LLGLSLShader* shader = nullptr;
+        if (apply_tonemap)
+        {
+            if (legacy_gamma)
+            {
+                shader = no_post       ? color_grade ? &gCGColorgradeLegacyGammaProgram : &gCGLegacyGammaProgram
+                         : color_grade ? &gCGTonemapColorgradeLegacyGammaProgram
+                                       : &gCGTonemapLegacyGammaProgram;
+            }
+            else
+            {
+                shader = no_post       ? color_grade ? &gCGColorgradeGammaProgram : &gCGGammaProgram
+                         : color_grade ? &gCGTonemapColorgradeProgram
+                                       : &gCGTonemapProgram;
+            }
+        }
+        else
+        {
+            shader = legacy_gamma ? color_grade ? &gCGColorgradeLegacyGammaProgram : &gCGLegacyGammaProgram
+                                  : color_grade ? &gCGColorgradeGammaProgram : &gCGGammaProgram;
         }
 
         shader->bind();
 
-        S32 channel = shader->enableTexture(LLShaderMgr::DEFERRED_EMISSIVE);
-        if (channel > -1)
-        {
-            src->bindTexture(0, channel, LLTexUnit::TFO_TRILINEAR);
-        }
+        // Point sampled, except under chromatic aberration: its red and blue
+        // taps fall between texels, where point sampling would step the fringe
+        // a whole pixel at a time. Its centre tap, and the only tap without it,
+        // land on texel centres either way, src being the size of dst.
+        static LLCachedControl<F32> chromatic_aberration_strength(gSavedSettings, "RenderChromaticAberrationStrength", 0.f);
+        const bool suppress_effects = suppressesLensAndPrintEffects();
+        const F32  ca_strength      = suppress_effects ? 0.f : llclamp(chromatic_aberration_strength(), 0.f, 1.f);
+        S32 diffuse_channel = shader->bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, src,
+                                                  ca_strength > 0.f ? ALSamplers::BilinearMirror : ALSamplers::PointMirror);
+        S32 exposure_channel = shader->bindTexture(LLShaderMgr::EXPOSURE_MAP, &mExposureMap);
 
-        if (use_history)
+        // HDR bloom pyramid is folded into the tonemap variants of this shader
+        // (permutation BLOOM_COMPOSITE). Bind the pyramid top + strength here so
+        // the composite no longer needs its own pass. When HDR is off the shader
+        // variant lacks the sampler and bindTexture is a no-op via getTextureChannel.
+        //
+        // A frame that made no pyramid -- a cutout frame makes none -- binds
+        // black in its place at no strength, for the variants that sample it
+        // whatever the strength.
+        const bool bloomed = bloom && bloom->mMipCount > 0;
+        S32 bloom_channel = bloomed ? shader->bindTexture(LLShaderMgr::BLOOM_SAMPLER, bloom->mMips[0], ALSamplers::BilinearMirror)
+                                    : shader->bindTexture(LLShaderMgr::BLOOM_SAMPLER, LLViewerFetchedTexture::sBlackImagep,
+                                                          ALSamplers::BilinearMirror);
+        S32 cross_channel = -1;
+        S32 state_channel = -1;
+        if (bloom_channel > -1)
         {
-            channel = shader->enableTexture(LLShaderMgr::EXPOSURE_MAP);
-            if (channel > -1)
+            static LLCachedControl<F32>      bloom_strength(gSavedSettings, "RenderBloomStrength", 0.325f);
+            static LLCachedControl<F32>      halation_strength(gSavedSettings, "RenderBloomHalationStrength", 0.0f);
+            static LLCachedControl<LLColor3> halation_tint(gSavedSettings, "RenderBloomHalationTint", LLColor3(1.0f, 0.35f, 0.15f));
+            // generateBloomHDR makes none shallower than the three levels its
+            // downsample and upsample chain needs to mean anything.
+            const F32 strength_gate = bloomed ? 1.0f : 0.0f;
+            shader->uniform1f(LLShaderMgr::BLOOM_STRENGTH,    llmax(bloom_strength(), 0.0f)    * strength_gate);
+            shader->uniform1f(LLShaderMgr::HALATION_STRENGTH, llmax(halation_strength(), 0.0f) * strength_gate);
+            const LLColor3& tint = halation_tint();
+            shader->uniform3f(LLShaderMgr::HALATION_TINT, tint.mV[0], tint.mV[1], tint.mV[2]);
+
+            // Cross-filter streaks fold in here rather than in a fullscreen
+            // pass of their own. That pass existed only to add a half-size
+            // buffer into bloomMip[0], which cost a full-resolution
+            // read-modify-write of the pyramid top every frame; this pass
+            // already samples that pyramid, so one more sampler replaces all
+            // of it.
+            //
+            // Added to bloom_term inside the shader rather than to the scene
+            // directly, which keeps two couplings that were previously free:
+            // the streaks stay scaled by bloom strength, and they keep
+            // lighting the lens dirt through lens_light.
+            static LLCachedControl<F32> streak_strength_setting(gSavedSettings, "RenderCrossFilterStrength", 0.f);
+            // Drawn this frame: generateBloomHDR hands back the sum only
+            // where it drew the arms.
+            const bool streaks_live = bloom && bloom->mStreaks;
+            const F32  streaks      = (streaks_live && !suppressesLensAndPrintEffects())
+                                    ? llclamp(streak_strength_setting(), 0.f, CROSS_FILTER_MAX_STRENGTH) * strength_gate
+                                    : 0.f;
+            shader->uniform1f(LLShaderMgr::CROSS_STRENGTH, streaks);
+            if (streaks > 0.f)
             {
-                mLastExposure.bindTexture(0, channel);
+                cross_channel = shader->bindTexture(LLShaderMgr::CROSS_FILTER_MAP,
+                                                    bloom->mStreaks,
+                                                    ALSamplers::BilinearClamp);
             }
         }
 
-        static LLStaticHashedString dt("dt");
-        static LLStaticHashedString noiseVec("noiseVec");
-        static LLStaticHashedString dynamic_exposure_params("dynamic_exposure_params");
-        static LLCachedControl<F32> dynamic_exposure_coefficient(gSavedSettings, "RenderDynamicExposureCoefficient", 0.175f);
-        static LLCachedControl<bool> should_auto_adjust(gSavedSettings, "RenderSkyAutoAdjustLegacy", true);
+        shader->uniform2f(LLShaderMgr::SCREEN_RESOLUTION, (GLfloat)src->getWidth(), (GLfloat)src->getHeight());
+        shader->uniform1f(LLShaderMgr::CUTOUT_PREMULTIPLIED, sCutoutRender ? 1.f : 0.f);
 
-        LLSettingsSky::ptr_t sky = LLEnvironment::instance().getCurrentSky();
+        // Without HDR these programs carry DITHER and the final blit does not
+        // (LLViewerShaderMgr), since dst is the post chain's first 8-bit target.
+        // With HDR nothing reads the dither uniforms and their sets fall away.
+        static LLCachedControl<bool> dither_enabled(gSavedSettings, "RenderDitherEnabled", true);
+        static LLCachedControl<bool> dither_animated(gSavedSettings, "RenderDitherAnimated", true);
+        shader->uniform1f(LLShaderMgr::DITHER_AMOUNT, dither_enabled() ? 1.0f : 0.0f);
+        shader->uniform1i(LLShaderMgr::DITHER_BITS, 8);
+        shader->uniform1i(LLShaderMgr::DITHER_ANIMATE, dither_animated ? 1 : 0);
+        shader->uniform1ui(LLShaderMgr::FRAME_ID, LLFrameTimer::getFrameCount());
 
-        F32 probe_ambiance = LLEnvironment::instance().getCurrentSky()->getReflectionProbeAmbiance(should_auto_adjust);
-        F32 exp_min = 1.f;
-        F32 exp_max = 1.f;
+        // The other half of the "No post-processing" contract. The grade is
+        // gated where this pass's program is chosen and the print effects in
+        // the final blit are gated in renderFinalize -- but chromatic
+        // aberration and the lens flare are applied *inside* this program, in
+        // every variant including the no-post ones, so their strengths have to
+        // be silenced here or a clean plate still carries both (suppress_effects,
+        // above).
+        // The material preview renders through here too, inside the auxiliary
+        // target pack. The flare state was measured for the world frame, so
+        // only the main pack gets the flare; aberration is left as it was.
+        const bool world_frame = (mRT == &mMainRT);
 
-        if (probe_ambiance > 0.f)
+        // Chromatic aberration parameters
+        static LLCachedControl<F32> chromatic_aberration_falloff(gSavedSettings, "RenderChromaticAberrationFalloff", 1.f);
+        static LLCachedControl<F32> chromatic_aberration_angle(gSavedSettings, "RenderChromaticAberrationAngle", 0.f);
+        static LLCachedControl<F32> chromatic_aberration_offset_r_x(gSavedSettings, "RenderChromaticAberrationOffsetRX", -1.f);
+        static LLCachedControl<F32> chromatic_aberration_offset_r_y(gSavedSettings, "RenderChromaticAberrationOffsetRY", 0.f);
+        static LLCachedControl<F32> chromatic_aberration_offset_b_x(gSavedSettings, "RenderChromaticAberrationOffsetBX", 1.f);
+        static LLCachedControl<F32> chromatic_aberration_offset_b_y(gSavedSettings, "RenderChromaticAberrationOffsetBY", 0.f);
+        static LLCachedControl<F32> chromatic_aberration_anisotropy(gSavedSettings, "RenderChromaticAberrationAnisotropy", 0.f);
+        // Precompute shader-friendly forms once on the CPU: square the
+        // strength (and pre-apply the 0.02 peak-offset scale), take the
+        // reciprocal of falloff, and turn the angle into a (sin, cos) pair.
+        // Saves one mul, one div, and one sincos per fragment.
+        F32 ca_falloff  = llclamp(chromatic_aberration_falloff(),  0.5f, 4.f);
+        F32 ca_angle_rad = llclamp(chromatic_aberration_angle(), 0.f, 360.f) * 0.01745329252f;
+        shader->uniform1f(LLShaderMgr::CA_AMOUNT, ca_strength * ca_strength * 0.02f);
+        shader->uniform1f(LLShaderMgr::CA_FALLOFF, 1.f / ca_falloff);
+        shader->uniform2f(LLShaderMgr::CA_ANGLE_SIN_COS, sinf(ca_angle_rad), cosf(ca_angle_rad));
+        shader->uniform2f(LLShaderMgr::CA_OFFSET_R, llclamp(chromatic_aberration_offset_r_x(), -1.f, 1.f), llclamp(chromatic_aberration_offset_r_y(), -1.f, 1.f));
+        shader->uniform2f(LLShaderMgr::CA_OFFSET_B, llclamp(chromatic_aberration_offset_b_x(), -1.f, 1.f), llclamp(chromatic_aberration_offset_b_y(), -1.f, 1.f));
+        shader->uniform1f(LLShaderMgr::CA_ANISOTROPY, llclamp(chromatic_aberration_anisotropy(), -1.f, 1.f));
+
+        // Lens flare parameters
         {
-            F32 hdr_scale = sqrtf(LLEnvironment::instance().getCurrentSky()->getGamma()) * 2.f;
+            static LLCachedControl<F32> lens_flare_strength(gSavedSettings, "RenderLensFlareStrength", 0.f);
+            static LLCachedControl<F32> lens_flare_streak_length(gSavedSettings, "RenderLensFlareStreakLength", 0.5f);
+            static LLCachedControl<F32> lens_flare_streak_falloff(gSavedSettings, "RenderLensFlareStreakFalloff", 1.5f);
+            static LLCachedControl<F32> lens_flare_streak_thickness(gSavedSettings, "RenderLensFlareStreakThickness", 0.08f);
+            static LLCachedControl<F32> lens_flare_streak_intensity(gSavedSettings, "RenderLensFlareStreakIntensity", 1.f);
+            static LLCachedControl<LLColor3> lens_flare_streak_tint(gSavedSettings, "RenderLensFlareStreakTint", LLColor3(0.6f, 0.7f, 1.0f));
+            static LLCachedControl<F32> lens_flare_chromatic_spread(gSavedSettings, "RenderLensFlareChromaticSpread", 0.08f);
+            static LLCachedControl<F32> lens_flare_glow_radius(gSavedSettings, "RenderLensFlareGlowRadius", 0.12f);
+            static LLCachedControl<F32> lens_flare_glow_falloff(gSavedSettings, "RenderLensFlareGlowFalloff", 8.f);
+            static LLCachedControl<F32> lens_flare_glow(gSavedSettings, "RenderLensFlareGlow", 1.f);
+            static LLCachedControl<F32> lens_flare_ghost(gSavedSettings, "RenderLensFlareGhost", 0.f);
+            static LLCachedControl<S32> lens_flare_ghost_count(gSavedSettings, "RenderLensFlareGhostCount", 4);
+            static LLCachedControl<F32> lens_flare_ghost_spacing(gSavedSettings, "RenderLensFlareGhostSpacing", 0.3f);
+            static LLCachedControl<F32> lens_flare_halo(gSavedSettings, "RenderLensFlareHalo", 0.f);
+            static LLCachedControl<F32> lens_flare_halo_radius(gSavedSettings, "RenderLensFlareHaloRadius", 0.5f);
+            static LLCachedControl<F32> lens_flare_halo_width(gSavedSettings, "RenderLensFlareHaloWidth", 0.15f);
+            static LLCachedControl<F32> lens_flare_starburst(gSavedSettings, "RenderLensFlareStarburst", 0.f);
+            static LLCachedControl<S32> lens_flare_starburst_spikes(gSavedSettings, "RenderLensFlareStarburstSpikes", 4);
+            static LLCachedControl<F32> lens_flare_starburst_sharpness(gSavedSettings, "RenderLensFlareStarburstSharpness", 24.f);
+            static LLCachedControl<F32> lens_flare_starburst_length(gSavedSettings, "RenderLensFlareStarburstLength", 0.25f);
 
-            if (hdr_scale > 1.f)
+            // Zeroing the master strength both hits the shader's early-out and
+            // skips the whole detail block below.
+            F32 strength = (suppress_effects || !world_frame) ? 0.f : llclamp(lens_flare_strength(), 0.f, 1.f);
+            shader->uniform1f(LLShaderMgr::LENS_FLARE_STRENGTH, strength);
+
+            if (strength > 0.f)
             {
-                exp_min = 1.f / hdr_scale;
-                exp_max = hdr_scale;
+                // Sun UV and the filtered drive both come from generateLensFlareState.
+                shader->uniform2f(LLShaderMgr::LENS_FLARE_SUN_POS, mLensFlareSunUV.mV[VX], mLensFlareSunUV.mV[VY]);
+                state_channel = shader->bindTexture(LLShaderMgr::LENS_FLARE_STATE_MAP, &mLensFlareState[0], ALSamplers::PointClamp);
+
+                // Anamorphic streak
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_STREAK_LENGTH, llclamp(lens_flare_streak_length(), 0.01f, 2.f));
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_STREAK_FALLOFF, llclamp(lens_flare_streak_falloff(), 0.1f, 10.f));
+                // User-facing "thickness" (0-1) maps to the shader's vertical half-thickness in UV space.
+                F32 streak_thickness = llclamp(lens_flare_streak_thickness(), 0.f, 1.f) * 0.05f;
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_STREAK_WIDTH, llmax(streak_thickness, 0.001f));
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_STREAK_INTENSITY, llclamp(lens_flare_streak_intensity(), 0.f, 5.f));
+                LLColor3 tint = linearColor3(lens_flare_streak_tint());
+                shader->uniform3f(LLShaderMgr::LENS_FLARE_STREAK_TINT, tint.mV[0], tint.mV[1], tint.mV[2]);
+                // User-facing 0-1 spread maps to shader's internal UV offset (0-0.1).
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_CHROMATIC_SPREAD, llclamp(lens_flare_chromatic_spread(), 0.f, 1.f) * 0.1f);
+
+                // Central glow
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_GLOW_RADIUS, llclamp(lens_flare_glow_radius(), 0.01f, 0.5f));
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_GLOW_FALLOFF, llclamp(lens_flare_glow_falloff(), 1.f, 30.f));
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_GLOW, llclamp(lens_flare_glow(), 0.f, 5.f));
+
+                // Optional ghosts & halo — intensity doubles as the on/off switch.
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_GHOST, llclamp(lens_flare_ghost(), 0.f, 5.f));
+                shader->uniform1i(LLShaderMgr::LENS_FLARE_GHOST_COUNT, llclamp(lens_flare_ghost_count(), 0, 8));
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_GHOST_SPACING, llclamp(lens_flare_ghost_spacing(), 0.1f, 1.f));
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_HALO, llclamp(lens_flare_halo(), 0.f, 5.f));
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_HALO_RADIUS, llclamp(lens_flare_halo_radius(), 0.01f, 1.f));
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_HALO_WIDTH, llclamp(lens_flare_halo_width(), 0.01f, 0.5f));
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_STARBURST, llclamp(lens_flare_starburst(), 0.f, 5.f));
+                shader->uniform1i(LLShaderMgr::LENS_FLARE_STARBURST_SPIKES, llclamp(lens_flare_starburst_spikes(), 1, 32));
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_STARBURST_SHARPNESS, llclamp(lens_flare_starburst_sharpness(), 1.f, 256.f));
+                // User-facing "length" (0 = short, 1 = long spikes) maps inversely to the shader's
+                // exponential radial falloff rate. Use a reciprocal so the perceived spike extent
+                // is roughly linear in the control; the +0.05 keeps falloff finite at length=0.
+                F32 starburst_length = llclamp(lens_flare_starburst_length(), 0.f, 1.f);
+                F32 starburst_falloff = 4.f / (starburst_length + 0.05f);
+                shader->uniform1f(LLShaderMgr::LENS_FLARE_STARBURST_FALLOFF, starburst_falloff);
+
+                const bool sun_up = LLEnvironment::instance().getIsSunUp();
+                LLColor4 light_color = linearColor3(sun_up ? mSunDiffuse : mMoonDiffuse);
+                shader->uniform3f(LLShaderMgr::LENS_FLARE_LIGHT_COLOR, light_color.mV[0], light_color.mV[1], light_color.mV[2]);
             }
         }
-        shader->uniform1f(dt, gFrameIntervalSeconds);
-        shader->uniform2f(noiseVec, ll_frand() * 2.0 - 1.0, ll_frand() * 2.0 - 1.0);
-        shader->uniform3f(dynamic_exposure_params, dynamic_exposure_coefficient, exp_min, exp_max);
+
+        // Lens dirt
+        //
+        // Forced off whenever there is no plate -- generateLensDirt allocates
+        // only while the effect is on, and gives the memory back when it is
+        // not -- so the shader's early-out fires and the sampler is never read
+        // unbound, the same guard the grading LUT and the reference still use.
+        // Also off under a clean plate: dirt is a look, not a quantisation aid.
+        // And only on the world frame, like the flare: the plate is made at
+        // the screen's shape, and the material preview is not that shape.
+        S32 dirt_channel = -1;
+        {
+            static LLCachedControl<F32> lens_dirt_strength(gSavedSettings, "RenderLensDirtStrength", 0.f);
+            static LLCachedControl<F32> lens_dirt_bloom(gSavedSettings, "RenderLensDirtBloomResponse", 1.f);
+            static LLCachedControl<F32> lens_dirt_flare(gSavedSettings, "RenderLensDirtFlareResponse", 1.f);
+
+            const F32 dirt_strength = (suppress_effects || !world_frame || !mLensDirtMap.isComplete())
+                                    ? 0.f
+                                    : llclamp(lens_dirt_strength(), 0.f, 2.f);
+
+            shader->uniform1f(LLShaderMgr::LENS_DIRT_STRENGTH, dirt_strength);
+            shader->uniform1f(LLShaderMgr::LENS_DIRT_BLOOM_RESPONSE, llclamp(lens_dirt_bloom(), 0.f, 2.f));
+            shader->uniform1f(LLShaderMgr::LENS_DIRT_FLARE_RESPONSE, llclamp(lens_dirt_flare(), 0.f, 2.f));
+
+            if (dirt_strength > 0.f)
+            {
+                dirt_channel = shader->bindTexture(LLShaderMgr::LENS_DIRT_MAP,
+                                                   &mLensDirtMap,
+                                                   ALSamplers::BilinearClamp);
+            }
+        }
+
+        if (apply_tonemap)
+        {
+            // Exposure parameters
+            static LLCachedControl<F32> exposure(gSavedSettings, "RenderExposure", 1.f);
+            shader->uniform1f(LLShaderMgr::EXPOSURE, llclamp(exposure(), 0.5f, 4.f));
+
+            // Tonemap type and parameters
+            static LLCachedControl<S32> tonemap_type_setting(gSavedSettings, "AlchemyRenderTonemapType", 0U);
+            shader->uniform1i(LLShaderMgr::TONEMAP_TYPE, tonemap_type_setting);
+            shader->uniform1f(LLShaderMgr::TONEMAP_MIX, psky->getTonemapMix(should_auto_adjust()));
+
+            constexpr F32 max_screen_brightness = 1.f;
+            switch (tonemap_type_setting)
+            {
+                case 2: // ACES Godot
+                {
+                    static LLCachedControl<F32> tonemap_aces_white(gSavedSettings, "RenderTonemapACESWhite", 6.f);
+                    F32                         white = llmax(1.0f, tonemap_aces_white());
+
+                    // These constants must match those in the shader code.
+                    const float exposure_bias = 1.2f;
+                    const float A             = 0.0245786f;
+                    const float B             = 0.000090537f;
+                    const float C             = 0.983729f;
+                    const float D             = 0.432951f;
+                    const float E             = 0.238081f;
+
+                    white *= exposure_bias;
+                    float white_tonemapped = (white * (white + A) - B) / (white * (C * white + D) + E);
+                    shader->uniform4f(LLShaderMgr::TONEMAP_PARAMS, white_tonemapped, 0.f, 0.f, 0.f);
+                    break;
+                }
+                case 3: // Reinhard
+                {
+                    // The Reinhard tonemapper is not designed to have a white parameter
+                    // that is less than the output max value. This is especially important
+                    // in the variable Extended Dynamic Range (EDR) paradigm where the
+                    // output max value may change to be greater or less than the white
+                    // parameter, depending on the available dynamic range.
+                    static LLCachedControl<F32> tonemap_reinhard_white(gSavedSettings, "RenderTonemapReinhardWhite", 6.f);
+
+                    F32 white         = llmax(max_screen_brightness, tonemap_reinhard_white());
+                    F32 white_squared = (white * white) / max_screen_brightness;
+
+                    shader->uniform4f(LLShaderMgr::TONEMAP_PARAMS, white_squared, 0.f, 0.f, 0.f);
+                    break;
+                }
+                case 4: // Filmic
+                {
+                    static LLCachedControl<F32> tonemap_filmic_white(gSavedSettings, "RenderTonemapFilmicWhite", 6.f);
+                    F32                         white = llmax(1.0f, tonemap_filmic_white());
+
+                    // These constants must match those in the shader code.
+                    const float exposure_bias = 2.0f;
+                    const float A             = 0.22f * exposure_bias * exposure_bias; // bias baked into constants for performance
+                    const float B             = 0.30f * exposure_bias;
+                    const float C             = 0.10f;
+                    const float D             = 0.20f;
+                    const float E             = 0.01f;
+                    const float F             = 0.30f;
+
+                    F32 white_tonemapped = ((white * (A * white + C * B) + D * E) / (white * (A * white + B) + D * F)) - E / F;
+
+                    shader->uniform4f(LLShaderMgr::TONEMAP_PARAMS, white_tonemapped, 0.f, 0.f, 0.f);
+                    break;
+                }
+                case 6: // AgX
+                {
+                    static LLCachedControl<F32> tonemap_agx_contrast(gSavedSettings, "RenderTonemapAgxContrast", 1.25f);
+                    static LLCachedControl<F32> tonemap_agx_white(gSavedSettings, "RenderTonemapAgxWhite", 16.29f);
+
+                    float agx_white = llmax(2.f, tonemap_agx_white());
+
+                    // Calculate allenwp tonemapping curve parameters on the CPU to improve shader performance.
+                    // Source and details: https://allenwp.com/blog/2025/05/29/allenwp-tonemapping-curve/
+
+                    // These constants must match the those in the shader code.
+                    // 18% "middle gray" is perceptually 50% of the brightness of reference white.
+                    const float awp_crossover_point = 0.18f;
+                    // When output_max_value and/or awp_crossover_point are no longer constant, awp_shoulder_max can
+                    // be calculated on the CPU and passed in as tonemap_parameters.tonemap_e.
+                    const float awp_shoulder_max = max_screen_brightness - awp_crossover_point;
+
+                    float awp_high_clip = agx_white;
+
+                    // awp_toe_a is a solution generated by Mathematica that ensures intersection at awp_crossover_point.
+                    float awp_toe_a = ((1.0f / awp_crossover_point) - 1.0f) * pow(awp_crossover_point, tonemap_agx_contrast);
+                    // Slope formula is simply the derivative of the toe function with an input of awp_crossover_point.
+                    float awp_slope_denom = pow(awp_crossover_point, tonemap_agx_contrast) + awp_toe_a;
+                    float awp_slope       = (tonemap_agx_contrast * pow(awp_crossover_point, tonemap_agx_contrast - 1.0f) * awp_toe_a) /
+                                      (awp_slope_denom * awp_slope_denom);
+
+                    float awp_w = awp_high_clip - awp_crossover_point;
+                    awp_w       = awp_w * awp_w;
+                    awp_w       = awp_w / awp_shoulder_max;
+                    awp_w       = awp_w * awp_slope;
+
+                    shader->uniform4f(LLShaderMgr::TONEMAP_PARAMS, tonemap_agx_contrast, awp_toe_a, awp_slope, awp_w);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+
+        // Color correction LUT
+        S32 cglut_channel = -1;
+        S32 tone_curve_channel = -1;
+        if (color_grade)
+        {
+            // Per-section bypass. Uploading a group's identity rather than its
+            // settings lands in the early-out the shader already has for that
+            // step, so a bypassed group is cheaper than an active one and no
+            // variant or recompile is involved. The settings themselves are
+            // untouched, which is the whole point -- see sGradeBypassMask.
+            const U32  bypass         = sGradeBypassMask;
+            const bool skip_basic     = (bypass & GRADE_BYPASS_BASIC)     != 0;
+            const bool skip_primaries = (bypass & GRADE_BYPASS_PRIMARIES) != 0;
+            const bool skip_split     = (bypass & GRADE_BYPASS_SPLIT)     != 0;
+            const bool skip_lut       = (bypass & GRADE_BYPASS_LUT)       != 0;
+            const bool skip_curve     = (bypass & GRADE_BYPASS_CURVE)     != 0;
+
+            static const F32 IDENTITY_ZEROS[3] = { 0.f, 0.f, 0.f };
+            static const F32 IDENTITY_ONES[3]  = { 1.f, 1.f, 1.f };
+
+            if (mCGLut.notNull() && !skip_lut)
+            {
+                cglut_channel = shader->getTextureChannel(LLShaderMgr::COLOR_GRADE_LUT);
+                if (cglut_channel > -1)
+                {
+                    mCGLut->bind(cglut_channel);
+                }
+
+                shader->uniform4fv(LLShaderMgr::COLOR_GRADE_LUT_SIZE, 1, mCGLutSize.mV);
+
+                static LLCachedControl<F32> cglut_strength(gSavedSettings, "RenderColorGradeLUTStrength", 1.f);
+                shader->uniform1f(LLShaderMgr::COLOR_GRADE_LUT_STRENGTH, cglut_strength);
+            }
+            else
+            {
+                shader->uniform1f(LLShaderMgr::COLOR_GRADE_LUT_STRENGTH, 0.f); // Disable lut path
+            }
+
+            // --- Linear-space grading (pre-tonemap) ---
+            // White balance: resolve (CCT offset, Duv) into a linear-sRGB gain
+            // on the CPU. The map lives in ALWhiteBalanceSolver so the
+            // eyedropper can invert the same function this uploads -- range
+            // clamping and the Duv-to-uv scale included, since a solver that
+            // disagreed about either would return a pair this then altered.
+            static LLCachedControl<F32>       cg_wb_cct(gSavedSettings, "RenderColorGradeWhiteBalanceCCT", 0.f);
+            static LLCachedControl<F32>       cg_wb_duv(gSavedSettings, "RenderColorGradeWhiteBalanceDuv", 0.f);
+            const LLVector3 wb_gain = ALWhiteBalanceSolver::gain((F32)cg_wb_cct(), (F32)cg_wb_duv());
+            shader->uniform3fv(LLShaderMgr::COLOR_GRADE_WHITE_BALANCE_GAIN, 1, skip_basic ? IDENTITY_ONES : wb_gain.mV);
+
+            // Lift / Gamma / Gain — gamma is inverted on the CPU.
+            static LLCachedControl<LLVector3> cg_lift(gSavedSettings, "RenderColorGradeLift", LLVector3(0.f, 0.f, 0.f));
+            static LLCachedControl<LLVector3> cg_gamma_cc(gSavedSettings, "RenderColorGradeGamma", LLVector3(1.f, 1.f, 1.f));
+            static LLCachedControl<LLVector3> cg_gain(gSavedSettings, "RenderColorGradeGain", LLVector3(1.f, 1.f, 1.f));
+            const LLVector3 lift_v  = cg_lift();
+            const LLVector3 gamma_v = cg_gamma_cc();
+            const LLVector3 gain_v  = cg_gain();
+            const F32 lift_arr[3] = {
+                llclamp(lift_v.mV[0], -0.5f, 0.5f),
+                llclamp(lift_v.mV[1], -0.5f, 0.5f),
+                llclamp(lift_v.mV[2], -0.5f, 0.5f) };
+            const F32 gain_arr[3] = {
+                llclamp(gain_v.mV[0], 0.5f, 1.5f),
+                llclamp(gain_v.mV[1], 0.5f, 1.5f),
+                llclamp(gain_v.mV[2], 0.5f, 1.5f) };
+            const F32 inv_gamma_arr[3] = {
+                1.0f / llclamp(gamma_v.mV[0], 0.5f, 1.5f),
+                1.0f / llclamp(gamma_v.mV[1], 0.5f, 1.5f),
+                1.0f / llclamp(gamma_v.mV[2], 0.5f, 1.5f) };
+            shader->uniform3fv(LLShaderMgr::COLOR_GRADE_LIFT,         1, skip_primaries ? IDENTITY_ZEROS : lift_arr);
+            shader->uniform3fv(LLShaderMgr::COLOR_GRADE_INV_GAMMA_CC, 1, skip_primaries ? IDENTITY_ONES  : inv_gamma_arr);
+            shader->uniform3fv(LLShaderMgr::COLOR_GRADE_GAIN,         1, skip_primaries ? IDENTITY_ONES  : gain_arr);
+
+            // --- Split toning ---
+            // Tints → ratios: `tint / max(dot(tint, LUMA), 1e-4)` precomputed.
+            // Identity (tint == vec3(0.5)) maps to ratio == vec3(1).
+            static LLCachedControl<LLColor3> split_shadow_tint(gSavedSettings, "RenderSplitToneShadowTint", LLColor3(0.5f, 0.5f, 0.5f));
+            static LLCachedControl<LLColor3> split_highlight_tint(gSavedSettings, "RenderSplitToneHighlightTint", LLColor3(0.5f, 0.5f, 0.5f));
+            static LLCachedControl<LLColor3> split_midtone_tint(gSavedSettings, "RenderSplitToneMidtoneTint", LLColor3(0.5f, 0.5f, 0.5f));
+            static LLCachedControl<F32>      split_midtone_amount(gSavedSettings, "RenderSplitToneMidtoneAmount", 0.f);
+            static LLCachedControl<F32>      split_balance(gSavedSettings, "RenderSplitToneBalance", 0.f);
+            static LLCachedControl<F32>      split_amount(gSavedSettings, "RenderSplitToneAmount", 0.f);
+            static LLCachedControl<F32>      split_shadow_width(gSavedSettings, "RenderSplitToneShadowWidth", 0.35f);
+            static LLCachedControl<F32>      split_highlight_width(gSavedSettings, "RenderSplitToneHighlightWidth", 0.35f);
+
+            constexpr F32 CG_LUMA_R = 0.2126f, CG_LUMA_G = 0.7152f, CG_LUMA_B = 0.0722f;
+            auto tint_to_ratio = [](const LLColor3& tint, F32 out[3]) {
+                F32 l = llmax(tint.mV[0] * CG_LUMA_R + tint.mV[1] * CG_LUMA_G + tint.mV[2] * CG_LUMA_B, 1e-4f);
+                F32 inv = 1.0f / l;
+                out[0] = tint.mV[0] * inv;
+                out[1] = tint.mV[1] * inv;
+                out[2] = tint.mV[2] * inv;
+            };
+            F32 shadow_ratio[3], highlight_ratio[3], midtone_ratio[3];
+            tint_to_ratio(split_shadow_tint(),    shadow_ratio);
+            tint_to_ratio(split_highlight_tint(), highlight_ratio);
+            tint_to_ratio(split_midtone_tint(),   midtone_ratio);
+            // Ramps as {scale, bias}. The balance -> mid map and the width floor
+            // live in ALCurveModel, so the Lightbox graph draws what this uploads.
+            const F32 tone_mid = ALCurveModel::splitToneMid(split_balance());
+            const ALCurveModel::SplitToneRamp shadow_ramp    = ALCurveModel::splitToneShadowRamp(tone_mid, split_shadow_width());
+            const ALCurveModel::SplitToneRamp highlight_ramp = ALCurveModel::splitToneHighlightRamp(tone_mid, split_highlight_width());
+            shader->uniform3fv(LLShaderMgr::SPLIT_TONE_SHADOW_RATIO,    1, shadow_ratio);
+            shader->uniform3fv(LLShaderMgr::SPLIT_TONE_HIGHLIGHT_RATIO, 1, highlight_ratio);
+            shader->uniform3fv(LLShaderMgr::SPLIT_TONE_MIDTONE_RATIO,   1, midtone_ratio);
+            shader->uniform1f(LLShaderMgr::SPLIT_TONE_MIDTONE_AMOUNT, skip_split ? 0.f : llclamp(split_midtone_amount(), 0.0f, 1.0f));
+            shader->uniform2f(LLShaderMgr::SPLIT_TONE_SHADOW_RAMP,    shadow_ramp.mScale,    shadow_ramp.mBias);
+            shader->uniform2f(LLShaderMgr::SPLIT_TONE_HIGHLIGHT_RAMP, highlight_ramp.mScale, highlight_ramp.mBias);
+            shader->uniform1f(LLShaderMgr::SPLIT_TONE_AMOUNT,         skip_split ? 0.f : llclamp(split_amount(), 0.0f, 1.0f));
+
+            // --- Display-space grading ---
+            // Every slider is folded into a {scale, bias} pair on the CPU
+            // so the shader is one FMA per helper. Identity defaults land
+            // exactly on the scale=1/bias=0 fast-path.
+            static LLCachedControl<F32> cg_black_point(gSavedSettings, "RenderColorGradeBlackPoint", 0.f);
+            static LLCachedControl<F32> cg_white_point(gSavedSettings, "RenderColorGradeWhitePoint", 1.f);
+            static LLCachedControl<F32> cg_brightness(gSavedSettings, "RenderColorGradeBrightness", 0.f);
+            static LLCachedControl<F32> cg_contrast(gSavedSettings, "RenderColorGradeContrast", 1.f);
+            static LLCachedControl<F32> cg_highlights(gSavedSettings, "RenderColorGradeHighlights", 0.f);
+            static LLCachedControl<F32> cg_shadows(gSavedSettings, "RenderColorGradeShadows", 0.f);
+            static LLCachedControl<F32> cg_saturation(gSavedSettings, "RenderColorGradeSaturation", 1.f);
+            static LLCachedControl<F32> cg_vibrance(gSavedSettings, "RenderColorGradeVibrance", 0.f);
+            static LLCachedControl<F32> cg_hue_shift(gSavedSettings, "RenderColorGradeHueShift", 0.f);
+
+            const F32 black_point = llclamp(cg_black_point(), 0.0f, 0.5f);
+            const F32 white_point = llclamp(cg_white_point(), 0.5f, 1.0f);
+            const F32 bwp_scale   = 1.0f / llmax(white_point - black_point, 1e-4f);
+            const F32 bwp_bias    = -black_point * bwp_scale;
+            const F32 brightness  = llclamp(cg_brightness(), -0.5f, 0.5f);
+            const F32 contrast    = llclamp(cg_contrast(),    0.0f, 2.0f);
+            const F32 bc_scale    = contrast;
+            const F32 bc_bias     = (brightness - 0.5f) * contrast + 0.5f;
+            shader->uniform1f(LLShaderMgr::COLOR_GRADE_BWP_SCALE,         skip_basic ? 1.f : bwp_scale);
+            shader->uniform1f(LLShaderMgr::COLOR_GRADE_BWP_BIAS,          skip_basic ? 0.f : bwp_bias);
+            shader->uniform1f(LLShaderMgr::COLOR_GRADE_BC_SCALE,          skip_basic ? 1.f : bc_scale);
+            shader->uniform1f(LLShaderMgr::COLOR_GRADE_BC_BIAS,           skip_basic ? 0.f : bc_bias);
+            shader->uniform1f(LLShaderMgr::COLOR_GRADE_HIGHLIGHTS_SCALED, skip_basic ? 0.f : llclamp(cg_highlights(), -1.0f, 1.0f) * 0.3f);
+            shader->uniform1f(LLShaderMgr::COLOR_GRADE_SHADOWS_SCALED,    skip_basic ? 0.f : llclamp(cg_shadows(),    -1.0f, 1.0f) * 0.3f);
+            shader->uniform1f(LLShaderMgr::COLOR_GRADE_SATURATION,        skip_basic ? 1.f : llclamp(cg_saturation(),  0.0f, 2.0f));
+            shader->uniform1f(LLShaderMgr::COLOR_GRADE_VIBRANCE,          skip_basic ? 0.f : llclamp(cg_vibrance(),   -1.0f, 1.0f));
+            shader->uniform1f(LLShaderMgr::COLOR_GRADE_HUE_SHIFT_NORM,    skip_basic ? 0.f : llclamp(cg_hue_shift(), -180.0f, 180.0f) / 360.0f);
+
+            // --- Tone curve (step 12) ---
+            // Baked into mToneCurveLut by bakeToneCurveLut when a curve setting
+            // commits; per frame this is a bind and three uniforms. Amount 0 is
+            // the shader's fast path and doubles as the bypass identity, so a
+            // bypassed section, an all-identity stack, a zero Amount and a
+            // missing texture all land there with nothing bound -- the same
+            // shape as the 3D LUT above.
+            static LLCachedControl<F32> cg_curve_amount(gSavedSettings, "RenderColorGradeCurveAmount", 1.f);
+            const F32  curve_amount = llclamp(cg_curve_amount(), 0.f, 1.f);
+            const bool curve_active = !skip_curve && !mToneCurveIdentity && mToneCurveLut != 0 && curve_amount > 0.f;
+            if (curve_active)
+            {
+                tone_curve_channel = shader->enableTexture(LLShaderMgr::COLOR_GRADE_CURVE_LUT);
+                if (tone_curve_channel > -1)
+                {
+                    // Clamp: a lookup table must saturate past its ends (see bindBrdfLut).
+                    gGL.getTextureSlot(tone_curve_channel)->bindManual(ALTextureSlot::TT_TEXTURE, mToneCurveLut,
+                                                                        gGL.getSampler(ALSamplers::BilinearClamp));
+                }
+                F32 lut_scale, lut_bias;
+                ALToneCurveSet::lutScaleBias(ALToneCurveSet::LUT_SIZE, lut_scale, lut_bias);
+                shader->uniform2f(LLShaderMgr::COLOR_GRADE_CURVE_LUT_SCALE, lut_scale, lut_bias);
+                shader->uniform1f(LLShaderMgr::COLOR_GRADE_CURVE_AMOUNT, curve_amount);
+            }
+            else
+            {
+                shader->uniform1f(LLShaderMgr::COLOR_GRADE_CURVE_AMOUNT, 0.f); // fast path; sampler unread
+            }
+        }
 
         mScreenTriangleVB->setBuffer();
         mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
 
-        if (use_history)
+        if (cglut_channel > -1 && mCGLut.notNull())
         {
-            gGL.getTexUnit(channel)->unbind(mLastExposure.getUsage());
+            mCGLut->unbind(cglut_channel);
         }
+        if (dirt_channel > -1)
+        {
+            gGL.getTextureSlot(dirt_channel)->unbind();
+        }
+        if (tone_curve_channel > -1)
+        {
+            gGL.getTextureSlot(tone_curve_channel)->unbind();
+        }
+        if (exposure_channel > -1)
+        {
+            gGL.getTextureSlot(exposure_channel)->unbind();
+        }
+        if (cross_channel > -1)
+        {
+            gGL.getTextureSlot(cross_channel)->unbind();
+        }
+        if (bloom_channel > -1)
+        {
+            gGL.getTextureSlot(bloom_channel)->unbind();
+        }
+        if (state_channel > -1)
+        {
+            gGL.getTextureSlot(state_channel)->unbind();
+        }
+        gGL.getTextureSlot(diffuse_channel)->unbind();
         shader->unbind();
-        dst->flush();
-    }
-}
-
-extern LLPointer<LLImageGL> gEXRImage;
-
-void LLPipeline::gammaCorrect(LLRenderTarget* src, LLRenderTarget* dst) {
-    dst->bindTarget();
-    // gamma correct lighting
-    {
-        LL_PROFILE_GPU_ZONE("gamma correct");
-
-        static LLCachedControl<bool> buildNoPost(gSavedSettings, "RenderDisablePostProcessing", false);
-
-        LLGLDepthTest depth(GL_FALSE, GL_FALSE);
-
-        // Apply gamma correction to the frame here.
-
-        static LLCachedControl<bool> should_auto_adjust(gSavedSettings, "RenderSkyAutoAdjustLegacy", true);
-
-        LLSettingsSky::ptr_t psky = LLEnvironment::instance().getCurrentSky();
-
-        bool no_post = gSnapshotNoPost || (buildNoPost && gFloaterTools->isAvailable());
-        LLGLSLShader& shader = no_post ? gNoPostGammaCorrectProgram : // no post (no gamma, no exposure, no tonemapping)
-            psky->getReflectionProbeAmbiance(should_auto_adjust) == 0.f ? gLegacyPostGammaCorrectProgram :
-            gDeferredPostGammaCorrectProgram;
-
-        shader.bind();
-
-        S32 channel = 0;
-
-        shader.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, src, false, LLTexUnit::TFO_POINT);
-
-        shader.bindTexture(LLShaderMgr::EXPOSURE_MAP, &mExposureMap);
-
-        shader.uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES, src->getWidth(), src->getHeight());
-
-        static LLCachedControl<F32> exposure(gSavedSettings, "RenderExposure", 1.f);
-
-        F32 e = llclamp(exposure(), 0.5f, 4.f);
-
-        static LLStaticHashedString s_exposure("exposure");
-        static LLStaticHashedString aces_mix("aces_mix");
-
-        shader.uniform1f(s_exposure, e);
-        shader.uniform1f(aces_mix, gEXRImage.notNull() ? 0.f : 0.3f);
-
-        mScreenTriangleVB->setBuffer();
-        mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-
-        gGL.getTexUnit(channel)->unbind(src->getUsage());
-        shader.unbind();
     }
     dst->flush();
 }
@@ -7081,37 +9330,191 @@ void LLPipeline::gammaCorrect(LLRenderTarget* src, LLRenderTarget* dst) {
 void LLPipeline::copyScreenSpaceReflections(LLRenderTarget* src, LLRenderTarget* dst)
 {
 
-    if (RenderScreenSpaceReflections && !gCubeSnapshot)
+    // Where the plan has the copy, SSR with probes to trace it through, and the copy is built: a reconcile that could
+    // build the render size at no size at all leaves it unbuilt under a plan that wants it.
+    if (mResourcePlan.wants(ALRenderResourcePlan::Id::SSRScene) && dst->isComplete() && !gCubeSnapshot)
     {
         LL_PROFILE_GPU_ZONE("ssr copy");
-        LLGLDepthTest depth(GL_TRUE, GL_TRUE, GL_ALWAYS);
-
-        LLRenderTarget& depth_src = mRT->deferredScreen;
-
-        dst->bindTarget();
-        dst->clear();
-        gCopyDepthProgram.bind();
-
-        S32 diff_map = gCopyDepthProgram.getTextureChannel(LLShaderMgr::DIFFUSE_MAP);
-        S32 depth_map = gCopyDepthProgram.getTextureChannel(LLShaderMgr::DEFERRED_DEPTH);
-
-        gGL.getTexUnit(diff_map)->bind(src);
-        gGL.getTexUnit(depth_map)->bind(&depth_src, true);
-
-        mScreenTriangleVB->setBuffer();
-        mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-
-        dst->flush();
+        copyColor(*dst, *src);
+        copySceneDepth(*dst);
     }
 }
 
-void LLPipeline::generateGlow(LLRenderTarget* src)
+// The pixels of a `width` x `height` screen the water reads its copy of the screen at, from the view drawn now: where
+// its field can be drawn (the surface's slab, A past the water each way), and as far again as a ripple moves a read.
+// waterF.glsl moves one by at most the scale above the water, a fraction of the screen, and its filter takes a texel
+// more. From below the surface, which fills most of the view and moves its reads by the scale below, the whole screen.
+static LLRect water_refraction_rect(const ALWaterSurface& surface, S32 width, S32 height)
 {
-    if (sRenderGlow)
+    const LLRect whole(0, height, width, 0);
+    LLVector3 lo(F32_MAX, F32_MAX, F32_MAX);
+    LLVector3 hi(-F32_MAX, -F32_MAX, -F32_MAX);
+    surface.addExtents(lo, hi);
+    LLSettingsWater::ptr_t water = LLEnvironment::instance().getCurrentWater();
+    if (LLViewerCamera::getInstance()->cameraUnderWater() || lo.mV[VX] > hi.mV[VX] || !water)
     {
-        LL_PROFILE_GPU_ZONE("glow");
-        mGlow[2].bindTarget();
-        mGlow[2].clear();
+        return whole;
+    }
+    const F32 scale = llmax(water->getScaleAbove(), 0.f);
+    const LLCamera& view = LLViewerCamera::getCurrent();
+    return ALWaterField::screenRect(view.getModelview(), view.getProjection(), lo, hi, width, height,
+                                    (S32)ceilf(scale * (F32)width) + 1, (S32)ceilf(scale * (F32)height) + 1);
+}
+
+void LLPipeline::beginWaterTargets()
+{
+    using Plan = ALRenderResourcePlan;
+    llassert(!mWaterTargets);
+    mWaterTargets.emplace(mTransientTargets);
+    // The pack's own, at the size its screen renders at, and kept through 1800 frames unacquired, 30 seconds at 60 fps:
+    // a view that looks up from the sea, or a capture that comes round again, would otherwise find the depth copy
+    // freed, and the frame that draws the water next build it mid-pass.
+    constexpr U32                     WATER_KEEP_FRAMES = 1800;
+    const ALTransientTargetPool::Keep keep(mTransientTargets, WATER_KEEP_FRAMES);
+    mWaterRefraction = acquireResource(*mWaterTargets, Plan::inPack(renderPack(), Plan::Slot::Water));
+    mWaterDepthCopy  = acquireResource(*mWaterTargets, Plan::inPack(renderPack(), Plan::Slot::DepthCopy));
+
+    // The colour over the part of the screen the water reads it at, the copy covering that and the rest of the target
+    // left as the pool gave it; the depth whole, which the waves' depth pyramid reduces, copySceneDepth drawing over
+    // every texel of its target.
+    LLRenderTarget& src = mRT->screen;
+    if (mWaterRefraction)
+    {
+        const LLRect rect = water_refraction_rect(mWaterSurface, (S32)src.getWidth(), (S32)src.getHeight());
+        if (rect.notEmpty())
+        {
+            copyColor(*mWaterRefraction, src, rect);
+        }
+    }
+    if (mWaterDepthCopy)
+    {
+        copySceneDepth(*mWaterDepthCopy);
+    }
+}
+
+void LLPipeline::endWaterTargets()
+{
+    mWaterRefraction = nullptr;
+    mWaterDepthCopy  = nullptr;
+    mWaterTargets.reset();
+}
+
+void LLPipeline::copyColor(LLRenderTarget& dst, LLRenderTarget& src)
+{
+    LL_PROFILE_GPU_ZONE("color copy");
+    // A stretch is the blit's: where a texel's centre falls on the edge between two of the source's, the draw's
+    // interpolated coordinate can take the one on the other side from the blit's.
+    if (!gCopyProgram.isComplete() || dst.getWidth() != src.getWidth() || dst.getHeight() != src.getHeight())
+    {
+        dst.copyContents(src, 0, 0, src.getWidth(), src.getHeight(), 0, 0, dst.getWidth(), dst.getHeight(),
+                         GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        return;
+    }
+    LLRenderTarget::drawCopy(dst, src, nullptr, gCopyProgram, *mScreenTriangleVB);
+}
+
+void LLPipeline::copyColor(LLRenderTarget& dst, LLRenderTarget& src, const LLRect& rect)
+{
+    LL_PROFILE_GPU_ZONE("color rect copy");
+    llassert(dst.getWidth() == src.getWidth() && dst.getHeight() == src.getHeight());
+    if (!gCopyProgram.isComplete())
+    {
+        dst.copyContents(src, rect.mLeft, rect.mBottom, rect.mRight, rect.mTop, rect.mLeft, rect.mBottom, rect.mRight,
+                         rect.mTop, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        return;
+    }
+    // Over a target of the source's size each fragment samples its own texel's centre: the source's texel for texel.
+    LLRenderTarget::drawCopy(dst, src, &rect, gCopyProgram, *mScreenTriangleVB);
+}
+
+void LLPipeline::copySceneDepth(LLRenderTarget& dst)
+{
+    LL_PROFILE_GPU_ZONE("depth copy");
+    LLRenderTarget& src = mRT->deferredScreen;
+
+    dst.bindTarget();
+    {
+        LLGLSColorMask no_color(false, false);
+        LLGLDepthTest depth(GL_TRUE, GL_TRUE, GL_ALWAYS);
+        LLGLDisable no_blend(GL_BLEND);
+        LLGLDisable no_cull(GL_CULL_FACE);
+
+        // Cleared whole before it is drawn over. radeonsi makes a depth's tile metadata sampleable only at a whole
+        // clear, once a sample has had to decompress it: a copy never cleared is decompressed for every frame's readers.
+        dst.clear(GL_DEPTH_BUFFER_BIT);
+
+        if (gCopyDepthProgram.isComplete())
+        {
+            gCopyDepthProgram.bind();
+            gCopyDepthProgram.bindDepthTexture(LLShaderMgr::DEFERRED_DEPTH, &src, ALSamplers::PointClamp);
+            mScreenTriangleVB->setBuffer();
+            mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+            gCopyDepthProgram.unbindTexture(LLShaderMgr::DEFERRED_DEPTH);
+            gCopyDepthProgram.unbind();
+        }
+        else
+        {
+            // A blit cannot stand in: GL copies depth only between matching formats, and the copies keep none of the
+            // scene's stencil. Their readers find nothing nearer than the far plane.
+            LL_WARNS_ONCE("RenderResources") << "No depth copy program; the scene's depth copies stay cleared" << LL_ENDL;
+        }
+    }
+    dst.flush();
+}
+
+LLRenderTarget* LLPipeline::hazeDepth(ALTransientTargets& scope)
+{
+    // The water, the forward pools and the alpha before the water write the scene's depth with the screen bound, and a
+    // read that follows them in that binding sees their writes only past a barrier: without one radeonsi samples the
+    // depth's tile metadata as it stood before them, a fast-cleared tile as the far plane.
+    if (gGLManager.mHasTextureBarrier)
+    {
+        gGL.textureBarrier();
+        return nullptr;
+    }
+
+    // macOS's 4.1 context may have no barrier. The screen is let go and bound again, the framebuffer change a barrier
+    // stands for, with the scene's depth copied in between where the pack has a copy, so the pass reads no attachment.
+    // Where it has none, or the copy could not be built, the pass reads the scene's own past that change, as the
+    // lighting passes read it past theirs: a null return is the scene's depth made current either way.
+    LLRenderTarget* copy = acquireResource(scope, ALRenderResourcePlan::inPack(renderPack(), ALRenderResourcePlan::Slot::DepthCopy));
+    mRT->screen.flush();
+    if (copy)
+    {
+        copySceneDepth(*copy);
+    }
+    mRT->screen.bindTarget();
+    return copy;
+}
+
+LLRenderTarget* LLPipeline::generateGlow(LLRenderTarget* src, ALTransientTargets& scope)
+{
+    LL_PROFILE_GPU_ZONE("glow generate");
+
+    // No glow, or no blur to run, is no glow: nothing for combineGlow to add, and no pass of it to keep the final blit
+    // from sharpening the frame.
+    const S32 kernel = RenderGlowIterations * 2;
+    if (!sRenderGlow || kernel <= 0)
+    {
+        return nullptr;
+    }
+
+    // The extract and the blur's other buffer for the blur alone; the glow from the caller's scope, until combineGlow
+    // has added it. Each is cleared before it is drawn.
+    ALTransientTargets blur(mTransientTargets);
+    LLRenderTarget*    extract = acquireResource(blur, ALRenderResourcePlan::Id::Glow2);
+    LLRenderTarget*    other   = extract ? acquireResource(blur, ALRenderResourcePlan::Id::Glow0) : nullptr;
+    LLRenderTarget*    glow    = other ? acquireResource(scope, ALRenderResourcePlan::Id::Glow1) : nullptr;
+    if (!glow)
+    {
+        return nullptr;
+    }
+    // The blur ping-pongs between the two, ending in the glow, as the iterations it runs are an even count.
+    LLRenderTarget* const buffers[2] = { other, glow };
+
+    {
+        extract->bindTarget();
+        extract->clear();
 
         gGlowExtractProgram.bind();
         F32 maxAlpha = RenderGlowMaxExtractAlpha;
@@ -7119,7 +9522,11 @@ void LLPipeline::generateGlow(LLRenderTarget* src)
         LLVector3 lumWeights = RenderGlowLumWeights;
         LLVector3 warmthWeights = RenderGlowWarmthWeights;
 
-        gGlowExtractProgram.uniform1f(LLShaderMgr::GLOW_MIN_LUMINANCE, 9999);
+        // 9999, the default, leaves glow to alpha alone: the source is the 8-bit
+        // post target, so luminance never reaches 1 and only a threshold below
+        // 1 makes anything glow by brightness.
+        static LLCachedControl<F32> glow_min_luminance(gSavedSettings, "RenderGlowMinLuminance", 9999.f);
+        gGlowExtractProgram.uniform1f(LLShaderMgr::GLOW_MIN_LUMINANCE, glow_min_luminance());
         gGlowExtractProgram.uniform1f(LLShaderMgr::GLOW_MAX_EXTRACT_ALPHA, maxAlpha);
         gGlowExtractProgram.uniform3f(LLShaderMgr::GLOW_LUM_WEIGHTS, lumWeights.mV[0], lumWeights.mV[1],
             lumWeights.mV[2]);
@@ -7127,17 +9534,18 @@ void LLPipeline::generateGlow(LLRenderTarget* src)
             warmthWeights.mV[2]);
         gGlowExtractProgram.uniform1f(LLShaderMgr::GLOW_WARMTH_AMOUNT, warmthAmount);
 
-        if (RenderGlowNoise)
+        if (shaderInputs().mLocal.mGlowNoise)
         {
             S32 channel = gGlowExtractProgram.enableTexture(LLShaderMgr::GLOW_NOISE_MAP);
             if (channel > -1)
             {
-                gGL.getTexUnit(channel)->bindManual(LLTexUnit::TT_TEXTURE, mTrueNoiseMap);
-                gGL.getTexUnit(channel)->setTextureFilteringOption(LLTexUnit::TFO_POINT);
+                // Tiled across the screen, so GL_REPEAT as before.
+                gGL.getTextureSlot(channel)->bindManual(ALTextureSlot::TT_TEXTURE, mTrueNoiseMap,
+                                                    gGL.getSampler(ALSamplers::PointWrap));
             }
             gGlowExtractProgram.uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES,
-                                          mGlow[2].getWidth(),
-                                          mGlow[2].getHeight());
+                                          (GLfloat)extract->getWidth(),
+                                          (GLfloat)extract->getHeight());
         }
 
         {
@@ -7153,17 +9561,16 @@ void LLPipeline::generateGlow(LLRenderTarget* src)
             mScreenTriangleVB->setBuffer();
             mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
 
-            mGlow[2].flush();
-            gGL.setSceneBlendType(LLRender::BT_ALPHA);
+            extract->flush();
         }
 
         gGlowExtractProgram.unbind();
 
-        // power of two between 1 and 1024
-        U32 glowResPow = RenderGlowResolutionPow;
-        const U32 glow_res = llmax(1, llmin(1024, 1 << glowResPow));
+        // Power of two between 1 and 512: the clamp ALRenderResourcePlan sizes
+        // the glow targets with, so the step is in texels of the targets drawn here.
+        U32 glowResPow = (U32)mResourceInputs.mGlowResolutionPow;
+        const U32 glow_res = llmax(1, llmin(512, 1 << glowResPow));
 
-        S32 kernel = RenderGlowIterations * 2;
         F32 delta = RenderGlowWidth / glow_res;
         // Use half the glow width if we have the res set to less than 9 so that it looks
         // almost the same in either case.
@@ -7178,16 +9585,16 @@ void LLPipeline::generateGlow(LLRenderTarget* src)
 
         for (S32 i = 0; i < kernel; i++)
         {
-            mGlow[i % 2].bindTarget();
-            mGlow[i % 2].clear();
+            buffers[i % 2]->bindTarget();
+            buffers[i % 2]->clear();
 
             if (i == 0)
             {
-                gGlowProgram.bindTexture(LLShaderMgr::DIFFUSE_MAP, &mGlow[2]);
+                gGlowProgram.bindTexture(LLShaderMgr::DIFFUSE_MAP, extract);
             }
             else
             {
-                gGlowProgram.bindTexture(LLShaderMgr::DIFFUSE_MAP, &mGlow[(i - 1) % 2]);
+                gGlowProgram.bindTexture(LLShaderMgr::DIFFUSE_MAP, buffers[(i - 1) % 2]);
             }
 
             if (i % 2 == 0)
@@ -7202,87 +9609,469 @@ void LLPipeline::generateGlow(LLRenderTarget* src)
             mScreenTriangleVB->setBuffer();
             mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
 
-            mGlow[i % 2].flush();
+            buffers[i % 2]->flush();
         }
 
         gGlowProgram.unbind();
-
     }
-    else // !sRenderGlow, skip the glow ping-pong and just clear the result target
-    {
-        mGlow[1].bindTarget();
-        mGlow[1].clear();
-        mGlow[1].flush();
-    }
+    return glow;
 }
 
-void LLPipeline::applyFXAA(LLRenderTarget* src, LLRenderTarget* dst)
+// HDR bloom pyramid: threshold-extract into mBloomMip[0], downsample down the
+// pyramid with a Karis-averaged 13-tap filter, then upsample back with an
+// additive 3x3 tent filter. Halation is carried alongside in the alpha channel.
+bool LLPipeline::bloomHDRReady() const
 {
+    return mRT->bloomMipCount >= 3 &&
+           gBloomExtractProgram.isComplete() &&
+           gBloomDownsampleProgram.isComplete() &&
+           gBloomDownsampleFirstProgram.isComplete() &&
+           gBloomUpsampleProgram.isComplete();
+}
+
+LLPipeline::Bloom LLPipeline::generateBloomHDR(LLRenderTarget* src, ALTransientTargets& scope)
+{
+    LL_PROFILE_GPU_ZONE("bloom hdr generate");
+
+    Bloom bloom;
+    if (!bloomHDRReady())
+    {
+        return bloom;
+    }
+
+    // At zero strength nothing the pyramid holds reaches the frame: colorCorrect scales the
+    // bloom and the streaks by bloom strength and the halation by its own, which only the
+    // BLOOM_HALATION programs composite, and samples none of it while those are zero.
+    // Nothing else reads the pyramid, so none is taken from the pool.
+    static LLCachedControl<F32>  bloom_strength(gSavedSettings, "RenderBloomStrength", 0.325f);
+    static LLCachedControl<F32>  halation_strength(gSavedSettings, "RenderBloomHalationStrength", 0.0f);
+    static LLCachedControl<bool> halation_enabled(gSavedSettings, "RenderBloomHalation", false);
+    if (bloom_strength() <= 0.f && !(halation_enabled() && halation_strength() > 0.f))
+    {
+        return bloom;
+    }
+
+    // The pyramid from the caller's scope, held until colorCorrect has composited mip 0. Each level is cleared and drawn
+    // whole below, whatever the pool's target held before.
+    for (U32 mip = 0; mip < mRT->bloomMipCount; ++mip)
+    {
+        bloom.mMips[mip] = acquireResource(scope, ALRenderResourcePlan::bloomMip(renderPack(), mip));
+        if (!bloom.mMips[mip])
+        {
+            break;
+        }
+        ++bloom.mMipCount;
+    }
+    if (bloom.mMipCount < 3)
+    {
+        return Bloom{};
+    }
+
+    static LLCachedControl<F32> bloom_threshold(gSavedSettings, "RenderBloomThreshold", 1.0f);
+    static LLCachedControl<F32> bloom_knee(gSavedSettings, "RenderBloomKnee", 0.5f);
+    static LLCachedControl<F32> bloom_firefly_clamp(gSavedSettings, "RenderBloomFireflyClamp", 24.f);
+    static LLCachedControl<F32> bloom_scatter(gSavedSettings, "RenderBloomScatter", 0.7f);
+    static LLCachedControl<F32> alpha_glow_boost(gSavedSettings, "RenderBloomAlphaGlowBoost", 2.0f);
+
+    static LLCachedControl<bool> should_auto_adjust(gSavedSettings, "RenderSkyAutoAdjustLegacy", false);
+    static LLCachedControl<bool> buildNoPost(gSavedSettings, "RenderDisablePostProcessing", false);
+    LLSettingsSky::ptr_t psky = LLEnvironment::instance().getCurrentSky();
+    bool legacy_gamma = psky->getReflectionProbeAmbiance(should_auto_adjust) == 0.f;
+    bool no_post = gSnapshotNoPost || legacy_gamma || (buildNoPost && gFloaterTools && gFloaterTools->isAvailable());
+
+    LLGLDepthTest depth(GL_FALSE);
+    LLGLDisable cull(GL_CULL_FACE);
+
+    // Extract pass: write thresholded bloom + halation into mip 0.
+    {
+        LLGLDisable blend(GL_BLEND);
+        bloom.mMips[0]->bindTarget();
+        bloom.mMips[0]->clear();
+
+        gBloomExtractProgram.bind();
+        gBloomExtractProgram.bindTexture(LLShaderMgr::DIFFUSE_MAP, src);
+        gBloomExtractProgram.uniform1f(LLShaderMgr::BLOOM_THRESHOLD, no_post ? 99999.f :bloom_threshold());
+        gBloomExtractProgram.uniform1f(LLShaderMgr::BLOOM_KNEE, llmax(bloom_knee(), 0.0f));
+        // no_post already disables extraction via the threshold; keep the clamp out of its way.
+        gBloomExtractProgram.uniform1f(LLShaderMgr::BLOOM_FIREFLY_CLAMP,
+                                       no_post ? 1e9f : llmax(bloom_firefly_clamp(), 0.f));
+        gBloomExtractProgram.uniform1f(LLShaderMgr::BLOOM_ALPHA_GLOW_BOOST, llmax(alpha_glow_boost(), 0.0f));
+
+        // Reuse the warmth weights from legacy glow so the halation red-bias
+        // matches artist expectations set by the old RenderGlowWarmthWeights knob.
+        LLVector3 warmth = RenderGlowWarmthWeights;
+        gBloomExtractProgram.uniform3f(LLShaderMgr::HALATION_LUM_WEIGHTS, warmth.mV[0], warmth.mV[1], warmth.mV[2]);
+
+        mScreenTriangleVB->setBuffer();
+        mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+
+        bloom.mMips[0]->flush();
+        gBloomExtractProgram.unbind();
+    }
+
+    // Downsample chain: mip[i-1] -> mip[i]. The first downsample uses the
+    // partial-Karis variant (1 / (1 + lum) per 2x2 group) to suppress fireflies
+    // from full-res specular highlights before they bleed across the pyramid.
+    // Subsequent levels run the plain 13-tap since they operate on already-
+    // averaged data where firefly energy has been amortized out.
+    {
+        LLGLDisable blend(GL_BLEND);
+        for (U32 i = 1; i < bloom.mMipCount; ++i)
+        {
+            LLGLSLShader* shader = (i == 1) ? &gBloomDownsampleFirstProgram
+                                            : &gBloomDownsampleProgram;
+            LLRenderTarget* srcMip = bloom.mMips[i - 1];
+
+            bloom.mMips[i]->bindTarget();
+            bloom.mMips[i]->clear();
+
+            shader->bind();
+            shader->bindTexture(LLShaderMgr::DIFFUSE_MAP, srcMip, ALSamplers::BilinearMirror);
+            shader->uniform2f(LLShaderMgr::BLOOM_TEXEL_SIZE,
+                              1.0f / (F32)srcMip->getWidth(),
+                              1.0f / (F32)srcMip->getHeight());
+
+            mScreenTriangleVB->setBuffer();
+            mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+
+            bloom.mMips[i]->flush();
+            shader->unbind();
+        }
+    }
+
+    // ---- Cross-screen (star) filter ---------------------------------------
+    //
+    // Streaks every thresholded highlight, the way an etched glass filter
+    // diffracts any bright point in frame. Distinct from the lens flare
+    // starburst, which is locked to the sun and drawn procedurally around it.
+    //
+    // Split across the upsample chain on purpose: the streak input has to be
+    // read *before* the upsample walk mutates the mips, but the result has to
+    // be added *after* it, or the walk would smear the streaks back through
+    // the pyramid.
+    static LLCachedControl<F32> streak_strength_setting(gSavedSettings, "RenderCrossFilterStrength", 0.f);
+    static LLCachedControl<S32> cross_points(gSavedSettings, "RenderCrossFilterPoints", 4);
+    static LLCachedControl<F32> cross_angle(gSavedSettings, "RenderCrossFilterAngle", 0.f);
+    static LLCachedControl<F32> cross_length(gSavedSettings, "RenderCrossFilterLength", 1.f);
+    static LLCachedControl<F32> cross_falloff(gSavedSettings, "RenderCrossFilterFalloff", 1.5f);
+    static LLCachedControl<F32> cross_chromatic(gSavedSettings, "RenderCrossFilterChromatic", 0.f);
+
+    // Streaks ride the bloom pyramid and are scaled by bloom strength where
+    // they are composited, so at bloom strength 0 they are invisible even while
+    // halation keeps the pyramid running, and the twelve-draw chain is skipped.
+    const F32  streak_strength = (no_post || bloom_strength() <= 0.f)
+                               ? 0.f
+                               : llclamp(streak_strength_setting(), 0.f, CROSS_FILTER_MAX_STRENGTH);
+    const bool streaks_on      = (streak_strength > 0.f) && gCrossFilterProgram.isComplete();
+
+    if (streaks_on)
+    {
+        // Streak from mip 0, which at this point in the pass still holds the
+        // raw thresholded extract: the downsample chain writes mips 1 and up
+        // and leaves mip 0 untouched, so it is the sharpest and cleanest
+        // "which pixels are bright" answer available. Not a lower mip to save
+        // fill: mip 1 is a 13-tap downsample, so the highlight being streaked
+        // is already a blob before the streak starts, and a streak can be no
+        // thinner than the point it is drawn from.
+        //
+        // Cost scales with RenderBloomResolutionScale, which sizes the whole
+        // pyramid -- lowering it makes the streaks cheaper and softer together.
+        //
+        // Twelve passes at four arms is a lot of fill at full resolution, and
+        // quartering the area is the cheapest lever that does not touch arm
+        // count or reach. The source stays mip 0, so the *point* being streaked
+        // is still the sharp extract rather than a pre-blurred mip -- what is
+        // lost is arm resolution, not arm origin.
+        //
+        // The first pass gets a proper box downsample for free: a half-res texel
+        // centre lands exactly on the corner between two full-res texels, so the
+        // bilinear fetch averages the 2x2 group rather than point-sampling it.
+        const U32 streak_w = llmax(1u, bloom.mMips[0]->getWidth() / 2);
+        const U32 streak_h = llmax(1u, bloom.mMips[0]->getHeight() / 2);
+
+        // Three buffers, not two: each arm needs its own ping-pong chain, and
+        // the arms have to accumulate somewhere that is neither the chain's
+        // scratch nor its source. Accumulating straight into bloomMip[0] would
+        // work for the first arm and then feed the second arm its own output.
+        //
+        // All three from the pool, RGBA16F as the HDR scene they streak: the
+        // chain's two for the chain alone, and the sum from the caller's scope
+        // until colorCorrect has composited it. Each pass reads one texture and
+        // writes another, so no read waits on a barrier.
+        const ALRenderTargetDesc streak_desc{ .width = streak_w, .height = streak_h, .color = { GL_RGBA16F } };
+        ALTransientTargets       chain(mTransientTargets);
+        LLRenderTarget*          scratch_a = chain.acquire(streak_desc, "bloom.cross.a");
+        LLRenderTarget*          scratch_b = chain.acquire(streak_desc, "bloom.cross.b");
+        LLRenderTarget*          sum       = scope.acquire(streak_desc, "bloom.cross.sum");
+
+        if (scratch_a && scratch_b && sum)
+        {
+            const F32 angle_rad = llclamp(cross_angle(), 0.f, 360.f) * DEG_TO_RAD;
+            const S32 arms      = llclamp(cross_points(), 2, 12);
+
+            gCrossFilterProgram.bind();
+
+            // Base step in texels of the streak target, near 1 by design: it
+            // multiplies every offset, so at 2 the chain lands on even texels
+            // only and real gaps open between them. Reach comes from the three
+            // quadrupling passes (0..63 texels), not from scaling this up.
+            gCrossFilterProgram.uniform1f(LLShaderMgr::CROSS_LENGTH, llclamp(cross_length(), 0.25f, 2.f));
+
+            // Falloff is authored as a 0..1.5 tightness and converted here to
+            // the exponential base the shader wants, rather than exposing the
+            // base: weights are pow(base, -step_index) and step_index reaches
+            // 63 across the chain, so a base of 1.5 attenuates the far taps by
+            // 1e-11 and everything usable lives between 1.0 and roughly 1.1.
+            // This maps the whole slider onto that band: the value is how many
+            // e-folds of brightness are lost between the core and the tip of
+            // an arm, over six.
+            const F32 tightness = llclamp(cross_falloff(), 0.1f, 3.f);
+            // The chain's exact reach, TAPS^3 - 1, derived from the same constant
+            // the shader compiles against -- see CROSS_FILTER_TAPS.
+            const F32 max_step  = (F32)(CROSS_FILTER_TAPS * CROSS_FILTER_TAPS * CROSS_FILTER_TAPS - 1);
+            gCrossFilterProgram.uniform1f(LLShaderMgr::CROSS_FALLOFF, expf(tightness * 6.f / max_step));
+            gCrossFilterProgram.uniform1f(LLShaderMgr::CROSS_CHROMATIC, llclamp(cross_chromatic(), 0.f, 1.f));
+
+            // One three-pass chain per arm, each strictly one-sided.
+            //
+            // Streaking every direction in a single pass is what produced the
+            // spikes: a tap could run forward in one pass and backward in the
+            // next, so net offsets became +/-i +/-4j +/-16k with independent
+            // signs and their weights tracked how far the path travelled rather
+            // than where it ended. Per-arm chains restore the base-4 tiling the
+            // whole construction depends on.
+            for (S32 arm = 0; arm < arms; ++arm)
+            {
+                const F32 theta = angle_rad + (2.f * F_PI * (F32)arm) / (F32)arms;
+                const F32 dir_x = cosf(theta);
+                const F32 dir_y = sinf(theta);
+                gCrossFilterProgram.uniform2f(LLShaderMgr::CROSS_DIR, dir_x, dir_y);
+
+                // Pass 0 reads mip 0; passes 1 and 2 read the pass before.
+                LLRenderTarget* sources[3]      = { bloom.mMips[0], scratch_a, scratch_b };
+                LLRenderTarget* destinations[3] = { scratch_a, scratch_b, sum };
+                const F32       scales[3]       = { 1.f, (F32)CROSS_FILTER_TAPS,
+                                                    (F32)(CROSS_FILTER_TAPS * CROSS_FILTER_TAPS) };
+
+                auto streak_pass = [&](S32 pass)
+                {
+                    LLRenderTarget* src = sources[pass];
+
+                    // The sampler's edge clamp keeps every tap on the source.
+                    gCrossFilterProgram.bindTexture(LLShaderMgr::DIFFUSE_MAP, src, ALSamplers::BilinearClamp);
+
+                    // Always the *streak target's* texel, never the source's.
+                    // The base-4 tiling only holds if every pass steps in the
+                    // same unit, and pass 0 reads a full-resolution mip while
+                    // the rest read half-resolution scratch -- using each
+                    // source's own texel would double the stride midway through
+                    // the chain and break the tiling that the whole
+                    // construction depends on.
+                    gCrossFilterProgram.uniform2f(LLShaderMgr::CROSS_TEXEL,
+                                                  1.f / (F32)streak_w,
+                                                  1.f / (F32)streak_h);
+                    gCrossFilterProgram.uniform1f(LLShaderMgr::CROSS_PASS_SCALE, scales[pass]);
+
+                    mScreenTriangleVB->setBuffer();
+                    mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+                };
+
+                // Two scratch passes overwrite; blending stays off. No clear:
+                // the fullscreen triangle writes every texel of the target with
+                // blending disabled, whatever the pool's target held before.
+                {
+                    LLGLDisable blend(GL_BLEND);
+                    for (S32 pass = 0; pass < 2; ++pass)
+                    {
+                        destinations[pass]->bindTarget();
+                        streak_pass(pass);
+                        destinations[pass]->flush();
+                    }
+                }
+
+                // The arm's last pass adds into the shared accumulator -- except
+                // the first, which overwrites it. The fullscreen triangle covers
+                // every texel, so arm 0 establishes the buffer and a clear would
+                // be the same redundant fill the scratch passes avoid. It does
+                // couple correctness to the first iteration running, which holds
+                // because `arms` is clamped to at least 2 above.
+                {
+                    LLGLState blend(GL_BLEND, arm > 0);
+                    gGL.setSceneBlendType(LLRender::BT_ADD);
+
+                    sum->bindTarget();
+                    streak_pass(2);
+                    sum->flush();
+
+                    gGL.setSceneBlendType(LLRender::BT_ALPHA);
+                }
+            }
+
+            gCrossFilterProgram.unbind();
+
+            bloom.mStreaks = sum;
+        }
+    }
+
+    // Upsample chain: mip[i] -> mip[i-1] with additive blend. Walks from the
+    // smallest mip back up to mip 0, leaving the final bloom in mBloomMip[0].
+    {
+        LLGLEnable blend(GL_BLEND);
+        gGL.setSceneBlendType(LLRender::BT_ADD);
+
+        gBloomUpsampleProgram.bind();
+        gBloomUpsampleProgram.uniform1f(LLShaderMgr::BLOOM_SCATTER, llmax(bloom_scatter(), 0.0f));
+
+        for (S32 i = (S32)bloom.mMipCount - 1; i > 0; --i)
+        {
+            LLRenderTarget* srcMip = bloom.mMips[i];
+            LLRenderTarget* dstMip = bloom.mMips[i - 1];
+
+            dstMip->bindTarget();
+
+            gBloomUpsampleProgram.bindTexture(LLShaderMgr::DIFFUSE_MAP, srcMip, ALSamplers::BilinearMirror);
+            gBloomUpsampleProgram.uniform2f(LLShaderMgr::BLOOM_TEXEL_SIZE,
+                                            1.0f / (F32)srcMip->getWidth(),
+                                            1.0f / (F32)srcMip->getHeight());
+
+            mScreenTriangleVB->setBuffer();
+            mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+
+            dstMip->flush();
+        }
+
+        gBloomUpsampleProgram.unbind();
+        gGL.setSceneBlendType(LLRender::BT_ALPHA);
+    }
+
+    // The summed arms stay in their own target. colorCorrect samples them
+    // alongside the pyramid, so there is no composite pass here to write them
+    // into mip 0.
+    return bloom;
+}
+
+// Composite the bloom pyramid (mBloomMip[0]) additively into the pre-tonemap
+// scene buffer. Halation rides in the alpha channel and is tinted at composite.
+// The main render path folds this into colorCorrectF (BLOOM_COMPOSITE). This
+// function has never had a caller anywhere in the tree; it is kept as a
+// standalone equivalent, but note it is no longer equivalent -- cross-filter
+// streaks are composited only in colorCorrectF, so this path would drop them.
+void LLPipeline::compositeBloomHDR(LLRenderTarget* scene, const Bloom& bloom)
+{
+    LL_PROFILE_GPU_ZONE("bloom hdr composite");
+
+    if (bloom.mMipCount < 3 || !gBloomCompositeProgram.isComplete())
+    {
+        return;
+    }
+
+    static LLCachedControl<F32> bloom_strength(gSavedSettings, "RenderBloomStrength", 0.325f);
+    static LLCachedControl<F32> halation_strength(gSavedSettings, "RenderBloomHalationStrength", 0.0f);
+    static LLCachedControl<LLColor3> halation_tint(gSavedSettings, "RenderBloomHalationTint", LLColor3(1.0f, 0.35f, 0.15f));
+
+    LLGLDepthTest depth(GL_FALSE);
+    LLGLDisable cull(GL_CULL_FACE);
+    LLGLEnable blend(GL_BLEND);
+    gGL.setSceneBlendType(LLRender::BT_ADD);
+
+    scene->bindTarget();
+
+    gBloomCompositeProgram.bind();
+    gBloomCompositeProgram.bindTexture(LLShaderMgr::BLOOM_SAMPLER, bloom.mMips[0], ALSamplers::BilinearMirror);
+    gBloomCompositeProgram.uniform1f(LLShaderMgr::BLOOM_STRENGTH, llmax(bloom_strength(), 0.0f));
+    gBloomCompositeProgram.uniform1f(LLShaderMgr::HALATION_STRENGTH, llmax(halation_strength(), 0.0f));
+    const LLColor3& tint = halation_tint();
+    gBloomCompositeProgram.uniform3f(LLShaderMgr::HALATION_TINT, tint.mV[0], tint.mV[1], tint.mV[2]);
+
+    mScreenTriangleVB->setBuffer();
+    mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+
+    gBloomCompositeProgram.unbind();
+
+    scene->flush();
+
+    gGL.setSceneBlendType(LLRender::BT_ALPHA);
+}
+
+bool LLPipeline::applyCAS(LLRenderTarget* src, LLRenderTarget* dst)
+{
+    static LLCachedControl<F32> cas_sharpness(gSavedSettings, "RenderCASSharpness", 0.4f);
+    LL_PROFILE_GPU_ZONE("cas");
+    if (cas_sharpness == 0.0f || !gCASProgram.isComplete())
+    {
+        return false;
+    }
+
+    // Bind setup:
+    dst->bindTarget();
+
+    gCASProgram.bind();
+
+    {
+        varAU4(const0);
+        varAU4(const1);
+        CasSetup(const0, const1,
+            cas_sharpness(),             // Sharpness tuning knob (0.0 to 1.0).
+            (AF1)src->getWidth(), (AF1)src->getHeight(),  // Input size.
+            (AF1)dst->getWidth(), (AF1)dst->getHeight()); // Output size.
+
+        gCASProgram.uniform4uiv(LLShaderMgr::CAS_PARAM_0, 1, const0);
+        gCASProgram.uniform4uiv(LLShaderMgr::CAS_PARAM_1, 1, const1);
+
+        gCASProgram.uniform2f(LLShaderMgr::OUT_SCREEN_RES, (AF1)dst->getWidth(), (AF1)dst->getHeight());
+    }
+
+    gCASProgram.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, src, ALSamplers::PointMirror);
+
+    // Draw
+    gPipeline.mScreenTriangleVB->setBuffer();
+    gPipeline.mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+
+    gCASProgram.unbind();
+
+    dst->flush();
+    return true;
+}
+
+bool LLPipeline::applyFXAA(LLRenderTarget* src, LLRenderTarget* dst)
+{
+    LL_PROFILE_GPU_ZONE("FXAA");
     {
         llassert(!gCubeSnapshot);
-        bool multisample = RenderFSAASamples > 1 && mPostHelperMap.isComplete();
-        LLGLSLShader* shader = &gGlowCombineProgram;
+        bool multisample = mResourceInputs.mFSAAType == 1 && gFXAAProgram[0].isComplete();
+        if (!multisample)
+        {
+            return false;
+        }
 
-        S32 width = dst->getWidth();
-        S32 height = dst->getHeight();
-
-        // Present everything.
-        if (multisample)
         {
             LL_PROFILE_GPU_ZONE("aa");
-            // bake out texture2D with RGBL for FXAA shader
-            mPostHelperMap.bindTarget();
-
-            shader = &gGlowCombineFXAAProgram;
-            shader->bind();
-
-            S32 channel = shader->enableTexture(LLShaderMgr::DEFERRED_DIFFUSE, src->getUsage());
-            if (channel > -1)
-            {
-                src->bindTexture(0, channel, LLTexUnit::TFO_BILINEAR);
-            }
-
-            {
-                LLGLDepthTest depth_test(GL_TRUE, GL_TRUE, GL_ALWAYS);
-                mScreenTriangleVB->setBuffer();
-                mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-            }
-
-            shader->disableTexture(LLShaderMgr::DEFERRED_DIFFUSE, src->getUsage());
-            shader->unbind();
-
-            mPostHelperMap.flush();
+            S32 width = dst->getWidth();
+            S32 height = dst->getHeight();
 
             dst->bindTarget();
 
-            U32 fsaa_quality = 0;
-            switch (RenderFSAASamples)
-            {
-            case 2:
-                fsaa_quality = 0;
-                break;
-            case 4:
-                fsaa_quality = 1;
-                break;
-            default:
-            case 8:
-                fsaa_quality = 2;
-                break;
-            case 16:
-                fsaa_quality = 3;
-                break;
-            }
-            shader = &gFXAAProgram[fsaa_quality];
+            static LLCachedControl<U32> aa_quality(gSavedSettings, "RenderFSAASamples", 0U);
+            U32 fsaa_quality = std::clamp(aa_quality(), 0U, 3U);
+
+            LLGLSLShader* shader = &gFXAAProgram[fsaa_quality];
             shader->bind();
 
-            channel = shader->enableTexture(LLShaderMgr::DIFFUSE_MAP, mPostHelperMap.getUsage());
+            // Straight from the source, with no luma baked into an intermediate first: FXAA computes
+            // each tap's luma from its colour (FXAA_LUMA_FROM_RGB), so it reads the post chain's
+            // target at that target's precision, RGB10_A2 under HDR.
+            S32 channel = shader->enableTexture(LLShaderMgr::DIFFUSE_MAP);
             if (channel > -1)
             {
-                mPostHelperMap.bindTexture(0, channel, LLTexUnit::TFO_BILINEAR);
+                src->bindTexture(0, channel, ALSamplers::BilinearMirror);
             }
 
-            F32 scale_x = (F32)width / mPostHelperMap.getWidth();
-            F32 scale_y = (F32)height / mPostHelperMap.getHeight();
+            // The destination is an FBO; bindTarget already set its viewport.
+            // Forcing the full world-view viewport here makes RenderResolutionDivisor
+            // write only the lower-left fraction of the reduced-size target.
+
+            F32 scale_x = (F32)width / src->getWidth();
+            F32 scale_y = (F32)height / src->getHeight();
             shader->uniform2f(LLShaderMgr::FXAA_TC_SCALE, scale_x, scale_y);
             shader->uniform2f(LLShaderMgr::FXAA_RCP_SCREEN_RES, 1.f / width * scale_x, 1.f / height * scale_y);
             shader->uniform4f(LLShaderMgr::FXAA_RCP_FRAME_OPT, -0.5f / width * scale_x, -0.5f / height * scale_y,
@@ -7293,7 +10082,7 @@ void LLPipeline::applyFXAA(LLRenderTarget* src, LLRenderTarget* dst)
             {
                 LLGLDepthTest depth_test(GL_TRUE, GL_TRUE, GL_ALWAYS);
                 S32 depth_channel = shader->getTextureChannel(LLShaderMgr::DEFERRED_DEPTH);
-                gGL.getTexUnit(depth_channel)->bind(&mRT->deferredScreen, true);
+                gGL.getTextureSlot(depth_channel)->bind(&mRT->deferredScreen, true);
 
                 mScreenTriangleVB->setBuffer();
                 mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
@@ -7302,37 +10091,223 @@ void LLPipeline::applyFXAA(LLRenderTarget* src, LLRenderTarget* dst)
             shader->unbind();
             dst->flush();
         }
-        else {
-            copyRenderTarget(src, dst);
+    }
+    return true;
+}
+
+LLPipeline::SMAATargets LLPipeline::generateSMAABuffers(LLRenderTarget* src, ALTransientTargets& scope)
+{
+    llassert(!gCubeSnapshot);
+    SMAATargets smaa;
+    if (mResourceInputs.mFSAAType != 2 || !gSMAAEdgeDetectProgram[0].isComplete())
+    {
+        return smaa;
+    }
+
+    // Both from the caller's scope until the neighbourhood blend has read the weights, the weights over the edges'
+    // stencil where the plan shares it. Each is cleared below before it is drawn.
+    smaa.mEdges = acquireResource(scope, ALRenderResourcePlan::Id::SMAAEdges);
+    smaa.mBlend = smaa.mEdges ? acquireResource(scope, ALRenderResourcePlan::Id::SMAABlend, {}, smaa.mEdges) : nullptr;
+    const bool multisample = smaa.mEdges && smaa.mBlend;
+
+    // Present everything.
+    if (multisample)
+    {
+        LL_PROFILE_GPU_ZONE("SMAA Edge");
+        static LLCachedControl<U32> aa_quality(gSavedSettings, "RenderFSAASamples", 0U);
+        U32 fsaa_quality = std::clamp(aa_quality(), 0U, 3U);
+
+        S32 width = src->getWidth();
+        S32 height = src->getHeight();
+
+        float rt_metrics[] = { 1.f / width, 1.f / height, (float)width, (float)height };
+
+        LLGLDepthTest depth(GL_FALSE, GL_FALSE);
+
+        static LLCachedControl<bool> use_sample(gSavedSettings, "RenderSMAAUseSample", false);
+        const bool use_predication = shaderInputs().mLocal.mSMAAPredication;
+        // Stencil optimization requires all three passes to share the same stencil attachment.
+        bool use_stencil = mResourceInputs.mSMAAStencil && smaa.mEdges->hasStencil() && smaa.mBlend->hasStencil();
+        {
+            // Bind setup:
+            LLRenderTarget& dest = *smaa.mEdges;
+            LLGLSLShader& edge_shader = gSMAAEdgeDetectProgram[fsaa_quality];
+
+            dest.bindTarget();
+            if (use_stencil)
+            {
+                // The stencil clear writes only the bits the stencil write mask allows.
+                gGL.setStencilMask(0xFF);
+            }
+            dest.clear(use_stencil ? (GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT) : GL_COLOR_BUFFER_BIT);
+
+            edge_shader.bind();
+            edge_shader.uniform4fv(LLShaderMgr::SMAA_RT_METRICS, 1, rt_metrics);
+
+            S32 channel = edge_shader.enableTexture(LLShaderMgr::DEFERRED_DIFFUSE);
+            if (channel > -1)
+            {
+                if (!use_sample)
+                {
+                    src->bindTexture(0, channel, ALSamplers::BilinearClamp);
+                }
+                else
+                {
+                    gGL.getTextureSlot(channel)->bindManual(ALTextureSlot::TT_TEXTURE, mSMAASampleMap,
+                                                        gGL.getSampler(ALSamplers::BilinearClamp));
+                }
+            }
+
+            S32 pred_channel = -1;
+            if (use_predication)
+            {
+                pred_channel = edge_shader.enableTexture(LLShaderMgr::SMAA_PREDICATION_TEX);
+                if (pred_channel > -1)
+                {
+                    gGL.getTextureSlot(pred_channel)->bind(&mRT->deferredScreen, true,
+                                                       gGL.getSampler(ALSamplers::PointClamp));
+                }
+                static LLCachedControl<F32> pred_threshold(gSavedSettings, "RenderSMAAPredicationThreshold", 0.01f);
+                static LLCachedControl<F32> pred_scale(gSavedSettings, "RenderSMAAPredicationScale", 2.f);
+                static LLCachedControl<F32> pred_strength(gSavedSettings, "RenderSMAAPredicationStrength", 0.4f);
+                edge_shader.uniform1f(LLShaderMgr::SMAA_PREDICATION_THRESHOLD, pred_threshold);
+                edge_shader.uniform1f(LLShaderMgr::SMAA_PREDICATION_SCALE, llclamp((F32)pred_scale, 1.f, 5.f));
+                edge_shader.uniform1f(LLShaderMgr::SMAA_PREDICATION_STRENGTH, llclamp((F32)pred_strength, 0.f, 1.f));
+            }
+
+            {
+                // Marks the edges the pass finds, for the blend pass to keep to; the scope puts the stencil state back.
+                std::optional<ALGLStencil> mark_edges;
+                if (use_stencil)
+                {
+                    mark_edges.emplace(GL_ALWAYS, 1, 0xFFu, GL_KEEP, GL_KEEP, GL_REPLACE, 0xFFu);
+                }
+                mScreenTriangleVB->setBuffer();
+                mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+            }
+
+            edge_shader.unbind();
+            dest.flush();
+
+            gGL.getTextureSlot(channel)->unbindFast();
+            if (pred_channel > -1)
+            {
+                gGL.getTextureSlot(pred_channel)->unbindFast();
+            }
+        }
+
+        {
+            // Bind setup:
+            LLRenderTarget& dest = *smaa.mBlend;
+            LLGLSLShader& blend_weights_shader = gSMAABlendWeightsProgram[fsaa_quality];
+
+            dest.bindTarget();
+            // Preserve the stencil mask written by the edge-detect pass.
+            dest.clear(GL_COLOR_BUFFER_BIT);
+
+            blend_weights_shader.bind();
+            blend_weights_shader.uniform4fv(LLShaderMgr::SMAA_RT_METRICS, 1, rt_metrics);
+
+            S32 edge_tex_channel = blend_weights_shader.enableTexture(LLShaderMgr::SMAA_EDGE_TEX);
+            if (edge_tex_channel > -1)
+            {
+                smaa.mEdges->bindTexture(0, edge_tex_channel, ALSamplers::BilinearClamp);
+            }
+            S32 area_tex_channel = blend_weights_shader.enableTexture(LLShaderMgr::SMAA_AREA_TEX);
+            if (area_tex_channel > -1)
+            {
+                gGL.getTextureSlot(area_tex_channel)->bindManual(ALTextureSlot::TT_TEXTURE, mSMAAAreaMap,
+                                                             gGL.getSampler(ALSamplers::BilinearClamp));
+            }
+            S32 search_tex_channel = blend_weights_shader.enableTexture(LLShaderMgr::SMAA_SEARCH_TEX);
+            if (search_tex_channel > -1)
+            {
+                gGL.getTextureSlot(search_tex_channel)->bindManual(ALTextureSlot::TT_TEXTURE, mSMAASearchMap,
+                                                               gGL.getSampler(ALSamplers::BilinearClamp));
+            }
+
+            {
+                // Only on the edges the edge pass marked, writing none.
+                std::optional<ALGLStencil> on_edges;
+                if (use_stencil)
+                {
+                    on_edges.emplace(GL_EQUAL, 1, 0xFFu, GL_KEEP, GL_KEEP, GL_KEEP, 0u);
+                }
+                mScreenTriangleVB->setBuffer();
+                mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+            }
+            blend_weights_shader.unbind();
+            dest.flush();
+            gGL.getTextureSlot(edge_tex_channel)->unbindFast();
+            gGL.getTextureSlot(area_tex_channel)->unbindFast();
+            gGL.getTextureSlot(search_tex_channel)->unbindFast();
         }
     }
+    return multisample ? smaa : SMAATargets{};
 }
 
-void LLPipeline::copyRenderTarget(LLRenderTarget* src, LLRenderTarget* dst)
+bool LLPipeline::applySMAA(LLRenderTarget* src, LLRenderTarget* dst, const SMAATargets& smaa)
 {
-
-    LL_PROFILE_GPU_ZONE("copyRenderTarget");
-    dst->bindTarget();
-
-    gDeferredPostNoDoFProgram.bind();
-
-    gDeferredPostNoDoFProgram.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, src);
-    gDeferredPostNoDoFProgram.bindTexture(LLShaderMgr::DEFERRED_DEPTH, &mRT->deferredScreen, true);
-
+    LL_PROFILE_GPU_ZONE("SMAA");
+    llassert(!gCubeSnapshot);
+    if (!smaa.mBlend)
     {
-        mScreenTriangleVB->setBuffer();
-        mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+        return false;
     }
 
-    gDeferredPostNoDoFProgram.unbind();
+    {
+        static LLCachedControl<U32> aa_quality(gSavedSettings, "RenderFSAASamples", 0U);
+        U32 fsaa_quality = std::clamp(aa_quality(), 0U, 3U);
 
-    dst->flush();
+        S32 width = src->getWidth();
+        S32 height = src->getHeight();
+
+        float rt_metrics[] = { 1.f / width, 1.f / height, (float)width, (float)height };
+
+        LLGLDepthTest    depth(GL_FALSE, GL_FALSE);
+
+        static LLCachedControl<bool> use_sample(gSavedSettings, "RenderSMAAUseSample", false);
+
+        {
+            // Bind setup:
+            LLRenderTarget* bound_target = dst;
+            LLGLSLShader& blend_shader = gSMAANeighborhoodBlendProgram[fsaa_quality];
+
+            bound_target->bindTarget();
+            bound_target->clear(GL_COLOR_BUFFER_BIT);
+
+            blend_shader.bind();
+            blend_shader.uniform4fv(LLShaderMgr::SMAA_RT_METRICS, 1, rt_metrics);
+
+            S32 diffuse_channel = blend_shader.enableTexture(LLShaderMgr::DEFERRED_DIFFUSE);
+            if(diffuse_channel > -1)
+            {
+                src->bindTexture(0, diffuse_channel, ALSamplers::BilinearClamp);
+            }
+
+            S32 blend_channel = blend_shader.enableTexture(LLShaderMgr::SMAA_BLEND_TEX);
+            if (blend_channel > -1)
+            {
+                smaa.mBlend->bindTexture(0, blend_channel, ALSamplers::BilinearMirror);
+            }
+
+            mScreenTriangleVB->setBuffer();
+            mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+
+            bound_target->flush();
+            blend_shader.unbind();
+            gGL.getTextureSlot(diffuse_channel)->unbindFast();
+            gGL.getTextureSlot(blend_channel)->unbindFast();
+        }
+    }
+    return true;
 }
 
-void LLPipeline::combineGlow(LLRenderTarget* src, LLRenderTarget* dst)
+void LLPipeline::combineGlow(LLRenderTarget* src, LLRenderTarget* dst, LLRenderTarget* glow)
 {
-    // Go ahead and do our glow combine here in our destination.  We blit this later into the front buffer.
+    LL_PROFILE_GPU_ZONE("glow combine");
 
+    // Go ahead and do our glow combine here in our destination.  We blit this later into the front buffer.
     dst->bindTarget();
 
     {
@@ -7340,7 +10315,7 @@ void LLPipeline::combineGlow(LLRenderTarget* src, LLRenderTarget* dst)
         gGlowCombineProgram.bind();
 
         gGlowCombineProgram.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, src);
-        gGlowCombineProgram.bindTexture(LLShaderMgr::DEFERRED_EMISSIVE, &mGlow[1]);
+        gGlowCombineProgram.bindTexture(LLShaderMgr::DEFERRED_EMISSIVE, glow);
 
         mScreenTriangleVB->setBuffer();
         mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
@@ -7349,9 +10324,28 @@ void LLPipeline::combineGlow(LLRenderTarget* src, LLRenderTarget* dst)
     dst->flush();
 }
 
-void LLPipeline::renderDoF(LLRenderTarget* src, LLRenderTarget* dst)
+// Depth of field, run pre-tonemap on linear HDR, from mRT->screen into a target
+// of the screen's description from `scope`, which it returns; null where it does
+// not run.
+//
+// The two passes are a reduced-resolution gather blur, then a combine that mixes
+// the blur with the sharp scene by CoF. Both work the signed circle of
+// confusion out from the scene's depth wherever they read it
+// (dofCoFUtilF.glsl), so nothing carries it between them.
+//
+// The combine writes every channel, the scene's alpha as the scene holds it.
+// mRT->screen.a carries the legacy alpha-tagged prim glow, which bloomExtractF
+// reads in the HDR path and -- after colorCorrect passes alpha straight
+// through -- glowExtractF reads as its *only* live key in the non-HDR path, so
+// the defocused scene has to carry it exactly for every alpha contract in the
+// chain to hold.
+LLRenderTarget* LLPipeline::renderDoF(ALTransientTargets& scope)
 {
+    LL_PROFILE_GPU_ZONE("dof");
     {
+        static LLCachedControl<bool> RenderDepthOfFieldInEditMode(gSavedSettings, "RenderDepthOfFieldInEditMode", false);
+        static LLCachedControl<bool> RenderFocusPointLocked(gSavedSettings, "RenderFocusPointLocked", false);
+        static LLCachedControl<bool> RenderFocusPointFollowsPointer(gSavedSettings, "RenderFocusPointFollowsPointer", false);
         bool dof_enabled =
             (RenderDepthOfFieldInEditMode || !LLToolMgr::getInstance()->inBuildMode()) &&
             RenderDepthOfField &&
@@ -7361,8 +10355,45 @@ void LLPipeline::renderDoF(LLRenderTarget* src, LLRenderTarget* dst)
 
         if (dof_enabled)
         {
-            LL_PROFILE_GPU_ZONE("dof");
             LLGLDisable blend(GL_BLEND);
+
+            // The defocused scene, in the screen's own description, over the
+            // scene's depth, which neither pass tests or writes: from the
+            // caller's scope, until the frame is presented.
+            LLRenderTarget* out = acquireResource(scope, ALRenderResourcePlan::Id::MainScreen, "dof.out");
+
+            // The blur runs at CameraDoFResScale of the screen, in a target of
+            // exactly that size, for the effect alone: in bloom mip 0's format
+            // under HDR, R11F_G11F_B10F (RGBA16F with halation), and the post
+            // chain's RGBA8 without, which the gather fills with sqrt(colour)
+            // (DOF_SQRT_ENCODED), since 8-bit linear bands near black. It
+            // carries no alpha.
+            const bool hdr = hdrEnabled();
+            const std::optional<ALRenderTargetDesc>& blur_like =
+                mResourcePlan.desc(hdr ? ALRenderResourcePlan::bloomMip(ALRenderResourcePlan::Pack::Main, 0)
+                                       : ALRenderResourcePlan::Id::MainPostPong);
+            const F32 dof_scale  = llmin((F32)CameraDoFResScale, 1.f);
+            const U32 dof_width  = llmax(1u, (U32)(mRT->screen.getWidth() * dof_scale));
+            const U32 dof_height = llmax(1u, (U32)(mRT->screen.getHeight() * dof_scale));
+            std::optional<ALRenderTargetDesc> blur_desc;
+            if (blur_like)
+            {
+                blur_desc = ALRenderTargetDesc{ .width = dof_width, .height = dof_height, .color = { blur_like->color[0] } };
+            }
+            // Another scale is another description, and the blur at the last one is wanted no more: freed now, so a
+            // drag of the slider through its steps holds one blur at a time, not one a step until each is trimmed. One
+            // the plan has a resource of, as bloom level 0's at full scale, stays for that resource.
+            if (mDoFBlurDesc && mDoFBlurDesc != blur_desc && !mResourcePlan.describes(*mDoFBlurDesc))
+            {
+                mTransientTargets.trim(*mDoFBlurDesc);
+            }
+            mDoFBlurDesc = blur_desc;
+            ALTransientTargets dof(mTransientTargets);
+            LLRenderTarget*    blur = blur_desc ? dof.acquire(*blur_desc, "dof.blur") : nullptr;
+            if (!out || !blur)
+            {
+                return nullptr;
+            }
 
             // depth of field focal plane calculations
             static F32 current_distance = 16.f;
@@ -7371,7 +10402,7 @@ void LLPipeline::renderDoF(LLRenderTarget* src, LLRenderTarget* dst)
 
             LLVector3 focus_point;
             static LLVector3 last_focus_point{};
-            if (LLPipeline::RenderFocusPointLocked && !last_focus_point.isExactlyZero())
+            if (RenderFocusPointLocked && !last_focus_point.isExactlyZero())
             {
                 focus_point = last_focus_point;
             }
@@ -7393,7 +10424,7 @@ void LLPipeline::renderDoF(LLRenderTarget* src, LLRenderTarget* dst)
 
                 if (focus_point.isExactlyZero())
                 {
-                    if (LLViewerJoystick::getInstance()->getOverrideCamera() || LLPipeline::RenderFocusPointFollowsPointer)
+                    if (gAgent.isCameraExternallyDriven() || RenderFocusPointFollowsPointer)
                     { // focus on point under cursor
                         focus_point.set(gDebugRaycastIntersection.getF32ptr());
                     }
@@ -7402,7 +10433,7 @@ void LLPipeline::renderDoF(LLRenderTarget* src, LLRenderTarget* dst)
                         LLVector4a result;
                         result.clear();
 
-                        gViewerWindow->cursorIntersect(-1, -1, 512.f, NULL, -1, FALSE, FALSE, TRUE, TRUE, nullptr, nullptr, nullptr, &result);
+                        gViewerWindow->cursorIntersect(-1, -1, 512.f, nullptr, -1, false, false, true, true, nullptr, &result);
 
                         focus_point.set(result.getF32ptr());
                     }
@@ -7472,98 +10503,185 @@ void LLPipeline::renderDoF(LLRenderTarget* src, LLRenderTarget* dst)
             blur_constant /= 1000.f; // convert to meters for shader
             F32 magnification = focal_length / (subject_distance - focal_length);
 
-            { // build diffuse+bloom+CoF
-                mPostHelperMap.bindTarget();
+            // The circle of confusion's, which both passes work it out from.
+            const F32  tan_pixel_angle = tanf(1.f / LLDrawable::sCurPixelAngle);
+            const auto set_cof_uniforms = [&](LLGLSLShader& program)
+            {
+                program.bindDepthTexture(LLShaderMgr::DEFERRED_DEPTH, &mRT->deferredScreen, ALSamplers::PointMirror);
+                program.uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES, (GLfloat)mRT->screen.getWidth(), (GLfloat)mRT->screen.getHeight());
+                program.uniform1f(LLShaderMgr::DOF_FOCAL_DISTANCE, -subject_distance / 1000.f);
+                program.uniform1f(LLShaderMgr::DOF_BLUR_CONSTANT, blur_constant);
+                program.uniform1f(LLShaderMgr::DOF_TAN_PIXEL_ANGLE, tan_pixel_angle);
+                program.uniform1f(LLShaderMgr::DOF_MAGNIFICATION, magnification);
+                program.uniform1f(LLShaderMgr::DOF_MAX_COF, CameraMaxCoF);
+            };
 
-                gDeferredCoFProgram.bind();
+            // The fraction of the screen the blur covers, for the CoF arithmetic.
+            const F32 res_scale = llmin((F32)dof_width / (F32)mRT->screen.getWidth(),
+                                        (F32)dof_height / (F32)mRT->screen.getHeight());
 
-                gDeferredCoFProgram.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, src, LLTexUnit::TFO_POINT);
-                gDeferredCoFProgram.bindTexture(LLShaderMgr::DEFERRED_DEPTH, &mRT->deferredScreen, true);
+            { // gather blur at CameraDoFResScale into its own target, every texel of it
+                blur->bindTarget();
 
-                gDeferredCoFProgram.uniform1f(LLShaderMgr::DEFERRED_DEPTH_CUTOFF, RenderEdgeDepthCutoff);
-                gDeferredCoFProgram.uniform1f(LLShaderMgr::DEFERRED_NORM_CUTOFF, RenderEdgeNormCutoff);
-                gDeferredCoFProgram.uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES, dst->getWidth(), dst->getHeight());
-                gDeferredCoFProgram.uniform1f(LLShaderMgr::DOF_FOCAL_DISTANCE, -subject_distance / 1000.f);
-                gDeferredCoFProgram.uniform1f(LLShaderMgr::DOF_BLUR_CONSTANT, blur_constant);
-                gDeferredCoFProgram.uniform1f(LLShaderMgr::DOF_TAN_PIXEL_ANGLE, tanf(1.f / LLDrawable::sCurPixelAngle));
-                gDeferredCoFProgram.uniform1f(LLShaderMgr::DOF_MAGNIFICATION, magnification);
-                gDeferredCoFProgram.uniform1f(LLShaderMgr::DOF_MAX_COF, CameraMaxCoF);
-                gDeferredCoFProgram.uniform1f(LLShaderMgr::DOF_RES_SCALE, CameraDoFResScale);
+                static LLCachedControl<bool> RenderDepthOfFieldNearBlur(gSavedSettings, "RenderDepthOfFieldNearBlur", false);
 
-                mScreenTriangleVB->setBuffer();
-                mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-                gDeferredCoFProgram.unbind();
-                mPostHelperMap.flush();
-            }
+                // Shaped aperture, anamorphic deformation, optical vignetting,
+                // defocus fringing and the two aberrations all live in the
+                // innermost sample loop,
+                // so they are compiled out rather than branched over. One
+                // define covers them all: the shaped variant is bound only
+                // when at least one is actually doing something, and within it
+                // each gates on its own uniform the way the lens flare's
+                // sub-effects do. `shaped` below must stay in lockstep with
+                // the effects inside the shader's DOF_SHAPED block -- an
+                // effect missing from it is a dead control whenever it is the
+                // only one active.
+                static LLCachedControl<S32> bokeh_blades(gSavedSettings, "RenderBokehApertureBlades", 0);
+                static LLCachedControl<F32> bokeh_rotation(gSavedSettings, "RenderBokehApertureRotation", 0.f);
+                static LLCachedControl<F32> bokeh_curvature(gSavedSettings, "RenderBokehApertureCurvature", 0.f);
+                static LLCachedControl<F32> bokeh_anamorphic(gSavedSettings, "RenderBokehAnamorphicSqueeze", 1.f);
+                static LLCachedControl<F32> bokeh_cat_eye(gSavedSettings, "RenderBokehCatEyeAmount", 0.f);
+                static LLCachedControl<F32> bokeh_fringe(gSavedSettings, "RenderBokehFringeAmount", 0.f);
+                static LLCachedControl<LLColor3> bokeh_fringe_near(gSavedSettings, "RenderBokehFringeNearTint", LLColor3(1.f, 0.85f, 1.f));
+                static LLCachedControl<LLColor3> bokeh_fringe_far(gSavedSettings, "RenderBokehFringeFarTint", LLColor3(0.85f, 1.f, 0.9f));
+                static LLCachedControl<F32> bokeh_spherical(gSavedSettings, "RenderBokehSphericalAberration", 0.f);
+                static LLCachedControl<F32> bokeh_field(gSavedSettings, "RenderBokehFieldStretch", 0.f);
+                static LLCachedControl<F32> bokeh_field_falloff(gSavedSettings, "RenderBokehFieldFalloff", 2.f);
+                static LLCachedControl<F32> bokeh_coma(gSavedSettings, "RenderBokehComaAsymmetry", 0.f);
 
-            U32 dof_width = (U32)(mRT->screen.getWidth() * CameraDoFResScale);
-            U32 dof_height = (U32)(mRT->screen.getHeight() * CameraDoFResScale);
+                const S32 blades  = llclamp(bokeh_blades(), 0, 11);
+                const F32 cat_eye = llclamp(bokeh_cat_eye(), 0.f, 1.5f);
+                const F32 fringe  = llclamp(bokeh_fringe(), 0.f, 1.f);
+                const F32 squeeze = llclamp(bokeh_anamorphic(), 0.25f, 4.f);
+                const F32 spherical = llclamp(bokeh_spherical(), -1.f, 1.f);
+                const F32 field     = llclamp(bokeh_field(), -1.f, 1.f);
+                const F32 coma      = llclamp(bokeh_coma(), 0.f, 1.f);
+                const bool anamorphic = (squeeze < 0.999f) || (squeeze > 1.001f);
+                // Comatic asymmetry earns its place here even though it reads
+                // like a modifier: it biases the disc along the field
+                // direction, which exists whether or not anything stretched
+                // it, so it is a standalone effect rather than a shape control
+                // for the stretch. RenderBokehFieldFalloff genuinely is one and
+                // is deliberately absent.
+                const bool shaped = (blades >= 3) || (cat_eye > 0.f) || (fringe > 0.f) || anamorphic
+                                 || (spherical != 0.f) || (field != 0.f) || (coma > 0.f);
 
-            { // perform DoF sampling at half-res (preserve alpha channel)
-                src->bindTarget();
-                glViewport(0, 0, dof_width, dof_height);
+                LLGLSLShader& post_program = RenderDepthOfFieldNearBlur
+                    ? (shaped ? gDeferredPostProgramShaped : gDeferredPostProgram)
+                    : (shaped ? gDeferredPostProgramNoNearShaped : gDeferredPostProgramNoNear);
 
-                gGL.setColorMask(true, false);
-
-                LLGLSLShader& post_program = RenderDepthOfFieldNearBlur ? gDeferredPostProgram : gDeferredPostProgramNoNear;
+                // A gather or a combine that did not build would leave the blur, or the defocused scene the chain reads
+                // in the screen's place, as the pool holds it: the frame goes on in focus instead.
+                const LLGLSLShader& combine_program =
+                    RenderDepthOfFieldNearBlur ? gDeferredDoFCombineProgram : gDeferredDoFCombineProgramNoNear;
+                if (!post_program.isComplete() || !combine_program.isComplete())
+                {
+                    blur->flush();
+                    return nullptr;
+                }
 
                 post_program.bind();
-                post_program.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, &mPostHelperMap, LLTexUnit::TFO_POINT);
+                post_program.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, &mRT->screen, ALSamplers::PointMirror);
+                set_cof_uniforms(post_program);
 
-                post_program.uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES, dst->getWidth(), dst->getHeight());
-                post_program.uniform1f(LLShaderMgr::DOF_MAX_COF, CameraMaxCoF);
-                post_program.uniform1f(LLShaderMgr::DOF_RES_SCALE, CameraDoFResScale);
+                // Gather weighting. Defaults are a plain energy-conserving
+                // average plus a firefly ceiling; the highlight boost is
+                // opt-in. See the note above dofSample for why the old
+                // `0.25 + r+g+b` weight could not survive the move to linear.
+                static LLCachedControl<F32> bokeh_threshold(gSavedSettings, "RenderBokehHighlightThreshold", 0.f);
+                static LLCachedControl<F32> bokeh_gain(gSavedSettings, "RenderBokehHighlightGain", 0.f);
+                static LLCachedControl<F32> bokeh_clamp(gSavedSettings, "RenderBokehHighlightClamp", 64.f);
+                post_program.uniform1f(LLShaderMgr::BOKEH_HIGHLIGHT_THRESHOLD, llmax(bokeh_threshold(), 0.f));
+                post_program.uniform1f(LLShaderMgr::BOKEH_HIGHLIGHT_GAIN, llmax(bokeh_gain(), 0.f));
+                post_program.uniform1f(LLShaderMgr::BOKEH_HIGHLIGHT_CLAMP, llmax(bokeh_clamp(), 0.f));
+
+                // Shaped-aperture uniforms. Skipped entirely for the unshaped
+                // programs, where they are not in the linked binary anyway --
+                // the setters would no-op, but the sector bake would still run.
+                if (shaped)
+                {
+                    // A regular N-gon's inscribed radius at angle theta is
+                    //   cos(pi/N) / cos(mod(theta + rot, 2pi/N) - pi/N)
+                    // so the sector geometry is baked once here and the loop is
+                    // left with the single cosine it genuinely needs per sample.
+                    const F32 sides       = (F32)llmax(blades, 3);
+                    const F32 half_sector = F_PI / sides;
+                    post_program.uniform1i(LLShaderMgr::BOKEH_BLADES, blades);
+                    post_program.uniform1f(LLShaderMgr::BOKEH_APERTURE_ROTATION,
+                                           llclamp(bokeh_rotation(), 0.f, 360.f) * DEG_TO_RAD);
+                    post_program.uniform1f(LLShaderMgr::BOKEH_APERTURE_CURVATURE, llclamp(bokeh_curvature(), 0.f, 1.f));
+                    post_program.uniform3f(LLShaderMgr::BOKEH_APERTURE_CONST,
+                                           half_sector, 2.f * half_sector, cosf(half_sector));
+                    // Anamorphic stretch, sent area-preserving: the two axes
+                    // multiply to 1, so the slider changes the shape of the
+                    // blur without also changing how much of it there is.
+                    // Above 1 is taller than wide, the classic anamorphic oval;
+                    // below 1 is wider than tall.
+                    const F32 anam_root = sqrtf(squeeze);
+                    post_program.uniform2f(LLShaderMgr::BOKEH_ANAMORPHIC, 1.f / anam_root, anam_root);
+                    post_program.uniform1f(LLShaderMgr::BOKEH_CAT_EYE, cat_eye);
+                    post_program.uniform1f(LLShaderMgr::BOKEH_FRINGE_AMOUNT, fringe);
+                    post_program.uniform3fv(LLShaderMgr::BOKEH_FRINGE_NEAR_TINT, 1, bokeh_fringe_near().mV);
+                    post_program.uniform3fv(LLShaderMgr::BOKEH_FRINGE_FAR_TINT, 1, bokeh_fringe_far().mV);
+
+                    // Aberrations. Spherical goes up raw: the shader folds in
+                    // both the sign of the circle of confusion and the
+                    // blur-size fade, because both depend on the fragment
+                    // rather than on the frame.
+                    post_program.uniform1f(LLShaderMgr::BOKEH_SPHERICAL, spherical);
+                    post_program.uniform1f(LLShaderMgr::BOKEH_FIELD_STRETCH, field);
+                    post_program.uniform1f(LLShaderMgr::BOKEH_FIELD_FALLOFF,
+                                           llclamp(bokeh_field_falloff(), 1.f, 4.f));
+                    post_program.uniform1f(LLShaderMgr::BOKEH_COMA_ASYMMETRY, coma);
+                }
 
                 mScreenTriangleVB->setBuffer();
                 mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
 
                 post_program.unbind();
 
-                src->flush();
-                gGL.setColorMask(true, true);
+                blur->flush();
             }
 
-            { // combine result based on alpha
+            { // combine result based on CoF, into the defocused scene, every texel of it
+                static LLCachedControl<bool> RenderDepthOfFieldNearBlur(gSavedSettings, "RenderDepthOfFieldNearBlur", false);
+                LLGLSLShader& combine_program = RenderDepthOfFieldNearBlur ? gDeferredDoFCombineProgram : gDeferredDoFCombineProgramNoNear;
 
-                dst->bindTarget();
+                out->bindTarget();
 
-                glViewport(0, 0, dst->getWidth(), dst->getHeight());
-
-                gDeferredDoFCombineProgram.bind();
-                gDeferredDoFCombineProgram.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, src, LLTexUnit::TFO_POINT);
-                gDeferredDoFCombineProgram.bindTexture(LLShaderMgr::DEFERRED_LIGHT, &mPostHelperMap, LLTexUnit::TFO_POINT);
-
-                gDeferredDoFCombineProgram.uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES, dst->getWidth(), dst->getHeight());
-                gDeferredDoFCombineProgram.uniform1f(LLShaderMgr::DOF_MAX_COF, CameraMaxCoF);
-                gDeferredDoFCombineProgram.uniform1f(LLShaderMgr::DOF_RES_SCALE, CameraDoFResScale);
-                gDeferredDoFCombineProgram.uniform1f(LLShaderMgr::DOF_WIDTH, (dof_width - 1) / (F32)src->getWidth());
-                gDeferredDoFCombineProgram.uniform1f(LLShaderMgr::DOF_HEIGHT, (dof_height - 1) / (F32)src->getHeight());
+                combine_program.bind();
+                // The blur is smaller than the screen (CameraDoFResScale), so it
+                // is upsampled filtered: point sampling repeats its texels in an
+                // irregular pattern that shimmers as the CoF moves. Its target is
+                // exactly its size, so the edge clamp keeps every tap inside it.
+                combine_program.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, blur, ALSamplers::BilinearClamp);
+                combine_program.bindTexture(LLShaderMgr::DEFERRED_LIGHT, &mRT->screen, ALSamplers::PointMirror);
+                set_cof_uniforms(combine_program);
+                combine_program.uniform1f(LLShaderMgr::DOF_RES_SCALE, res_scale);
 
                 mScreenTriangleVB->setBuffer();
                 mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
 
-                gDeferredDoFCombineProgram.unbind();
+                combine_program.unbind();
 
-                dst->flush();
+                out->flush();
             }
-        }
-        else
-        {
-            copyRenderTarget(src, dst);
+            return out;
         }
     }
+    return nullptr;
 }
 
 void LLPipeline::renderFinalize()
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
+    LL_PROFILE_GPU_ZONE("renderFinalize");
+
     llassert(!gCubeSnapshot);
     LLVertexBuffer::unbind();
     LLGLState::checkStates();
 
     assertInitialized();
-
-    LL_RECORD_BLOCK_TIME(FTM_RENDER_BLOOM);
-    LL_PROFILE_GPU_ZONE("renderFinalize");
 
     gGL.color4f(1, 1, 1, 1);
     LLGLDepthTest depth(GL_FALSE);
@@ -7573,98 +10691,580 @@ void LLPipeline::renderFinalize()
     enableLightsFullbright();
 
     gGL.setColorMask(true, true);
-    glClearColor(0, 0, 0, 0);
+    gGL.setClearColor(LLColor4::transparent);
 
+    const bool hdr = hdrEnabled();
 
-    copyScreenSpaceReflections(&mRT->screen, &mSceneMap);
+    // A cutout frame measures nothing and leaves nothing behind. It is mostly
+    // empty, so metering it would brighten the subject, and the next live frame
+    // would reflect and meter a world with everything but the subject cut out.
+    // The last live frame's exposure serves, as it does for the scopes.
+    //
+    // Everything that spreads past a pixel is left out as well -- depth of
+    // field, bloom, glow, anti-aliasing and sharpening -- since each carries
+    // the subject's edge into what is to be left empty, where the coverage
+    // written after the frame (copyCutoutCoverageToAlpha) knows nothing of it.
+    // Edges come from rendering the cutout larger and averaging it down.
+    const bool cutout = sCutoutRender;
 
-    generateLuminance(&mRT->screen, &mLuminanceMap);
-
-    generateExposure(&mLuminanceMap, &mExposureMap);
-
-    static LLCachedControl<bool> use_linden_gamma(gSavedSettings, "RenderLindenGamma", false);
-    if (use_linden_gamma)
+    if (hdr && !cutout)
     {
-        gammaCorrect(&mRT->screen, &mPostMap);
+        copyScreenSpaceReflections(&mRT->screen, &mSceneMap);
+
+        generateLuminance(&mRT->screen, &mLuminanceMap);
+
+        generateExposure(&mLuminanceMap, &mExposureMap);
     }
-    else
+
+    // Lens flare sun state (see lensFlareStateF.glsl), in both HDR paths.
+    generateLensFlareState(&mRT->screen);
+
+    // Read any pending scene probe here, while the buffer still holds linear
+    // radiance and is still sharp. One line later it has been white balanced,
+    // graded and tonemapped, and a sample taken then would describe the grade
+    // rather than the scene -- which is no use to a tool whose whole job is to
+    // decide what the grade should be. It has to precede DoF for the same
+    // reason: a sample from a defocused pixel describes the blur, not the scene.
+    // Nor from a cutout, which describes one subject on nothing.
+    if (!cutout)
     {
-        if (mALRenderUtil->getSharpenMethod() != ALRenderUtil::SHARPEN_NONE)
+        serviceScenePixelProbe(&mRT->screen);
+    }
+
+    // Depth of field, from mRT->screen into a target of the pool's, which the
+    // rest of the chain reads in its place: the screen keeps the scene as it
+    // was, for the reflections to trace next frame.
+    //
+    // Ahead of both the tonemapper and bloom. Pre-tonemap because gathering
+    // over display-space values is gathering over already-compressed
+    // highlights, which is why stock bokeh reads flat and why postDeferredF
+    // carried a weighting hack to fake the pop back. Pre-bloom because that is
+    // the optical order -- defocus happens at the aperture, veiling glare in
+    // the glass after it -- so a defocused highlight blooms as a soft disc
+    // instead of a sharp core floating on a blurred background.
+    //
+    // The residual, worth knowing before chasing it: the legacy alpha-tagged
+    // glow term reads the sharp glow tag over blurred RGB, so a defocused
+    // glowing prim's alpha-glow contribution hugs its sharp silhouette. The
+    // RGB-threshold term, which dominates in HDR, follows the blur correctly.
+    // If that reads badly in world, swapping this block with generateBloomHDR
+    // below restores bloom-first, at the cost of sharp bloom cores on
+    // defocused lights.
+    //
+    // SSR, luminance and exposure stay above deliberately: reflections keep
+    // their detail, and a blur conserves mean energy so metering is unaffected.
+    //
+    // The defocused scene, what the bloom makes for colorCorrect and the post
+    // chain's targets are all held until the frame is presented.
+    ALTransientTargets post(mTransientTargets);
+    LLRenderTarget*    scene = &mRT->screen;
+    static LLCachedControl<bool> RenderDepthOfFieldInEditMode(gSavedSettings, "RenderDepthOfFieldInEditMode", false);
+    if (RenderDepthOfField && (RenderDepthOfFieldInEditMode || !LLToolMgr::getInstance()->inBuildMode()) && !gCubeSnapshot && !cutout)
+    {
+        if (LLRenderTarget* defocused = renderDoF(post))
         {
-            mALRenderUtil->renderTonemap(&mRT->screen, &mExposureMap, &mRT->deferredLight);
-            mALRenderUtil->renderSharpen(&mRT->deferredLight, &mRT->screen);
-            mALRenderUtil->renderColorGrade(&mRT->screen, &mPostMap);
+            scene = defocused;
         }
-        else
-        {
-            mALRenderUtil->renderTonemap(&mRT->screen, &mExposureMap, &mRT->deferredLight);
-            mALRenderUtil->renderColorGrade(&mRT->deferredLight, &mPostMap);
-        }
+
+        // renderDoF calls setup3DViewport and runs a reduced viewport
+        // internally, so restore the world view before anything else draws.
+        gGLViewport[0] = gViewerWindow->getWorldViewRectRaw().mLeft;
+        gGLViewport[1] = gViewerWindow->getWorldViewRectRaw().mBottom;
+        gGLViewport[2] = gViewerWindow->getWorldViewRectRaw().getWidth();
+        gGLViewport[3] = gViewerWindow->getWorldViewRectRaw().getHeight();
+        gGL.setViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+    }
+
+    Bloom bloom;
+    if (hdr && !cutout)
+    {
+        // HDR bloom runs pre-tonemap against the linear scene buffer -- now the
+        // defocused one. The pyramid is generated here; the additive composite
+        // is folded into colorCorrect's tonemap variants (BLOOM_COMPOSITE
+        // permutation) so we avoid a separate fullscreen pass over the scene
+        // buffer. The legacy alpha-tagged prim-glow signal is carried into the
+        // extract pass, so prim glow survives the migration.
+        bloom = generateBloomHDR(scene, post);
+    }
+
+    // Handles tonemap, colorgrading, and gamma correction in one pass. In the HDR
+    // path, this also applies eye adaptation and bloom. In the non-HDR path, this
+    // is just a linear copy with color correction.
+    // Ahead of colorCorrect, which samples the plate, and outside the bloom
+    // block above because the dirt is lit by the lens flare as well as by bloom.
+    generateLensDirt();
+
+    // The post chain's first target, from the pool until the frame is presented, which colorCorrect writes whole.
+    // Without it, the frame goes out as the scene stands rather than not at all.
+    LLRenderTarget* const post_ping = acquireResource(post, ALRenderResourcePlan::Id::MainPostPing);
+    const bool            chain     = post_ping != nullptr;
+    if (chain)
+    {
+        colorCorrect(scene, post_ping, hdr, true, &bloom);
     }
 
     LLVertexBuffer::unbind();
 
-    generateGlow(&mPostMap);
+    // Legacy glow for non-HDR path.  In the HDR path, glow is extracted as part of the
+    // bloom process and composited back in after tonemapping.
+    LLRenderTarget* glow = !hdr && !cutout && chain ? generateGlow(post_ping, post) : nullptr;
 
-    combineGlow(&mPostMap, &mPostFXMap);
-
-    // [RLVa:KB] - @setsphere
-    LLRenderTarget* pRenderBuffer = &mPostFXMap;
-    if (RlvActions::hasBehaviour(RLV_BHVR_SETSPHERE))
+    // The chain's other target, from the pool once a pass after colorCorrect draws, each such pass writing it whole
+    // before the two swap. A pass with no target to draw into is left out.
+    LLRenderTarget* sourceBuffer = chain ? post_ping : scene;
+    LLRenderTarget* targetBuffer = nullptr;
+    const auto      other_target = [&]() -> LLRenderTarget*
     {
-        LLShaderEffectParams params(pRenderBuffer, &mPostHelperMap, false);
-        LLVfxManager::instance().runEffect(EVisualEffect::RlvSphere, &params);
-        pRenderBuffer = params.m_pDstBuffer;
-    }
-// [/RLVa:KB]
+        if (!targetBuffer && chain)
+        {
+            targetBuffer = acquireResource(post, ALRenderResourcePlan::Id::MainPostPong);
+        }
+        return targetBuffer;
+    };
+    SMAATargets smaa;
 
-    renderDoF(pRenderBuffer, &mPostMap);
+    // Anti-aliasing and sharpening both spread past a pixel, so a cutout
+    // frame skips them (see above). A pass that draws nothing leaves the frame
+    // where it was, and the next reads it there.
+    if (mResourceInputs.mFSAAType == 1 && !cutout && other_target())
+    {
+        if (applyFXAA(sourceBuffer, targetBuffer))
+        {
+            std::swap(sourceBuffer, targetBuffer);
+        }
+    }
+    else if (mResourceInputs.mFSAAType == 2 && !cutout && other_target())
+    {
+        smaa = generateSMAABuffers(sourceBuffer, post);
+        if (applySMAA(sourceBuffer, targetBuffer, smaa))
+        {
+            std::swap(sourceBuffer, targetBuffer);
+        }
+    }
+
+    // The print effects had no snapshot gate at all, so "No post-processing"
+    // produced an image that was still vignetted, still grainy, still
+    // CVD-compensated and, with a preview mode on, still false-coloured.
+    // They are the print effects; a clean plate is exactly the frame
+    // without them.
+    //
+    // Dither is not in the list on purpose. It is a quantisation aid rather
+    // than a look, and an 8-bit PNG wants it whether or not the rest is
+    // wanted.
+    const bool suppress_effects = suppressesLensAndPrintEffects();
+
+    static LLCachedControl<F32> distort_amount(gSavedSettings, "RenderLensDistortionAmount", 0.0f, "[0, 1] default 0.");
+    const F32 distort = suppress_effects ? 0.f : llclamp(distort_amount(), 0.f, 1.f);
+
+    // Sharpening. Where the blit reads the frame next and draws it one to one, through no lens and in no side-by-side
+    // pane, the blit sharpens as it samples (blitWithEffectsF.glsl): CAS's pass is left out, and the chain's other
+    // target with it where nothing else draws into one. CAS's pass sharpens the frame instead where something reads or
+    // draws over it before the blit -- the glow, RLVa's sphere, a buffer shown in its place, a scope sample or a
+    // reference still taken this frame -- and where the blit resamples it, at another size or through the lens, which
+    // costs the blit more to sharpen than the pass does.
+    static LLCachedControl<F32> cas_sharpness(gSavedSettings, "RenderCASSharpness", 0.4f);
+    static LLCachedControl<S32> ref_wipe_mode(gSavedSettings, "RenderReferenceWipeMode", 0);
+    const LLRect& world_view    = gViewerWindow->getWorldViewRectRaw();
+    const bool    rlv_sphere    = chain && RlvActions::hasBehaviour(RLV_BHVR_SETSPHERE);
+    const bool    visualize     = RenderBufferVisualization > -1 && !cutout;
+    const bool    side_by_side  = hasReferenceStill() && ref_wipe_mode == 2 && !suppress_effects;
+    const bool    blit_sharpens = cas_sharpness > 0.f && !cutout && chain && gBlitWithEffectsSharpenProgram.isComplete() &&
+                                  !glow && !rlv_sphere && !visualize && !sScopeCapture && !mReferenceStillWanted &&
+                                  distort <= 0.f && !side_by_side && (S32)sourceBuffer->getWidth() == world_view.getWidth() &&
+                                  (S32)sourceBuffer->getHeight() == world_view.getHeight();
+    if (!blit_sharpens && cas_sharpness > 0.f && gCASProgram.isComplete() && !cutout && other_target() &&
+        applyCAS(sourceBuffer, targetBuffer))
+    {
+        std::swap(sourceBuffer, targetBuffer);
+    }
+
+    // The other target is the pool's, its contents undefined until a pass writes it: a pass whose program did not build
+    // draws nothing into it, and the frame stays where it is rather than going out as that target holds it.
+    if (glow && gGlowCombineProgram.isComplete() && other_target())
+    {
+        combineGlow(sourceBuffer, targetBuffer, glow);
+        std::swap(sourceBuffer, targetBuffer);
+    }
 
     gGLViewport[0] = gViewerWindow->getWorldViewRectRaw().mLeft;
     gGLViewport[1] = gViewerWindow->getWorldViewRectRaw().mBottom;
     gGLViewport[2] = gViewerWindow->getWorldViewRectRaw().getWidth();
     gGLViewport[3] = gViewerWindow->getWorldViewRectRaw().getHeight();
-    glViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+    gGL.setViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
 
-    applyFXAA(&mPostMap, &mPostFXMap);
-    LLRenderTarget* finalBuffer = &mPostFXMap;
-    if (RenderBufferVisualization > -1)
+// [RLVa:KB] - @setsphere
+    if (rlv_sphere && gRlvSphereProgram.isComplete() && other_target())
     {
-        finalBuffer = &mPostMap;
+        LLShaderEffectParams params(sourceBuffer, targetBuffer, false);
+        LLVfxManager::instance().runEffect(EVisualEffect::RlvSphere, &params);
+        // The frame is wherever the last pass left it: still sourceBuffer if no sphere is
+        // enabled or the passes were even in number (one per effect, two per blur).
+        if (params.m_pDstBuffer == targetBuffer)
+        {
+            std::swap(sourceBuffer, targetBuffer);
+        }
+    }
+// [/RLVa:KB]
+
+    if (RenderBufferVisualization > -1 && !cutout)
+    {
         switch (RenderBufferVisualization)
         {
         case 0:
         case 1:
         case 2:
         case 3:
-            visualizeBuffers(&mRT->deferredScreen, finalBuffer, RenderBufferVisualization);
+            visualizeBuffers(&mRT->deferredScreen, sourceBuffer, RenderBufferVisualization);
             break;
         case 4:
-            visualizeBuffers(&mLuminanceMap, finalBuffer, 0);
+            visualizeBuffers(&mLuminanceMap, sourceBuffer, 0);
+            break;
+        case 5:
+        {
+            if (smaa.mEdges)
+            {
+                visualizeBuffers(smaa.mEdges, sourceBuffer, 0);
+            }
+            break;
+        }
+        case 6:
+        {
+            if (smaa.mBlend)
+            {
+                visualizeBuffers(smaa.mBlend, sourceBuffer, 0);
+            }
+            break;
+        }
         default:
             break;
         }
     }
 
-    // Present the screen target.
-
-    gDeferredPostNoDoFProgram.bind();
-
-    // Whatever is last in the above post processing chain should _always_ be rendered directly here.  If not, expect problems.
-    gDeferredPostNoDoFProgram.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, finalBuffer);
-    gDeferredPostNoDoFProgram.bindTexture(LLShaderMgr::DEFERRED_DEPTH, &mRT->deferredScreen, true);
-
+    // Measure what is about to be presented. After every post pass, before
+    // the vignette/grain/dither the final blit adds -- those are print
+    // effects, deliberately outside the measurement. A cutout frame is not
+    // what the scopes describe.
+    if (!cutout)
     {
-        LLGLDepthTest depth_test(GL_TRUE, GL_TRUE, GL_ALWAYS);
-        mScreenTriangleVB->setBuffer();
-        mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+        captureScopeSample(sourceBuffer);
+
+        // Same point, same reason: a still and the scopes must agree about what a
+        // frame is, or the numbers will not describe the picture beside them.
+        captureReferenceStill(sourceBuffer);
     }
 
-    gDeferredPostNoDoFProgram.unbind();
+    // Present the screen target.
+    {
+        LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("renderFinalize - final blit");
+        LL_PROFILE_GPU_ZONE("renderFinalize - final blit");
+
+        LLGLSLShader& blit = blit_sharpens ? gBlitWithEffectsSharpenProgram : gBlitWithEffectsProgram;
+        blit.bind();
+
+        // Whatever is last in the above post processing chain should _always_ be rendered directly here.  If not, expect problems.
+        blit.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, sourceBuffer);
+        blit.bindDepthTexture(LLShaderMgr::DEFERRED_DEPTH, &mRT->deferredScreen);
+
+        // Setup Uniforms
+        blit.uniform1ui(LLShaderMgr::FRAME_ID, LLFrameTimer::getFrameCount());
+        blit.uniform2f(LLShaderMgr::SCREEN_RESOLUTION, (F32)gViewerWindow->getWorldViewRectRaw().getWidth(),
+                       (F32)gViewerWindow->getWorldViewRectRaw().getHeight());
+
+        // CAS, sharpening the frame at its own size as its pass does.
+        if (blit_sharpens)
+        {
+            varAU4(const0);
+            varAU4(const1);
+            CasSetup(const0, const1, cas_sharpness(), (AF1)sourceBuffer->getWidth(), (AF1)sourceBuffer->getHeight(),
+                     (AF1)sourceBuffer->getWidth(), (AF1)sourceBuffer->getHeight());
+            blit.uniform4uiv(LLShaderMgr::CAS_PARAM_0, 1, const0);
+            blit.uniform4uiv(LLShaderMgr::CAS_PARAM_1, 1, const1);
+        }
+
+        // Lens distortion
+        //
+        // Precompute shader-friendly forms once on the CPU: fold the master
+        // amount into every coefficient, pre-reciprocate the squeeze, and
+        // solve the auto-fit scale. The shader is then one gate followed by
+        // pure polynomial evaluation -- no per-pixel divides, no solve.
+        //
+        // Sign convention, worth stating because it is easy to get backwards:
+        // this is a gather, so the shader asks "where does this output pixel
+        // come from". Under that map a coefficient below 1 pulls the sample
+        // toward the centre, which stretches the middle of the source out to
+        // the frame edge -- barrel. So negative k1 reads as barrel and
+        // positive as pincushion, matching a lens profile, and it is
+        // *pincushion* that pushes samples off the source and would show
+        // black corners without a fit.
+        static LLCachedControl<F32> distort_k1(gSavedSettings, "RenderLensDistortionK1", -0.2f);
+        static LLCachedControl<F32> distort_k2(gSavedSettings, "RenderLensDistortionK2", 0.0f);
+        static LLCachedControl<F32> distort_squeeze(gSavedSettings, "RenderLensDistortionSqueeze", 1.0f);
+        static LLCachedControl<S32> distort_fit(gSavedSettings, "RenderLensDistortionFit", 1);
+        static LLCachedControl<LLVector3> distort_center(gSavedSettings, "RenderLensDistortionCenter", LLVector3(0.f, 0.f, 0.f));
+        static LLCachedControl<LLVector3> distort_tangential(gSavedSettings, "RenderLensDistortionTangential", LLVector3(0.f, 0.f, 0.f));
+
+        blit.uniform1f(LLShaderMgr::LENS_DISTORT_AMOUNT, distort);
+
+        // Zeroing the master both hits the shader's early-out and skips the
+        // whole solve below, exactly as the lens flare does with its strength.
+        if (distort > 0.f)
+        {
+            // Every shape parameter fades with the master amount, each toward
+            // its own neutral: the polynomial coefficients and decentering
+            // toward 0, the squeeze toward 1. The squeeze included -- scaling
+            // only the coefficients would have the radial bend fade in
+            // smoothly while a non-neutral stretch snapped on in one frame.
+            const F32 k1 = llclamp(distort_k1(), -0.5f, 0.5f) * distort;
+            const F32 k2 = llclamp(distort_k2(), -0.25f, 0.25f) * distort;
+            const F32 p1 = llclamp(distort_tangential().mV[0], -0.05f, 0.05f) * distort;
+            const F32 p2 = llclamp(distort_tangential().mV[1], -0.05f, 0.05f) * distort;
+            const F32 cx = llclamp(distort_center().mV[0], -0.5f, 0.5f) * distort;
+            const F32 cy = llclamp(distort_center().mV[1], -0.5f, 0.5f) * distort;
+            const F32 squeeze = 1.f + (llclamp(distort_squeeze(), 0.5f, 2.5f) - 1.f) * distort;
+
+            // Same aspect basis the shader uses, and the same one the CA path
+            // derives from uResolution -- one component stays 1.0 and the
+            // other carries the ratio, so radial distance is measured in
+            // physical units and the corners really are further out than the
+            // edge midpoints.
+            const F32 res_w  = (F32)gViewerWindow->getWorldViewRectRaw().getWidth();
+            const F32 res_h  = (F32)gViewerWindow->getWorldViewRectRaw().getHeight();
+            const F32 aspect = res_w / llmax(res_h, 1.f);
+            const F32 axis_x = llmax(aspect, 1.f);
+            const F32 axis_y = llmax(1.f / llmax(aspect, 1e-4f), 1.f);
+            const F32 sq_x   = 1.f / squeeze;
+            const F32 sq_y   = 1.f;
+
+            // The shader's warp with the fit scale left at 1. Scale is a pure
+            // multiplier on the result, so solving for it afterwards is exact
+            // rather than iterative.
+            auto base_offset = [&](F32 u, F32 v, F32& out_x, F32& out_y)
+            {
+                const F32 qx = (u - 0.5f - cx) * axis_x;
+                const F32 qy = (v - 0.5f - cy) * axis_y;
+                const F32 r2 = qx * qx + qy * qy;
+                const F32 radial = 1.f + r2 * (k1 + r2 * k2);
+                const F32 tx = 2.f * p1 * qx * qy + p2 * (r2 + 2.f * qx * qx);
+                const F32 ty = p1 * (r2 + 2.f * qy * qy) + 2.f * p2 * qx * qy;
+                out_x = (qx * radial + tx) / axis_x * sq_x;
+                out_y = (qy * radial + ty) / axis_y * sq_y;
+            };
+
+            // Scale at which the ray from the optical axis along `base` leaves
+            // the source frame -- a two-slab exit test. Below that scale the
+            // sample is inside the image; above it, off the edge and black.
+            const F32 origin_x = 0.5f + cx;
+            const F32 origin_y = 0.5f + cy;
+            auto exit_scale = [&](F32 bx, F32 by) -> F32
+            {
+                F32 best = 1e30f;
+                if (bx > 1e-6f || bx < -1e-6f)
+                {
+                    best = llmin(best, ((bx > 0.f ? 1.f : 0.f) - origin_x) / bx);
+                }
+                if (by > 1e-6f || by < -1e-6f)
+                {
+                    best = llmin(best, ((by > 0.f ? 1.f : 0.f) - origin_y) / by);
+                }
+                return best;
+            };
+
+            F32 fit_scale = 1.f;
+            const S32 fit_mode = llclamp(distort_fit(), 0, 2);
+            const LensDistortFit::Inputs inputs = { k1, k2, p1, p2, cx, cy, axis_x, axis_y, sq_x, fit_mode };
+            if (inputs == mLensDistortFit.inputs)
+            {
+                fit_scale = mLensDistortFit.scale;
+            }
+            else if (fit_mode != 0)
+            {
+                // Walk the frame boundary densely instead of probing only the
+                // corners and edge midpoints.
+                //
+                // With a non-zero secondary coefficient the radial polynomial
+                // 1 + k1*r^2 + k2*r^4 stops being monotonic in r -- that
+                // non-monotonicity *is* the moustache bend -- so the largest
+                // outward displacement along an edge can fall between two
+                // sparse probes. Eight probes let that region escape the solve,
+                // which showed up as curved black arcs along the edges at
+                // extreme settings even in Fit mode. Dense sampling is also
+                // what keeps this honest once the tangential terms are
+                // non-zero, since those break the clean radial structure a
+                // corners-dominate argument leans on.
+                //
+                // Sixty-four evaluations of a short polynomial, once per change
+                // of the inputs above.
+                const S32 probes_per_edge = 16;
+
+                // Fit (1): the smallest exit scale over every probe with a
+                // satisfiable constraint, so nothing that scaling can save
+                // ever goes black. Not quite "nothing goes black anywhere":
+                // with the optical axis pinned on the frame edge, fold-over
+                // can fling a pixel straight off that edge, and no positive
+                // scale brings it back -- Fit degrades to best-effort there
+                // rather than collapsing the whole frame chasing an
+                // impossible constraint.
+                // Fill (2): the largest, so every probe is reachable -- the
+                // whole source stays visible, at the cost of black corners.
+                F32 solved = (fit_mode == 1) ? 1e30f : 0.f;
+
+                auto consider_probe = [&](F32 u, F32 v)
+                {
+                    F32 bx, by;
+                    base_offset(u, v, bx, by);
+                    const F32 s = exit_scale(bx, by);
+                    // >= 1e30 is no constraint at all (base ~ 0 near the
+                    // optical axis); ~0 is the unsatisfiable case above.
+                    if (s < 1e-4f || s >= 1e30f)
+                    {
+                        return;
+                    }
+                    solved = (fit_mode == 1) ? llmin(solved, s) : llmax(solved, s);
+                };
+
+                for (S32 edge = 0; edge < 4; ++edge)
+                {
+                    for (S32 i = 0; i < probes_per_edge; ++i)
+                    {
+                        // t == 0 lands exactly on a corner, so all four corners
+                        // are still probed; the rest subdivide each edge.
+                        const F32 t = (F32)i / (F32)probes_per_edge;
+                        switch (edge)
+                        {
+                            case 0:  consider_probe(t, 0.f);        break;  // top
+                            case 1:  consider_probe(1.f, t);        break;  // right
+                            case 2:  consider_probe(1.f - t, 1.f);  break;  // bottom
+                            default: consider_probe(0.f, 1.f - t);  break;  // left
+                        }
+                    }
+                }
+
+                // Fit also probes the interior. Boundary-only probing assumes
+                // the binding constraint lies on the frame edge, which holds
+                // while the polynomial is monotonic over the frame -- but
+                // strong barrel folds it over (the radial factor goes negative
+                // past its turning point), and then an interior pixel can be
+                // flung further than any boundary pixel: at clamp-edge settings
+                // a boundary-only solve passes all 64 probes while a mid-frame
+                // island escapes. A 15x15 grid catches every satisfiable
+                // interior bind for a few hundred cheap evaluations. Fit only:
+                // Fill takes the max, which the
+                // near-axis interior would poison with huge exit scales.
+                if (fit_mode == 1)
+                {
+                    const S32 grid = 15;
+                    for (S32 gy = 1; gy <= grid; ++gy)
+                    {
+                        for (S32 gx = 1; gx <= grid; ++gx)
+                        {
+                            consider_probe((F32)gx / (F32)(grid + 1),
+                                           (F32)gy / (F32)(grid + 1));
+                        }
+                    }
+                }
+
+                if (solved > 0.f && solved < 1e30f)
+                {
+                    fit_scale = llclamp(solved, 0.1f, 10.f);
+                }
+            }
+            mLensDistortFit.inputs = inputs;
+            mLensDistortFit.scale = fit_scale;
+
+            blit.uniform2f(LLShaderMgr::LENS_DISTORT_K, k1, k2);
+            blit.uniform1f(LLShaderMgr::LENS_DISTORT_SCALE, fit_scale);
+            blit.uniform2f(LLShaderMgr::LENS_DISTORT_SQUEEZE, sq_x, sq_y);
+            blit.uniform2f(LLShaderMgr::LENS_DISTORT_CENTER, cx, cy);
+            blit.uniform2f(LLShaderMgr::LENS_DISTORT_TANGENTIAL, p1, p2);
+        }
+
+        // Vignette
+        static LLCachedControl<F32> vignette_amount(gSavedSettings, "RenderVignetteAmount", 0.0f, "[0, 1] default 0.");
+        static LLCachedControl<F32> vignette_radius(gSavedSettings, "RenderVignetteRadius", 1.0f);
+        static LLCachedControl<F32> vignette_soft(gSavedSettings, "RenderVignetteSoft", 0.5f);
+        static LLCachedControl<F32> vignette_shape(gSavedSettings, "RenderVignetteShape", 0.0f, "[0, 1] 0 circular, 1 rounded square.");
+        static LLCachedControl<LLColor3>  vignette_color(gSavedSettings, "RenderVignetteColor", LLColor3(0.0f, 0.0f, 0.0f));
+        static LLCachedControl<LLColor3>  vignette_mid_color(gSavedSettings, "RenderVignetteMidColor", LLColor3(0.0f, 0.0f, 0.0f));
+        static LLCachedControl<F32>       vignette_mid_point(gSavedSettings, "RenderVignetteMidPoint", 0.0f);
+        static LLCachedControl<LLVector3> vignette_center(gSavedSettings, "RenderVignetteCenter", LLVector3(0.0f, 0.0f, 0.0f));
+        static LLCachedControl<bool>      vignette_correct_aspect(gSavedSettings, "RenderVignetteCorrectAspect", false);
+        static LLCachedControl<F32>       vignette_feather(gSavedSettings, "RenderVignetteFeather", 1.0f);
+        blit.uniform1f(LLShaderMgr::VIGNETTE_AMOUNT, suppress_effects ? 0.0f : llclamp(vignette_amount(), 0.0f, 1.0f));
+        blit.uniform1f(LLShaderMgr::VIGNETTE_RADIUS, llclamp(vignette_radius(), 0.25f, 1.5f));
+        blit.uniform1f(LLShaderMgr::VIGNETTE_SOFT, llclamp(vignette_soft(), 0.05f, 1.0f));
+        blit.uniform1f(LLShaderMgr::VIGNETTE_SHAPE, llclamp(vignette_shape(), 0.0f, 1.0f));
+        blit.uniform3fv(LLShaderMgr::VIGNETTE_COLOR, 1, vignette_color().mV);
+        blit.uniform3fv(LLShaderMgr::VIGNETTE_MID_COLOR, 1, vignette_mid_color().mV);
+        blit.uniform1f(LLShaderMgr::VIGNETTE_MID_POINT, llclamp(vignette_mid_point(), 0.0f, 1.0f));
+        if (vignette_correct_aspect)
+        {
+            blit.uniform2f(LLShaderMgr::VIGNETTE_ASPECT, (F32)sourceBuffer->getWidth(), (F32)sourceBuffer->getHeight());
+        }
+        else
+        {
+            blit.uniform2f(LLShaderMgr::VIGNETTE_ASPECT, 1.f, 1.f);
+        }
+        blit.uniform2fv(LLShaderMgr::VIGNETTE_CENTER, 1, vignette_center().mV);
+        blit.uniform1f(LLShaderMgr::VIGNETTE_FEATHER, llclamp(vignette_feather(), 0.2f, 4.0f));
+
+        // CVD Compensation
+        static LLCachedControl<S32> cvd_mode(gSavedSettings, "RenderCVDMode", 0);
+        static LLCachedControl<F32> cvd_amount(gSavedSettings, "RenderCVDAmount", 0.0f);
+        blit.uniform1i(LLShaderMgr::CVD_MODE, suppress_effects ? 0 : llclamp(cvd_mode(), 0, 3));
+        blit.uniform1f(LLShaderMgr::CVD_AMOUNT, suppress_effects ? 0.0f : llclamp(cvd_amount(), 0.0f, 1.0f));
+
+        // Film Grain
+        static LLCachedControl<bool>     film_grain_animated(gSavedSettings, "RenderFilmGrainAnimated", true);
+        static LLCachedControl<F32>      film_grain_amount(gSavedSettings, "RenderFilmGrainAmount", 0.0f);
+        static LLCachedControl<S32>      film_grain_style(gSavedSettings, "RenderFilmGrainStyle", 0);
+        static LLCachedControl<F32>      film_grain_size(gSavedSettings, "RenderFilmGrainSize", 1.0f);
+        static LLCachedControl<F32>      film_grain_range(gSavedSettings, "RenderFilmGrainRange", 0.5f);
+        static LLCachedControl<LLColor3> film_grain_tint(gSavedSettings, "RenderFilmGrainTint", LLColor3(1.0f, 1.0f, 1.0f));
+        blit.uniform1f(LLShaderMgr::GRAIN_AMOUNT, suppress_effects ? 0.0f : llclamp(film_grain_amount(), 0.0f, 1.0f));
+        blit.uniform1i(LLShaderMgr::GRAIN_STYLE, llclamp(film_grain_style(), 0, 3));
+        blit.uniform1f(LLShaderMgr::GRAIN_SIZE, llclamp(film_grain_size(), 1.0f, 8.0f));
+        blit.uniform1f(LLShaderMgr::GRAIN_RANGE, llclamp(film_grain_range(), 0.0f, 1.0f));
+        blit.uniform3fv(LLShaderMgr::GRAIN_TINT, 1, film_grain_tint().mV);
+        blit.uniform1i(LLShaderMgr::GRAIN_ANIMATE, film_grain_animated ? 1 : 0);
+
+        // Dithering
+        static LLCachedControl<bool> dither_enabled(gSavedSettings, "RenderDitherEnabled", true);
+        static LLCachedControl<bool> dither_animated(gSavedSettings, "RenderDitherAnimated", true);
+        blit.uniform1f(LLShaderMgr::DITHER_AMOUNT, dither_enabled() ? 1.0f : 0.0f);
+        blit.uniform1i(LLShaderMgr::DITHER_BITS, LLRender::s10bitBackBuffer ? 10 : 8);
+        blit.uniform1i(LLShaderMgr::DITHER_ANIMATE, dither_animated ? 1 : 0);
+
+        // Previews
+        static LLCachedControl<S32> preview_mode(gSavedSettings, "RenderEffectPreviewMode", 0);
+        blit.uniform1i(LLShaderMgr::PREVIEW_MODE, suppress_effects ? 0 : llclamp(preview_mode(), 0, 7));
+
+        // Reference still. The mode is forced off unless a still actually
+        // exists, which is what lets the shader read the sampler without
+        // checking, and means a mode left set from before a resize (which
+        // drops the still) shows the live frame rather than a stale or unbound
+        // texture. Off for a clean plate too: a snapshot of a comparison is
+        // not a snapshot of the image.
+        static LLCachedControl<F32> ref_wipe_pos(gSavedSettings, "RenderReferenceWipePosition", 0.5f);
+        const S32 wipe_mode = (hasReferenceStill() && !suppress_effects) ? llclamp(ref_wipe_mode(), 0, 2) : 0;
+        blit.uniform1i(LLShaderMgr::REFERENCE_WIPE_MODE, wipe_mode);
+        blit.uniform1f(LLShaderMgr::REFERENCE_WIPE_POS, llclamp(ref_wipe_pos(), 0.f, 1.f));
+        if (wipe_mode != 0)
+        {
+            blit.bindTexture(LLShaderMgr::REFERENCE_STILL, &mReferenceStill);
+        }
+
+        {
+            LLGLDepthTest depth_test(GL_TRUE, GL_TRUE, GL_ALWAYS);
+            mScreenTriangleVB->setBuffer();
+            mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+        }
+
+        blit.unbind();
+    }
 
     gGL.setSceneBlendType(LLRender::BT_ALPHA);
 
-    if (hasRenderDebugMask(LLPipeline::RENDER_DEBUG_PHYSICS_SHAPES))
+    if (hasRenderDebugMask(LLPipeline::RENDER_DEBUG_PHYSICS_SHAPES) && !cutout)
     {
         renderPhysicsDisplay();
     }
@@ -7684,48 +11284,201 @@ void LLPipeline::renderFinalize()
     recordTrianglesDrawn();
 }
 
-void LLPipeline::bindLightFunc(LLGLSLShader& shader)
+void LLPipeline::bindBrdfLut(LLGLSLShader& shader)
 {
-    S32 channel = shader.enableTexture(LLShaderMgr::DEFERRED_LIGHTFUNC);
+    S32 channel = shader.enableTexture(LLShaderMgr::DEFERRED_BRDF_LUT);
     if (channel > -1)
     {
-        gGL.getTexUnit(channel)->bindManual(LLTexUnit::TT_TEXTURE, mLightFunc);
-    }
-
-    channel = shader.enableTexture(LLShaderMgr::DEFERRED_BRDF_LUT, LLTexUnit::TT_TEXTURE);
-    if (channel > -1)
-    {
-        mPbrBrdfLut.bindTexture(0, channel);
+        // Clamp, not the render target's default mirrored repeat. This is a lookup table over
+        // (NdotV, roughness), and both axes are only meaningful on [0,1]; inside that range
+        // mirroring and clamping agree, so the distinction is invisible until a coordinate
+        // leaves it. Then they disagree in the worst direction -- a roughness past 1 mirrors
+        // back to a SMALLER roughness and the surface reads glossier the rougher it gets,
+        // where clamping saturates at the roughest entry the table holds.
+        mPbrBrdfLut.bindTexture(0, channel, ALSamplers::BilinearClamp);
     }
 }
 
 void LLPipeline::bindShadowMaps(LLGLSLShader& shader)
 {
-    for (U32 i = 0; i < 4; i++)
+    // Depth comparison is a sampler property, not a texture one. Every shader samples these
+    // as sampler2DShadow (deferred/shadowUtil.glsl), so the compare sampler is the only way
+    // they are ever read -- allocateShadowBuffer no longer writes GL_TEXTURE_COMPARE_MODE
+    // onto the texture objects.
+    //
+    // Bilinear + clamp: the LINEAR filter is what gives a depth-compare tap its hardware 2x2
+    // PCF; a gather-compare (the default filter path in shadowUtil.glsl) ignores the filter
+    // and fetches the four texels directly. The depth targets are single-level, so anisotropy
+    // had nothing to act on -- see ALSamplers::ShadowCompare.
+    //
+    // The Ultra tier (PCSS) is the exception: a blocker search needs the RAW depth, which a
+    // compare sampler can never return, so shadowUtil.glsl declares the maps as plain
+    // sampler2D there and does the compare in-shader. The sampler has to match the declared
+    // type -- reading a depth texture through a compare sampler as sampler2D (or the reverse)
+    // is undefined -- so this selects on the SAME input that injects SHADOW_PCSS in
+    // LLViewerShaderMgr::loadBasicShaders(), as the programs were loaded with it. Point filtering
+    // because that path filters manually; textureGather ignores the filter regardless.
+    //
+    // NOTHING ELSE MAY ENTER THIS EXPRESSION. The declared type is fixed when the shader is
+    // compiled, so any runtime term here -- render pass, quality override, gCubeSnapshot --
+    // can only make the sampler disagree with a declaration that cannot follow it. Probe
+    // captures do run at the lowest tier, but they get there by taking a shorter path over this
+    // same sampler (shadowUtil.glsl, filterShadow's cube_snapshot branch), which is the only
+    // form that choice can take without a separate program.
+    const bool pcss = shaderInputs().mGlobal.mShadowFilterQuality >= 3;
+    const U32 shadow_sampler = gGL.getSampler(pcss ? ALSamplers::PointClamp : ALSamplers::ShadowCompare);
+
+    const U32 sampler_binds_before = ALTextureSlot::sSamplerBinds;
+    U32 bound_units = 0;
+
+    // A map the pass has none of -- a cascade past a capture's two, or a map that could not be built -- the shader reads
+    // lit without sampling (unbuilt_shadow_maps), and its unit takes one the pass has, so each shadow sampler still sits
+    // on a depth texture under the sampler it was declared for while any was built.
+    const U32 unbuilt = unbuiltShadowMaps();
+    const auto shadow_map = [this](U32 i) { return i < 4 ? getSunShadowTarget(i) : getSpotShadowTarget(i - 4); };
+    LLRenderTarget* stand_in = nullptr;
+    for (U32 i = 0; i < 6 && !stand_in; i++)
     {
-        LLRenderTarget* shadow_target = getSunShadowTarget(i);
-        if (shadow_target)
+        if (!(unbuilt & (1u << i)))
         {
-            S32 channel = shader.enableTexture(LLShaderMgr::DEFERRED_SHADOW0 + i, LLTexUnit::TT_TEXTURE);
-            if (channel > -1)
-            {
-                gGL.getTexUnit(channel)->bind(getSunShadowTarget(i), TRUE);
-            }
+            stand_in = shadow_map(i);
         }
     }
 
-    for (U32 i = 4; i < 6; i++)
+    for (U32 i = 0; i < 6; i++)
     {
+        LLRenderTarget* shadow_target = (unbuilt & (1u << i)) ? stand_in : shadow_map(i);
         S32 channel = shader.enableTexture(LLShaderMgr::DEFERRED_SHADOW0 + i);
-        if (channel > -1)
+        if (shadow_target && channel > -1)
         {
-            LLRenderTarget* shadow_target = getSpotShadowTarget(i - 4);
-            if (shadow_target)
-            {
-                gGL.getTexUnit(channel)->bind(shadow_target, TRUE);
-            }
+            gGL.getTextureSlot(channel)->bind(shadow_target, true, shadow_sampler);
+            bound_units |= 1u << channel;
         }
     }
+
+    shader.uniform1i(LLShaderMgr::UNBUILT_SHADOW_MAPS, (S32)unbuilt);
+
+    // Drop any unit the PREVIOUS program had a shadow map on that this one does not reuse.
+    // Those units are about to be handed to a program that maps them to ordinary material
+    // samplers, and a depth texture left under the compare sampler there is undefined
+    // behaviour. Only fires when the layout actually changes, so the common case of
+    // rebinding the same channels costs nothing.
+    //
+    // The published mask is also what LLGLSLShader::bind() consults to release these units
+    // before a program that declares no shadow samplers runs -- this relayout only handles
+    // declaring programs, whose bind() deliberately leaves the units to us.
+    U32 stale = LLGLSLShader::sCompareSamplerUnits & ~bound_units;
+    for (S32 unit = 0; stale != 0; ++unit, stale >>= 1)
+    {
+        if (stale & 1u)
+        {
+            gGL.getTextureSlot(unit)->unbind();
+            // And the compare sampler with it. unbind() leaves the sampler alone by design --
+            // the next bind names its own, so a leftover is normally unreachable. A COMPARE
+            // sampler is the exception: unbind puts the white placeholder on the unit, which
+            // IS sampleable, and reading it through depth comparison is undefined. So the
+            // release has to be explicit here, where the compare sampler was selected.
+            gGL.getTextureSlot(unit)->bindSampler(0);
+        }
+    }
+
+    LLGLSLShader::sCompareSamplerUnits = bound_units;
+    ALTextureSlot::sSamplerBindsShadowCycle += ALTextureSlot::sSamplerBinds - sampler_binds_before;
+}
+
+void LLPipeline::unbindShadowMaps()
+{
+    // See bindShadowMaps: the compare sampler goes with the texture, or it survives onto
+    // the white placeholder unbind() leaves behind and the next program to map the unit to
+    // an ordinary sampler2D reads it through depth comparison.
+    LLGLSLShader::releaseCompareSamplerUnits();
+}
+
+void LLPipeline::packDeferredUBO()
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
+
+    static_assert(sizeof(DeferredUBOData) == 512, "DeferredUBOData must match std140 (512 bytes)");
+
+    DeferredUBOData& d = mDeferredUBOData;
+
+    // The rows as they lie are the columns std140 reads by default, so the shader computes
+    // shadow_matrix[k] * spos exactly as the loose uniform did.
+    for (U32 i = 0; i < 6; ++i)
+    {
+        memcpy(d.shadow_matrix[i], mSunShadowMatrix[i].getF32ptr(), sizeof(d.shadow_matrix[i]));
+    }
+
+    // ssao_effect_mat scales the projection of colour onto <1,1,1>/sqrt(3) by the value factor
+    // and the remainder by the saturation factor. Expanded to std140's vec4-strided mat3 (the
+    // 4th float of each column is padding); the matrix is symmetric, so orientation is moot.
+    const LLVector3 ssao_effect = RenderSSAOEffect;
+    const F32 matrix_diag    = (ssao_effect[0] + 2.0f * ssao_effect[1]) / 3.0f;
+    const F32 matrix_nondiag = (ssao_effect[0] - ssao_effect[1]) / 3.0f;
+    memset(d.ssao_effect_mat, 0, sizeof(d.ssao_effect_mat));
+    d.ssao_effect_mat[0] = matrix_diag;    d.ssao_effect_mat[1] = matrix_nondiag; d.ssao_effect_mat[2]  = matrix_nondiag;
+    d.ssao_effect_mat[4] = matrix_nondiag; d.ssao_effect_mat[5] = matrix_diag;    d.ssao_effect_mat[6]  = matrix_nondiag;
+    d.ssao_effect_mat[8] = matrix_nondiag; d.ssao_effect_mat[9] = matrix_nondiag; d.ssao_effect_mat[10] = matrix_diag;
+
+    memcpy(d.shadow_clip, mSunClipPlanes.mV, sizeof(d.shadow_clip));
+
+    // A pack's cascades share one size, and the spot pair another. Each is read from a map that was built: one that was
+    // not has no size, and the filters over the maps that were divide by it.
+    const U32 unbuilt = unbuiltShadowMaps();
+    const LLRenderTarget* sun_map  = &mRT->shadow[0];
+    const LLRenderTarget* spot_map = &mSpotShadow[(unbuilt & (1u << 4)) ? 1 : 0];
+    for (U32 i = 0; i < 4; ++i)
+    {
+        if (!(unbuilt & (1u << i)))
+        {
+            sun_map = &mRT->shadow[i];
+            break;
+        }
+    }
+    d.shadow_res[0]      = (F32)sun_map->getWidth();
+    d.shadow_res[1]      = (F32)sun_map->getHeight();
+    d.proj_shadow_res[0] = (F32)spot_map->getWidth();
+    d.proj_shadow_res[1] = (F32)spot_map->getHeight();
+
+    // Reverse-Z shadow maps store reversed depth and sample with GEQUAL, so the receiver
+    // reference is pushed the other way: negate the bias at this single assembly site.
+    // Offsets keep sign. The bias does not grow with altitude: the receivers are in eye space
+    // and every light view is centred on the camera, so no precision is lost to it.
+    const F32 bias_sign  = LLRender::sReverseZ ? -1.f : 1.f;
+    d.shadow_bias        = bias_sign * RenderShadowBias;
+    d.shadow_offset      = RenderShadowOffset;
+    d.spot_shadow_bias   = bias_sign * RenderSpotShadowBias;
+    d.spot_shadow_offset = RenderSpotShadowOffset;
+
+    const F32 ssao_factor = RenderSSAOFactor;
+    d.ssao_radius        = RenderSSAOScale;
+    d.ssao_max_radius    = (F32)RenderSSAOMaxScale;
+    d.ssao_factor        = ssao_factor;
+    d.ssao_factor_inv    = 1.0f / ssao_factor;
+
+    // Read by the programs as uniforms rather than compiled in, so that changing either reloads nothing.
+    static LLCachedControl<F32> pcss_scale(gSavedSettings, "AlchemyRenderShadowPCSSScale", 200.f);
+    static LLCachedControl<F32> specular_exponent(gSavedSettings, "RenderSpecularExponent", 128.f);
+    d.shadow_pcss_scale = pcss_scale;
+    d.specular_exponent = specular_exponent;
+
+    mDeferredUBODirty = true;
+}
+
+void LLPipeline::bindDeferredUBO()
+{
+    // First use before any renderDeferredLighting this session: fill from current state so the
+    // block is never uploaded zero-filled (e.g. the reflection-probe display debug path).
+    if (!mDeferredUBO.allocated())
+    {
+        packDeferredUBO();
+    }
+    if (mDeferredUBODirty)
+    {
+        mDeferredUBO.update(&mDeferredUBOData, sizeof(DeferredUBOData));
+        mDeferredUBODirty = false;
+    }
+    mDeferredUBO.bind(LLGLSLShader::UB_DEFERRED);
 }
 
 void LLPipeline::bindDeferredShaderFast(LLGLSLShader& shader)
@@ -7733,9 +11486,16 @@ void LLPipeline::bindDeferredShaderFast(LLGLSLShader& shader)
     if (shader.mCanBindFast)
     { // was previously fully bound, use fast path
         shader.bind();
-        bindLightFunc(shader);
+        // Not carried over from the full bind: a program fully bound outside a capture and fast
+        // bound inside one would still read the main view's. shadowUtil.glsl selects its filter
+        // tier and the cascades it reads on these, so a stale value is a pass rendering at the
+        // wrong tier, or reading maps its pack never rendered, rather than a missing update.
+        shader.uniform1i(LLShaderMgr::CUBE_SNAPSHOT, gCubeSnapshot ? 1 : 0);
+        shader.uniform1i(LLShaderMgr::SUN_SHADOW_CASCADES, (S32)sunCascades());
+        bindBrdfLut(shader);
         bindShadowMaps(shader);
         bindReflectionProbes(shader);
+        bindDeferredUBO();
     }
     else
     { //wasn't previously bound, use slow path
@@ -7748,48 +11508,54 @@ void LLPipeline::bindDeferredShader(LLGLSLShader& shader, LLRenderTarget* light_
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     LLRenderTarget* deferred_target       = &mRT->deferredScreen;
-    LLRenderTarget* deferred_light_target = &mRT->deferredLight;
 
     shader.bind();
+
+    // Bind the shared per-pass shadow/SSAO block (UB_DEFERRED); everything in it used to be
+    // re-pushed as loose uniforms further down.
+    bindDeferredUBO();
+
     S32 channel = 0;
-    channel = shader.enableTexture(LLShaderMgr::DEFERRED_DIFFUSE, deferred_target->getUsage());
+    channel = shader.enableTexture(LLShaderMgr::DEFERRED_DIFFUSE);
     if (channel > -1)
     {
-        deferred_target->bindTexture(0,channel, LLTexUnit::TFO_POINT); // frag_data[0]
-        gGL.getTexUnit(channel)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
+        // SRGBDecode: deferredScreen attachment 0 is GL_SRGB8_ALPHA8, and getGBuffer()
+        // reads it straight into GBufferInfo::albedo with no conversion of its own -- the
+        // hardware decode is what makes that value linear. Now that samplers skip the decode
+        // by default, this pass has to ask for it. The alternative is srgb_to_linear() in
+        // deferred/gbufferUtil.glsl, which would make the dependency shader-visible rather than
+        // bind-visible; either is defensible, this one preserves the pixels exactly.
+        deferred_target->bindTexture(0, channel, ALSamplers::PointClamp | ALSampler::SRGBDecode); // frag_data[0]
     }
 
-    channel = shader.enableTexture(LLShaderMgr::DEFERRED_SPECULAR, deferred_target->getUsage());
+    channel = shader.enableTexture(LLShaderMgr::DEFERRED_SPECULAR);
     if (channel > -1)
     {
-        deferred_target->bindTexture(1, channel, LLTexUnit::TFO_POINT); // frag_data[1]
-        gGL.getTexUnit(channel)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
+        deferred_target->bindTexture(1, channel, ALSamplers::PointClamp); // frag_data[1]
     }
 
-    channel = shader.enableTexture(LLShaderMgr::DEFERRED_NORMAL, deferred_target->getUsage());
+    channel = shader.enableTexture(LLShaderMgr::NORMAL_MAP);
     if (channel > -1)
     {
-        deferred_target->bindTexture(2, channel, LLTexUnit::TFO_POINT); // frag_data[2]
-        gGL.getTexUnit(channel)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
+        deferred_target->bindTexture(2, channel, ALSamplers::PointClamp); // frag_data[2]
     }
 
-    channel = shader.enableTexture(LLShaderMgr::DEFERRED_EMISSIVE, deferred_target->getUsage());
+    channel = shader.enableTexture(LLShaderMgr::DEFERRED_EMISSIVE);
     if (channel > -1)
     {
-        deferred_target->bindTexture(3, channel, LLTexUnit::TFO_POINT); // frag_data[3]
-        gGL.getTexUnit(channel)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
+        deferred_target->bindTexture(3, channel, ALSamplers::PointClamp); // frag_data[3]
     }
 
-    channel = shader.enableTexture(LLShaderMgr::DEFERRED_DEPTH, deferred_target->getUsage());
+    channel = shader.enableTexture(LLShaderMgr::DEFERRED_DEPTH);
     if (channel > -1)
     {
         if (depth_target)
         {
-            gGL.getTexUnit(channel)->bind(depth_target, TRUE);
+            gGL.getTextureSlot(channel)->bind(depth_target, true);
         }
         else
         {
-            gGL.getTexUnit(channel)->bind(deferred_target, TRUE);
+            gGL.getTextureSlot(channel)->bind(deferred_target, true);
         }
         stop_glerror();
     }
@@ -7797,10 +11563,10 @@ void LLPipeline::bindDeferredShader(LLGLSLShader& shader, LLRenderTarget* light_
     channel = shader.enableTexture(LLShaderMgr::EXPOSURE_MAP);
     if (channel > -1)
     {
-        gGL.getTexUnit(channel)->bind(&mExposureMap);
+        gGL.getTextureSlot(channel)->bind(&mExposureMap);
     }
 
-    if (shader.getUniformLocation(LLShaderMgr::VIEWPORT) != -1)
+    if (shader.hasUniform(LLShaderMgr::VIEWPORT))
     {
         shader.uniform4f(LLShaderMgr::VIEWPORT, (F32) gGLViewport[0],
                                     (F32) gGLViewport[1],
@@ -7808,33 +11574,29 @@ void LLPipeline::bindDeferredShader(LLGLSLShader& shader, LLRenderTarget* light_
                                     (F32) gGLViewport[3]);
     }
 
-    if (sReflectionRender && !shader.getUniformLocation(LLShaderMgr::MODELVIEW_MATRIX))
-    {
-        shader.uniformMatrix4fv(LLShaderMgr::MODELVIEW_MATRIX, 1, FALSE, mReflectionModelView.m);
-    }
-
     channel = shader.enableTexture(LLShaderMgr::DEFERRED_NOISE);
     if (channel > -1)
     {
-        gGL.getTexUnit(channel)->bindManual(LLTexUnit::TT_TEXTURE, mNoiseMap);
-        gGL.getTexUnit(channel)->setTextureFilteringOption(LLTexUnit::TFO_POINT);
+        // The noise map is tiled across the screen, so it keeps GL's GL_REPEAT default.
+        gGL.getTextureSlot(channel)->bindManual(ALTextureSlot::TT_TEXTURE, mNoiseMap,
+                                            gGL.getSampler(ALSamplers::PointWrap));
     }
 
-    bindLightFunc(shader);
+    bindBrdfLut(shader);
 
     stop_glerror();
 
-    light_target = light_target ? light_target : deferred_light_target;
-    channel = shader.enableTexture(LLShaderMgr::DEFERRED_LIGHT, light_target->getUsage());
+    light_target = light_target ? light_target : mLightMap;
+    channel = shader.enableTexture(LLShaderMgr::DEFERRED_LIGHT);
     if (channel > -1)
     {
-        if (light_target->isComplete())
+        if (light_target && light_target->isComplete())
         {
-            light_target->bindTexture(0, channel, LLTexUnit::TFO_POINT);
+            light_target->bindTexture(0, channel, ALSamplers::PointMirror);
         }
         else
         {
-            gGL.getTexUnit(channel)->bindFast(LLViewerFetchedTexture::sWhiteImagep);
+            gGL.getTextureSlot(channel)->bindFast(LLViewerFetchedTexture::sWhiteImagep, ALSamplers::AnisoWrap);
         }
     }
 
@@ -7844,109 +11606,55 @@ void LLPipeline::bindDeferredShader(LLGLSLShader& shader, LLRenderTarget* light_
 
     stop_glerror();
 
-    F32 mat[16 * 6];
-    memcpy(mat, &mSunShadowMatrix[0], (sizeof(F32) * 16) * 6);
-
-    shader.uniformMatrix4fv(LLShaderMgr::DEFERRED_SHADOW_MATRIX, 6, FALSE, mat);
-
-    stop_glerror();
-
     if (!LLPipeline::sReflectionProbesEnabled)
     {
-        channel = shader.enableTexture(LLShaderMgr::ENVIRONMENT_MAP, LLTexUnit::TT_CUBE_MAP);
+        channel = shader.enableTexture(LLShaderMgr::ENVIRONMENT_MAP);
         if (channel > -1)
         {
-            LLCubeMap* cube_map = gSky.mVOSkyp ? gSky.mVOSkyp->getCubeMap() : NULL;
-            if (cube_map)
-            {
-                cube_map->enable(channel);
-                cube_map->bind();
-            }
+            mSky.bindEnvironmentCube(channel);
 
-            F32* m = gGLModelView.getF32ptr();
+            const F32* m = LLViewerCamera::getCurrent().getModelview().getF32ptr();
 
             F32 mat[] = { m[0], m[1], m[2],
                           m[4], m[5], m[6],
                           m[8], m[9], m[10] };
 
-            shader.uniformMatrix3fv(LLShaderMgr::DEFERRED_ENV_MAT, 1, TRUE, mat);
+            shader.uniformMatrix3fv(LLShaderMgr::DEFERRED_ENV_MAT, 1, true, mat);
         }
     }
 
     bindReflectionProbes(shader);
 
-    /*if (gCubeSnapshot)
-    { // we only really care about the first two values, but the shader needs increasing separation between clip planes
-        shader.uniform4f(LLShaderMgr::DEFERRED_SHADOW_CLIP, 1.f, 64.f, 128.f, 256.f);
-    }
-    else*/
-    {
-        shader.uniform4fv(LLShaderMgr::DEFERRED_SHADOW_CLIP, 1, mSunClipPlanes.mV);
-    }
-    shader.uniform1f(LLShaderMgr::DEFERRED_SUN_WASH, RenderDeferredSunWash);
-    shader.uniform1f(LLShaderMgr::DEFERRED_SHADOW_NOISE, RenderShadowNoise);
-    shader.uniform1f(LLShaderMgr::DEFERRED_BLUR_SIZE, RenderShadowBlurSize);
+    // shadow_matrix, shadow_clip, shadow_res, proj_shadow_res, shadow_bias/offset,
+    // spot_shadow_bias/offset, ssao_radius/max_radius/factor/factor_inv and ssao_effect_mat now
+    // live in the shared UB_DEFERRED block (packed once per pass in packDeferredUBO, bound
+    // above), so their per-bind loose setters -- and the per-bind rebuild of the 96-float
+    // shadow-matrix array, the ssao_effect_mat derivation and the camera-relative shadow bias
+    // -- are gone. Only uniforms that are NOT in the block are still pushed here.
 
-    shader.uniform1f(LLShaderMgr::DEFERRED_SSAO_RADIUS, RenderSSAOScale);
-    shader.uniform1f(LLShaderMgr::DEFERRED_SSAO_MAX_RADIUS, RenderSSAOMaxScale);
-
-    F32 ssao_factor = RenderSSAOFactor;
-    shader.uniform1f(LLShaderMgr::DEFERRED_SSAO_FACTOR, ssao_factor);
-    shader.uniform1f(LLShaderMgr::DEFERRED_SSAO_FACTOR_INV, 1.0/ssao_factor);
-
-    LLVector3 ssao_effect = RenderSSAOEffect;
-    F32 matrix_diag = (ssao_effect[0] + 2.0*ssao_effect[1])/3.0;
-    F32 matrix_nondiag = (ssao_effect[0] - ssao_effect[1])/3.0;
-    // This matrix scales (proj of color onto <1/rt(3),1/rt(3),1/rt(3)>) by
-    // value factor, and scales remainder by saturation factor
-    F32 ssao_effect_mat[] = {   matrix_diag, matrix_nondiag, matrix_nondiag,
-                                matrix_nondiag, matrix_diag, matrix_nondiag,
-                                matrix_nondiag, matrix_nondiag, matrix_diag};
-    shader.uniformMatrix3fv(LLShaderMgr::DEFERRED_SSAO_EFFECT_MAT, 1, GL_FALSE, ssao_effect_mat);
-
-    //F32 shadow_offset_error = 1.f + RenderShadowOffsetError * fabsf(LLViewerCamera::getInstance()->getOrigin().mV[2]);
-    F32 shadow_bias_error = RenderShadowBiasError * fabsf(LLViewerCamera::getInstance()->getOrigin().mV[2])/3000.f;
-    F32 shadow_bias       = RenderShadowBias + shadow_bias_error;
-
-    shader.uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES, deferred_target->getWidth(), deferred_target->getHeight());
+    shader.uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES, (GLfloat)deferred_target->getWidth(), (GLfloat)deferred_target->getHeight());
     shader.uniform1f(LLShaderMgr::DEFERRED_NEAR_CLIP, LLViewerCamera::getInstance()->getNear()*2.f);
-    shader.uniform1f (LLShaderMgr::DEFERRED_SHADOW_OFFSET, RenderShadowOffset); //*shadow_offset_error);
-    shader.uniform1f(LLShaderMgr::DEFERRED_SHADOW_BIAS, shadow_bias);
-    shader.uniform1f(LLShaderMgr::DEFERRED_SPOT_SHADOW_OFFSET, RenderSpotShadowOffset);
-    shader.uniform1f(LLShaderMgr::DEFERRED_SPOT_SHADOW_BIAS, RenderSpotShadowBias);
 
-    shader.uniform3fv(LLShaderMgr::DEFERRED_SUN_DIR, 1, mTransformedSunDir.getF32ptr());
-    shader.uniform3fv(LLShaderMgr::DEFERRED_MOON_DIR, 1, mTransformedMoonDir.getF32ptr());
-    shader.uniform2f(LLShaderMgr::DEFERRED_SHADOW_RES, mRT->shadow[0].getWidth(), mRT->shadow[0].getHeight());
-    shader.uniform2f(LLShaderMgr::DEFERRED_PROJ_SHADOW_RES, mSpotShadow[0].getWidth(), mSpotShadow[0].getHeight());
-    shader.uniform1f(LLShaderMgr::DEFERRED_DEPTH_CUTOFF, RenderEdgeDepthCutoff);
-    shader.uniform1f(LLShaderMgr::DEFERRED_NORM_CUTOFF, RenderEdgeNormCutoff);
+    // sun_dir/moon_dir stay loose (entangled with atmospherics; not in UB_DEFERRED).
+    shader.uniform3fv(LLShaderMgr::DEFERRED_SUN_DIR, 1, mTransformedSunDir.mV);
+    shader.uniform3fv(LLShaderMgr::DEFERRED_MOON_DIR, 1, mTransformedMoonDir.mV);
 
-    shader.uniformMatrix4fv(LLShaderMgr::MODELVIEW_DELTA_MATRIX, 1, GL_FALSE, gGLDeltaModelView.getF32ptr());
-    shader.uniformMatrix4fv(LLShaderMgr::INVERSE_MODELVIEW_DELTA_MATRIX, 1, GL_FALSE, gGLInverseDeltaModelView.getF32ptr());
+    shader.uniformMatrix4fv(LLShaderMgr::MODELVIEW_DELTA_MATRIX, LLViewerCamera::getInstance()->getDeltaModelview());
+    shader.uniformMatrix4fv(LLShaderMgr::INVERSE_MODELVIEW_DELTA_MATRIX, LLViewerCamera::getInstance()->getInverseDeltaModelview());
 
     shader.uniform1i(LLShaderMgr::CUBE_SNAPSHOT, gCubeSnapshot ? 1 : 0);
+    shader.uniform1i(LLShaderMgr::SUN_SHADOW_CASCADES, (S32)sunCascades());
 
-    if (shader.getUniformLocation(LLShaderMgr::DEFERRED_NORM_MATRIX) >= 0)
+    if (shader.hasUniform(LLShaderMgr::DEFERRED_NORM_MATRIX))
     {
-        LLMatrix4a norm_mat = get_current_modelview();
-        norm_mat.invert();
+        LLMatrix4a norm_mat;
+        norm_mat.setInverse(LLViewerCamera::getCurrent().getModelview());
         norm_mat.transpose();
-        shader.uniformMatrix4fv(LLShaderMgr::DEFERRED_NORM_MATRIX, 1, FALSE, norm_mat.getF32ptr());
+        shader.uniformMatrix4fv(LLShaderMgr::DEFERRED_NORM_MATRIX, norm_mat);
     }
 
-    // auto adjust legacy sun color if needed
-    static LLCachedControl<bool> should_auto_adjust(gSavedSettings, "RenderSkyAutoAdjustLegacy", true);
-    static LLCachedControl<F32> auto_adjust_sun_color_scale(gSavedSettings, "RenderSkyAutoAdjustSunColorScale", 1.f);
-    LLSettingsSky::ptr_t psky = LLEnvironment::instance().getCurrentSky();
-    LLColor3 sun_diffuse(mSunDiffuse.mV);
-    if (should_auto_adjust && psky->canAutoAdjust())
-    {
-        sun_diffuse *= auto_adjust_sun_color_scale;
-    }
-
-    shader.uniform3fv(LLShaderMgr::SUNLIGHT_COLOR, 1, sun_diffuse.mV);
-    shader.uniform3fv(LLShaderMgr::MOONLIGHT_COLOR, 1, mMoonDiffuse.mV);
+    // The sun's, moon's and ambient light the atmospherics read are the Environment block's
+    // (LLSettingsVOSky::applySpecial), the one place they are set for every program.
 
     shader.uniform1f(LLShaderMgr::REFLECTION_PROBE_MAX_LOD, mReflectionMapManager.mMaxProbeLOD);
 }
@@ -7972,12 +11680,17 @@ void LLPipeline::renderDeferredLighting()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     LL_PROFILE_GPU_ZONE("renderDeferredLighting");
+
     if (!sCull)
     {
         return;
     }
 
     llassert(!sRenderingHUDs);
+
+    // Read here, ahead of every pass that holds to it: the lighting and, through renderGeomPostDeferred, the haze.
+    static LLCachedControl<bool> depth_bounds(gSavedSettings, "AlchemyRenderDepthBoundsTest", true);
+    ALDepthBounds::sEnabled = depth_bounds;
 
     F32 light_scale = 1.f;
 
@@ -7992,7 +11705,14 @@ void LLPipeline::renderDeferredLighting()
     }
 
     LLRenderTarget *screen_target         = &mRT->screen;
-    LLRenderTarget* deferred_light_target = &mRT->deferredLight;
+
+    // The light map, the pack's where it has one, for the lighting alone: nothing after the local lights reads it, and
+    // where a later pass's program has the sampler, bindDeferredShader gives it white.
+    ALTransientTargets lighting(mTransientTargets);
+    LLRenderTarget* deferred_light_target =
+        acquireResource(lighting, ALRenderResourcePlan::inPack(renderPack(), ALRenderResourcePlan::Slot::Light));
+    LLRenderTarget* const outer_light_map = mLightMap;
+    mLightMap = deferred_light_target;
 
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("deferred");
@@ -8011,153 +11731,213 @@ void LLPipeline::renderDeferredLighting()
         LLGLEnable cull(GL_CULL_FACE);
         LLGLEnable blend(GL_BLEND);
 
-        const LLMatrix4a& mat = get_current_modelview();
+        const LLMatrix4a& mat = LLViewerCamera::getCurrent().getModelview();
 
         setupHWLights();  // to set mSun/MoonDir;
 
-        mTransformedSunDir.loadua(mSunDir.mV);
-        mat.rotate(mTransformedSunDir, mTransformedSunDir);
+        LLVector4a dir, tc;
+        dir.loadua(mSunDir.mV);
+        mat.transform4(dir, tc);
+        mTransformedSunDir.set(tc.getF32ptr());
 
-        mTransformedMoonDir.loadua(mMoonDir.mV);
-        mat.rotate(mTransformedMoonDir, mTransformedMoonDir);
+        dir.loadua(mMoonDir.mV);
+        mat.transform4(dir, tc);
+        mTransformedMoonDir.set(tc.getF32ptr());
 
-        if (RenderDeferredSSAO || RenderShadowDetail > 0)
+        // Repack the shared shadow/SSAO block once for this deferred pass (per pass, so the
+        // cube-snapshot re-entry gets its own RT sizes and matrices). bindDeferredShader()
+        // uploads it on the first bind, and every deferred-lighting program then reads these
+        // ~13 constants from UB_DEFERRED instead of having them re-pushed on every bind.
+        packDeferredUBO();
+
+        // The light map's sun pass runs wherever the pack has a light map: for shadows, and in the main view for SSAO.
+        // It clears the map, so whatever the pool's target held before is gone.
+        if (deferred_light_target)
         {
             LL_PROFILE_GPU_ZONE("sun program");
             deferred_light_target->bindTarget();
             {  // paint shadow/SSAO light map (direct lighting lightmap)
                 LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("renderDeferredLighting - sun shadow");
-                bindDeferredShader(gDeferredSunProgram, deferred_light_target);
-                mScreenTriangleVB->setBuffer();
-                glClearColor(1, 1, 1, 1);
-                deferred_light_target->clear(GL_COLOR_BUFFER_BIT);
-                glClearColor(0, 0, 0, 0);
 
-                gDeferredSunProgram.uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES,
-                                              deferred_light_target->getWidth(),
-                                              deferred_light_target->getHeight());
+                LLGLSLShader& sun_shader = gCubeSnapshot ? gDeferredSunProbeProgram : gDeferredSunProgram;
+                bindDeferredShader(sun_shader, deferred_light_target);
+                mScreenTriangleVB->setBuffer();
+                gGL.setClearColor(LLColor4::white);
+                deferred_light_target->clear(GL_COLOR_BUFFER_BIT);
+                gGL.setClearColor(LLColor4::transparent);
+
+                sun_shader.uniform2f(LLShaderMgr::DEFERRED_SCREEN_RES,
+                                              (GLfloat)deferred_light_target->getWidth(),
+                                              (GLfloat)deferred_light_target->getHeight());
+
+                // A spot shadow channel only a shadowing spot light reads (setupSpotLight's
+                // proj_shadow_idx): the program leaves the other's filter out.
+                sun_shader.uniform2f(LLShaderMgr::DEFERRED_SPOT_SHADOW_LIVE,
+                                     mShadowSpotLight[0].notNull() ? 1.f : 0.f,
+                                     mShadowSpotLight[1].notNull() ? 1.f : 0.f);
 
                 {
+                    // The triangle lies on the far plane (sunLightV.glsl) and the target shares the scene's
+                    // depth: only geometry is shadowed and occluded, and the sky keeps the clear's white, which
+                    // nothing reads there (the sky's pass lights nothing).
                     LLGLDisable   blend(GL_BLEND);
-                    LLGLDepthTest depth(GL_TRUE, GL_FALSE, GL_ALWAYS);
+                    ALDrawnOnly   drawn;
                     mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
                 }
 
-                unbindDeferredShader(gDeferredSunProgram);
+                unbindDeferredShader(sun_shader);
             }
             deferred_light_target->flush();
         }
 
-        static LLCachedControl<bool> always_soften_shadows(gSavedSettings, "RenderAlwaysSoftenShadows", false);
-        if (RenderDeferredSSAO || (RenderShadowDetail > 0 && always_soften_shadows))
+        // SSAO's blur of the light map's occlusion, in the main view (ALLightMapBlur): where the session computes, one
+        // dispatch into the blurred light map, which the soften pass reads in place of the light map; otherwise across
+        // into a scratch of the light map's description, cleared as the sun pass clears the map, and back down into the
+        // map.
+        LLRenderTarget* light_blurred = nullptr;
+        if (mResourceInputs.mSSAO && !gCubeSnapshot && deferred_light_target)
         {
-            // soften direct lighting lightmap
             LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("renderDeferredLighting - soften shadow");
             LL_PROFILE_GPU_ZONE("soften shadow");
-            // blur lightmap
-            screen_target->bindTarget();
-            glClearColor(1, 1, 1, 1);
-            screen_target->clear(GL_COLOR_BUFFER_BIT);
-            glClearColor(0, 0, 0, 0);
+            const ALLightMapBlur::Kernel kernel =
+                ALLightMapBlur::kernel(RenderShadowGaussian, RenderShadowBlurSize, RenderShadowBlurDistFactor);
 
-            bindDeferredShader(gDeferredBlurLightProgram);
-
-            LLVector3 go = RenderShadowGaussian;
-            const U32 kern_length = 4;
-            F32       blur_size = RenderShadowBlurSize;
-            F32       dist_factor = RenderShadowBlurDistFactor;
-
-            // sample symmetrically with the middle sample falling exactly on 0.0
-            F32 x = 0.f;
-
-            LLVector3 gauss[kern_length];  // xweight, yweight, offset
-
-            for (U32 i = 0; i < kern_length; i++)
+            if (LLRender::sCompute && gDeferredBlurLightComputeProgram.isComplete() && ALLightMapBlur::apron(kernel) >= 0)
             {
-                gauss[i].mV[0] = llgaussian(x, go.mV[0]);
-                gauss[i].mV[1] = llgaussian(x, go.mV[1]);
-                gauss[i].mV[2] = x;
-                x += 1.f;
+                light_blurred = acquireResource(lighting, ALRenderResourcePlan::Id::MainLightBlurred);
+                if (light_blurred)
+                {
+                    bindDeferredShader(gDeferredBlurLightComputeProgram, deferred_light_target);
+                    ALLightMapBlur::setKernel(gDeferredBlurLightComputeProgram, kernel);
+                    if (!ALLightMapBlur::dispatch(gDeferredBlurLightComputeProgram, kernel, *light_blurred))
+                    {
+                        lighting.release(light_blurred);
+                        light_blurred = nullptr;
+                    }
+                    unbindDeferredShader(gDeferredBlurLightComputeProgram);
+                }
             }
 
-            gDeferredBlurLightProgram.uniform2f(sDelta, 1.f, 0.f);
-            gDeferredBlurLightProgram.uniform1f(sDistFactor, dist_factor);
-            gDeferredBlurLightProgram.uniform3fv(sKern, kern_length, gauss[0].mV);
-            gDeferredBlurLightProgram.uniform1f(sKernScale, blur_size * (kern_length / 2.f - 0.5f));
-
+            LLRenderTarget* blur_scratch = light_blurred
+                ? nullptr
+                : acquireResource(lighting, ALRenderResourcePlan::Id::MainLight, "main.light.scratch");
+            if (blur_scratch)
             {
-                LLGLDisable   blend(GL_BLEND);
-                LLGLDepthTest depth(GL_TRUE, GL_FALSE, GL_ALWAYS);
-                mScreenTriangleVB->setBuffer();
-                mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+                blur_scratch->bindTarget();
+                gGL.setClearColor(LLColor4::white);
+                blur_scratch->clear(GL_COLOR_BUFFER_BIT);
+                gGL.setClearColor(LLColor4::transparent);
+
+                bindDeferredShader(gDeferredBlurLightProgram);
+                ALLightMapBlur::setKernel(gDeferredBlurLightProgram, kernel);
+                gDeferredBlurLightProgram.uniform2f(LLShaderMgr::DELTA, 1.f, 0.f);
+
+                // Both blurs on the far plane (blurLightV.glsl), over geometry alone: the sky stays the clear's white
+                // in either target.
+                {
+                    LLGLDisable   blend(GL_BLEND);
+                    ALDrawnOnly   drawn;
+                    mScreenTriangleVB->setBuffer();
+                    mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+                }
+
+                blur_scratch->flush();
+                unbindDeferredShader(gDeferredBlurLightProgram);
+
+                bindDeferredShader(gDeferredBlurLightProgram, blur_scratch);
+
+                deferred_light_target->bindTarget();
+
+                gDeferredBlurLightProgram.uniform2f(LLShaderMgr::DELTA, 0.f, 1.f);
+
+                {
+                    LLGLDisable   blend(GL_BLEND);
+                    ALDrawnOnly   drawn;
+                    mScreenTriangleVB->setBuffer();
+                    mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+                }
+                deferred_light_target->flush();
+                unbindDeferredShader(gDeferredBlurLightProgram);
+                lighting.release(blur_scratch);
             }
-
-            screen_target->flush();
-            unbindDeferredShader(gDeferredBlurLightProgram);
-
-            bindDeferredShader(gDeferredBlurLightProgram, screen_target);
-
-            deferred_light_target->bindTarget();
-
-            gDeferredBlurLightProgram.uniform2f(sDelta, 0.f, 1.f);
-
-            {
-                LLGLDisable   blend(GL_BLEND);
-                LLGLDepthTest depth(GL_TRUE, GL_FALSE, GL_ALWAYS);
-                mScreenTriangleVB->setBuffer();
-                mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-            }
-            deferred_light_target->flush();
-            unbindDeferredShader(gDeferredBlurLightProgram);
         }
 
         screen_target->bindTarget();
         // clear color buffer here - zeroing alpha (glow) is important or it will accumulate against sky
-        glClearColor(0, 0, 0, 0);
+        gGL.setClearColor(LLColor4::transparent);
         screen_target->clear(GL_COLOR_BUFFER_BIT);
 
         if (RenderDeferredAtmospheric)
         {  // apply sunlight contribution
-            LLGLSLShader &soften_shader = gDeferredSoftenProgram;
+            LLGLSLShader &soften_shader = *gDeferredSoftenProgram.selectVariant();
 
             LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("renderDeferredLighting - atmospherics");
             LL_PROFILE_GPU_ZONE("atmospherics");
-            bindDeferredShader(soften_shader);
+            // The sun's shadow and the occlusion, blurred where the dispatch blurred them.
+            bindDeferredShader(soften_shader, light_blurred);
 
             static LLCachedControl<F32> ssao_scale(gSavedSettings, "RenderSSAOIrradianceScale", 0.5f);
             static LLCachedControl<F32> ssao_max(gSavedSettings, "RenderSSAOIrradianceMax", 0.25f);
-            static LLStaticHashedString ssao_scale_str("ssao_irradiance_scale");
-            static LLStaticHashedString ssao_max_str("ssao_irradiance_max");
-
-            soften_shader.uniform1f(ssao_scale_str, ssao_scale);
-            soften_shader.uniform1f(ssao_max_str, ssao_max);
+            soften_shader.uniform1f(LLShaderMgr::DEFERRED_SSAO_IRRADIANCE_SCALE, ssao_scale);
+            soften_shader.uniform1f(LLShaderMgr::DEFERRED_SSAO_IRRADIANCE_MAX, ssao_max);
 
             LLEnvironment &environment = LLEnvironment::instance();
+
             soften_shader.uniform1i(LLShaderMgr::SUN_UP_FACTOR, environment.getIsSunUp() ? 1 : 0);
             soften_shader.uniform3fv(LLShaderMgr::LIGHTNORM, 1, environment.getClampedLightNorm().mV);
 
             soften_shader.uniform4fv(LLShaderMgr::WATER_WATERPLANE, 1, LLDrawPoolAlpha::sWaterPlane.mV);
 
+            // The triangle lies on the far plane (softenLightV.glsl), level with the depth the sky leaves cleared:
+            // this draw passes only where the world drew something, and the sky's draw below only where it did
+            // not, so no sky pixel pays for the G-buffer decode and atmospherics it would throw away.
+            LLGLDisable blend(GL_BLEND);
             {
-                LLGLDepthTest depth(GL_FALSE);
-                LLGLDisable   blend(GL_BLEND);
+                ALDrawnOnly drawn;
 
-                // full screen blit
                 mScreenTriangleVB->setBuffer();
                 mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
             }
 
             unbindDeferredShader(soften_shader);
+
+            // The sky, every layer composited along the view ray, where the world left the far plane
+            // (deferred/skyCompositeF.glsl). A view that draws no sky leaves the screen's clear there.
+            if (drawsSky())
+            {
+                LLGLSLShader& sky_shader = gDeferredSkyCompositeProgram;
+                sky_shader.bind();
+                mSky.bindComposite(sky_shader);
+                {
+                    LL_PROFILE_GPU_ZONE("sky composite");
+                    LLGLDepthTest depth(GL_TRUE, GL_FALSE, GL_EQUAL);
+
+                    mScreenTriangleVB->setBuffer();
+                    mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+                }
+                mSky.unbindComposite(sky_shader);
+                sky_shader.unbind();
+            }
         }
 
         static LLCachedControl<S32> local_light_count(gSavedSettings, "RenderLocalLightCount", 256);
-
-        if (local_light_count > 0)
+        if (local_light_count > 0 && (!gCubeSnapshot || shaderInputs().mGlobal.mProbeLevel > 0))
         {
+            // A projector's colour is worked out with its fade where it is sorted, and carried
+            // to the pass that draws it.
+            struct SpotLight
+            {
+                LLPointer<LLDrawable> drawable;
+                LLColor3              col;
+            };
+
+            static std::vector<LLVector4>        fullscreen_lights;
+            static std::vector<SpotLight>        spot_lights;
+            static std::vector<SpotLight>        fullscreen_spot_lights;
+            static std::vector<LLVector4>        light_colors;
+
             gGL.setSceneBlendType(LLRender::BT_ADD);
-            std::list<LLVector4>        fullscreen_lights;
-            LLDrawable::drawable_list_t spot_lights;
-            LLDrawable::drawable_list_t fullscreen_spot_lights;
+            LLSettingsSky::ptr_t        psky        = LLEnvironment::instance().getCurrentSky();
 
             if (!gCubeSnapshot)
             {
@@ -8167,14 +11947,15 @@ void LLPipeline::renderDeferredLighting()
                 }
             }
 
-            std::list<LLVector4> light_colors;
-
             LLVertexBuffer::unbind();
 
+            // Each pass binds a deferred program, the G-buffer and the probes: none where it has no light to draw.
+            if (!mNearbyLights.empty())
             {
                 LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("renderDeferredLighting - local lights");
                 LL_PROFILE_GPU_ZONE("local lights");
-                bindDeferredShader(gDeferredLightProgram);
+                LLGLSLShader& light_shader = *gDeferredLightProgram.selectVariant();
+                bindDeferredShader(light_shader);
 
                 if (mCubeVB.isNull())
                 {
@@ -8184,6 +11965,16 @@ void LLPipeline::renderDeferredLighting()
                 mCubeVB->setBuffer();
 
                 LLGLDepthTest depth(GL_TRUE, GL_FALSE);
+                // Each volume is held to the depths its light reaches as well: its depth test passes everything
+                // behind it, which the light does not.
+                const LLMatrix4a& proj = LLViewerCamera::getCurrent().getProjection();
+                std::optional<ALDepthBounds> bounds;
+                if (ALDepthBounds::available())
+                {
+                    F64 zmin, zmax;
+                    ALDepthBounds::drawn(zmin, zmax);
+                    bounds.emplace(zmin, zmax);
+                }
                 // mNearbyLights already includes distance calculation and excludes muted avatars.
                 // It is calculated from mLights
                 // mNearbyLights also provides fade value to gracefully fade-out out of range lights
@@ -8215,15 +12006,19 @@ void LLPipeline::renderDeferredLighting()
                     center.load3(drawablep->getPositionAgent().mV);
                     const F32 *c = center.getF32ptr();
                     F32        s = volume->getLightRadius() * 1.5f;
-                    if (s <= 0.001f)
+
+                    // send light color to shader in linear space, faded in or out with the
+                    // light's fade clock -- a light fading out past the draw distance dims to
+                    // nothing before calcNearbyLights erases it, and a new one rises from nothing
+                    LLColor3 col = volume->getLightLinearColor() * light_scale;
+                    col *= light_fade_brightness(iter->fade);
+
+                    if (col.magVecSquared() < 0.001f)
                     {
                         continue;
                     }
 
-                    // send light color to shader in linear space
-                    LLColor3 col = volume->getLightLinearColor() * light_scale;
-
-                    if (col.magVecSquared() < 0.001f)
+                    if (s <= 0.001f)
                     {
                         continue;
                     }
@@ -8237,22 +12032,29 @@ void LLPipeline::renderDeferredLighting()
 
                     sVisibleLightCount++;
 
-                    const auto& cam_origin = camera->getOrigin();
-                    if (cam_origin.mV[0] > c[0] + s + 0.2f || cam_origin.mV[0] < c[0] - s - 0.2f ||
-                        cam_origin.mV[1] > c[1] + s + 0.2f || cam_origin.mV[1] < c[1] - s - 0.2f ||
-                        cam_origin.mV[2] > c[2] + s + 0.2f || cam_origin.mV[2] < c[2] - s - 0.2f)
+                    if (camera->getOrigin().mV[0] > c[0] + s + 0.2f || camera->getOrigin().mV[0] < c[0] - s - 0.2f ||
+                        camera->getOrigin().mV[1] > c[1] + s + 0.2f || camera->getOrigin().mV[1] < c[1] - s - 0.2f ||
+                        camera->getOrigin().mV[2] > c[2] + s + 0.2f || camera->getOrigin().mV[2] < c[2] - s - 0.2f)
                     {  // draw box if camera is outside box
                         if (volume->isLightSpotlight())
                         {
                             drawablep->getVOVolume()->updateSpotLightPriority();
-                            spot_lights.push_back(drawablep);
+                            spot_lights.push_back({ drawablep, col });
                             continue;
                         }
 
-                        gDeferredLightProgram.uniform3fv(LLShaderMgr::LIGHT_CENTER, 1, c);
-                        gDeferredLightProgram.uniform1f(LLShaderMgr::LIGHT_SIZE, s);
-                        gDeferredLightProgram.uniform3fv(LLShaderMgr::DIFFUSE_COLOR, 1, col.mV);
-                        gDeferredLightProgram.uniform1f(LLShaderMgr::LIGHT_FALLOFF, volume->getLightFalloff(DEFERRED_LIGHT_FALLOFF));
+                        light_shader.uniform3fv(LLShaderMgr::LIGHT_CENTER, 1, c);
+                        light_shader.uniform1f(LLShaderMgr::LIGHT_SIZE, s);
+                        light_shader.uniform3fv(LLShaderMgr::DIFFUSE_COLOR, 1, col.mV);
+                        light_shader.uniform1f(LLShaderMgr::LIGHT_FALLOFF, volume->getLightFalloff(DEFERRED_LIGHT_FALLOFF));
+
+                        if (bounds)
+                        {
+                            LLVector4a view;
+                            mat.affineTransform(center, view);
+                            bound_to_light(*bounds, proj, view[2], s);
+                        }
+
                         gGL.syncMatrices();
 
                         mCubeVB->drawRange(LLRender::TRIANGLE_FAN, 0, 7, 8, get_box_fan_indices(camera, center));
@@ -8262,15 +12064,14 @@ void LLPipeline::renderDeferredLighting()
                         if (volume->isLightSpotlight())
                         {
                             drawablep->getVOVolume()->updateSpotLightPriority();
-                            fullscreen_spot_lights.push_back(drawablep);
+                            fullscreen_spot_lights.push_back({ drawablep, col });
                             continue;
                         }
 
-                        mat.affineTransform(center,center);
+                        LLVector4a tc;
+                        mat.affineTransform(center, tc);
 
-                        LLVector4 tc(center.getF32ptr());
-                        tc.mV[VW] = s;
-                        fullscreen_lights.push_back(tc);
+                        fullscreen_lights.push_back(LLVector4(tc[0], tc[1], tc[2], s));
                         light_colors.push_back(LLVector4(col.mV[0], col.mV[1], col.mV[2], volume->getLightFalloff(DEFERRED_LIGHT_FALLOFF)));
                     }
                 }
@@ -8278,7 +12079,7 @@ void LLPipeline::renderDeferredLighting()
                 // Bookmark comment to allow searching for mSpecialRenderMode == 3 (avatar edit mode),
                 // prev site of appended deferred character light, removed by SL-13522 09/20
 
-                unbindDeferredShader(gDeferredLightProgram);
+                unbindDeferredShader(light_shader);
             }
 
             if (!spot_lights.empty())
@@ -8286,15 +12087,25 @@ void LLPipeline::renderDeferredLighting()
                 LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("renderDeferredLighting - projectors");
                 LL_PROFILE_GPU_ZONE("projectors");
                 LLGLDepthTest depth(GL_TRUE, GL_FALSE);
-                bindDeferredShader(gDeferredSpotLightProgram);
+                // Held to the depths each projector reaches, as the point lights are.
+                const LLMatrix4a& proj = LLViewerCamera::getCurrent().getProjection();
+                std::optional<ALDepthBounds> bounds;
+                if (ALDepthBounds::available())
+                {
+                    F64 zmin, zmax;
+                    ALDepthBounds::drawn(zmin, zmax);
+                    bounds.emplace(zmin, zmax);
+                }
+                LLGLSLShader& spot_shader = *gDeferredSpotLightProgram.selectVariant();
+                bindDeferredShader(spot_shader);
 
                 mCubeVB->setBuffer();
 
-                gDeferredSpotLightProgram.enableTexture(LLShaderMgr::DEFERRED_PROJECTION);
+                spot_shader.enableTexture(LLShaderMgr::DEFERRED_PROJECTION);
 
-                for (LLDrawable* drawablep : spot_lights)
+                for (const SpotLight& spot : spot_lights)
                 {
-
+                    LLDrawable* drawablep = spot.drawable;
                     LLVOVolume *volume = drawablep->getVOVolume();
 
                     LLVector4a center;
@@ -8304,29 +12115,41 @@ void LLPipeline::renderDeferredLighting()
 
                     sVisibleLightCount++;
 
-                    setupSpotLight(gDeferredSpotLightProgram, drawablep);
+                    setupSpotLight(spot_shader, drawablep);
 
-                    // send light color to shader in linear space
-                    LLColor3 col = volume->getLightLinearColor() * light_scale;
+                    spot_shader.uniform3fv(LLShaderMgr::LIGHT_CENTER, 1, c);
+                    spot_shader.uniform1f(LLShaderMgr::LIGHT_SIZE, s);
+                    spot_shader.uniform3fv(LLShaderMgr::DIFFUSE_COLOR, 1, spot.col.mV);
+                    spot_shader.uniform1f(LLShaderMgr::LIGHT_FALLOFF, volume->getLightFalloff(DEFERRED_LIGHT_FALLOFF));
 
-                    gDeferredSpotLightProgram.uniform3fv(LLShaderMgr::LIGHT_CENTER, 1, c);
-                    gDeferredSpotLightProgram.uniform1f(LLShaderMgr::LIGHT_SIZE, s);
-                    gDeferredSpotLightProgram.uniform3fv(LLShaderMgr::DIFFUSE_COLOR, 1, col.mV);
-                    gDeferredSpotLightProgram.uniform1f(LLShaderMgr::LIGHT_FALLOFF, volume->getLightFalloff(DEFERRED_LIGHT_FALLOFF));
+                    if (bounds)
+                    {
+                        LLVector4a view;
+                        mat.affineTransform(center, view);
+                        bound_to_light(*bounds, proj, view[2], s);
+                    }
+
                     gGL.syncMatrices();
 
                     mCubeVB->drawRange(LLRender::TRIANGLE_FAN, 0, 7, 8, get_box_fan_indices(camera, center));
                 }
-                gDeferredSpotLightProgram.disableTexture(LLShaderMgr::DEFERRED_PROJECTION);
-                unbindDeferredShader(gDeferredSpotLightProgram);
+                spot_shader.disableTexture(LLShaderMgr::DEFERRED_PROJECTION);
+                unbindDeferredShader(spot_shader);
             }
 
+            if (!fullscreen_lights.empty() || !fullscreen_spot_lights.empty())
             {
                 LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("renderDeferredLighting - fullscreen lights");
-                LLGLDepthTest depth(GL_FALSE);
+                // On the far plane (multiPointLightV.glsl): only where the world drew something, so no light is
+                // shaded over the sky. Under the depth bounds test each draw is held as well to the depths its lights
+                // reach, from the eye, which they surround, out to the farthest of them.
+                ALDrawnOnly drawn;
+                ALDepthBounds* bounds = drawn.bounds();
+                const LLMatrix4a& proj = LLViewerCamera::getCurrent().getProjection();
                 LL_PROFILE_GPU_ZONE("fullscreen lights");
 
                 U32 count = 0;
+                U32 total_count = 0;
 
                 const U32 max_count = LL_DEFERRED_MULTI_LIGHT_COUNT;
                 LLVector4 light[max_count];
@@ -8334,70 +12157,102 @@ void LLPipeline::renderDeferredLighting()
 
                 F32 far_z = 0.f;
 
-                while (!fullscreen_lights.empty())
+                for (size_t i = 0, num_fullscreen_lights = fullscreen_lights.size(); i < num_fullscreen_lights; ++i)
                 {
-                    light[count] = fullscreen_lights.front();
-                    fullscreen_lights.pop_front();
-                    col[count] = light_colors.front();
-                    light_colors.pop_front();
+                    light[count] = fullscreen_lights[i];
+                    col[count] = light_colors[i];
 
                     far_z = llmin(light[count].mV[2] - light[count].mV[3], far_z);
                     count++;
-                    if (count == max_count || fullscreen_lights.empty())
+                    total_count++;
+                    if (count == max_count || total_count == num_fullscreen_lights)
                     {
                         U32 idx = count - 1;
-                        bindDeferredShader(gDeferredMultiLightProgram[idx]);
-                        gDeferredMultiLightProgram[idx].uniform1i(LLShaderMgr::MULTI_LIGHT_COUNT, count);
-                        gDeferredMultiLightProgram[idx].uniform4fv(LLShaderMgr::MULTI_LIGHT, count, (GLfloat*)light);
-                        gDeferredMultiLightProgram[idx].uniform4fv(LLShaderMgr::MULTI_LIGHT_COL, count, (GLfloat*)col);
-                        gDeferredMultiLightProgram[idx].uniform1f(LLShaderMgr::MULTI_LIGHT_FAR_Z, far_z);
+                        // The program is chosen by batch size, so its LIGHT_COUNT already is the
+                        // count and both of its loops run to that; there is no light_count
+                        // uniform to feed.
+                        LLGLSLShader& multi_light_shader = *gDeferredMultiLightProgram[idx].selectVariant();
+                        bindDeferredShader(multi_light_shader);
+                        multi_light_shader.uniform4fv(LLShaderMgr::MULTI_LIGHT, count, light[0].mV);
+                        multi_light_shader.uniform4fv(LLShaderMgr::MULTI_LIGHT_COL, count, col[0].mV);
+                        multi_light_shader.uniform1f(LLShaderMgr::MULTI_LIGHT_FAR_Z, far_z);
+                        if (bounds)
+                        {   // far_z is the farthest of the lights' spheres, as the shader's cut is
+                            F64 zmin, zmax;
+                            if (ALDepthBounds::viewSpan(proj, 0.f, far_z * 1.01f - 0.01f, zmin, zmax))
+                            {
+                                widen_for_storage(zmin, zmax);
+                            }
+                            else
+                            {
+                                ALDepthBounds::drawn(zmin, zmax);
+                            }
+                            bounds->set(zmin, zmax);
+                        }
                         far_z = 0.f;
                         count = 0;
                         mScreenTriangleVB->setBuffer();
                         mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-                        unbindDeferredShader(gDeferredMultiLightProgram[idx]);
+                        unbindDeferredShader(multi_light_shader);
                     }
                 }
 
-                bindDeferredShader(gDeferredMultiSpotLightProgram);
-
-                gDeferredMultiSpotLightProgram.enableTexture(LLShaderMgr::DEFERRED_PROJECTION);
-
-                mScreenTriangleVB->setBuffer();
-
-                for (LLDrawable::drawable_list_t::iterator iter = fullscreen_spot_lights.begin(); iter != fullscreen_spot_lights.end(); ++iter)
+                LLGLSLShader& multi_spot_shader = *gDeferredMultiSpotLightProgram.selectVariant();
+                if (!fullscreen_spot_lights.empty())
                 {
-                    LLDrawable *drawablep           = *iter;
-                    LLVOVolume *volume              = drawablep->getVOVolume();
-                    LLVector4a center;
-                    center.load3(drawablep->getPositionAgent().mV);
+                    bindDeferredShader(multi_spot_shader);
+                    multi_spot_shader.enableTexture(LLShaderMgr::DEFERRED_PROJECTION);
+                    mScreenTriangleVB->setBuffer();
+                }
 
-                    F32         light_size_final    = volume->getLightRadius() * 1.5f;
+                for (const SpotLight& spot : fullscreen_spot_lights)
+                {
+                    LLDrawable* drawablep = spot.drawable;
+                    LLVOVolume* volume = drawablep->getVOVolume();
+                    LLVector3   center = drawablep->getPositionAgent();
+                    F32         light_size_final = volume->getLightRadius() * 1.5f;
                     F32         light_falloff_final = volume->getLightFalloff(DEFERRED_LIGHT_FALLOFF);
 
                     sVisibleLightCount++;
 
-                    mat.affineTransform(center,center);
+                    LLVector4a tc;
+                    mat.affineTransform(LLVector4a(center.mV[0], center.mV[1], center.mV[2], 1.f), tc);
 
-                    setupSpotLight(gDeferredMultiSpotLightProgram, drawablep);
+                    if (bounds)
+                    {
+                        bound_to_light(*bounds, proj, tc[2], light_size_final);
+                    }
 
-                    // send light color to shader in linear space
-                    LLColor3 col = volume->getLightLinearColor() * light_scale;
+                    setupSpotLight(multi_spot_shader, drawablep);
 
-                    gDeferredMultiSpotLightProgram.uniform3fv(LLShaderMgr::LIGHT_CENTER, 1, center.getF32ptr());
-                    gDeferredMultiSpotLightProgram.uniform1f(LLShaderMgr::LIGHT_SIZE, light_size_final);
-                    gDeferredMultiSpotLightProgram.uniform3fv(LLShaderMgr::DIFFUSE_COLOR, 1, col.mV);
-                    gDeferredMultiSpotLightProgram.uniform1f(LLShaderMgr::LIGHT_FALLOFF, light_falloff_final);
+                    multi_spot_shader.uniform3fv(LLShaderMgr::LIGHT_CENTER, 1, tc.getF32ptr());
+                    multi_spot_shader.uniform1f(LLShaderMgr::LIGHT_SIZE, light_size_final);
+                    multi_spot_shader.uniform3fv(LLShaderMgr::DIFFUSE_COLOR, 1, spot.col.mV);
+                    multi_spot_shader.uniform1f(LLShaderMgr::LIGHT_FALLOFF, light_falloff_final);
+
                     mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
                 }
 
-                gDeferredMultiSpotLightProgram.disableTexture(LLShaderMgr::DEFERRED_PROJECTION);
-                unbindDeferredShader(gDeferredMultiSpotLightProgram);
+                if (!fullscreen_spot_lights.empty())
+                {
+                    multi_spot_shader.disableTexture(LLShaderMgr::DEFERRED_PROJECTION);
+                    unbindDeferredShader(multi_spot_shader);
+                }
             }
+
+            // Clear does not free internal vector storage, so this is more efficient than creating new vectors each frame
+            fullscreen_lights.clear();
+            spot_lights.clear();
+            fullscreen_spot_lights.clear();
+            light_colors.clear();
         }
 
         gGL.setColorMask(true, true);
     }
+
+    // Back to the pool: GL draws the lighting before whatever acquires the map next.
+    mLightMap = outer_light_map;
+    lighting.releaseAll();
 
     {  // render non-deferred geometry (alpha, fullbright, glow)
         LLGLDisable blend(GL_BLEND);
@@ -8431,6 +12286,7 @@ void LLPipeline::renderDeferredLighting()
                           LLPipeline::RENDER_TYPE_FULLBRIGHT_ALPHA_MASK,
                           LLPipeline::RENDER_TYPE_TERRAIN,
                           LLPipeline::RENDER_TYPE_WATER,
+                          LLPipeline::RENDER_TYPE_WATEREXCLUSION,
                           END_RENDER_TYPES);
 
         renderGeomPostDeferred(*LLViewerCamera::getInstance());
@@ -8441,14 +12297,59 @@ void LLPipeline::renderDeferredLighting()
 
     if (!gCubeSnapshot)
     {
-        // this is the end of the 3D scene render, grab a copy of the modelview and projection
-        // matrix for use in off-by-one-frame effects in the next frame
-        {
-            gGLLastModelView = gGLModelView;
-            gGLLastProjection = gGLProjection;
-        }
+        // this is the end of the 3D scene render, keep the modelview for the
+        // off-by-one-frame effects in the next frame
+        LLViewerCamera::getInstance()->rememberModelview();
     }
     gGL.setColorMask(true, true);
+}
+
+bool LLPipeline::drawsSky() const
+{
+    return !cullingToCutoutSubject() && canUseWindLightShaders() && hasRenderType(RENDER_TYPE_SKY) &&
+           hasRenderType(RENDER_TYPE_WL_SKY) && mSky.ready();
+}
+
+void LLPipeline::beginSkyView()
+{
+    // What the view draws of the sky, taken once for its draws: the stars', the composite's and this clear.
+    mSky.beginView(drawsSky());
+    if (!(mSky.viewLayers() & ALSkyLayers::STARS))
+    {
+        return;
+    }
+
+    LLRenderTarget* gbuffer = LLRenderTarget::getCurrentBoundTarget();
+    const U32 attachment = ALSkyLayers::starAttachment(shaderInputs().mGlobal.mEmissive);
+    if (!gbuffer || attachment >= gbuffer->getNumTextures())
+    {
+        return;
+    }
+    const LLColor4 clear_color = gGL.getClearColor();
+    gbuffer->setDrawAttachment(attachment);
+    gGL.setClearColor(LLColor4::transparent);
+    gbuffer->clear(GL_COLOR_BUFFER_BIT);
+    gGL.setClearColor(clear_color);
+    gbuffer->setDrawBuffers();
+}
+
+bool LLPipeline::hazeOnWater() const
+{
+    // The haze converges only the water surface seen from above it (hazeF.glsl), on the dome the sky draws. An HDRI
+    // sky is colour already shaded, which the haze cannot take the same way.
+    if (gCubeSnapshot || sImpostorRender || mRT != &mMainRT || !RenderDeferredAtmospheric || sUnderWaterRender ||
+        !drawsSky() || ALSky::useHDRISky())
+    {
+        return false;
+    }
+    // Only where the water pool draws: elsewhere no pixel is the water's, and from higher than the water is drawn from
+    // the haze would fog the sky as void water.
+    return drawsWater();
+}
+
+bool LLPipeline::drawsWater() const
+{
+    return mWaterPool && hasRenderType(LLPipeline::RENDER_TYPE_WATER) && mWaterPool->getNumPostDeferredPasses() > 0;
 }
 
 void LLPipeline::doAtmospherics()
@@ -8462,55 +12363,77 @@ void LLPipeline::doAtmospherics()
 
     if (RenderDeferredAtmospheric)
     {
-        {
-            // copy depth buffer for use in haze shader (use water displacement map as temp storage)
-            LLGLDepthTest depth(GL_TRUE, GL_TRUE, GL_ALWAYS);
-
-            LLRenderTarget& src = gPipeline.mRT->screen;
-            LLRenderTarget& depth_src = gPipeline.mRT->deferredScreen;
-            LLRenderTarget& dst = gPipeline.mWaterDis;
-
-            mRT->screen.flush();
-            dst.bindTarget();
-            gCopyDepthProgram.bind();
-
-            S32 diff_map = gCopyDepthProgram.getTextureChannel(LLShaderMgr::DIFFUSE_MAP);
-            S32 depth_map = gCopyDepthProgram.getTextureChannel(LLShaderMgr::DEFERRED_DEPTH);
-
-            gGL.getTexUnit(diff_map)->bind(&src);
-            gGL.getTexUnit(depth_map)->bind(&depth_src, true);
-
-            gGL.setColorMask(false, false);
-            gPipeline.mScreenTriangleVB->setBuffer();
-            gPipeline.mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-
-            dst.flush();
-            mRT->screen.bindTarget();
-        }
+        // The scene's depth as the haze reads it, after the water and the pools before it wrote it in this binding.
+        ALTransientTargets haze(mTransientTargets);
+        LLRenderTarget*    depth = hazeDepth(haze);
 
         LLGLEnable blend(GL_BLEND);
-        gGL.blendFunc(LLRender::BF_ONE, LLRender::BF_SOURCE_ALPHA, LLRender::BF_ZERO, LLRender::BF_SOURCE_ALPHA);
-        gGL.setColorMask(true, true);
-
-        // apply haze
-        LLGLSLShader& haze_shader = gHazeProgram;
+        // The haze dims the glow in the alpha as it dims what is lit. In a cutout frame the alpha is the subject's
+        // coverage, seeded before this pass, and haze in front of the subject leaves it no less covered.
+        gGL.blendFunc(LLRender::BF_ONE, LLRender::BF_SOURCE_ALPHA, LLRender::BF_ZERO,
+                      alphaWritesCoverage() ? LLRender::BF_ONE : LLRender::BF_SOURCE_ALPHA);
+        // The caller's mask comes back for the pools drawn after the haze.
+        LLGLSColorMask color_mask(true, true);
 
         LL_PROFILE_GPU_ZONE("haze");
-        bindDeferredShader(haze_shader, nullptr, &mWaterDis);
 
-        LLEnvironment& environment = LLEnvironment::instance();
-        haze_shader.uniform1i(LLShaderMgr::SUN_UP_FACTOR, environment.getIsSunUp() ? 1 : 0);
-        haze_shader.uniform3fv(LLShaderMgr::LIGHTNORM, 1, environment.getClampedLightNorm().mV);
+        // The triangle lies on the far plane (hazeV.glsl), level with the depth the sky leaves cleared: it passes
+        // only where the world drew something, so the sky is rejected before it is shaded. The screen target shares
+        // the G-buffer's depth, which the shader reads where it is past the barrier, or from its copy (hazeDepth): the
+        // haze writes none.
+        ALDrawnOnly drawn;
 
-        haze_shader.uniform4fv(LLShaderMgr::WATER_WATERPLANE, 1, LLDrawPoolAlpha::sWaterPlane.mV);
+        const auto apply_haze = [this, depth](LLGLSLShader& haze_shader, bool on_water)
+        {
+            bindDeferredShader(haze_shader, nullptr, depth);
 
-        LLGLDepthTest depth(GL_FALSE);
+            LLEnvironment& environment = LLEnvironment::instance();
+            haze_shader.uniform1i(LLShaderMgr::SUN_UP_FACTOR, environment.getIsSunUp() ? 1 : 0);
+            haze_shader.uniform3fv(LLShaderMgr::LIGHTNORM, 1, environment.getClampedLightNorm().mV);
 
-        // full screen blit
-        mScreenTriangleVB->setBuffer();
-        mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+            haze_shader.uniform4fv(LLShaderMgr::WATER_WATERPLANE, 1, LLDrawPoolAlpha::sWaterPlane.mV);
 
-        unbindDeferredShader(haze_shader);
+            if (on_water)
+            {
+                mSky.bindDome(haze_shader);
+                // From high above the water, the water fades into the sky behind it, wholly by the height it is no
+                // longer drawn from.
+                const F32 height = LLViewerCamera::getInstance()->getOrigin().mV[VZ] - environment.getWaterHeight();
+                haze_shader.uniform1f(LLShaderMgr::WATER_GROUND_FADE, ALFarPlane::groundFade(height));
+            }
+
+            // full screen blit
+            mScreenTriangleVB->setBuffer();
+            mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+
+            unbindDeferredShader(haze_shader);
+        };
+
+        // Far water converges on WindLight's dome behind it (hazeOnWater): the main view's alone, while the sky is
+        // WindLight's (HDRI skies and probe captures keep WindLight's own limit). The water marked its own pixels in the
+        // stencil, so the two draws shade each pixel once.
+        if (hazeOnWater())
+        {
+            {
+                ALWaterStencil::OffWater stencil;
+                apply_haze(*gHazeProgram.selectVariant(), false);
+            }
+            {
+                // Only where the water's own draw passed the depth test somewhere this frame (mWaterSeen): where land
+                // hides all of it, no pixel is the water's.
+                ALWaterStencil::OnWater stencil;
+                std::optional<ALConditionalRender> if_seen;
+                if (mWaterSeenFrame == LLFrameTimer::getFrameCount())
+                {
+                    if_seen.emplace(gGL.queries(), mWaterSeen);
+                }
+                apply_haze(*gHazeOnWaterProgram.selectVariant(), true);
+            }
+        }
+        else
+        {
+            apply_haze(*gHazeProgram.selectVariant(), false);
+        }
 
         gGL.setSceneBlendType(LLRender::BT_ALPHA);
     }
@@ -8524,71 +12447,64 @@ void LLPipeline::doWaterHaze()
         return;
     }
 
+    // From above, only where the water itself is drawn: from higher, the field would fog the sky under it as void water.
+    if (!sUnderWaterRender && !mWaterSurface.drawnFrom(*LLViewerCamera::getInstance()))
+    {
+        return;
+    }
+
+    // Nor where this view's water does not refract (ALRenderResourcePlan::refractsWater): its opaque surface hides what
+    // lies under it, which is all the haze fogs, and where an exclusion prim removed it the haze fogs nothing either.
+    if (!sUnderWaterRender && !ALRenderResourcePlan::refractsWater(renderPack(), sRenderTransparentWater))
+    {
+        return;
+    }
+
     if (RenderDeferredAtmospheric)
     {
-        // copy depth buffer for use in haze shader (use water displacement map as temp storage)
-        {
-            LLGLDepthTest depth(GL_TRUE, GL_TRUE, GL_ALWAYS);
-
-            LLRenderTarget& src = gPipeline.mRT->screen;
-            LLRenderTarget& depth_src = gPipeline.mRT->deferredScreen;
-            LLRenderTarget& dst = gPipeline.mWaterDis;
-
-            mRT->screen.flush();
-            dst.bindTarget();
-            gCopyDepthProgram.bind();
-
-            S32 diff_map = gCopyDepthProgram.getTextureChannel(LLShaderMgr::DIFFUSE_MAP);
-            S32 depth_map = gCopyDepthProgram.getTextureChannel(LLShaderMgr::DEFERRED_DEPTH);
-
-            gGL.getTexUnit(diff_map)->bind(&src);
-            gGL.getTexUnit(depth_map)->bind(&depth_src, true);
-
-            gGL.setColorMask(false, false);
-            gPipeline.mScreenTriangleVB->setBuffer();
-            gPipeline.mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
-
-            dst.flush();
-            mRT->screen.bindTarget();
-        }
+        // The scene's depth as the haze reads it, after the pools before it wrote it in this binding.
+        ALTransientTargets haze(mTransientTargets);
+        LLRenderTarget*    depth = hazeDepth(haze);
 
         LLGLEnable blend(GL_BLEND);
         gGL.blendFunc(LLRender::BF_ONE, LLRender::BF_SOURCE_ALPHA, LLRender::BF_ZERO, LLRender::BF_SOURCE_ALPHA);
 
-        gGL.setColorMask(true, true);
+        // The caller's mask comes back for the pools drawn after the haze.
+        LLGLSColorMask color_mask(true, true);
 
         // apply haze
         LLGLSLShader& haze_shader = gHazeWaterProgram;
 
-        LL_PROFILE_GPU_ZONE("haze");
-        bindDeferredShader(haze_shader, nullptr, &mWaterDis);
+        LL_PROFILE_GPU_ZONE("water haze");
+        // The scene's depth where it is, the G-buffer's, which the screen shares, past the barrier, or its copy
+        // (hazeDepth): the haze tests against it and writes none, from above or below.
+        bindDeferredShader(haze_shader, nullptr, depth);
 
         haze_shader.uniform4fv(LLShaderMgr::WATER_WATERPLANE, 1, LLDrawPoolAlpha::sWaterPlane.mV);
-
-        static LLStaticHashedString above_water_str("above_water");
-        haze_shader.uniform1i(above_water_str, sUnderWaterRender ? -1 : 1);
+        haze_shader.uniform1i(LLShaderMgr::WATER_ABOVE_WATER, sUnderWaterRender ? -1 : 1);
 
         if (LLPipeline::sUnderWaterRender)
         {
             LLGLDepthTest depth(GL_FALSE);
 
-            // full screen blit
-            mScreenTriangleVB->setBuffer();
-            mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+            // full screen blit, the triangle worked from the vertex id (waterHazeV.glsl)
+            gGL.drawArraysInstanced(LLRender::TRIANGLES, 0, 3, 1);
         }
         else
         {
-            //render water patches like LLDrawPoolWater does
+            // The field as LLDrawPoolWater draws it, flat.
+            // Default LEQUAL auto-translates to GEQUAL under reverse-Z, mirroring the manual
+            // above-water depth test in waterHazeF.glsl (which flips its compare direction).
             LLGLDepthTest depth(GL_TRUE, GL_FALSE);
             LLGLDisable   cull(GL_CULL_FACE);
+            // Not where an exclusion prim removed the water.
+            ALWaterStencil::NotExcluded stencil;
 
             gGLLastMatrix = NULL;
-            gGL.loadMatrix(gGLModelView);
+            gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
 
-            if (mWaterPool)
-            {
-                mWaterPool->pushFaceGeometry();
-            }
+            mWaterSurface.bind(haze_shader);
+            mWaterSurface.draw(haze_shader, false);
         }
 
         unbindDeferredShader(haze_shader);
@@ -8596,6 +12512,39 @@ void LLPipeline::doWaterHaze()
 
         gGL.setSceneBlendType(LLRender::BT_ALPHA);
     }
+}
+
+void LLPipeline::doWaterExclusion()
+{
+    if (sImpostorRender)
+    {   // No water in an impostor bake -- generateImpostor clears every water render type --
+        // so there is nothing to exclude. Rebuilding the mask here regenerated a full-screen
+        // target from the impostor camera, once per post-deferred pass, and left the result
+        // behind for the main render to find. doAtmospherics and doWaterHaze already bail for
+        // the same reason; this one was simply missed.
+        return;
+    }
+
+    LL_PROFILE_GPU_ZONE("water exclusion");
+    // Made in init and kept to cleanup. Without it nothing marks the stencil, which excludes nothing.
+    if (mWaterExclusionPool)
+    {
+        mWaterExclusionPool->render();
+    }
+}
+
+// The map from clip space to a texture: x and y from [-1, 1] to [0, 1], z by
+// the scale and bias given, so a forward projection's [-1, 1] depth lands in
+// [0, 1] with 0.5 and 0.5 and a reversed one's [0, 1] passes through with 1
+// and 0.
+static LLMatrix4a clip_to_texture(F32 z_scale, F32 z_bias)
+{
+    LLMatrix4a m;
+    m.mMatrix[0].set(0.5f, 0.f, 0.f, 0.f);
+    m.mMatrix[1].set(0.f, 0.5f, 0.f, 0.f);
+    m.mMatrix[2].set(0.f, 0.f, z_scale, 0.f);
+    m.mMatrix[3].set(0.5f, 0.5f, z_bias, 1.f);
+    return m;
 }
 
 void LLPipeline::setupSpotLight(LLGLSLShader& shader, LLDrawable* drawablep)
@@ -8626,10 +12575,11 @@ void LLPipeline::setupSpotLight(LLGLSLShader& shader, LLDrawable* drawablep)
     //matrix from volume space to agent space
     LLMatrix4 light_mat(quat, LLVector4(origin,1.f));
 
-    glh::matrix4f light_to_agent((F32*) light_mat.mMatrix);
-    glh::matrix4f light_to_screen = glh::matrix4f((F32*)get_current_modelview().getF32ptr()) * light_to_agent;
+    LLMatrix4a light_to_screen;
+    light_to_screen.setMul(LLMatrix4a(light_mat), LLViewerCamera::getCurrent().getModelview());
 
-    glh::matrix4f screen_to_light = light_to_screen.inverse();
+    LLMatrix4a screen_to_light;
+    screen_to_light.setInverse(light_to_screen);
 
     F32 s = volume->getLightRadius()*1.5f;
     F32 near_clip = dist;
@@ -8637,34 +12587,32 @@ void LLPipeline::setupSpotLight(LLGLSLShader& shader, LLDrawable* drawablep)
     F32 height = scale.mV[VY];
     F32 far_clip = s+dist-scale.mV[VZ];
 
-    F32 fovy = fov * RAD_TO_DEG;
+    F32 fovy = fov; // radians
     F32 aspect = width/height;
 
-    glh::matrix4f trans(0.5f, 0.f, 0.f, 0.5f,
-                0.f, 0.5f, 0.f, 0.5f,
-                0.f, 0.f, 0.5f, 0.5f,
-                0.f, 0.f, 0.f, 1.f);
+    LLVector4a p1, p2, screen_origin;
+    light_to_screen.affineTransform(LLVector4a(0.f, 0.f, -(near_clip+0.01f), 1.f), p1);
+    light_to_screen.affineTransform(LLVector4a(0.f, 0.f, -(near_clip+1.f), 1.f), p2);
+    light_to_screen.affineTransform(LLVector4a(0.f, 0.f, 0.f, 1.f), screen_origin);
 
-    glh::vec3f p1(0, 0, -(near_clip+0.01f));
-    glh::vec3f p2(0, 0, -(near_clip+1.f));
-
-    glh::vec3f screen_origin(0, 0, 0);
-
-    light_to_screen.mult_matrix_vec(p1);
-    light_to_screen.mult_matrix_vec(p2);
-    light_to_screen.mult_matrix_vec(screen_origin);
-
-    glh::vec3f n = p2-p1;
-    n.normalize();
+    LLVector4a n;
+    n.setSub(p2, p1);
+    n.normalize3();
 
     F32 proj_range = far_clip - near_clip;
-    glh::matrix4f light_proj = gl_perspective(fovy, aspect, near_clip, far_clip);
-    screen_to_light = trans * light_proj * screen_to_light;
-    shader.uniformMatrix4fv(LLShaderMgr::PROJECTOR_MATRIX, 1, FALSE, screen_to_light.m);
+    // Deliberately the FORWARD perspective (not al_perspective), paired with the forward
+    // [-1,1]->[0,1] clip_to_texture: this projector matrix produces cookie-texture UVs and a
+    // self-consistent front/behind test (proj_tc.z > 0 in spotLightF/alphaF); it never
+    // rasterizes into or samples the reverse-Z depth buffer. Spot SHADOWS use the separately
+    // reversed shadow_matrix. Converting this to al_perspective would flip proj_tc.z against
+    // the forward remap and silently break projector cookies under reverse-Z.
+    screen_to_light.setMul(screen_to_light, LLMatrix4a::perspective(fovy, aspect, near_clip, far_clip));
+    screen_to_light.setMul(screen_to_light, clip_to_texture(0.5f, 0.5f));
+    shader.uniformMatrix4fv(LLShaderMgr::PROJECTOR_MATRIX, screen_to_light);
     shader.uniform1f(LLShaderMgr::PROJECTOR_NEAR, near_clip);
-    shader.uniform3fv(LLShaderMgr::PROJECTOR_P, 1, p1.v);
-    shader.uniform3fv(LLShaderMgr::PROJECTOR_N, 1, n.v);
-    shader.uniform3fv(LLShaderMgr::PROJECTOR_ORIGIN, 1, screen_origin.v);
+    shader.uniform3fv(LLShaderMgr::PROJECTOR_P, 1, p1.getF32ptr());
+    shader.uniform3fv(LLShaderMgr::PROJECTOR_N, 1, n.getF32ptr());
+    shader.uniform3fv(LLShaderMgr::PROJECTOR_ORIGIN, 1, screen_origin.getF32ptr());
     shader.uniform1f(LLShaderMgr::PROJECTOR_RANGE, proj_range);
     shader.uniform1f(LLShaderMgr::PROJECTOR_AMBIANCE, params.mV[2]);
     S32 s_idx = -1;
@@ -8732,9 +12680,14 @@ void LLPipeline::setupSpotLight(LLGLSLShader& shader, LLDrawable* drawablep)
     {
         if (img)
         {
-            gGL.getTexUnit(channel)->bind(img);
+            // Projector cookie: an sRGB colour texture, decoded on the sampler so the
+            // projected light filters in linear -- deferredUtil no longer decodes it in-shader.
+            gGL.getTextureSlot(channel)->bindSampled(img, ALSamplers::AnisoWrapSRGB);
 
-            F32 lod_range = logf(img->getWidth())/logf(2.f);
+            // At least 1: deferredUtil's cookie edge fade divides by it (lod / (proj_lod * 0.5)),
+            // and a cookie 1 px wide (or fetched no further than its smallest level) would make
+            // that 0 / 0. A one-texel image has no finer level for the extra range to select.
+            F32 lod_range = llmax(logf((F32)img->getWidth())/logf(2.f), 1.f);
 
             shader.uniform1f(LLShaderMgr::PROJECTOR_FOCUS, focus);
             shader.uniform1f(LLShaderMgr::PROJECTOR_LOD, lod_range);
@@ -8747,68 +12700,58 @@ void LLPipeline::setupSpotLight(LLGLSLShader& shader, LLDrawable* drawablep)
 void LLPipeline::unbindDeferredShader(LLGLSLShader &shader)
 {
     LLRenderTarget* deferred_target       = &mRT->deferredScreen;
-    LLRenderTarget* deferred_light_target = &mRT->deferredLight;
 
     stop_glerror();
-    shader.disableTexture(LLShaderMgr::DEFERRED_NORMAL, deferred_target->getUsage());
+    shader.disableTexture(LLShaderMgr::NORMAL_MAP, deferred_target->getUsage());
     shader.disableTexture(LLShaderMgr::DEFERRED_DIFFUSE, deferred_target->getUsage());
     shader.disableTexture(LLShaderMgr::DEFERRED_SPECULAR, deferred_target->getUsage());
     shader.disableTexture(LLShaderMgr::DEFERRED_EMISSIVE, deferred_target->getUsage());
     shader.disableTexture(LLShaderMgr::DEFERRED_BRDF_LUT);
     //shader.disableTexture(LLShaderMgr::DEFERRED_DEPTH, deferred_depth_target->getUsage());
     shader.disableTexture(LLShaderMgr::DEFERRED_DEPTH, deferred_target->getUsage());
-    shader.disableTexture(LLShaderMgr::DEFERRED_LIGHT, deferred_light_target->getUsage());
+    shader.disableTexture(LLShaderMgr::DEFERRED_LIGHT, ALTextureSlot::TT_TEXTURE);
     shader.disableTexture(LLShaderMgr::DIFFUSE_MAP);
-    shader.disableTexture(LLShaderMgr::DEFERRED_BLOOM);
 
-    for (U32 i = 0; i < 4; i++)
+    // Unbind the shadow channels this shader declares, then any unit bindShadowMaps
+    // actually used -- the two are the same for the shader that bound them last, and differ
+    // for every earlier program with another layout. unbind() drops the compare sampler
+    // along with the texture.
+    for (U32 i = 0; i < 6; i++)
     {
-        if (shader.disableTexture(LLShaderMgr::DEFERRED_SHADOW0+i) > -1)
-        {
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
-        }
+        shader.disableTexture(LLShaderMgr::DEFERRED_SHADOW0+i);
     }
-
-    for (U32 i = 4; i < 6; i++)
-    {
-        if (shader.disableTexture(LLShaderMgr::DEFERRED_SHADOW0+i) > -1)
-        {
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
-        }
-    }
+    unbindShadowMaps();
 
     shader.disableTexture(LLShaderMgr::DEFERRED_NOISE);
-    shader.disableTexture(LLShaderMgr::DEFERRED_LIGHTFUNC);
 
     if (!LLPipeline::sReflectionProbesEnabled)
     {
-        S32 channel = shader.disableTexture(LLShaderMgr::ENVIRONMENT_MAP, LLTexUnit::TT_CUBE_MAP);
-        if (channel > -1)
-        {
-            LLCubeMap* cube_map = gSky.mVOSkyp ? gSky.mVOSkyp->getCubeMap() : NULL;
-            if (cube_map)
-            {
-                cube_map->disable();
-            }
-        }
+        shader.disableTexture(LLShaderMgr::ENVIRONMENT_MAP, ALTextureSlot::TT_CUBE_MAP);
     }
 
     unbindReflectionProbes(shader);
 
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(0)->activate();
+    gGL.getTextureSlot(0)->unbind();
+
+    // mCanBindFast asserts that this shader's deferred textures are STILL BOUND from an
+    // earlier full bind, which is what lets bindDeferredShaderFast skip re-binding them.
+    // We have just released them, so that promise no longer holds -- leaving the flag set
+    // sends the next bind down the fast path onto channels holding whatever came after,
+    // which is how a depth texture ends up under a uniform declared sampler2D.
+    shader.mCanBindFast = false;
+
     shader.unbind();
 }
 
 void LLPipeline::setEnvMat(LLGLSLShader& shader)
 {
-    F32* m = gGLModelView.getF32ptr();
+    const F32* m = LLViewerCamera::getCurrent().getModelview().getF32ptr();
 
     F32 mat[] = { m[0], m[1], m[2],
                     m[4], m[5], m[6],
                     m[8], m[9], m[10] };
 
-    shader.uniformMatrix3fv(LLShaderMgr::DEFERRED_ENV_MAT, 1, TRUE, mat);
+    shader.uniformMatrix3fv(LLShaderMgr::DEFERRED_ENV_MAT, 1, true, mat);
 }
 
 void LLPipeline::bindReflectionProbes(LLGLSLShader& shader)
@@ -8818,7 +12761,7 @@ void LLPipeline::bindReflectionProbes(LLGLSLShader& shader)
         return;
     }
 
-    S32 channel = shader.enableTexture(LLShaderMgr::REFLECTION_PROBES, LLTexUnit::TT_CUBE_MAP_ARRAY);
+    S32 channel = shader.enableTexture(LLShaderMgr::REFLECTION_PROBES);
     bool bound = false;
     if (channel > -1 && mReflectionMapManager.mTexture.notNull())
     {
@@ -8826,16 +12769,17 @@ void LLPipeline::bindReflectionProbes(LLGLSLShader& shader)
         bound = true;
     }
 
-    channel = shader.enableTexture(LLShaderMgr::IRRADIANCE_PROBES, LLTexUnit::TT_CUBE_MAP_ARRAY);
-    if (channel > -1 && mReflectionMapManager.mIrradianceMaps.notNull())
+    channel = shader.enableTexture(LLShaderMgr::SH_COEFFS);
+    if (channel > -1 && mReflectionMapManager.mSHCoeffs.isComplete())
     {
-        mReflectionMapManager.mIrradianceMaps->bind(channel);
+        // Point sampled: these are coefficients indexed by texelFetch, not a filterable image.
+        mReflectionMapManager.mSHCoeffs.bindTexture(0, channel, ALSamplers::PointClamp);
         bound = true;
     }
 
-    if (RenderMirrors)
+    if (mResourcePlan.heroProbes())
     {
-        channel = shader.enableTexture(LLShaderMgr::HERO_PROBE, LLTexUnit::TT_CUBE_MAP_ARRAY);
+        channel = shader.enableTexture(LLShaderMgr::HERO_PROBE);
         if (channel > -1 && mHeroProbeManager.mTexture.notNull())
         {
             mHeroProbeManager.mTexture->bind(channel);
@@ -8855,27 +12799,24 @@ void LLPipeline::bindReflectionProbes(LLGLSLShader& shader)
     channel = shader.enableTexture(LLShaderMgr::SCENE_MAP);
     if (channel > -1)
     {
-        gGL.getTexUnit(channel)->bind(&mSceneMap);
+        gGL.getTextureSlot(channel)->bind(&mSceneMap);
     }
 
 
-    shader.uniform1f(LLShaderMgr::DEFERRED_SSR_ITR_COUNT, RenderScreenSpaceReflectionIterations);
-    shader.uniform1f(LLShaderMgr::DEFERRED_SSR_DIST_BIAS, RenderScreenSpaceReflectionDistanceBias);
-    shader.uniform1f(LLShaderMgr::DEFERRED_SSR_RAY_STEP, RenderScreenSpaceReflectionRayStep);
-    shader.uniform1f(LLShaderMgr::DEFERRED_SSR_GLOSSY_SAMPLES, RenderScreenSpaceReflectionGlossySamples);
-    shader.uniform1f(LLShaderMgr::DEFERRED_SSR_REJECT_BIAS, RenderScreenSpaceReflectionDepthRejectBias);
+    // The march parameters (iteration count, ray step, biases, glossy samples, adaptive step)
+    // are frame-constant and now ride in the ReflectionProbes block, uploaded once in
+    // LLReflectionMapManager::updateUniforms(). noiseSine stays loose -- it advances per bind.
     mPoissonOffset++;
 
     if (mPoissonOffset > 128 - RenderScreenSpaceReflectionGlossySamples)
         mPoissonOffset = 0;
 
-    shader.uniform1f(LLShaderMgr::DEFERRED_SSR_NOISE_SINE, mPoissonOffset);
-    shader.uniform1f(LLShaderMgr::DEFERRED_SSR_ADAPTIVE_STEP_MULT, RenderScreenSpaceReflectionAdaptiveStepMultiplier);
+    shader.uniform1f(LLShaderMgr::DEFERRED_SSR_NOISE_SINE, (GLfloat)mPoissonOffset);
 
     channel = shader.enableTexture(LLShaderMgr::SCENE_DEPTH);
     if (channel > -1)
     {
-        gGL.getTexUnit(channel)->bind(&mSceneMap, true);
+        gGL.getTextureSlot(channel)->bind(&mSceneMap, true);
     }
 
 
@@ -8883,14 +12824,12 @@ void LLPipeline::bindReflectionProbes(LLGLSLShader& shader)
 
 void LLPipeline::unbindReflectionProbes(LLGLSLShader& shader)
 {
-    S32 channel = shader.disableTexture(LLShaderMgr::REFLECTION_PROBES, LLTexUnit::TT_CUBE_MAP);
+    S32 channel = shader.disableTexture(LLShaderMgr::REFLECTION_PROBES, ALTextureSlot::TT_CUBE_MAP_ARRAY);
     if (channel > -1 && mReflectionMapManager.mTexture.notNull())
     {
+        // Followed by re-enabling channel 0 for TT_TEXTURE when the probe array had been on
+        // it, which restored a target nothing consulted.
         mReflectionMapManager.mTexture->unbind();
-        if (channel == 0)
-        {
-            gGL.getTexUnit(channel)->enable(LLTexUnit::TT_TEXTURE);
-        }
     }
 }
 
@@ -8902,111 +12841,77 @@ inline float sgn(float a)
     return (0.0F);
 }
 
-glh::matrix4f look(const LLVector3 pos, const LLVector3 dir, const LLVector3 up)
+// The render pass types drawShadow draws as the prim volume alone, ignoring textures. Each has its rigged twin at the
+// next type.
+static constexpr U32 SHADOW_GEOMETRY_PASSES[] = {
+    LLRenderPass::PASS_SIMPLE,
+    LLRenderPass::PASS_FULLBRIGHT,
+    LLRenderPass::PASS_SHINY,
+    LLRenderPass::PASS_BUMP,
+    LLRenderPass::PASS_FULLBRIGHT_SHINY,
+    LLRenderPass::PASS_MATERIAL,
+    LLRenderPass::PASS_MATERIAL_ALPHA_EMISSIVE,
+    LLRenderPass::PASS_SPECMAP,
+    LLRenderPass::PASS_SPECMAP_EMISSIVE,
+    LLRenderPass::PASS_NORMMAP,
+    LLRenderPass::PASS_NORMMAP_EMISSIVE,
+    LLRenderPass::PASS_NORMSPEC,
+    LLRenderPass::PASS_NORMSPEC_EMISSIVE
+};
+
+// Those it alpha tests by their textures, each with its rigged twin at the next type. The blended casters and the
+// grass it draws besides, from PASS_ALPHA and PASS_GRASS.
+static constexpr U32 SHADOW_MASKED_PASSES[] = {
+    LLRenderPass::PASS_ALPHA_MASK,
+    LLRenderPass::PASS_FULLBRIGHT_ALPHA_MASK,
+    LLRenderPass::PASS_NORMSPEC_MASK,
+    LLRenderPass::PASS_MATERIAL_ALPHA_MASK,
+    LLRenderPass::PASS_SPECMAP_MASK,
+    LLRenderPass::PASS_NORMMAP_MASK,
+    LLRenderPass::PASS_GLTF_PBR_ALPHA_MASK
+};
+
+void LLPipeline::renderShadow(const LLMatrix4a& view, const LLMatrix4a& proj, LLCamera& shadow_cam, LLCullResult& result, bool depth_clamp, bool do_cull, S32 occlusion)
 {
-    glh::matrix4f ret;
-
-    LLVector3 dirN;
-    LLVector3 upN;
-    LLVector3 lftN;
-
-    lftN = dir % up;
-    lftN.normVec();
-
-    upN = lftN % dir;
-    upN.normVec();
-
-    dirN = dir;
-    dirN.normVec();
-
-    ret.m[ 0] = lftN[0];
-    ret.m[ 1] = upN[0];
-    ret.m[ 2] = -dirN[0];
-    ret.m[ 3] = 0.f;
-
-    ret.m[ 4] = lftN[1];
-    ret.m[ 5] = upN[1];
-    ret.m[ 6] = -dirN[1];
-    ret.m[ 7] = 0.f;
-
-    ret.m[ 8] = lftN[2];
-    ret.m[ 9] = upN[2];
-    ret.m[10] = -dirN[2];
-    ret.m[11] = 0.f;
-
-    ret.m[12] = -(lftN*pos);
-    ret.m[13] = -(upN*pos);
-    ret.m[14] = dirN*pos;
-    ret.m[15] = 1.f;
-
-    return ret;
-}
-
-glh::matrix4f scale_translate_to_fit(const LLVector3 min, const LLVector3 max)
-{
-    glh::matrix4f ret;
-    ret.m[ 0] = 2/(max[0]-min[0]);
-    ret.m[ 4] = 0;
-    ret.m[ 8] = 0;
-    ret.m[12] = -(max[0]+min[0])/(max[0]-min[0]);
-
-    ret.m[ 1] = 0;
-    ret.m[ 5] = 2/(max[1]-min[1]);
-    ret.m[ 9] = 0;
-    ret.m[13] = -(max[1]+min[1])/(max[1]-min[1]);
-
-    ret.m[ 2] = 0;
-    ret.m[ 6] = 0;
-    ret.m[10] = 2/(max[2]-min[2]);
-    ret.m[14] = -(max[2]+min[2])/(max[2]-min[2]);
-
-    ret.m[ 3] = 0;
-    ret.m[ 7] = 0;
-    ret.m[11] = 0;
-    ret.m[15] = 1;
-
-    return ret;
-}
-
-static LLTrace::BlockTimerStatHandle FTM_SHADOW_RENDER("Render Shadows");
-static LLTrace::BlockTimerStatHandle FTM_SHADOW_ALPHA("Alpha Shadow");
-static LLTrace::BlockTimerStatHandle FTM_SHADOW_SIMPLE("Simple Shadow");
-static LLTrace::BlockTimerStatHandle FTM_SHADOW_GEOM("Shadow Geom");
-
-static LLTrace::BlockTimerStatHandle FTM_SHADOW_ALPHA_MASKED("Alpha Masked");
-static LLTrace::BlockTimerStatHandle FTM_SHADOW_ALPHA_BLEND("Alpha Blend");
-static LLTrace::BlockTimerStatHandle FTM_SHADOW_ALPHA_TREE("Alpha Tree");
-static LLTrace::BlockTimerStatHandle FTM_SHADOW_ALPHA_GRASS("Alpha Grass");
-static LLTrace::BlockTimerStatHandle FTM_SHADOW_FULLBRIGHT_ALPHA_MASKED("Fullbright Alpha Masked");
-
-void LLPipeline::renderShadow(glh::matrix4f& view, glh::matrix4f& proj, LLCamera& shadow_cam, LLCullResult& result, bool depth_clamp)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE; //LL_RECORD_BLOCK_TIME(FTM_SHADOW_RENDER);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     LL_PROFILE_GPU_ZONE("renderShadow");
+
+    sortShadow(shadow_cam, result, do_cull, occlusion);
+    drawShadow(view, proj, shadow_cam, depth_clamp, occlusion);
+}
+
+void LLPipeline::sortShadow(LLCamera& shadow_cam, LLCullResult& result, bool do_cull, S32 occlusion)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
 
     LLPipeline::sShadowRender = true;
 
-    // disable occlusion culling during shadow render
+    // Occlusion culling as the caller asks, by the shadow camera's own queries: none unless it does.
     U32 saved_occlusion = sUseOcclusion;
-    sUseOcclusion = 0;
+    sUseOcclusion = occlusion;
 
-    // List of render pass types that use the prim volume as the shadow,
-    // ignoring textures.
-    static const U32 types[] = {
-        LLRenderPass::PASS_SIMPLE,
-        LLRenderPass::PASS_FULLBRIGHT,
-        LLRenderPass::PASS_SHINY,
-        LLRenderPass::PASS_BUMP,
-        LLRenderPass::PASS_FULLBRIGHT_SHINY,
-        LLRenderPass::PASS_MATERIAL,
-        LLRenderPass::PASS_MATERIAL_ALPHA_EMISSIVE,
-        LLRenderPass::PASS_SPECMAP,
-        LLRenderPass::PASS_SPECMAP_EMISSIVE,
-        LLRenderPass::PASS_NORMMAP,
-        LLRenderPass::PASS_NORMMAP_EMISSIVE,
-        LLRenderPass::PASS_NORMSPEC,
-        LLRenderPass::PASS_NORMSPEC_EMISSIVE
-    };
+    // In RenderShadowCullMode 1, do_cull is false: generateSunShadow did the single union
+    // octree cull and pre-filtered `result` to this cascade's frustum (bucketShadowCull),
+    // so skip the per-cascade octree walk and only sort/build this cascade's render map.
+    if (do_cull)
+    {
+        updateCull(shadow_cam, result);
+    }
+
+    stateSort(shadow_cam, result);
+
+    sUseOcclusion = saved_occlusion;
+    LLPipeline::sShadowRender = false;
+}
+
+void LLPipeline::drawShadow(const LLMatrix4a& view, const LLMatrix4a& proj, LLCamera& shadow_cam, bool depth_clamp, S32 occlusion)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
+
+    LLPipeline::sShadowRender = true;
+
+    U32 saved_occlusion = sUseOcclusion;
+    sUseOcclusion = occlusion;
 
     LLGLEnable cull(GL_CULL_FACE);
 
@@ -9015,22 +12920,18 @@ void LLPipeline::renderShadow(glh::matrix4f& view, glh::matrix4f& proj, LLCamera
 
     LLGLDepthTest depth_test(GL_TRUE, GL_TRUE, GL_LESS);
 
-    updateCull(shadow_cam, result);
-
-    stateSort(shadow_cam, result);
-
     //generate shadow map
     gGL.matrixMode(LLRender::MM_PROJECTION);
     gGL.pushMatrix();
-    gGL.loadMatrix(LLMatrix4a(proj.m));
+    gGL.loadMatrix(proj);
     gGL.matrixMode(LLRender::MM_MODELVIEW);
     gGL.pushMatrix();
-    gGL.loadMatrix(LLMatrix4a(view.m));
+    gGL.loadMatrix(view);
 
     stop_glerror();
     gGLLastMatrix = NULL;
 
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    gGL.getTextureSlot(0)->unbind();
 
     stop_glerror();
 
@@ -9051,24 +12952,25 @@ void LLPipeline::renderShadow(glh::matrix4f& view, glh::matrix4f& proj, LLCamera
 
         gGL.diffuseColor4f(1, 1, 1, 1);
 
+        S32 shadow_detail = mResourceInputs.mShadowDetail;
+
         // if not using VSM, disable color writes
-        if (LLPipeline::RenderShadowDetail <= 2)
+        if (shadow_detail <= 2)
         {
             gGL.setColorMask(false, false);
         }
 
-        LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("shadow simple"); //LL_RECORD_BLOCK_TIME(FTM_SHADOW_SIMPLE);
+        LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("shadow simple");
         LL_PROFILE_GPU_ZONE("shadow simple");
-        gGL.getTexUnit(0)->disable();
+        gGL.getTextureSlot(0)->unbind();
 
-        for (U32 type : types)
+        for (U32 type : SHADOW_GEOMETRY_PASSES)
         {
             renderObjects(type, false, false, rigged);
         }
 
         renderGLTFObjects(LLRenderPass::PASS_GLTF_PBR, false, rigged);
 
-        gGL.getTexUnit(0)->enable(LLTexUnit::TT_TEXTURE);
     }
 
     if (LLPipeline::sUseOcclusion > 1)
@@ -9098,6 +13000,9 @@ void LLPipeline::renderShadow(glh::matrix4f& view, glh::matrix4f& proj, LLCamera
                 gDeferredShadowAlphaMaskProgram.bind(rigged);
                 LLGLSLShader::sCurBoundShaderPtr->uniform1i(LLShaderMgr::SUN_UP_FACTOR, sun_up);
                 LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_TARGET_WIDTH, (float)target_width);
+                // Masked: opaque wherever it draws, so solid where it casts. The blended pass below
+                // shares the program and stipples.
+                LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_STIPPLE, 0.f);
                 renderMaskedObjects(LLRenderPass::PASS_ALPHA_MASK, true, true, rigged);
             }
 
@@ -9113,6 +13018,7 @@ void LLPipeline::renderShadow(glh::matrix4f& view, glh::matrix4f& proj, LLCamera
                 gDeferredShadowFullbrightAlphaMaskProgram.bind(rigged);
                 LLGLSLShader::sCurBoundShaderPtr->uniform1i(LLShaderMgr::SUN_UP_FACTOR, sun_up);
                 LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_TARGET_WIDTH, (float)target_width);
+                LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_STIPPLE, 0.f); // masked
                 renderFullbrightMaskedObjects(LLRenderPass::PASS_FULLBRIGHT_ALPHA_MASK, true, true, rigged);
             }
 
@@ -9120,7 +13026,9 @@ void LLPipeline::renderShadow(glh::matrix4f& view, glh::matrix4f& proj, LLCamera
                 LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("shadow alpha grass");
                 LL_PROFILE_GPU_ZONE("shadow alpha grass");
                 gDeferredTreeShadowProgram.bind(rigged);
-                LLGLSLShader::sCurBoundShaderPtr->setMinimumAlpha(ALPHA_BLEND_CUTOFF);
+                // Grass's own cutoff, LLDrawPoolGrass::renderDeferred's, so what draws casts. The
+                // masked passes below set each batch's.
+                LLGLSLShader::sCurBoundShaderPtr->setMinimumAlpha(0.5f);
 
                 if (i == 0)
                 {
@@ -9134,6 +13042,18 @@ void LLPipeline::renderShadow(glh::matrix4f& view, glh::matrix4f& proj, LLCamera
                     renderMaskedObjects(LLRenderPass::PASS_MATERIAL_ALPHA_MASK, true, false, rigged);
                     renderMaskedObjects(LLRenderPass::PASS_SPECMAP_MASK, true, false, rigged);
                     renderMaskedObjects(LLRenderPass::PASS_NORMMAP_MASK, true, false, rigged);
+
+                    // multi-material indexed legacy mask batches alpha-test per-slot
+                    if (LLGLSLShader::sIndexedLegacyMaterials && gDeferredShadowMaterialIndexedProgram.isComplete())
+                    {
+                        gDeferredShadowMaterialIndexedProgram.bind(rigged);
+                        LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_TARGET_WIDTH, (float)target_width);
+                        U32 off = rigged ? 1 : 0;
+                        mAlphaMaskPool->pushMaskBatchesIndexed(LLRenderPass::PASS_NORMSPEC_MASK + off, rigged);
+                        mAlphaMaskPool->pushMaskBatchesIndexed(LLRenderPass::PASS_MATERIAL_ALPHA_MASK + off, rigged);
+                        mAlphaMaskPool->pushMaskBatchesIndexed(LLRenderPass::PASS_SPECMAP_MASK + off, rigged);
+                        mAlphaMaskPool->pushMaskBatchesIndexed(LLRenderPass::PASS_NORMMAP_MASK + off, rigged);
+                    }
                 }
             }
         }
@@ -9145,28 +13065,56 @@ void LLPipeline::renderShadow(glh::matrix4f& view, glh::matrix4f& proj, LLCamera
             LLGLSLShader::sCurBoundShaderPtr->uniform1i(LLShaderMgr::SUN_UP_FACTOR, sun_up);
             LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_TARGET_WIDTH, (float)target_width);
 
-            gGL.loadMatrix(gGLModelView);
+            gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
             gGLLastMatrix = NULL;
 
             U32 type = LLRenderPass::PASS_GLTF_PBR_ALPHA_MASK;
 
+            // multi-material batches alpha-test per-slot; render them with the
+            // indexed shadow program so batched cutouts stay correct
+            bool gltf_indexed = LLGLSLShader::sIndexedGLTFChannels >= 2 && gDeferredShadowGLTFAlphaMaskIndexedProgram.isComplete();
+
             if (rigged)
             {
-                mAlphaMaskPool->pushRiggedGLTFBatches(type + 1);
+                if (gltf_indexed)
+                {
+                    mAlphaMaskPool->pushRiggedGLTFBatchesScalar(type + 1);
+
+                    gDeferredShadowGLTFAlphaMaskIndexedProgram.bind(true);
+                    LLGLSLShader::sCurBoundShaderPtr->uniform1i(LLShaderMgr::SUN_UP_FACTOR, sun_up);
+                    LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_TARGET_WIDTH, (float)target_width);
+                    mAlphaMaskPool->pushRiggedGLTFBatchesIndexed(type + 1, LLRenderPass::GLTF_MAPS_BASE_COLOR); // shadow samples base color only
+                }
+                else
+                {
+                    mAlphaMaskPool->pushRiggedGLTFBatches(type + 1);
+                }
             }
             else
             {
-                mAlphaMaskPool->pushGLTFBatches(type);
+                if (gltf_indexed)
+                {
+                    mAlphaMaskPool->pushGLTFBatchesScalar(type);
+
+                    gDeferredShadowGLTFAlphaMaskIndexedProgram.bind();
+                    LLGLSLShader::sCurBoundShaderPtr->uniform1i(LLShaderMgr::SUN_UP_FACTOR, sun_up);
+                    LLGLSLShader::sCurBoundShaderPtr->uniform1f(LLShaderMgr::DEFERRED_SHADOW_TARGET_WIDTH, (float)target_width);
+                    mAlphaMaskPool->pushGLTFBatchesIndexed(type, LLRenderPass::GLTF_MAPS_BASE_COLOR); // shadow samples base color only
+                }
+                else
+                {
+                    mAlphaMaskPool->pushGLTFBatches(type);
+                }
             }
 
-            gGL.loadMatrix(gGLModelView);
+            gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
             gGLLastMatrix = NULL;
         }
     }
 
     gDeferredShadowCubeProgram.bind();
     gGLLastMatrix = NULL;
-    gGL.loadMatrix(gGLModelView);
+    gGL.loadMatrix(LLViewerCamera::getCurrent().getModelview());
 
     gGL.setColorMask(true, true);
 
@@ -9181,12 +13129,158 @@ void LLPipeline::renderShadow(glh::matrix4f& view, glh::matrix4f& proj, LLCamera
     LLPipeline::sShadowRender = false;
 }
 
-bool LLPipeline::getVisiblePointCloud(LLCamera& camera, LLVector3& min, LLVector3& max, std::vector<LLVector3>& fp, LLVector3 light_dir)
+namespace
+{
+    using ShadowHash = ALSpotShadowCache::Hash;
+
+    // What of its buffer a draw draws, and where it is placed.
+    void add_shadow_geometry(ShadowHash& draw, const LLDrawInfo& info, ALSpotShadowCache::Placements& placements)
+    {
+        ALSpotShadowCache::foldGeometry(draw, info.mVertexBuffer.get(), info.mStart, info.mEnd, info.mCount, info.mOffset,
+                                        placements.of(info.mModelMatrix));
+    }
+
+    // A draw's texture animation, which moves what it alpha tests by.
+    void add_texture_matrix(ShadowHash& draw, const LLMatrix4* matrix)
+    {
+        if (matrix)
+        {
+            draw.add(matrix->mMatrix, sizeof(matrix->mMatrix));
+        }
+        else
+        {
+            draw.add((U64)0);
+        }
+    }
+
+    // A GLTF material as the shadow programs draw by it: whether it culls back faces and, where it is alpha tested or
+    // stippled, by what of its base colour.
+    void add_shadow_material(ALSpotShadowCache::Casters& casters, ShadowHash& draw, const LLFetchedGLTFMaterial* material,
+                             bool textured)
+    {
+        draw.add(material);
+        if (!material)
+        {
+            return;
+        }
+        draw.add((U64)material->mDoubleSided);
+        if (textured)
+        {
+            add_shadow_texture(casters, draw, material->getRenderTexture(LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR));
+            draw.add((U64)material->mAlphaMode).add(material->mAlphaCutoff).add(material->mBaseColor.mV[VALPHA]);
+            LLGLTFMaterial::TextureTransform::Pack packed;
+            material->mTextureTransform[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR].getPacked(packed);
+            draw.add(packed, sizeof(packed));
+        }
+    }
+}
+
+void LLPipeline::addShadowCasters(ALSpotShadowCache::Casters& casters)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
+
+    ALSpotShadowCache::Placements placements;
+
+    // A rigged caster is skinned to its avatar's pose, which moves every frame.
+    const auto rigged = [&](U32 type)
+    {
+        if (beginRenderMap(type) != endRenderMap(type))
+        {
+            casters.markChanging();
+        }
+    };
+
+    // Those drawn as geometry alone, a GLTF material's by whether it culls back faces.
+    const auto geometry = [&](U32 type, bool gltf)
+    {
+        for (LLCullResult::drawinfo_iterator i = beginRenderMap(type), end = endRenderMap(type); i != end && !casters.changing(); ++i)
+        {
+            const LLDrawInfo& info = **i;
+            ShadowHash draw;
+            add_shadow_geometry(draw, info, placements);
+            if (gltf)
+            {
+                add_shadow_material(casters, draw, info.mGLTFMaterial.get(), false);
+            }
+            casters.add(draw);
+        }
+    };
+
+    // Those alpha tested or stippled by their textures, whichever of them the draw binds.
+    const auto textured = [&](U32 type)
+    {
+        for (LLCullResult::drawinfo_iterator i = beginRenderMap(type), end = endRenderMap(type); i != end && !casters.changing(); ++i)
+        {
+            const LLDrawInfo& info = **i;
+            if (info.mAvatar.notNull())
+            {
+                casters.markChanging();
+                continue;
+            }
+            ShadowHash draw;
+            add_shadow_geometry(draw, info, placements);
+            draw.add(info.mAlphaMaskCutoff);
+            add_shadow_texture(casters, draw, info.mTexture.get());
+            add_texture_matrix(draw, info.mTextureMatrix);
+            for (const LLPointer<LLViewerTexture>& texture : info.mTextureList)
+            {
+                add_shadow_texture(casters, draw, texture.get());
+            }
+            for (const LLDrawInfo::MaterialSlot& slot : info.mMaterialSlotList)
+            {
+                add_shadow_texture(casters, draw, slot.mDiffuse.get());
+                draw.add(slot.mAlphaMaskCutoff);
+            }
+            add_shadow_material(casters, draw, info.mGLTFMaterial.get(), true);
+            for (const LLPointer<LLFetchedGLTFMaterial>& material : info.mGLTFMaterialList)
+            {
+                add_shadow_material(casters, draw, material.get(), true);
+            }
+            casters.add(draw);
+        }
+    };
+
+    // What changes every frame first, the skinned casters and the pools' (an avatar's among them): a pass that draws
+    // any is drawn whatever its map holds, and the rest of what it draws is not folded.
+    for (U32 type : SHADOW_GEOMETRY_PASSES)
+    {
+        rigged(type + 1);
+    }
+    rigged(LLRenderPass::PASS_GLTF_PBR_RIGGED);
+    for (U32 type : SHADOW_MASKED_PASSES)
+    {
+        rigged(type + 1);
+    }
+    // What the pools draw in their own shadow passes, picked as renderGeomShadow picks them.
+    for (LLDrawPool* pool : mPools)
+    {
+        if (!casters.changing() && hasRenderType(pool->getType()) && pool->getNumShadowPasses() > 0)
+        {
+            pool->addShadowCasters(casters);
+        }
+    }
+
+    for (U32 type : SHADOW_GEOMETRY_PASSES)
+    {
+        geometry(type, false);
+    }
+    geometry(LLRenderPass::PASS_GLTF_PBR, true);
+    for (U32 type : SHADOW_MASKED_PASSES)
+    {
+        textured(type);
+    }
+    // The blended casters, rigged and not in one map, and the grass, which has no rigged twin.
+    textured(LLRenderPass::PASS_ALPHA);
+    textured(LLRenderPass::PASS_GRASS);
+}
+
+bool LLPipeline::getVisiblePointCloud(LLCamera& camera, LLVector3& min, LLVector3& max, std::vector<LLVector3>& fp, LLVector3 light_dir,
+                                      bool water)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     //get point cloud of intersection of frust and min, max
 
-    if (getVisibleExtents(camera, min, max))
+    if (getVisibleExtents(camera, min, max, water))
     {
         return false;
     }
@@ -9201,7 +13295,8 @@ bool LLPipeline::getVisiblePointCloud(LLCamera& camera, LLVector3& min, LLVector
         LLPlane(max, LLVector3(0,0,1))};
 
     //potential points
-    std::vector<LLVector3> pp;
+    static std::vector<LLVector3> pp;
+    pp.clear();
 
     //add corners of AABB
     pp.push_back(LLVector3(min.mV[0], min.mV[1], min.mV[2]));
@@ -9377,6 +13472,38 @@ void LLPipeline::renderHighlight(const LLViewerObject* obj, F32 fade)
 }
 
 
+ALRenderResourcePlan::Pack LLPipeline::renderPack() const
+{
+    using Pack = ALRenderResourcePlan::Pack;
+    return mRT == &mMainRT ? Pack::Main : (mRT == &mAuxillaryRT ? Pack::Probe : Pack::Hero);
+}
+
+U32 LLPipeline::sunCascades() const
+{
+    return mResourcePlan.sunCascades(renderPack());
+}
+
+U32 LLPipeline::unbuiltShadowMaps() const
+{
+    const U32 cascades = sunCascades();
+    U32 unbuilt = 0;
+    for (U32 i = 0; i < 4; ++i)
+    {
+        if (i >= cascades || !mRT->shadow[i].isComplete())
+        {
+            unbuilt |= 1u << i;
+        }
+    }
+    for (U32 i = 0; i < 2; ++i)
+    {
+        if (!mSpotShadow[i].isComplete())
+        {
+            unbuilt |= 1u << (4 + i);
+        }
+    }
+    return unbuilt;
+}
+
 LLRenderTarget* LLPipeline::getSunShadowTarget(U32 i)
 {
     llassert(i < 4);
@@ -9389,35 +13516,57 @@ LLRenderTarget* LLPipeline::getSpotShadowTarget(U32 i)
     return &mSpotShadow[i];
 }
 
-static LLTrace::BlockTimerStatHandle FTM_GEN_SUN_SHADOW("Gen Sun Shadow");
-static LLTrace::BlockTimerStatHandle FTM_GEN_SUN_SHADOW_SPOT_RENDER("Spot Shadow Render");
-
-// helper class for disabling occlusion culling for the current stack frame
-class LLDisableOcclusionCulling
+// Re-bucket a shared sun-shadow cull (produced by a single union octree walk) down to one
+// cascade: copy the union's visible/drawable groups whose object bounds intersect this
+// cascade's frustum into `dst` (the same AABBInFrustumObjectBounds test the per-cascade
+// cull uses, so the geometry matches mode 0 exactly), then pass the small individual-
+// drawable and bridge lists through unfiltered. stateSort then builds the cascade's render
+// map from `dst`. Lets RenderShadowCullMode 1 share one octree walk across all cascades.
+static void bucketShadowCull(LLCullResult& src, LLCamera& cam, LLCullResult& dst)
 {
-public:
-    S32 mUseOcclusion;
+    dst.clear();
 
-    LLDisableOcclusionCulling()
+    for (LLCullResult::sg_iterator i = src.beginVisibleGroups(), end = src.endVisibleGroups(); i != end; ++i)
     {
-        mUseOcclusion = LLPipeline::sUseOcclusion;
-        LLPipeline::sUseOcclusion = 0;
+        LLSpatialGroup* group = *i;
+        if (!group->isDead() &&
+            cam.AABBInFrustum(group->getObjectBounds()[0], group->getObjectBounds()[1]) > 0)
+        {
+            dst.pushVisibleGroup(group);
+        }
     }
 
-    ~LLDisableOcclusionCulling()
+    for (LLCullResult::sg_iterator i = src.beginDrawableGroups(), end = src.endDrawableGroups(); i != end; ++i)
     {
-        LLPipeline::sUseOcclusion = mUseOcclusion;
+        LLSpatialGroup* group = *i;
+        if (!group->isDead() &&
+            cam.AABBInFrustum(group->getObjectBounds()[0], group->getObjectBounds()[1]) > 0)
+        {
+            dst.pushDrawableGroup(group);
+        }
     }
-};
+
+    // Individual drawables and spatial bridges (attachments/animesh) are few; pass them
+    // through unfiltered -- conservative (they render into every cascade) but correct.
+    for (LLCullResult::drawable_iterator i = src.beginVisibleList(), end = src.endVisibleList(); i != end; ++i)
+    {
+        dst.pushDrawable(*i);
+    }
+
+    for (LLCullResult::bridge_iterator i = src.beginVisibleBridge(), end = src.endVisibleBridge(); i != end; ++i)
+    {
+        dst.pushBridge(*i);
+    }
+}
 
 void LLPipeline::generateSunShadow(LLCamera& camera)
 {
-    if (!sRenderDeferred || RenderShadowDetail <= 0)
+    if (!sRenderDeferred || sunCascades() == 0)
     {
         return;
     }
 
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE; //LL_RECORD_BLOCK_TIME(FTM_GEN_SUN_SHADOW);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
     LL_PROFILE_GPU_ZONE("generateSunShadow");
 
     LLDisableOcclusionCulling no_occlusion;
@@ -9432,9 +13581,6 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
     {
         gAgentAvatarp->updateAttachmentVisibility(CAMERA_MODE_THIRD_PERSON);
     }
-
-    LLMatrix4a last_modelview = gGLLastModelView;
-    LLMatrix4a last_projection = gGLLastProjection;
 
     pushRenderTypeMask();
     andRenderTypeMask(LLPipeline::RENDER_TYPE_SIMPLE,
@@ -9506,19 +13652,31 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
                     LLPipeline::RENDER_TYPE_PASS_GLTF_PBR_ALPHA_MASK_RIGGED,
                     END_RENDER_TYPES);
 
-    gGL.setColorMask(false, false);
+    // The caller's mask comes back on every exit, the early one for an empty point cloud
+    // included.
+    LLGLSColorMask color_mask(false, false);
 
     LLEnvironment& environment = LLEnvironment::instance();
 
     //get sun view matrix
 
-    //store current projection/modelview matrix
-    glh::matrix4f saved_proj = glh::matrix4f((F32*)get_current_projection().getF32ptr());
-    glh::matrix4f saved_view = glh::matrix4f((F32*)get_current_modelview().getF32ptr());
-    glh::matrix4f inv_view = saved_view.inverse();
+    //store the camera this pass renders for
+    const LLCamera saved_camera = LLViewerCamera::getCurrent();
+    const LLMatrix4a& saved_view = saved_camera.getModelview();
+    LLMatrix4a inv_view;
+    inv_view.setInverse(saved_view);
 
-    glh::matrix4f view[6];
-    glh::matrix4f proj[6];
+    // gGLViewport is saved alongside them because the cascade and spot loops below overwrite
+    // it with each shadow map's rect (getViewport(gGLViewport)) and never put it back. It is
+    // not a scratch variable: LLRenderTarget::flush() restores glViewport FROM it whenever it
+    // unbinds to the default framebuffer, and stamps sCurResX/Y from it too. So a stale value
+    // here silently gives the next such flush the shadow map's viewport and resolution --
+    // which is how the impostor bake, later in the same frame, was handing the default
+    // framebuffer a shadow-sized viewport on its way out.
+    S32 saved_gl_viewport[4] = { gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3] };
+
+    LLMatrix4a view[6];
+    LLMatrix4a proj[6];
 
     LLVector3 caster_dir(environment.getIsSunUp() ? mSunDir : mMoonDir);
 
@@ -9526,17 +13684,14 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
     LLPlane shadow_near_clip;
     {
         LLVector3 p = camera.getOrigin(); // gAgent.getPositionAgent();
-        p += caster_dir * RenderFarClip*2.f;
+        p += caster_dir * gAgentCamera.mDrawDistance*2.f;
         shadow_near_clip.setVec(p, caster_dir);
     }
 
     LLVector3 lightDir = -caster_dir;
     lightDir.normVec();
 
-    glh::vec3f light_dir(lightDir.mV);
-
     //create light space camera matrix
-
     LLVector3 at = lightDir;
 
     LLVector3 up = camera.getAtAxis();
@@ -9555,14 +13710,19 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
     F32 near_clip = 0.f;
     {
         //get visible point cloud
-        std::vector<LLVector3> fp;
+        static std::vector<LLVector3> fp;
+        fp.clear();
 
         main_camera.calcAgentFrustumPlanes(main_camera.mAgentFrustum);
 
         LLVector3 min,max;
-        getVisiblePointCloud(main_camera,min,max,fp);
+        // The split range is set by the receivers other than the water: its field reaches past the draw distance, and
+        // among them it would stretch every split to the draw distance whenever the sea is in view. Each split still
+        // takes the water among its receivers for its own fit, and with nothing but water in view the range takes its
+        // floor rather than leaving the sun without shadows.
+        getVisiblePointCloud(main_camera, min, max, fp, LLVector3(0.f, 0.f, 0.f), false);
 
-        if (fp.empty())
+        if (fp.empty() && !waterReceivesShadows(main_camera))
         {
             if (!hasRenderDebugMask(RENDER_DEBUG_SHADOW_FRUSTA) && !gCubeSnapshot)
             {
@@ -9585,25 +13745,34 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
             return;
         }
 
-        //get good split distances for frustum
-        for (U32 i = 0; i < fp.size(); ++i)
+        // The nearest and farthest receivers' depths, 0 with only water in view.
+        F32 nearest = 0.f;
+        F32 farthest = 0.f;
+        if (!fp.empty())
         {
-            glh::vec3f v(fp[i].mV);
-            saved_view.mult_matrix_vec(v);
-            fp[i].setVec(v.v);
+            //get good split distances for frustum
+            for (U32 i = 0; i < fp.size(); ++i)
+            {
+                LLVector4a v;
+                saved_view.affineTransform(LLVector4a(fp[i].mV[0], fp[i].mV[1], fp[i].mV[2], 1.f), v);
+                fp[i].set(v.getF32ptr());
+            }
+
+            min = fp[0];
+            max = fp[0];
+
+            //get camera space bounding box
+            for (U32 i = 1; i < fp.size(); ++i)
+            {
+                update_min_max(min, max, fp[i]);
+            }
+
+            nearest = -max.mV[2];
+            farthest = -min.mV[2];
         }
 
-        min = fp[0];
-        max = fp[0];
-
-        //get camera space bounding box
-        for (U32 i = 1; i < fp.size(); ++i)
-        {
-            update_min_max(min, max, fp[i]);
-        }
-
-        near_clip    = llclamp(-max.mV[2], 0.01f, 4.0f);
-        F32 far_clip = llclamp(-min.mV[2]*2.f, 16.0f, 512.0f);
+        near_clip    = llclamp(nearest, 0.01f, 4.0f);
+        F32 far_clip = llclamp(farthest*2.f, 16.0f, 512.0f);
 
         //far_clip = llmin(far_clip, 128.f);
         far_clip = llmin(far_clip, camera.getFar());
@@ -9628,11 +13797,30 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
         mSunClipPlanes.mV[0] *= 1.25f; //bump back first split for transition padding
     }
 
+    // The cascades this pass renders, which are those its pack has maps for.
+    const U32 cascades = sunCascades();
+
     if (gCubeSnapshot)
-    { // stretch clip planes for reflection probe renders to reduce number of shadow passes
-        mSunClipPlanes.mV[1] = mSunClipPlanes.mV[2];
-        mSunClipPlanes.mV[2] = mSunClipPlanes.mV[3];
-        mSunClipPlanes.mV[3] *= 1.5f;
+    {
+        if (cascades < ALRenderResourcePlan::SUN_CASCADES)
+        {
+            // Two cascades rather than four, so the shadow ends with cascade 1, which reaches the last split: twice the
+            // depth of what the capture sees, at least 16 m and at most its draw distance. Past it the shadow fades to lit over a fifth
+            // of that distance, where clip.z and clip.w place the fade (sampleDirectionalShadow), and is lit beyond,
+            // all inside cascade 1's map, which covers a quarter past its split.
+            const F32 last = mSunClipPlanes.mV[3];
+            mSunClipPlanes.mV[1] = last;
+            mSunClipPlanes.mV[2] = last * 0.8f;
+            mSunClipPlanes.mV[3] = last * 1.2f;
+        }
+        else
+        {
+            // Four, stretched so that the fade to lit lies past what the capture draws, as two cascades' does: cascade 1
+            // to the third split, 2 to the last, and 3 half as far again.
+            mSunClipPlanes.mV[1] = mSunClipPlanes.mV[2];
+            mSunClipPlanes.mV[2] = mSunClipPlanes.mV[3];
+            mSunClipPlanes.mV[3] *= 1.5f;
+        }
     }
 
 
@@ -9645,7 +13833,128 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
     }
     else
     {
-        for (S32 j = 0; j < (gCubeSnapshot ? 2 : 4); j++)
+        // RenderShadowCullMode 1: do the expensive octree cull ONCE against a frustum
+        // spanning every sun cascade, then have each cascade cheaply re-bucket the union's
+        // visible groups by its own frustum (bucketShadowCull) and build its own render
+        // map. Saves 3 of 4 octree walks per frame while each cascade still renders only
+        // its own slice -- GPU-neutral vs. per-cascade culling, so it helps CPU-bound
+        // targets without regressing GPU-bound ones. Disabled in cube snapshots. Default 0.
+        static LLCachedControl<S32> sShadowCullMode(gSavedSettings, "RenderShadowCullMode", 0);
+        bool have_union_cull = false;
+        static LLCullResult sUnionShadowResult;
+
+        // Occlusion culling of the cascades' casters, where it is asked for: a caster the sun cannot see past the ones
+        // nearer it leaves no depth in a map. Not with the union cull, whose groups each cascade takes without their
+        // occlusion state, nor in probe captures, nor in a frame whose depth the main view does not trust either.
+        static LLCachedControl<bool> shadow_occlusion(gSavedSettings, "AlchemyRenderShadowOcclusion", false);
+        const S32 sun_occlusion =
+            shadow_occlusion() && no_occlusion.mUseOcclusion > 1 && sShadowCullMode() == 0 && !gCubeSnapshot ? 2 : 0;
+        if (!gCubeSnapshot)
+        {
+            // What the cascades' queries found holds along the direction they were asked: it is forgotten once that has
+            // turned by a degree, as it does at once from the sun to the moon or under an edit, and when the culling
+            // comes back on.
+            constexpr F32    TURNED = 0.99985f; // cos 1 degree
+            static bool      occluding = false;
+            static LLVector3 occluding_along;
+            if (sun_occlusion && (!occluding || occluding_along * lightDir < TURNED))
+            {
+                for (U32 j = 0; j < 4; ++j)
+                {
+                    LLOcclusionCullingGroup::forgetOcclusion(LLViewerCamera::CAMERA_SUN_SHADOW0 + j);
+                }
+                occluding_along = lightDir;
+            }
+            occluding = sun_occlusion != 0;
+        }
+
+        if (sShadowCullMode() == 1 && !gCubeSnapshot)
+        {
+            LLCamera ucam = camera;
+            ucam.setFar(16.f);
+            LLViewerCamera::updateFrustumPlanes(ucam, false, false, true);
+
+            LLVector3 ueye = camera.getOrigin();
+            LLVector3* ufrust = ucam.mAgentFrustum;
+            LLVector3 upn = ucam.getAtAxis();
+            for (U32 i = 0; i < 4; i++)
+            {
+                LLVector3 delta = ufrust[i+4]-ueye;
+                delta += (ufrust[i+4]-ufrust[(i+2)%4+4])*0.05f;
+                delta.normVec();
+                F32 dp = delta*upn;
+                ufrust[i]   = ueye + (delta*dist[0]*0.75f)/dp;
+                ufrust[i+4] = ueye + (delta*dist[4]*1.25f)/dp;
+            }
+
+            {
+                const LLMatrix4a uview = LLMatrix4a::lookDir(LLVector4a(camera.getOrigin().mV[0], camera.getOrigin().mV[1], camera.getOrigin().mV[2]), LLVector4a(lightDir.mV[0], lightDir.mV[1], lightDir.mV[2]), LLVector4a(-up.mV[0], -up.mV[1], -up.mV[2]));
+
+                // AABB the 8 full-range frustum corners directly in light space. ufrust
+                // spans [dist[0], dist[4]] (built above), so this box is a guaranteed
+                // superset of every cascade. getVisiblePointCloud is NOT usable here: the
+                // far corners sit past the view far plane, so it clips the cloud down to
+                // the 4 near corners and the union collapses to a dot at the camera.
+                LLVector4a corner;
+                uview.affineTransform(LLVector4a(ufrust[0].mV[0], ufrust[0].mV[1], ufrust[0].mV[2], 1.f), corner);
+                LLVector3 mn(corner.getF32ptr());
+                LLVector3 mx = mn;
+                for (U32 i = 1; i < 8; i++)
+                {
+                    uview.affineTransform(LLVector4a(ufrust[i].mV[0], ufrust[i].mV[1], ufrust[i].mV[2], 1.f), corner);
+                    update_min_max(mn, mx, LLVector3(corner.getF32ptr()));
+                }
+
+                LLVector3 ucenter = (mn+mx)*0.5f;
+
+                // Conservative ortho light-space projection bounding the whole point
+                // cloud, which updateFrustumPlanes derives the cull frustum from. Ortho
+                // is looser than the per-cascade perspective fit, so the result is a
+                // superset of every cascade frustum -- no dropped casters.
+                //
+                // Pad the depth range: with the sun near-overhead the light-space
+                // footprint is nearly planar (znear ~= zfar), which makes the ortho
+                // singular and updateFrustumPlanes unproject to NaN frustum corners --
+                // shadows then drop and flip with camera angle. The near plane is
+                // replaced by shadow_near_clip below and the far only needs to clear the
+                // receivers, so widening the depth range is always safe.
+                F32 zpad = llmax(mx.mV[0] - mn.mV[0], mx.mV[1] - mn.mV[1]) * 0.5f + 1.f;
+                // al_ortho so the cull frustum matches the active convention (this feeds
+                // updateFrustumPlanes, which unprojects with the same convention).
+                const LLMatrix4a uproj = al_ortho(mn.mV[0], mx.mV[0], mn.mV[1], mx.mV[1], -mx.mV[2] - zpad, -mn.mV[2] + zpad);
+
+                ucam.lookAt(ueye, ucenter, up);
+                ucam.setOrigin(0, 0, 0);
+
+                LLViewerCamera::sCurCameraID = LLViewerCamera::CAMERA_SUN_SHADOW0;
+                ucam.setModelview(uview);
+                ucam.setProjection(uproj);
+                LLViewerCamera::updateFrustumPlanes(ucam, false, false, true);
+                LLViewerCamera::setCurrent(ucam);
+                ucam.setAgentPlane(LLCamera::AGENT_PLANE_NEAR, shadow_near_clip);
+
+                bool saved_shadow_render = LLPipeline::sShadowRender;
+                U32 saved_occlusion = sUseOcclusion;
+                LLPipeline::sShadowRender = true;
+                // Disable occlusion culling for the shadow cull exactly as renderShadow
+                // does: occlusion queries are main-camera and previous-frame based, so
+                // leaving them on wrongly culls casters hidden from the main view (their
+                // shadows still show) and flickers as the queries resolve frame to frame.
+                sUseOcclusion = 0;
+                // One octree walk for the whole sun shadow. No stateSort here -- each
+                // cascade re-buckets these visible groups and sorts its own render map.
+                updateCull(ucam, sUnionShadowResult);
+                sUseOcclusion = saved_occlusion;
+                LLPipeline::sShadowRender = saved_shadow_render;
+
+                // restore the main camera (the cascade loop sets its own each iteration)
+                LLViewerCamera::setCurrent(saved_camera);
+
+                have_union_cull = true;
+            }
+        }
+
+        for (S32 j = 0; j < (S32)cascades; j++)
         {
             if (!hasRenderDebugMask(RENDER_DEBUG_SHADOW_FRUSTA) && !gCubeSnapshot)
             {
@@ -9654,9 +13963,8 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
 
             LLViewerCamera::sCurCameraID = (LLViewerCamera::eCameraID)(LLViewerCamera::CAMERA_SUN_SHADOW0+j);
 
-            //restore render matrices
-            set_current_modelview(LLMatrix4a(saved_view.m));
-            set_current_projection(LLMatrix4a(saved_proj.m));
+            //restore the main camera
+            LLViewerCamera::setCurrent(saved_camera);
 
             LLVector3 eye = camera.getOrigin();
             llassert(eye.isFinite());
@@ -9668,7 +13976,7 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
             shadow_cam = camera;
             shadow_cam.setFar(16.f);
 
-            LLViewerCamera::updateFrustumPlanes(shadow_cam, FALSE, FALSE, TRUE);
+            LLViewerCamera::updateFrustumPlanes(shadow_cam, false, false, true);
 
             LLVector3* frust = shadow_cam.mAgentFrustum;
 
@@ -9695,7 +14003,8 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
                 mShadowCamera[j] = shadow_cam;
             }
 
-            std::vector<LLVector3> fp;
+            static std::vector<LLVector3> fp;
+            fp.clear();
 
             if (!gPipeline.getVisiblePointCloud(shadow_cam, min, max, fp, lightDir)
                 || j > RenderShadowSplits)
@@ -9708,12 +14017,15 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
                     mShadowCamera[j+4] = shadow_cam;
                 }
 
-                mRT->shadow[j].bindTarget();
+                if (mRT->shadow[j].isComplete())
                 {
-                    LLGLDepthTest depth(GL_TRUE);
-                    mRT->shadow[j].clear();
+                    mRT->shadow[j].bindTarget();
+                    {
+                        LLGLDepthTest depth(GL_TRUE);
+                        mRT->shadow[j].clear();
+                    }
+                    mRT->shadow[j].flush();
                 }
-                mRT->shadow[j].flush();
 
                 mShadowError.mV[j] = 0.f;
                 mShadowFOV.mV[j] = 0.f;
@@ -9733,15 +14045,15 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
             LLVector3 origin;
 
             //get a temporary view projection
-            view[j] = look(camera.getOrigin(), lightDir, -up);
+            view[j] = LLMatrix4a::lookDir(LLVector4a(camera.getOrigin().mV[0], camera.getOrigin().mV[1], camera.getOrigin().mV[2]), LLVector4a(lightDir.mV[0], lightDir.mV[1], lightDir.mV[2]), LLVector4a(-up.mV[0], -up.mV[1], -up.mV[2]));
 
             std::vector<LLVector3> wpf;
 
             for (U32 i = 0; i < fp.size(); i++)
             {
-                glh::vec3f p = glh::vec3f(fp[i].mV);
-                view[j].mult_matrix_vec(p);
-                wpf.push_back(LLVector3(p.v));
+                LLVector4a p;
+                view[j].affineTransform(LLVector4a(fp[i].mV[0], fp[i].mV[1], fp[i].mV[2], 1.f), p);
+                wpf.push_back(LLVector3(p.getF32ptr()));
             }
 
             min = wpf[0];
@@ -9751,6 +14063,38 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
             { //get AABB in camera space
                 update_min_max(min, max, wpf[i]);
             }
+
+            // Receivers lying in one plane square to the light, as open water or flat ground does under a sun or moon at
+            // the zenith, have no depth along it: the ortho fit would divide by it and the perspective fit's depth scale
+            // be infinite, either leaving infinities in the matrices and NaN in every lookup of the split. Each fit takes
+            // at least MIN_SHADOW_DEPTH of depth, the ortho one about the receivers' middle and the perspective one at the
+            // split's far end (fz). Only the depth's scale changes, only in a split with less, and by its depth smoothly.
+            // Receivers that collapse to a line or a point in the light's view, no wider across it than that, would be
+            // divided by in the line fit's error and the ortho fit, and the perspective fit's y range would be empty:
+            // their extent across the light is padded the same way.
+            constexpr F32 MIN_SHADOW_DEPTH = 1.f;
+            for (U32 axis = 0; axis < 3; ++axis)
+            {
+                if (max.mV[axis] - min.mV[axis] < MIN_SHADOW_DEPTH)
+                {
+                    const F32 mid = (min.mV[axis] + max.mV[axis]) * 0.5f;
+                    min.mV[axis] = mid - MIN_SHADOW_DEPTH * 0.5f;
+                    max.mV[axis] = mid + MIN_SHADOW_DEPTH * 0.5f;
+                }
+            }
+
+            // Casters nearer the light than every receiver are drawn clamped onto the near plane (drawShadow's depth
+            // clamp), and a receiver's compare reference moves toward lit by the constant bias (twice RenderShadowBias,
+            // directionalShadow) and by what its filter adds, the fixed kernels' push along its normal or PCSS's slope
+            // (shadowMapPosition), room for which is kept here at 0.01 of the range. A receiver that close to the near
+            // plane read lit against all of them: the topmost surface in view lost the shadow of anything above the
+            // view, a roof out of frame, until the view took the roof in and the near plane rose past it. Each fit keeps
+            // twice that reach of its depth range, in normalized depth, clear between the near plane and the receivers
+            // nearest the light: the ortho fit by moving its near plane out, the perspective fit by narrowing its depth
+            // scale (fz), which clears the same share at every distance from its origin. At most a quarter of the range,
+            // however large a bias is asked for.
+            const F32 near_free = llmin(2.f * (2.f * fabsf(RenderShadowBias) + 0.01f), 0.25f);
+            const F32 near_z = max.mV[2] + (max.mV[2] - min.mV[2]) * near_free / (1.f - near_free);
 
             // Construct a perspective transform with perspective along y-axis that contains
             // points in wpf
@@ -9837,13 +14181,15 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
                 mShadowError.mV[j] /= wpf.size();
                 mShadowError.mV[j] /= size.mV[0];
 
-                if (mShadowError.mV[j] > RenderShadowErrorCutoff)
+                // Ortho too where no line was fitted: with every point the same distance across the light, as a split
+                // seen straight along it is, the least squares divide zero by zero and the error is NaN.
+                if (!(mShadowError.mV[j] <= RenderShadowErrorCutoff))
                 { //just use ortho projection
                     mShadowFOV.mV[j] = -1.f;
                     origin.clearVec();
-                    proj[j] = gl_ortho(min.mV[0], max.mV[0],
+                    proj[j] = al_ortho(min.mV[0], max.mV[0],
                                         min.mV[1], max.mV[1],
-                                        -max.mV[2], -min.mV[2]);
+                                        -near_z, -min.mV[2]);
                 }
                 else
                 {
@@ -9928,86 +14274,100 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
                         yfar += diff;
                     }
 
-                    if (fovx > cutoff)
-                    { //just use ortho projection
+                    if (!(fovx <= cutoff))
+                    { //just use ortho projection, also where the field of view came out NaN
                         origin.clearVec();
                         mShadowError.mV[j] = -1.f;
-                        proj[j] = gl_ortho(min.mV[0], max.mV[0],
+                        proj[j] = al_ortho(min.mV[0], max.mV[0],
                                 min.mV[1], max.mV[1],
-                                -max.mV[2], -min.mV[2]);
+                                -near_z, -min.mV[2]);
                     }
                     else
                     {
                         //get perspective projection
-                        view[j] = view[j].inverse();
+                        view[j].invert();
                         //llassert(origin.isFinite());
 
-                        glh::vec3f origin_agent(origin.mV);
-
                         //translate view to origin
-                        view[j].mult_matrix_vec(origin_agent);
+                        LLVector4a origin_agent;
+                        view[j].affineTransform(LLVector4a(origin.mV[0], origin.mV[1], origin.mV[2], 1.f), origin_agent);
 
-                        eye = LLVector3(origin_agent.v);
+                        eye.set(origin_agent.getF32ptr());
                         //llassert(eye.isFinite());
                         if (!hasRenderDebugMask(LLPipeline::RENDER_DEBUG_SHADOW_FRUSTA) && !gCubeSnapshot)
                         {
                             mShadowFrustOrigin[j] = eye;
                         }
 
-                        view[j] = look(LLVector3(origin_agent.v), lightDir, -up);
+                        view[j] = LLMatrix4a::lookDir(origin_agent, LLVector4a(lightDir.mV[0], lightDir.mV[1], lightDir.mV[2]), LLVector4a(-up.mV[0], -up.mV[1], -up.mV[2]));
 
                         F32 fx = 1.f/tanf(fovx);
-                        F32 fz = 1.f/tanf(fovz);
+                        // MIN_SHADOW_DEPTH across at yfar, at least; also where the field of view came out NaN. The
+                        // receivers then span normalized depth [0, 1]: narrowed to keep near_free clear at either end.
+                        F32 fz = (1.f - 2.f * near_free) / tanf(llmax(fovz, atanf(MIN_SHADOW_DEPTH * 0.5f / yfar)));
 
-                        proj[j] = glh::matrix4f(-fx, 0, 0, 0,
-                                                0, (yfar+ynear)/(ynear-yfar), 0, (2.f*yfar*ynear)/(ynear-yfar),
-                                                0, 0, -fz, 0,
-                                                0, -1.f, 0, 0);
+                        proj[j].mMatrix[0].set(-fx, 0.f, 0.f, 0.f);
+                        proj[j].mMatrix[1].set(0.f, (yfar + ynear) / (ynear - yfar), 0.f, -1.f);
+                        proj[j].mMatrix[2].set(0.f, 0.f, -fz, 0.f);
+                        proj[j].mMatrix[3].set(0.f, (2.f * yfar * ynear) / (ynear - yfar), 0.f, 0.f);
+                        // Depth rides clip.w (= -view.y, the w column here); al_reverse_z_transform
+                        // rewrites the depth column to (1 - ndc_z)/2 using that same w column, so
+                        // it reverses this non-standard perspective correctly. Do not hand-derive.
+                        if (LLRender::sReverseZ)
+                        {
+                            proj[j] = al_reverse_z_transform(proj[j]);
+                        }
                     }
                 }
             }
 
             //shadow_cam.setFar(128.f);
-            shadow_cam.setOriginAndLookAt(eye, up, center);
+            shadow_cam.lookAt(eye, center, up);
 
             shadow_cam.setOrigin(0,0,0);
 
-            set_current_modelview(LLMatrix4a(view[j].m));
-            set_current_projection(LLMatrix4a(proj[j].m));
+            shadow_cam.setModelview(view[j]);
+            shadow_cam.setProjection(proj[j]);
 
-            LLViewerCamera::updateFrustumPlanes(shadow_cam, FALSE, FALSE, TRUE);
+            LLViewerCamera::updateFrustumPlanes(shadow_cam, false, false, true);
+            LLViewerCamera::setCurrent(shadow_cam);
 
             //shadow_cam.ignoreAgentFrustumPlane(LLCamera::AGENT_PLANE_NEAR);
-            shadow_cam.getAgentPlane(LLCamera::AGENT_PLANE_NEAR).set(shadow_near_clip);
+            shadow_cam.setAgentPlane(LLCamera::AGENT_PLANE_NEAR, shadow_near_clip);
 
-            //translate and scale to from [-1, 1] to [0, 1]
-            glh::matrix4f trans(0.5f, 0.f, 0.f, 0.5f,
-                            0.f, 0.5f, 0.f, 0.5f,
-                            0.f, 0.f, 0.5f, 0.5f,
-                            0.f, 0.f, 0.f, 1.f);
-
-            set_current_modelview(LLMatrix4a(view[j].m));
-            set_current_projection(LLMatrix4a(proj[j].m));
-
-            set_last_modelview(LLMatrix4a(mShadowModelview[j].m));
-            set_last_projection(LLMatrix4a(mShadowProjection[j].m));
+            // translate and scale from [-1,1] to [0,1]. Under reverse-Z the projection
+            // already yields [0,1] shadow-map z, so z passes through (no 0.5*z+0.5); only
+            // xy are remapped. shadow_matrix then lands the receiver in the reversed depth.
+            const LLMatrix4a trans = LLRender::sReverseZ ? clip_to_texture(1.f, 0.f) : clip_to_texture(0.5f, 0.5f);
 
             mShadowModelview[j] = view[j];
             mShadowProjection[j] = proj[j];
-            mSunShadowMatrix[j] = trans*proj[j]*view[j]*inv_view;
+            // from the main camera's eye space: back to world, into the light's view,
+            // through its projection, into the map
+            mSunShadowMatrix[j].setMul(inv_view, view[j]);
+            mSunShadowMatrix[j].setMul(mSunShadowMatrix[j], proj[j]);
+            mSunShadowMatrix[j].setMul(mSunShadowMatrix[j], trans);
 
             stop_glerror();
 
-            mRT->shadow[j].bindTarget();
-            mRT->shadow[j].getViewport(gGLViewport);
-            mRT->shadow[j].clear();
-
+            // A cascade whose map could not be built is not drawn, and its shadows are read lit (unbuiltShadowMaps).
+            if (mRT->shadow[j].isComplete())
             {
-                static LLCullResult result[4];
-                renderShadow(view[j], proj[j], shadow_cam, result[j], true);
-            }
+                mRT->shadow[j].bindTarget();
+                mRT->shadow[j].getViewport(gGLViewport);
+                mRT->shadow[j].clear();
 
-            mRT->shadow[j].flush();
+                {
+                    static LLCullResult result[4];
+                    if (have_union_cull)
+                    {   // re-bucket the shared union cull down to this cascade's frustum
+                        bucketShadowCull(sUnionShadowResult, shadow_cam, result[j]);
+                    }
+                    renderShadow(view[j], proj[j], shadow_cam, result[j], true, !have_union_cull, sun_occlusion);
+                }
+
+                mRT->shadow[j].flush();
+            }
 
             if (!gPipeline.hasRenderDebugMask(LLPipeline::RENDER_DEBUG_SHADOW_FRUSTA) && !gCubeSnapshot)
             {
@@ -10017,7 +14377,7 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
     }
 
     //hack to disable projector shadows
-    bool gen_shadow = RenderShadowDetail > 1;
+    bool gen_shadow = mResourcePlan.wants(ALRenderResourcePlan::Id::SpotShadow0);
 
     if (gen_shadow)
     {
@@ -10025,7 +14385,7 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
         {
             LLTrace::CountStatHandle<>* velocity_stat = LLViewerCamera::getVelocityStat();
             F32 fade_amt = gFrameIntervalSeconds.value()
-                * llmax(LLTrace::get_frame_recording().getLastRecording().getSum(*velocity_stat) / LLTrace::get_frame_recording().getLastRecording().getDuration().value(), 1.0);
+                * (F32)llmax(LLTrace::get_frame_recording().getLastRecording().getSum(*velocity_stat) / LLTrace::get_frame_recording().getLastRecording().getDuration().value(), 1.0);
 
             // should never happen
             llassert(mTargetShadowSpotLight[0] != mTargetShadowSpotLight[1] || mTargetShadowSpotLight[0].isNull());
@@ -10063,10 +14423,20 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
         // this should never happen
         llassert(mShadowSpotLight[0] != mShadowSpotLight[1] || mShadowSpotLight[0].isNull());
 
+        // What the spot maps' casters are drawn with besides themselves: the programs as loaded, and the settings and
+        // state drawShadow reads.
+        const U64 spot_state = ALSpotShadowCache::Hash()
+                                   .add((U64)LLGLSLShader::sLoadGeneration)
+                                   .add((U64)mResourceInputs.mShadowDetail)
+                                   .add((U64)LLEnvironment::instance().getIsSunUp())
+                                   .add((U64)sRenderTextures)
+                                   .value();
+        U32 spot_draws = 0;
+        static LLCachedControl<bool> keep_spot_shadows(gSavedSettings, "AlchemyRenderSpotShadowCache", true);
+
         for (S32 i = 0; i < 2; i++)
         {
-            set_current_modelview(LLMatrix4a(saved_view.m));
-            set_current_projection(LLMatrix4a(saved_proj.m));
+            LLViewerCamera::setCurrent(saved_camera);
 
             if (mShadowSpotLight[i].isNull())
             {
@@ -10105,9 +14475,7 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
 
             LLMatrix4 mat(quat, LLVector4(origin, 1.f));
 
-            view[i + 4] = glh::matrix4f((F32*)mat.mMatrix);
-
-            view[i + 4] = view[i + 4].inverse();
+            view[i + 4].setInverse(LLMatrix4a(mat));
 
             //get perspective matrix
             F32 near_clip = dist + 0.01f;
@@ -10115,41 +14483,35 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
             F32 height = scale.mV[VY];
             F32 far_clip = dist + volume->getLightRadius() * 1.5f;
 
-            F32 fovy = fov * RAD_TO_DEG;
+            F32 fovy = fov; // radians
             F32 aspect = width / height;
 
-            proj[i + 4] = gl_perspective(fovy, aspect, near_clip, far_clip);
+            proj[i + 4] = al_perspective(fovy, aspect, near_clip, far_clip);
 
-            //translate and scale to from [-1, 1] to [0, 1]
-            glh::matrix4f trans(0.5f, 0.f, 0.f, 0.5f,
-                0.f, 0.5f, 0.f, 0.5f,
-                0.f, 0.f, 0.5f, 0.5f,
-                0.f, 0.f, 0.f, 1.f);
+            // translate and scale from [-1,1] to [0,1]. Under reverse-Z the projection
+            // already yields [0,1] shadow-map z, so z passes through (no 0.5*z+0.5); only
+            // xy are remapped. shadow_matrix then lands the receiver in the reversed depth.
+            const LLMatrix4a trans = LLRender::sReverseZ ? clip_to_texture(1.f, 0.f) : clip_to_texture(0.5f, 0.5f);
 
-            set_current_modelview(LLMatrix4a(view[i + 4].m));
-            set_current_projection(LLMatrix4a(proj[i + 4].m));
-
-            mSunShadowMatrix[i + 4] = trans * proj[i + 4] * view[i + 4] * inv_view;
-
-            gGLLastModelView = LLMatrix4a(mShadowModelview[i + 4].m);
-            gGLLastProjection = LLMatrix4a(mShadowProjection[i + 4].m);
+            mSunShadowMatrix[i + 4].setMul(inv_view, view[i + 4]);
+            mSunShadowMatrix[i + 4].setMul(mSunShadowMatrix[i + 4], proj[i + 4]);
+            mSunShadowMatrix[i + 4].setMul(mSunShadowMatrix[i + 4], trans);
 
             mShadowModelview[i + 4] = view[i + 4];
             mShadowProjection[i + 4] = proj[i + 4];
 
-            if (!gCubeSnapshot) //skip updating spot shadow maps during cubemap updates
+            // Skipped during cubemap updates, and for a map that could not be built, whose shadows are read lit
+            // (unbuiltShadowMaps).
+            if (!gCubeSnapshot && mSpotShadow[i].isComplete())
             {
                 LLCamera shadow_cam = camera;
                 shadow_cam.setFar(far_clip);
                 shadow_cam.setOrigin(origin);
+                shadow_cam.setModelview(view[i + 4]);
+                shadow_cam.setProjection(proj[i + 4]);
 
-                LLViewerCamera::updateFrustumPlanes(shadow_cam, FALSE, FALSE, TRUE);
-
-                //
-
-                mSpotShadow[i].bindTarget();
-                mSpotShadow[i].getViewport(gGLViewport);
-                mSpotShadow[i].clear();
+                LLViewerCamera::updateFrustumPlanes(shadow_cam, false, false, true);
+                LLViewerCamera::setCurrent(shadow_cam);
 
                 static LLCullResult result[2];
 
@@ -10157,12 +14519,40 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
 
                 RenderSpotLight = drawable;
 
-                renderShadow(view[i + 4], proj[i + 4], shadow_cam, result[i], false);
+                // Culled and sorted every frame, which keeps what the light sees built, and drawn only when the map
+                // holds something other than what the light and its casters draw now.
+                sortShadow(shadow_cam, result[i], true, 0);
+
+                ALSpotShadowCache::Key key;
+                key.mView       = view[i + 4];
+                key.mProjection = proj[i + 4];
+                key.mLight      = (U64)(uintptr_t)drawable;
+                key.mState      = spot_state;
+                addShadowCasters(key.mCasters);
+
+                if (!keep_spot_shadows || mSpotShadowCache.needsDraw(i, key))
+                {
+                    LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("spot shadow");
+                    LL_PROFILE_GPU_ZONE("spot shadow");
+
+                    mSpotShadow[i].bindTarget();
+                    mSpotShadow[i].getViewport(gGLViewport);
+                    mSpotShadow[i].clear();
+
+                    drawShadow(view[i + 4], proj[i + 4], shadow_cam, false, 0);
+
+                    mSpotShadow[i].flush();
+                    mSpotShadowCache.drawn(i, key);
+                    ++spot_draws;
+                }
 
                 RenderSpotLight = nullptr;
-
-                mSpotShadow[i].flush();
             }
+        }
+
+        if (!gCubeSnapshot)
+        {
+            LL_PROFILE_PLOT("spot shadow draws", (int64_t)spot_draws);
         }
     }
     else
@@ -10173,24 +14563,24 @@ void LLPipeline::generateSunShadow(LLCamera& camera)
 
     if (!CameraOffset)
     {
-        set_current_modelview(LLMatrix4a(saved_view.m));
-        set_current_projection(LLMatrix4a(saved_proj.m));
+        LLViewerCamera::setCurrent(saved_camera);
     }
     else
     {
-        set_current_modelview(LLMatrix4a(view[1].m));
-        set_current_projection(LLMatrix4a(proj[1].m));
-        gGL.loadMatrix(view[1].m);
+        LLCamera offset_cam = camera;
+        offset_cam.setModelview(view[1]);
+        offset_cam.setProjection(proj[1]);
+        LLViewerCamera::setCurrent(offset_cam);
+        gGL.loadMatrix(view[1]);
         gGL.matrixMode(LLRender::MM_PROJECTION);
-        gGL.loadMatrix(proj[1].m);
+        gGL.loadMatrix(proj[1]);
         gGL.matrixMode(LLRender::MM_MODELVIEW);
     }
-    gGL.setColorMask(true, true);
 
-    {
-        gGLLastModelView = last_modelview;
-        gGLLastProjection = last_projection;
-    }
+    gGLViewport[0] = saved_gl_viewport[0];
+    gGLViewport[1] = saved_gl_viewport[1];
+    gGLViewport[2] = saved_gl_viewport[2];
+    gGLViewport[3] = saved_gl_viewport[3];
 
     popRenderTypeMask();
 
@@ -10232,8 +14622,8 @@ void LLPipeline::renderRiggedGroups(LLRenderPass* pass, U32 type, bool texture)
 
 void LLPipeline::profileAvatar(LLVOAvatar* avatar, bool profile_attachments)
 {
-    if (gGLManager.mGLVersion < 3.25f)
-    { // profiling requires GL 3.3 or later
+    if (profile_attachments ? !mAttachmentSpans.empty() : avatar->isProfilePending())
+    { // the last profile's times are still on their way; another would throw them away
         return;
     }
 
@@ -10243,6 +14633,29 @@ void LLPipeline::profileAvatar(LLVOAvatar* avatar, bool profile_attachments)
     llassert(!avatar->isTooSlow());
 
     LLGLSLShader* cur_shader = LLGLSLShader::sCurBoundShaderPtr;
+
+    // Scissoring OFF for the duration. This is reached from LLFloaterPerformance::draw(),
+    // i.e. from inside gViewerWindow->draw(), where the UI has the scissor test enabled and
+    // clipped to its dirty rectangle. Inherited, that rectangle clips the avatar render AND
+    // the target clear below -- so the GPU timing this function exists to measure was taken
+    // on a partially clipped draw, which is the one thing it must not be.
+    LLGLDisable no_scissor(GL_SCISSOR_TEST);
+
+    // The depth and colour state display() gives a world render. No caller has it: the UI's
+    // LLGLSUIDefault turns depth testing and depth writes off, and the autotune caller runs
+    // from the main loop's work queue, outside display(), where neither is on. Without it
+    // the clear below leaves depth alone and the opaque pools draw untested, so the time
+    // measured is not the avatar's.
+    LLGLDepthTest depth(GL_TRUE, GL_TRUE, GL_LEQUAL);
+    LLGLSColorMask color_mask(true, true);
+
+    // The globals generateImpostor overwrites are saved here rather than there, because the
+    // display() path repairs them itself immediately afterwards and this path does not: it
+    // returns into the middle of a UI draw. sCull in particular is left pointing at
+    // generateImpostor's function-static cull result, which the next updateCull would
+    // otherwise be the first thing to notice.
+    LLCullResult* saved_cull = sCull;
+    const LLCamera saved_camera = LLViewerCamera::getCurrent();
 
     mRT->deferredScreen.bindTarget();
     mRT->deferredScreen.clear();
@@ -10258,11 +14671,14 @@ void LLPipeline::profileAvatar(LLVOAvatar* avatar, bool profile_attachments)
 
         avatar->mCPURenderTime = (F32)cpu_timer.getElapsedTimeF32() * 1000.f;
 
-        avatar->readProfileQuery(5); // allow up to 5 frames of latency
+        // read by the avatar's idleUpdate() once its frame has been
+        avatar->endProfileQuery();
     }
     else
     {
-        // profile attachments one at a time
+        // profile attachments one at a time, each in a span of gGL's pool, read by readAttachmentTimes() once their
+        // frame has been
+        ALQueryPool& queries = gGL.queries();
         LLVOAvatar::attachment_map_t::iterator iter;
         LLVOAvatar::attachment_map_t::iterator begin = avatar->mAttachmentPoints.begin();
         LLVOAvatar::attachment_map_t::iterator end = avatar->mAttachmentPoints.end();
@@ -10279,14 +14695,10 @@ void LLPipeline::profileAvatar(LLVOAvatar* avatar, bool profile_attachments)
                 LLViewerObject* attached_object = attachment_iter->get();
                 if (attached_object)
                 {
-                    // use gDebugProgram to do the GPU queries
-                    gDebugProgram.clearStats();
-                    gDebugProgram.placeProfileQuery(true);
-
+                    ALQuerySpan span = queries.beginSpan();
                     generateImpostor(avatar, false, true, attached_object);
-                    gDebugProgram.readProfileQuery(true, true);
-
-                    attached_object->mGPURenderTime = gDebugProgram.mTimeElapsed / 1000000.f;
+                    queries.endSpan(span);
+                    mAttachmentSpans.emplace_back(attached_object, span);
                 }
             }
         }
@@ -10294,10 +14706,250 @@ void LLPipeline::profileAvatar(LLVOAvatar* avatar, bool profile_attachments)
 
     mRT->deferredScreen.flush();
 
+    sCull = saved_cull;
+    LLViewerCamera::setCurrent(saved_camera);
+
+    // generateImpostor's clear colour is its own business everywhere else, because display()
+    // sets one before each clear it cares about. Nothing does that on the way back into a UI
+    // draw, so put it back to the ambient here.
+    gGL.setClearColor(LLColor4::transparent);
+
     if (cur_shader)
     {
         cur_shader->bind();
     }
+}
+
+void LLPipeline::drawFarPlaneQuad(U32 depth_func, const LLColor4* color)
+{
+    gGL.getTextureSlot(0)->unbind();
+
+    // Both directions auto-translate under reverse-Z (via LLGLDepthTest::remap),
+    // and the quad sits at the reverse-Z far plane (~0) instead of ~1.
+    LLGLDepthTest depth(GL_TRUE, GL_FALSE, depth_func);
+
+    gGL.flush();
+
+    gGL.pushMatrix();
+    gGL.loadIdentity();
+    gGL.matrixMode(LLRender::MM_PROJECTION);
+    gGL.pushMatrix();
+    gGL.loadIdentity();
+
+    // Mirror the forward WINDOW depth (0.99999 ndc -> 0.999995 window -> 0.000005 under ZO).
+    const F32 clip_plane = LLRender::sReverseZ ? 0.000005f : 0.99999f;
+
+    gDebugProgram.bind();
+
+    if (color)
+    {
+        gGL.diffuseColor4fv(color->mV);
+    }
+
+    gGL.begin(LLRender::TRIANGLES);
+    {
+        gGL.vertex3f(-1.f, -1.f, clip_plane);
+        gGL.vertex3f(1.f, -1.f, clip_plane);
+        gGL.vertex3f(1.f, 1.f, clip_plane);
+
+        gGL.vertex3f(-1.f, -1.f, clip_plane);
+        gGL.vertex3f(1.f, 1.f, clip_plane);
+        gGL.vertex3f(-1.f, 1.f, clip_plane);
+    }
+    gGL.end();
+    gGL.flush();
+
+    gDebugProgram.unbind();
+
+    gGL.popMatrix();
+    gGL.matrixMode(LLRender::MM_MODELVIEW);
+    gGL.popMatrix();
+}
+
+void LLPipeline::seedCutoutCoverageFromDepth()
+{
+    LL_PROFILE_GPU_ZONE("cutout coverage seed");
+
+    LLGLDisable blend(GL_BLEND);
+
+    // Nothing covers the background, so it is cleared to nothing, colour and
+    // alpha both. Lighting left it as the screen's clear, since a cutout's frame
+    // draws no sky; the blended geometry drawn over it next has to be composited
+    // over black for the colour to come out premultiplied by the coverage
+    // accumulated alongside it.
+    {
+        LLGLSColorMask mask(true, true);
+        drawFarPlaneQuad(GL_LEQUAL, &LLColor4::transparent);
+    }
+
+    // Opaque geometry covers its texel whole. The alpha pool's blend adds to
+    // this (alphaWritesCoverage), so a blended surface over opaque stays at 1
+    // and over the background becomes its own coverage.
+    {
+        LLGLSColorMask mask(false, true);
+        drawFarPlaneQuad(GL_GREATER, &LLColor4::white);
+    }
+}
+
+void LLPipeline::copyCutoutCoverageToAlpha()
+{
+    LL_PROFILE_GPU_ZONE("cutout coverage copy");
+
+    LLGLDepthTest depth(GL_FALSE, GL_FALSE);
+    LLGLDisable blend(GL_BLEND);
+    LLGLSColorMask mask(false, true);
+
+    // Across the whole frame, sampled as the final blit sampled the colour, so
+    // the two agree texel for texel whatever the scene target's resolution.
+    const LLRect& rect = gViewerWindow->getWorldViewRectRaw();
+    gGL.setViewport(rect.mLeft, rect.mBottom, rect.getWidth(), rect.getHeight());
+
+    gCopyProgram.bind();
+    gCopyProgram.bindTexture(LLShaderMgr::DIFFUSE_MAP, &mRT->screen);
+    mScreenTriangleVB->setBuffer();
+    mScreenTriangleVB->drawArrays(LLRender::TRIANGLES, 0, 3);
+    gCopyProgram.unbind();
+}
+
+void LLPipeline::clearSceneMap()
+{
+    if (mSceneMap.isComplete())
+    {
+        // The depth clear value is the reverse-Z latch's far plane. Clears obey
+        // the write masks, so both are opened for it.
+        LLGLSColorMask mask(true, true);
+        LLGLDepthTest depth(GL_TRUE, GL_TRUE);
+        mSceneMap.bindTarget();
+        gGL.setClearColor(LLColor4::transparent);
+        mSceneMap.clear();
+        mSceneMap.flush();
+    }
+}
+
+void LLPipeline::readAttachmentTimes()
+{
+    if (mAttachmentSpans.empty())
+    {
+        return;
+    }
+    const ALQueryPool& queries = gGL.queries();
+    std::erase_if(mAttachmentSpans, [&queries](const auto& timed)
+    {
+        U64 nanoseconds = 0;
+        switch (queries.result(timed.second, nanoseconds))
+        {
+        case ALQueryPool::Status::Ready:
+            timed.first->mGPURenderTime = nanoseconds / 1000000.f;
+            return true;
+        case ALQueryPool::Status::Expired:
+            return true;
+        default:
+            return false;
+        }
+    });
+}
+
+namespace
+{
+    // What an impostor of an avatar is baked from, aimed from the viewer's camera: the camera, the half extents across
+    // and up that it frames, the subject's distance and the radius of its extents, the vertical field of view in
+    // degrees, and the target's size. The bake and the targets made before the frame's first draw both work it out
+    // here, so that a target made then is the size its bake wants.
+    struct ImpostorFrame
+    {
+        LLCamera  mCamera;
+        LLVector2 mHalfDim;
+        F32       mDistance = 0.f;
+        F32       mRadius   = 0.f;
+        F32       mFov      = 0.f;
+        U32       mResX     = 0;
+        U32       mResY     = 0;
+    };
+
+    ImpostorFrame impostor_frame(LLVOAvatar& avatar, const LLViewerCamera& viewer_camera)
+    {
+        ImpostorFrame frame;
+        frame.mCamera = viewer_camera;
+
+        const LLVector4a* ext = avatar.mDrawable->getSpatialExtents();
+        LLVector3 pos(avatar.getRenderPosition()+avatar.getImpostorOffset());
+
+        frame.mCamera.lookAt(viewer_camera.getOrigin(), pos, viewer_camera.getUpAxis());
+
+        LLVector4a half_height;
+        half_height.setSub(ext[1], ext[0]);
+        half_height.mul(0.5f);
+
+        // The half-extent of a box projected onto a direction is sum(half_i * |d_i|) -- the
+        // component-wise ABSOLUTE value of the axis, dotted with the half extents.
+        //
+        // This used to square the axis and renormalize, which computes
+        // sum(half_i * d_i^2) / sqrt(sum(d_i^4)). That agrees with the real answer only when
+        // the axis is aligned to a box axis or has equal components, and is otherwise too
+        // small -- so the captured frame was tighter than the avatar at oblique camera
+        // angles, clipping outstretched arms, tall hair and wide attachments at the edge of
+        // the impostor. The axes are already unit length, and taking absolute values does not
+        // change that, so the renormalize goes with it.
+        LLVector4a left;
+        left.load3(frame.mCamera.getLeftAxis().mV);
+        left.setAbs(left);
+
+        LLVector4a up;
+        up.load3(frame.mCamera.getUpAxis().mV);
+        up.setAbs(up);
+
+        // No fabsf needed now: both operands are non-negative by construction.
+        frame.mHalfDim.mV[0] = half_height.dot3(left).getF32();
+        frame.mHalfDim.mV[1] = half_height.dot3(up).getF32();
+
+        frame.mDistance = (pos-frame.mCamera.getOrigin()).length();
+        frame.mRadius   = half_height.getLength3().getF32();
+        frame.mFov      = atanf(frame.mHalfDim.mV[1]/frame.mDistance)*2.f*RAD_TO_DEG;
+
+        // get the number of pixels per angle
+        F32 pa = gViewerWindow->getWindowHeightRaw() / (RAD_TO_DEG * viewer_camera.getView());
+
+        //get resolution based on angle width and height of impostor (double desired resolution to prevent aliasing)
+        frame.mResY = llmin(nhpo2((U32) (frame.mFov*pa)), (U32) 512);
+        frame.mResX = llmin(nhpo2((U32) (atanf(frame.mHalfDim.mV[0]/frame.mDistance)*2.f*RAD_TO_DEG*pa)), (U32) 512);
+        return frame;
+    }
+}
+
+void LLPipeline::allocateImpostorTarget(LLVOAvatar& avatar)
+{
+    const ImpostorFrame frame = impostor_frame(avatar, *LLViewerCamera::getInstance());
+    allocateImpostorTarget(avatar, frame.mResX, frame.mResY);
+}
+
+void LLPipeline::allocateImpostorTarget(LLVOAvatar& avatar, U32 res_x, U32 res_y)
+{
+    // A resolution change rebuilds rather than resizing in place. allocate()
+    // releases first, so this is the same path as first creation and keeps the
+    // deferred attachments and TFO_POINT filtering that a resize would not have
+    // re-applied to fresh textures.
+    if (avatar.mImpostor.isComplete() && res_x == avatar.mImpostor.getWidth() && res_y == avatar.mImpostor.getHeight())
+    {
+        return;
+    }
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
+
+    // sRGB, matching deferredScreen. renderGeomDeferred() runs the ordinary
+    // G-buffer pools into this target for the avatar's attachments, and those
+    // passes shade in linear and rely on the pass's hoisted GL_FRAMEBUFFER_SRGB
+    // (renderGeomDeferred) to encode on store. A plain GL_RGBA8 attachment gives
+    // that enable nothing to act on, so the linear result would be stored raw
+    // and then decoded a second time when the impostor writer feeds it back into
+    // the real G-buffer -- attachments on impostored avatars rendering too dark.
+    avatar.mImpostor.allocate(res_x, res_y, GL_SRGB8_ALPHA8, true, false, ALTextureSlot::TT_TEXTURE, LLRenderTarget::MIPS_NONE, mainDepthFormat());
+
+    if (LLPipeline::sRenderDeferred)
+    {
+        addDeferredAttachments(avatar.mImpostor);
+    }
+
+    // Point filtering is applied where the impostor is sampled
+    // (LLVOAvatar::renderImpostor), not written onto the texture here.
 }
 
 void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool for_profile, LLViewerObject* specific_attachment)
@@ -10310,7 +14962,7 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
     result.clear();
     grabReferences(result);
 
-    if (!avatar || !avatar->mDrawable)
+    if (!avatar || avatar->isDead() || !avatar->mDrawable)
     {
         LL_WARNS_ONCE("AvatarRenderPipeline") << "Avatar is " << (avatar ? "not drawable" : "null") << LL_ENDL;
         return;
@@ -10324,9 +14976,14 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
     LL_DEBUGS_ONCE("AvatarRenderPipeline") << "Avatar " << avatar->getID()
                               << " is " << ( visually_muted ? "" : "not ") << "visually muted"
                               << LL_ENDL;
+    bool too_complex = !for_profile && !preview_avatar && avatar->isTooComplex();
+    LL_DEBUGS_ONCE("AvatarRenderPipeline") << "Avatar " << avatar->getID()
+                              << " is " << ( too_complex ? "" : "not ") << "too complex"
+                              << LL_ENDL;
+
     pushRenderTypeMask();
 
-    if (visually_muted)
+    if (visually_muted || too_complex)
     {
         // only show jelly doll geometry
         andRenderTypeMask(LLPipeline::RENDER_TYPE_AVATAR,
@@ -10363,7 +15020,12 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
     S32 occlusion = sUseOcclusion;
     sUseOcclusion = 0;
 
-    sReflectionRender = ! sRenderDeferred;
+    // Saved, not assumed. These were put back as literal `false`, which is only correct while
+    // no caller has them set -- true today, but it makes the function silently non-reentrant
+    // into any shadow or probe context, and it is the same hardcoded-restore habit the rest of
+    // this work has been removing. sUseOcclusion right above already does it properly.
+    const bool saved_shadow_render   = sShadowRender;
+    const bool saved_impostor_render = sImpostorRender;
 
     sShadowRender = true;
     sImpostorRender = true;
@@ -10450,100 +15112,170 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
 
     LLCamera camera = *viewer_camera;
     LLVector2 tdim;
-    U32 resY = 0;
-    U32 resX = 0;
 
     if (!preview_avatar)
     {
-        const LLVector4a* ext = avatar->mDrawable->getSpatialExtents();
-        LLVector3 pos(avatar->getRenderPosition()+avatar->getImpostorOffset());
-
-        camera.lookAt(viewer_camera->getOrigin(), pos, viewer_camera->getUpAxis());
-
-        LLVector4a half_height;
-        half_height.setSub(ext[1], ext[0]);
-        half_height.mul(0.5f);
-
-        LLVector4a left;
-        left.load3(camera.getLeftAxis().mV);
-        left.mul(left);
-        llassert(left.dot3(left).getF32() > F_APPROXIMATELY_ZERO);
-        left.normalize3fast();
-
-        LLVector4a up;
-        up.load3(camera.getUpAxis().mV);
-        up.mul(up);
-        llassert(up.dot3(up).getF32() > F_APPROXIMATELY_ZERO);
-        up.normalize3fast();
-
-        tdim.mV[0] = fabsf(half_height.dot3(left).getF32());
-        tdim.mV[1] = fabsf(half_height.dot3(up).getF32());
+        const ImpostorFrame frame = impostor_frame(*avatar, *viewer_camera);
+        camera = frame.mCamera;
+        tdim = frame.mHalfDim;
 
         gGL.matrixMode(LLRender::MM_PROJECTION);
         gGL.pushMatrix();
 
-        F32 distance = (pos-camera.getOrigin()).length();
-        F32 fov = atanf(tdim.mV[1]/distance)*2.f*RAD_TO_DEG;
+        const F32 distance = frame.mDistance;
+        const F32 fov = frame.mFov;
         F32 aspect = tdim.mV[0]/tdim.mV[1];
-        LLMatrix4a persp = ALGLMath::genPersp(fov, aspect, 1.f, 256.f);
-        set_current_projection(persp);
+
+        // Clip planes bracketing the subject instead of a hardcoded 1..256.
+        //
+        // Impostoring is chosen by rank, not distance (LLVOAvatar::shouldImpostor), so an
+        // avatar beyond 256 m is a normal thing to be asked to bake -- and the old far plane
+        // clipped it out of its own capture, leaving a fully transparent billboard. The near
+        // plane was equally arbitrary in the other direction: at any real impostor distance
+        // it threw away most of the depth range, which is what the coverage stamp's depth test
+        // and any depth-sorted content inside the bake have to resolve against.
+        //
+        // The bounding sphere of the extents is what has to fit, and 10cm of slack keeps a
+        // caster exactly on the plane from being clipped by rounding.
+        const F32 radius = frame.mRadius + 0.1f;
+        const F32 near_clip = llmax(0.1f, distance - radius);
+        const F32 far_clip  = distance + radius;
+
+        const LLMatrix4a persp = al_perspective(fov * DEG_TO_RAD, aspect, near_clip, far_clip);
+        camera.setProjection(persp);
         gGL.loadMatrix(persp);
 
         gGL.matrixMode(LLRender::MM_MODELVIEW);
         gGL.pushMatrix();
-        LLMatrix4a mat;
-        camera.getOpenGLTransform(mat.getF32ptr());
 
-        mat.setMul(OGL_TO_CFR_ROTATION_4A, mat);
-
+        const LLMatrix4a mat = camera.frameModelview();
+        camera.setModelview(mat);
         gGL.loadMatrix(mat);
-        set_current_modelview(mat);
+        LLViewerCamera::setCurrent(camera);
 
-        glClearColor(0.0f,0.0f,0.0f,0.0f);
+        // Remember the basis the G-buffer normals about to be captured are encoded in. The
+        // billboard replays them into the scene G-buffer verbatim, where the lighting pass
+        // reads normals as MAIN-view-space -- and this camera is aimed at the avatar, not
+        // along the main camera's forward axis, so the two differ by the avatar's angular
+        // offset from screen centre. Left unrebased, an impostor is lit from a direction that
+        // slides as it crosses the screen.
+        {
+            // the basis transposed: the rotation back out of this view
+            LLMatrix3 bake_rot;
+            for (U32 r = 0; r < 3; ++r)
+            {
+                for (U32 c = 0; c < 3; ++c)
+                {
+                    bake_rot.mMatrix[r][c] = mat.mMatrix[c][r];
+                }
+            }
+            avatar->setImpostorViewRotation(bake_rot);
+        }
+
+        gGL.setClearColor(LLColor4::transparent);
         gGL.setColorMask(true, true);
-
-        // get the number of pixels per angle
-        F32 pa = gViewerWindow->getWindowHeightRaw() / (RAD_TO_DEG * viewer_camera->getView());
-
-        //get resolution based on angle width and height of impostor (double desired resolution to prevent aliasing)
-        resY = llmin(nhpo2((U32) (fov*pa)), (U32) 512);
-        resX = llmin(nhpo2((U32) (atanf(tdim.mV[0]/distance)*2.f*RAD_TO_DEG*pa)), (U32) 512);
 
         if (!for_profile)
         {
-            if (!avatar->mImpostor.isComplete())
-            {
-                avatar->mImpostor.allocate(resX, resY, GL_RGBA, true);
-
-                if (LLPipeline::sRenderDeferred)
-                {
-                    addDeferredAttachments(avatar->mImpostor, true);
-                }
-
-                gGL.getTexUnit(0)->bind(&avatar->mImpostor);
-                gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_POINT);
-                gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-            }
-            else if (resX != avatar->mImpostor.getWidth() || resY != avatar->mImpostor.getHeight())
-            {
-                avatar->mImpostor.resize(resX, resY);
-            }
-
+            // Made before the frame's first draw (LLVOAvatar::allocateImpostors) wherever the frame has not changed
+            // since; here only where it has.
+            allocateImpostorTarget(*avatar, frame.mResX, frame.mResY);
             avatar->mImpostor.bindTarget();
         }
     }
 
     F32 old_alpha = LLDrawPoolAvatar::sMinimumAlpha;
 
-    if (visually_muted)
+    if (visually_muted || too_complex)
     { //disable alpha masking for muted avatars (get whole skin silhouette)
         LLDrawPoolAvatar::sMinimumAlpha = 0.f;
     }
+
+    // The bake target is sRGB (GL_SRGB8_ALPHA8, see the allocate above), so its contract is
+    // "store display-encoded". renderGeomDeferred hoists this enable for the G-buffer pools
+    // itself; renderGeomPostDeferred never did, because in an ordinary frame it targets the
+    // RGBA16F screen where linear output is right. Into the impostor that left every forward
+    // writer -- fullbright alpha, PBR alpha, the material programs, the avatar-alpha eyeball
+    // pass -- storing linear values that the composite then decoded a second time, so those
+    // parts of an impostored avatar came out roughly v^2.2 too dark while the opaque parts
+    // were correct. Every writer into this target shades in linear now, including the
+    // impostor alpha program, which was the last one still sampling encoded and writing raw.
+    LLGLEnable impostor_srgb(GL_FRAMEBUFFER_SRGB);
+
+    // The forward passes declare a single fragment output, and here they run into a
+    // multi-attachment G-buffer -- unlike an ordinary frame, where renderGeomPostDeferred
+    // draws into the single-attachment screen target. Leaving every attachment selected lets
+    // the driver blend undefined values into the normal and ORM buffers wherever alpha drew,
+    // and those are exactly what light the billboard afterwards. Narrowed AFTER the G-buffer
+    // pass, which needs all of them, and restored at the end of the function because the
+    // preview path draws into a target its caller still owns.
+    LLRenderTarget* bake_target = LLRenderTarget::getCurrentBoundTarget();
+    auto forward_only_attachments = [bake_target]()
+    {
+        if (bake_target)
+        {
+            bake_target->setDrawBuffers(1);
+        }
+    };
+
+    // Stamp full coverage over everything the OPAQUE pass laid down, BEFORE the forward
+    // passes run.
+    //
+    // Order is load-bearing. This marks every texel the depth buffer covers as fully opaque,
+    // so it has to see only opaque geometry -- run after the alpha pass, it flattened blended
+    // coverage to 1 and threw away the very thing the coverage scheme exists to keep. That is
+    // why blended geometry was excluded from the impostor's depth buffer, and excluding it is
+    // what cost alpha its self-occlusion: layers that used to depth-reject each other all
+    // blended together instead, so a mostly-opaque blended surface showed itself through
+    // itself. Stamping first lets alpha write depth again and occlude normally, while the
+    // coverage accumulation behind it still starts from 1 where opaque geometry sits (a' =
+    // src.a + (1-src.a)*1 == 1) and from 0 over background.
+    auto stamp_opaque_coverage = [&]()
+    {
+        if (!for_profile)
+        { //create alpha mask based on depth buffer (grey out if muted)
+            if (LLPipeline::sRenderDeferred)
+            {
+                // This pass writes one output too, and it now runs BEFORE the forward
+                // passes narrow the draw buffers, so it has to state the requirement for
+                // itself. Through the target that owns the attachment list rather than by
+                // hand, so the restore at the end can put back however many it actually has.
+                forward_only_attachments();
+            }
+
+            LLGLDisable blend(GL_BLEND);
+
+            // Scoped, like the blend and depth guards around it. Set loose, this was the one bit
+            // of state generateImpostor never put back: the function returned with colour writes
+            // DISABLED on the ordinary path, and the frame survived only because display()
+            // re-asserts a mask before the world render. The dynamic-texture path has no such
+            // caller, so every morph preview after the first in a frame lost its background.
+            LLGLSColorMask mask(visually_muted || too_complex, true);
+
+            LLColor4 fill_color;
+            const LLColor4* fill = nullptr;
+            if (visually_muted)
+            {   // Visually muted avatar
+                fill_color = LLColor4(avatar->getMutedAVColor());
+                fill = &fill_color;
+                LL_DEBUGS_ONCE("AvatarRenderPipeline") << "Avatar " << avatar->getID() << " MUTED set solid color " << fill_color << LL_ENDL;
+            }
+            else if (!preview_avatar)
+            { //grey muted avatar
+                fill = &LLColor4::pink;
+                LL_DEBUGS_ONCE("AvatarRenderPipeline") << "Avatar " << avatar->getID() << " MUTED set grey" << LL_ENDL;
+            }
+
+            drawFarPlaneQuad(GL_GREATER, fill);
+        }
+    };
 
     if (preview_avatar || for_profile)
     {
         // previews and profiles don't care about imposters
         renderGeomDeferred(camera);
+        stamp_opaque_coverage();
+        forward_only_attachments();
         renderGeomPostDeferred(camera);
     }
     else
@@ -10551,87 +15283,20 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
         avatar->mImpostor.clear();
         renderGeomDeferred(camera);
 
+        stamp_opaque_coverage();
+        forward_only_attachments();
         renderGeomPostDeferred(camera);
 
-        // Shameless hack time: render it all again,
-        // this time writing the depth
-        // values we need to generate the alpha mask below
-        // while preserving the alpha-sorted color rendering
-        // from the previous pass
-        //
-        sImpostorRenderAlphaDepthPass = true;
-        // depth-only here...
-        //
-        gGL.setColorMask(false,false);
-        renderGeomPostDeferred(camera);
-
-        sImpostorRenderAlphaDepthPass = false;
-
+        // The scene used to be rendered a THIRD time here, colour-masked off, purely so
+        // that blended geometry would lay down depth for a coverage mask that ran afterwards
+        // -- the "shameless hack" the old comment named. Both are gone: the mask stamps
+        // opaque coverage before the forward passes instead, and the alpha channel carries
+        // real coverage from there (LLDrawPoolAlpha::forwardRender). One fewer full scene
+        // render per impostor, and partial coverage survives to the composite instead of
+        // being flattened to opaque, which is what produced the dark halo around hair.
     }
 
     LLDrawPoolAvatar::sMinimumAlpha = old_alpha;
-
-    if (!for_profile)
-    { //create alpha mask based on depth buffer (grey out if muted)
-        if (LLPipeline::sRenderDeferred)
-        {
-            GLuint buff = GL_COLOR_ATTACHMENT0;
-            glDrawBuffers(1, &buff);
-        }
-
-        LLGLDisable blend(GL_BLEND);
-
-        if (visually_muted)
-        {
-            gGL.setColorMask(true, true);
-        }
-        else
-        {
-            gGL.setColorMask(false, true);
-        }
-
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-
-        LLGLDepthTest depth(GL_TRUE, GL_FALSE, GL_GREATER);
-
-        gGL.flush();
-
-        gGL.pushMatrix();
-        gGL.loadIdentity();
-        gGL.matrixMode(LLRender::MM_PROJECTION);
-        gGL.pushMatrix();
-        gGL.loadIdentity();
-
-        static const F32 clip_plane = 0.99999f;
-
-        gDebugProgram.bind();
-
-        if (visually_muted)
-        {   // Visually muted avatar
-            LLColor4 muted_color(avatar->getMutedAVColor());
-            LL_DEBUGS_ONCE("AvatarRenderPipeline") << "Avatar " << avatar->getID() << " MUTED set solid color " << muted_color << LL_ENDL;
-            gGL.diffuseColor4fv( muted_color.mV );
-        }
-        else if (!preview_avatar)
-        { //grey muted avatar
-            LL_DEBUGS_ONCE("AvatarRenderPipeline") << "Avatar " << avatar->getID() << " MUTED set grey" << LL_ENDL;
-            gGL.diffuseColor4fv(LLColor4::pink.mV );
-        }
-
-        gGL.begin(LLRender::TRIANGLE_STRIP);
-        gGL.vertex3f(-1, -1, clip_plane);
-        gGL.vertex3f(1, -1, clip_plane);
-        gGL.vertex3f(-1, 1, clip_plane);
-        gGL.vertex3f(1, 1, clip_plane);
-        gGL.end();
-        gGL.flush();
-
-        gDebugProgram.unbind();
-
-        gGL.popMatrix();
-        gGL.matrixMode(LLRender::MM_MODELVIEW);
-        gGL.popMatrix();
-    }
 
     if (!preview_avatar && !for_profile)
     {
@@ -10639,10 +15304,19 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
         avatar->setImpostorDim(tdim);
     }
 
+    // Put the attachment selection back. On the impostor path the flush above has already
+    // rebound whatever was underneath (bindTarget re-issues its own draw buffers), but the
+    // PREVIEW path never bound a target of its own -- it has been drawing into one the
+    // dynamic-texture system owns and will keep using, so leaving it narrowed dropped
+    // attachments 1..3 for every preview rendered after this one in the same frame.
+    if (bake_target && bake_target == LLRenderTarget::getCurrentBoundTarget())
+    {
+        bake_target->setDrawBuffers();
+    }
+
     sUseOcclusion = occlusion;
-    sReflectionRender = false;
-    sImpostorRender = false;
-    sShadowRender = false;
+    sImpostorRender = saved_impostor_render;
+    sShadowRender = saved_shadow_render;
     popRenderTypeMask();
 
     if (!preview_avatar)
@@ -10655,7 +15329,7 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
 
     if (!preview_avatar && !for_profile)
     {
-        avatar->mNeedsImpostorUpdate = FALSE;
+        avatar->mNeedsImpostorUpdate = false;
         avatar->cacheImpostorValues();
         avatar->mLastImpostorUpdateFrameTime = gFrameTimeSeconds;
     }
@@ -10666,57 +15340,36 @@ void LLPipeline::generateImpostor(LLVOAvatar* avatar, bool preview_avatar, bool 
 
 bool LLPipeline::hasRenderBatches(const U32 type) const
 {
-    if( !sCull )
-        return {};
-
     return sCull->getRenderMapSize(type) > 0;
 }
 
 LLCullResult::drawinfo_iterator LLPipeline::beginRenderMap(U32 type)
 {
-    if( !sCull )
-        return {};
-
     return sCull->beginRenderMap(type);
 }
 
 LLCullResult::drawinfo_iterator LLPipeline::endRenderMap(U32 type)
 {
-    if( !sCull )
-        return {};
-
     return sCull->endRenderMap(type);
 }
 
 LLCullResult::sg_iterator LLPipeline::beginAlphaGroups()
 {
-    if( !sCull )
-        return {};
-
     return sCull->beginAlphaGroups();
 }
 
 LLCullResult::sg_iterator LLPipeline::endAlphaGroups()
 {
-    if( !sCull )
-        return {};
-
     return sCull->endAlphaGroups();
 }
 
 LLCullResult::sg_iterator LLPipeline::beginRiggedAlphaGroups()
 {
-    if( !sCull )
-        return {};
-
     return sCull->beginRiggedAlphaGroups();
 }
 
 LLCullResult::sg_iterator LLPipeline::endRiggedAlphaGroups()
 {
-    if( !sCull )
-        return {};
-
     return sCull->endRiggedAlphaGroups();
 }
 
@@ -11004,23 +15657,14 @@ void LLPipeline::skipRenderingShadows()
 {
     LLGLDepthTest depth(GL_TRUE);
 
-    for (S32 j = 0; j < 4; j++)
+    for (U32 j = 0, cascades = sunCascades(); j < cascades; j++)
     {
-        mRT->shadow[j].bindTarget();
-        mRT->shadow[j].clear();
-        mRT->shadow[j].flush();
-    }
-}
-
-void LLPipeline::handleShadowDetailChanged()
-{
-    if (RenderShadowDetail > gSavedSettings.getS32("RenderShadowDetail"))
-    {
-        skipRenderingShadows();
-    }
-    else
-    {
-        LLViewerShaderMgr::instance()->setShaders();
+        if (mRT->shadow[j].isComplete())
+        {
+            mRT->shadow[j].bindTarget();
+            mRT->shadow[j].clear();
+            mRT->shadow[j].flush();
+        }
     }
 }
 
@@ -11045,21 +15689,24 @@ public:
     }
 };
 
-
+// Called from LLViewHighlightTransparent when "Highlight Transparent" is toggled
 void LLPipeline::rebuildDrawInfo()
 {
-    for (LLWorld::region_list_t::const_iterator iter = LLWorld::getInstance()->getRegionList().begin();
-        iter != LLWorld::getInstance()->getRegionList().end(); ++iter)
+    const U32 types_to_traverse[] =
     {
-        LLViewerRegion* region = *iter;
+        LLViewerRegion::PARTITION_VOLUME,
+        LLViewerRegion::PARTITION_BRIDGE,
+        LLViewerRegion::PARTITION_AVATAR
+    };
 
-        LLOctreeDirty dirty;
-
-        LLSpatialPartition* part = region->getSpatialPartition(LLViewerRegion::PARTITION_VOLUME);
-        dirty.traverse(part->mOctree);
-
-        part = region->getSpatialPartition(LLViewerRegion::PARTITION_BRIDGE);
-        dirty.traverse(part->mOctree);
+    LLOctreeDirty dirty;
+    for (LLViewerRegion* region : LLWorld::getInstance()->getRegionList())
+    {
+        for (U32 type : types_to_traverse)
+        {
+            LLSpatialPartition* part = region->getSpatialPartition(type);
+            dirty.traverse(part->mOctree);
+        }
     }
 }
 

@@ -31,6 +31,8 @@
 #define LLPANEL_CPP
 #include "llpanel.h"
 
+#include "alxuishellbuild.h"
+
 #include "llfocusmgr.h"
 #include "llfontgl.h"
 #include "llrect.h"
@@ -55,11 +57,24 @@ LLPanel::factory_stack_t    LLPanel::sFactoryStack;
 
 // Compiler optimization, generate extern template
 template class LLPanel* LLView::getChild<class LLPanel>(
-    std::string_view name, BOOL recurse) const;
+    std::string_view name, bool recurse) const;
+
+namespace
+{
+    // QAMode turns a missing string from a warning into a crash. Asked of the
+    // group by name: indexing the map inserts a null under a name nobody
+    // registered and then hands it back to be dereferenced.
+    bool qaMode()
+    {
+        LLControlGroup* config = LLUI::getInstance()->getSettingGroup("config");
+        return config && config->getBOOL("QAMode");
+    }
+}
 
 LLPanel::LocalizedString::LocalizedString()
 :   name("name"),
-    value("value")
+    value("value"),
+    needs_translate("translate")
 {}
 
 const LLPanel::Params& LLPanel::getDefaultParams()
@@ -127,9 +142,9 @@ LLPanel::~LLPanel()
 }
 
 // virtual
-BOOL LLPanel::isPanel() const
+bool LLPanel::isPanel() const
 {
-    return TRUE;
+    return true;
 }
 
 void LLPanel::addBorder(LLViewBorder::Params p)
@@ -167,13 +182,13 @@ void LLPanel::clearCtrls()
     for (LLPanel::ctrl_list_t::iterator ctrl_it = ctrls.begin(); ctrl_it != ctrls.end(); ++ctrl_it)
     {
         LLUICtrl* ctrl = *ctrl_it;
-        ctrl->setFocus( FALSE );
-        ctrl->setEnabled( FALSE );
+        ctrl->setFocus( false );
+        ctrl->setEnabled( false );
         ctrl->clear();
     }
 }
 
-void LLPanel::setCtrlsEnabled( BOOL b )
+void LLPanel::setCtrlsEnabled( bool b )
 {
     LLPanel::ctrl_list_t ctrls = getCtrlList();
     for (LLPanel::ctrl_list_t::iterator ctrl_it = ctrls.begin(); ctrl_it != ctrls.end(); ++ctrl_it)
@@ -240,39 +255,17 @@ void LLPanel::draw()
 
 void LLPanel::updateDefaultBtn()
 {
-    if( mDefaultBtn)
-    {
-        if (gFocusMgr.childHasKeyboardFocus( this ) && mDefaultBtn->getEnabled())
-        {
-            LLButton* buttonp = dynamic_cast<LLButton*>(gFocusMgr.getKeyboardFocus());
-            BOOL focus_is_child_button = buttonp && buttonp->getCommitOnReturn();
-            // only enable default button when current focus is not a return-capturing button
-            mDefaultBtn->setBorderEnabled(!focus_is_child_button);
-        }
-        else
-        {
-            mDefaultBtn->setBorderEnabled(FALSE);
-        }
-    }
 }
 
 void LLPanel::refresh()
 {
     // do nothing by default
-    // but is automatically called in setFocus(TRUE)
+    // but is automatically called in setFocus(true)
 }
 
 void LLPanel::setDefaultBtn(LLButton* btn)
 {
-    if (mDefaultBtn && mDefaultBtn->getEnabled())
-    {
-        mDefaultBtn->setBorderEnabled(FALSE);
-    }
     mDefaultBtn = btn;
-    if (mDefaultBtn)
-    {
-        mDefaultBtn->setBorderEnabled(TRUE);
-    }
 }
 
 void LLPanel::setDefaultBtn(std::string_view id)
@@ -288,17 +281,17 @@ void LLPanel::setDefaultBtn(std::string_view id)
     }
 }
 
-BOOL LLPanel::handleKeyHere( KEY key, MASK mask )
+bool LLPanel::handleKeyHere( KEY key, MASK mask )
 {
-    BOOL handled = FALSE;
+    bool handled = false;
 
-    LLUICtrl* cur_focus = dynamic_cast<LLUICtrl*>(gFocusMgr.getKeyboardFocus());
+    LLUICtrl* cur_focus = gFocusMgr.getKeyboardFocusCtrl();
 
     // handle user hitting ESC to defocus
     if (key == KEY_ESCAPE)
     {
-        setFocus(FALSE);
-        return TRUE;
+        setFocus(false);
+        return true;
     }
     else if( (mask == MASK_SHIFT) && (KEY_TAB == key))
     {
@@ -308,7 +301,7 @@ BOOL LLPanel::handleKeyHere( KEY key, MASK mask )
             LLUICtrl* focus_root = cur_focus->findRootMostFocusRoot();
             if (focus_root)
             {
-                handled = focus_root->focusPrevItem(FALSE);
+                handled = focus_root->focusPrevItem(false);
             }
         }
     }
@@ -320,7 +313,7 @@ BOOL LLPanel::handleKeyHere( KEY key, MASK mask )
             LLUICtrl* focus_root = cur_focus->findRootMostFocusRoot();
             if (focus_root)
             {
-                handled = focus_root->focusNextItem(FALSE);
+                handled = focus_root->focusNextItem(false);
             }
         }
     }
@@ -328,43 +321,43 @@ BOOL LLPanel::handleKeyHere( KEY key, MASK mask )
     // If RETURN was pressed and something has focus, call onCommit()
     if (!handled && cur_focus && key == KEY_RETURN && mask == MASK_NONE)
     {
-        LLButton* focused_button = dynamic_cast<LLButton*>(cur_focus);
+        LLButton* focused_button = cur_focus->as<LLButton>();
         if (focused_button && focused_button->getCommitOnReturn())
         {
             // current focus is a return-capturing button,
             // let *that* button handle the return key
-            handled = FALSE;
+            handled = false;
         }
         else if (mDefaultBtn && mDefaultBtn->getVisible() && mDefaultBtn->getEnabled())
         {
             // If we have a default button, click it when return is pressed
             mDefaultBtn->onCommit();
-            handled = TRUE;
+            handled = true;
         }
         else if (cur_focus->acceptsTextInput())
         {
             // call onCommit for text input handling control
             cur_focus->onCommit();
-            handled = TRUE;
+            handled = true;
         }
     }
 
     return handled;
 }
 
-void LLPanel::onVisibilityChange ( BOOL new_visibility )
+void LLPanel::onVisibilityChange ( bool new_visibility )
 {
     LLUICtrl::onVisibilityChange ( new_visibility );
     if (mVisibleSignal)
-        (*mVisibleSignal)(this, LLSD(new_visibility) ); // Pass BOOL as LLSD
+        (*mVisibleSignal)(this, LLSD(new_visibility) ); // Pass bool as LLSD
 }
 
-void LLPanel::setFocus(BOOL b)
+void LLPanel::setFocus(bool b)
 {
     if( b && !hasFocus())
     {
         // give ourselves focus preemptively, to avoid infinite loop
-        LLUICtrl::setFocus(TRUE);
+        LLUICtrl::setFocus(true);
         // then try to pass to first valid child
         focusFirstItem();
     }
@@ -374,7 +367,7 @@ void LLPanel::setFocus(BOOL b)
     }
 }
 
-void LLPanel::setBorderVisible(BOOL b)
+void LLPanel::setBorderVisible(bool b)
 {
     if (mBorder)
     {
@@ -382,10 +375,10 @@ void LLPanel::setBorderVisible(BOOL b)
     }
 }
 
-LLTrace::BlockTimerStatHandle FTM_PANEL_CONSTRUCTION("Panel Construction");
-
-LLView* LLPanel::fromXML(LLXMLNodePtr node, LLView* parent, LLXMLNodePtr output_node)
+LLView* LLPanel::fromXML(LLXMLNodePtr node, LLView* parent)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
+
     std::string name("panel");
     node->getAttributeString("name", name);
 
@@ -394,9 +387,8 @@ LLView* LLPanel::fromXML(LLXMLNodePtr node, LLView* parent, LLXMLNodePtr output_
 
     LLPanel* panelp = NULL;
 
-    {   LL_RECORD_BLOCK_TIME(FTM_PANEL_CONSTRUCTION);
-
-        if(!class_attr.empty())
+    {
+        if(!class_attr.empty() && !ALXUIShellBuild::active())
         {
             panelp = LLRegisterPanelClass::instance().createPanelClass(class_attr);
             if (!panelp)
@@ -426,7 +418,7 @@ LLView* LLPanel::fromXML(LLXMLNodePtr node, LLView* parent, LLXMLNodePtr output_
     panelp->mCommitCallbackRegistrar.pushScope();
     panelp->mEnableCallbackRegistrar.pushScope();
 
-    panelp->initPanelXML(node, parent, output_node, LLUICtrlFactory::getDefaultParams<LLPanel>());
+    const bool built = panelp->initPanelXML(node, parent, LLUICtrlFactory::getDefaultParams<LLPanel>());
 
     panelp->mCommitCallbackRegistrar.popScope();
     panelp->mEnableCallbackRegistrar.popScope();
@@ -434,6 +426,15 @@ LLView* LLPanel::fromXML(LLXMLNodePtr node, LLView* parent, LLXMLNodePtr output_
     if (!panelp->getFactoryMap().empty())
     {
         sFactoryStack.pop_back();
+    }
+
+    if (!built)
+    {
+        // Never parented -- initPanelXML adds the panel to its parent on the
+        // way out, and it did not get there. Handing it back leaves it in the
+        // tree of nobody, holding whatever it built.
+        delete panelp;
+        return NULL;
     }
 
     return panelp;
@@ -472,11 +473,20 @@ void LLPanel::initFromParams(const LLPanel::Params& p)
     setToolTip(p.tool_tip());
     setFromXUI(p.from_xui);
 
-    mHoverCursor = getCursorFromString(p.hover_cursor);
+    mHoverCursor = getCursorFromString(p.hover_cursor());
 
     if (p.has_border)
     {
-        addBorder(p.border);
+        // The constructor built one from this same block, before the rect
+        // above was settled; all it needs is that rect.
+        if (mBorder)
+        {
+            mBorder->setShape(getLocalRect());
+        }
+        else
+        {
+            addBorder(p.border);
+        }
     }
     // let constructors set this value if not provided
     if (p.use_bounding_rect.isProvided())
@@ -488,8 +498,8 @@ void LLPanel::initFromParams(const LLPanel::Params& p)
 
     setBackgroundVisible(p.background_visible);
     setBackgroundOpaque(p.background_opaque);
-    setBackgroundColor(p.bg_opaque_color().get());
-    setTransparentColor(p.bg_alpha_color().get());
+    setBackgroundColor(p.bg_opaque_color);
+    setTransparentColor(p.bg_alpha_color);
     mBgOpaqueImage = p.bg_opaque_image();
     mBgAlphaImage = p.bg_alpha_image();
     mBgOpaqueImageOverlay = p.bg_opaque_image_overlay;
@@ -498,83 +508,70 @@ void LLPanel::initFromParams(const LLPanel::Params& p)
     setAcceptsBadge(p.accepts_badge);
 }
 
-static LLTrace::BlockTimerStatHandle FTM_PANEL_SETUP("Panel Setup");
-static LLTrace::BlockTimerStatHandle FTM_EXTERNAL_PANEL_LOAD("Load Extern Panel Reference");
-static LLTrace::BlockTimerStatHandle FTM_PANEL_POSTBUILD("Panel PostBuild");
-
-BOOL LLPanel::initPanelXML(LLXMLNodePtr node, LLView *parent, LLXMLNodePtr output_node, const LLPanel::Params& default_params)
+bool LLPanel::initPanelXML(LLXMLNodePtr node, LLView *parent, const LLPanel::Params& default_params)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
     Params params(default_params);
     {
-        LL_RECORD_BLOCK_TIME(FTM_PANEL_SETUP);
-
         LLXMLNodePtr referenced_xml;
-        std::string xml_filename = mXMLFilename;
 
         // if the panel didn't provide a filename, check the node
-        if (xml_filename.empty())
+        if (mXMLFilename.empty())
         {
-            node->getAttributeString("filename", xml_filename);
-            setXMLFilename(xml_filename);
+            std::string temp_filename;
+            node->getAttributeString("filename", temp_filename);
+            setXMLFilename(temp_filename);
         }
 
-        auto& uictrl_factory = LLUICtrlFactory::instance();
+        // Cache singleton and filename to avoid repeated calls
+        LLUICtrlFactory* factory = LLUICtrlFactory::getInstance();
+
+        // Cache registry to avoid repeated singleton access
+        const child_registry_t& registry = child_registry_t::instance();
 
         LLXUIParser parser;
 
-        if (!xml_filename.empty())
+        if (!mXMLFilename.empty())
         {
-            if (output_node)
+            factory->pushFileName(mXMLFilename);
+
+            LL_PROFILE_ZONE_NAMED_CATEGORY_UI("Load Extern Panel Reference");
+            const bool parsed = LLUICtrlFactory::getLayeredXMLNode(mXMLFilename, referenced_xml);
+            if (parsed)
             {
-                //if we are exporting, we want to export the current xml
-                //not the referenced xml
-                parser.readXUI(node, params, uictrl_factory.getCurFileName());
-                Params output_params(params);
-                setupParamsForExport(output_params, parent);
-                output_node->setName(node->getName()->mString);
-                parser.writeXUI(output_node, output_params, LLInitParam::default_parse_rules(), &default_params);
-                return TRUE;
+                // Get filename after pushFileName
+                const std::string& updated_filename = factory->getCurFileName();
+                parser.readXUI(referenced_xml, params, updated_filename);
+
+                // add children using dimensions from referenced xml for consistent layout
+                setShape(params.rect);
+                LLUICtrlFactory::createChildren(this, referenced_xml, registry);
             }
 
-            uictrl_factory.pushFileName(xml_filename);
+            // Popped on the way out whichever way that is. The name left on the
+            // stack is the one every widget built after this reports as its
+            // own, and the source map and the lint read it.
+            factory->popFileName();
 
-            LL_RECORD_BLOCK_TIME(FTM_EXTERNAL_PANEL_LOAD);
-            if (!LLUICtrlFactory::getLayeredXMLNode(xml_filename, referenced_xml))
+            if (!parsed)
             {
-                LL_WARNS() << "Couldn't parse panel from: " << xml_filename << LL_ENDL;
-
-                return FALSE;
+                LL_WARNS() << "Couldn't parse panel from: " << mXMLFilename << LL_ENDL;
+                return false;
             }
-
-            parser.readXUI(referenced_xml, params, uictrl_factory.getCurFileName());
-
-            // add children using dimensions from referenced xml for consistent layout
-            setShape(params.rect);
-            LLUICtrlFactory::createChildren(this, referenced_xml, child_registry_t::instance());
-
-            uictrl_factory.popFileName();
         }
 
         // ask LLUICtrlFactory for filename, since xml_filename might be empty
-        parser.readXUI(node, params, uictrl_factory.getCurFileName());
-
-        if (output_node)
-        {
-            Params output_params(params);
-            setupParamsForExport(output_params, parent);
-            output_node->setName(node->getName()->mString);
-            parser.writeXUI(output_node, output_params, LLInitParam::default_parse_rules(), &default_params);
-        }
+        parser.readXUI(node, params, factory->getCurFileName());
 
         params.from_xui = true;
         applyXUILayout(params, parent);
         {
-            LL_RECORD_BLOCK_TIME(FTM_PANEL_CONSTRUCTION);
+            LL_PROFILE_ZONE_NAMED_CATEGORY_UI("Panel Construction");
             initFromParams(params);
         }
 
         // add children
-        LLUICtrlFactory::createChildren(this, node, child_registry_t::instance(), output_node);
+        LLUICtrlFactory::createChildren(this, node, registry);
 
         // Connect to parent after children are built, because tab containers
         // do a reshape() on their child panels, which requires that the children
@@ -586,14 +583,14 @@ BOOL LLPanel::initPanelXML(LLXMLNodePtr node, LLView *parent, LLXMLNodePtr outpu
         }
 
         {
-            LL_RECORD_BLOCK_TIME(FTM_PANEL_POSTBUILD);
+            LL_PROFILE_ZONE_NAMED_CATEGORY_UI("Panel PostBuild");
             postBuild();
         }
     }
-    return TRUE;
+    return true;
 }
 
-bool LLPanel::hasString(std::string_view name)
+bool LLPanel::hasString(std::string_view name) const
 {
     return mUIStrings.find(name) != mUIStrings.end();
 }
@@ -608,8 +605,8 @@ std::string LLPanel::getString(std::string_view name, const LLStringUtil::format
         formatted_string.setArgList(args);
         return formatted_string.getString();
     }
-    std::string err_str = fmt::format("Failed to find string {} in panel {} loaded from file {}", name, getName(), mXMLFilename); //*TODO: Translate
-    if(LLUI::getInstance()->mSettingGroups["config"]->getBOOL("QAMode"))
+    std::string err_str("Failed to find string " + std::string(name) + " in panel " + getName()); //*TODO: Translate
+    if(qaMode())
     {
         LL_ERRS() << err_str << LL_ENDL;
     }
@@ -627,8 +624,8 @@ std::string LLPanel::getString(std::string_view name) const
     {
         return found_it->second;
     }
-    std::string err_str = fmt::format("Failed to find string {} in panel {} loaded from file {}", name, getName(), mXMLFilename); //*TODO: Translate
-    if(LLUI::getInstance()->mSettingGroups["config"]->getBOOL("QAMode"))
+    std::string err_str("Failed to find string " + std::string(name) +" in panel " + getName()); //*TODO: Translate
+    if(qaMode())
     {
         LL_ERRS() << err_str << LL_ENDL;
     }
@@ -636,7 +633,7 @@ std::string LLPanel::getString(std::string_view name) const
     {
         LL_WARNS() << err_str << LL_ENDL;
     }
-    return {};
+    return LLStringUtil::null;
 }
 
 
@@ -658,7 +655,7 @@ void LLPanel::childSetEnabled(std::string_view id, bool enabled)
     }
 }
 
-void LLPanel::childSetFocus(std::string_view id, BOOL focus)
+void LLPanel::childSetFocus(std::string_view id, bool focus)
 {
     LLUICtrl* child = findChild<LLUICtrl>(id);
     if (child)
@@ -667,7 +664,7 @@ void LLPanel::childSetFocus(std::string_view id, BOOL focus)
     }
 }
 
-BOOL LLPanel::childHasFocus(std::string_view id)
+bool LLPanel::childHasFocus(std::string_view id)
 {
     LLUICtrl* child = findChild<LLUICtrl>(id);
     if (child)
@@ -676,7 +673,7 @@ BOOL LLPanel::childHasFocus(std::string_view id)
     }
     else
     {
-        return FALSE;
+        return false;
     }
 }
 
@@ -684,7 +681,7 @@ BOOL LLPanel::childHasFocus(std::string_view id)
 // Prefer getChild<LLUICtrl>("foo")->setCommitCallback(boost:bind(...)),
 // which takes a generic slot.  Or use mCommitCallbackRegistrar.add() with
 // a named callback and reference it in XML.
-void LLPanel::childSetCommitCallback(std::string_view id, boost::function<void (LLUICtrl*,void*)> cb, void* data)
+void LLPanel::childSetCommitCallback(std::string_view id, std::function<void (LLUICtrl*,void*)> cb, void* data)
 {
     LLUICtrl* child = findChild<LLUICtrl>(id);
     if (child)
@@ -693,7 +690,7 @@ void LLPanel::childSetCommitCallback(std::string_view id, boost::function<void (
     }
 }
 
-void LLPanel::childSetColor(std::string_view id, const LLColor4& color)
+void LLPanel::childSetColor(std::string_view id, const LLUIColor& color)
 {
     LLUICtrl* child = findChild<LLUICtrl>(id);
     if (child)
@@ -752,24 +749,24 @@ LLSD LLPanel::childGetValue(std::string_view id) const
     return LLSD();
 }
 
-BOOL LLPanel::childSetTextArg(std::string_view id, const std::string& key, const LLStringExplicit& text)
+bool LLPanel::childSetTextArg(std::string_view id, const std::string& key, const LLStringExplicit& text)
 {
     LLUICtrl* child = findChild<LLUICtrl>(id);
     if (child)
     {
         return child->setTextArg(key, text);
     }
-    return FALSE;
+    return false;
 }
 
-BOOL LLPanel::childSetLabelArg(std::string_view id, const std::string& key, const LLStringExplicit& text)
+bool LLPanel::childSetLabelArg(std::string_view id, const std::string& key, const LLStringExplicit& text)
 {
     LLView* child = findChild<LLView>(id);
     if (child)
     {
         return child->setLabelArg(key, text);
     }
-    return FALSE;
+    return false;
 }
 
 void LLPanel::childSetAction(std::string_view id, const commit_signal_t::slot_type& function)
@@ -781,7 +778,7 @@ void LLPanel::childSetAction(std::string_view id, const commit_signal_t::slot_ty
     }
 }
 
-void LLPanel::childSetAction(std::string_view id, boost::function<void(void*)> function, void* value)
+void LLPanel::childSetAction(std::string_view id, std::function<void(void*)> function, void* value)
 {
     LLButton* button = findChild<LLButton>(id);
     if (button)
@@ -803,10 +800,10 @@ boost::signals2::connection LLPanel::setVisibleCallback( const commit_signal_t::
 //-----------------------------------------------------------------------------
 // buildPanel()
 //-----------------------------------------------------------------------------
-BOOL LLPanel::buildFromFile(const std::string& filename, const LLPanel::Params& default_params)
+bool LLPanel::buildFromFile(const std::string& filename, const LLPanel::Params& default_params)
 {
     LL_PROFILE_ZONE_SCOPED;
-    BOOL didPost = FALSE;
+    bool didPost = false;
     LLXMLNodePtr root;
 
     if (!LLUICtrlFactory::getLayeredXMLNode(filename, root))
@@ -835,7 +832,7 @@ BOOL LLPanel::buildFromFile(const std::string& filename, const LLPanel::Params& 
         getCommitCallbackRegistrar().pushScope();
         getEnableCallbackRegistrar().pushScope();
 
-        didPost = initPanelXML(root, NULL, NULL, default_params);
+        didPost = initPanelXML(root, NULL, default_params);
 
         getCommitCallbackRegistrar().popScope();
         getEnableCallbackRegistrar().popScope();

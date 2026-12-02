@@ -33,12 +33,12 @@
 #include "lllocalcliprect.h"
 #include "llpanel.h"
 #include "llcriticaldamp.h"
+#include "llframetimer.h"
 #include "lliconctrl.h"
+#include "boost/foreach.hpp"
 
-#include <boost/range/adaptor/reversed.hpp>
-
-static const F32 MIN_FRACTIONAL_SIZE = 0.00001f;
-static const F32 MAX_FRACTIONAL_SIZE = 1.f;
+static constexpr F32 MIN_FRACTIONAL_SIZE = 0.00001f;
+static constexpr F32 MAX_FRACTIONAL_SIZE = 1.f;
 
 static LLDefaultChildRegistry::Register<LLLayoutStack> register_layout_stack("layout_stack");
 static LLLayoutStack::LayoutStackRegistry::Register<LLLayoutPanel> register_layout_panel("layout_panel");
@@ -49,33 +49,38 @@ static LLLayoutStack::LayoutStackRegistry::Register<LLLayoutPanel> register_layo
 LLLayoutPanel::Params::Params()
 :   expanded_min_dim("expanded_min_dim", 0),
     min_dim("min_dim", -1),
+    max_dim("max_dim", -1),
     user_resize("user_resize", false),
     auto_resize("auto_resize", true)
 {
     addSynonym(min_dim, "min_width");
     addSynonym(min_dim, "min_height");
+    addSynonym(max_dim, "max_width");
+    addSynonym(max_dim, "max_height");
 }
 
 LLLayoutPanel::LLLayoutPanel(const Params& p)
 :   LLPanel(p),
-    mExpandedMinDim(p.expanded_min_dim.isProvided() ? p.expanded_min_dim : p.min_dim),
-    mMinDim(p.min_dim),
     mAutoResize(p.auto_resize),
     mUserResize(p.user_resize),
-    mCollapsed(FALSE),
-    mCollapseAmt(0.f),
+    mExpandedMinDim(p.expanded_min_dim.isProvided() ? p.expanded_min_dim : p.min_dim),
+    mMinDim(p.min_dim),
+    mMaxDim(p.max_dim),
+    mCollapsed(false),
     mVisibleAmt(1.f), // default to fully visible
-    mResizeBar(NULL),
+    mCollapseAmt(0.f),
     mFractionalSize(0.f),
     mTargetDim(0),
     mIgnoreReshape(false),
-    mOrientation(LLLayoutStack::HORIZONTAL)
+    mOrientation(LLLayoutStack::HORIZONTAL),
+    mResizeBar(nullptr)
 {
     // panels initialized as hidden should not start out partially visible
     if (!getVisible())
     {
         mVisibleAmt = 0.f;
     }
+    setMaxDim(mMaxDim);
 }
 
 void LLLayoutPanel::initFromParams(const Params& p)
@@ -87,11 +92,16 @@ void LLLayoutPanel::initFromParams(const Params& p)
 
 LLLayoutPanel::~LLLayoutPanel()
 {
-    // probably not necessary, but...
-    delete mResizeBar;
-    mResizeBar = NULL;
-
     gFocusMgr.removeKeyboardFocusWithoutCallback(this);
+
+    // ~LLView takes a child out of its parent, but by the time it runs this
+    // is no longer a layout panel, and the stack cannot tell it from any other
+    // view: the entry in its panel list would outlive the panel. Leave now,
+    // while still one. A parent already tearing down has cut the link.
+    if (LLLayoutStack* stackp = getParentAs<LLLayoutStack>())
+    {
+        stackp->removeChild(this);
+    }
 }
 
 F32 LLLayoutPanel::getAutoResizeFactor() const
@@ -118,6 +128,13 @@ S32 LLLayoutPanel::getTargetDim() const
 
 void LLLayoutPanel::setTargetDim(S32 value)
 {
+    // Asks the stack for this size, the way a drag on the resize bar does. An
+    // auto-resize panel's target is recomputed from the stack's free space
+    // every pass, so what survives the ask there is its share of that space,
+    // not the number. Clamped to what the panel will hold either way, so the
+    // shape handed over is one a layout can settle on.
+    value = llclamp(value, getRelevantMinDim(), mMaxDim);
+
     LLRect new_rect(getRect());
     if (mOrientation == LLLayoutStack::HORIZONTAL)
     {
@@ -132,7 +149,7 @@ void LLLayoutPanel::setTargetDim(S32 value)
 
 S32 LLLayoutPanel::getVisibleDim() const
 {
-    F32 min_dim = getRelevantMinDim();
+    F32 min_dim = (F32)getRelevantMinDim();
     return ll_round(mVisibleAmt
                     * (min_dim
                         + (((F32)mTargetDim - min_dim) * (1.f - mCollapseAmt))));
@@ -145,20 +162,19 @@ void LLLayoutPanel::setOrientation( LLView::EOrientation orientation )
         ? getRect().getWidth()
         : getRect().getHeight()));
 
-    if (mAutoResize == FALSE
-        && mUserResize == TRUE
-        && mMinDim == -1 )
+    if (!mAutoResize && mUserResize && mMinDim == -1)
     {
         setMinDim(layout_dim);
     }
     mTargetDim = llmax(layout_dim, getMinDim());
+    mTargetDim = llmin(mTargetDim, mMaxDim);
 }
 
-void LLLayoutPanel::setVisible( BOOL visible )
+void LLLayoutPanel::setVisible( bool visible )
 {
     if (visible != getVisible())
     {
-        LLLayoutStack* stackp = dynamic_cast<LLLayoutStack*>(getParent());
+        LLLayoutStack* stackp = getParentAs<LLLayoutStack>();
         if (stackp)
         {
             stackp->mNeedsLayout = true;
@@ -167,14 +183,15 @@ void LLLayoutPanel::setVisible( BOOL visible )
     LLPanel::setVisible(visible);
 }
 
-void LLLayoutPanel::reshape( S32 width, S32 height, BOOL called_from_parent /*= TRUE*/ )
+void LLLayoutPanel::reshape( S32 width, S32 height, bool called_from_parent /*= true*/ )
 {
     if (width == getRect().getWidth() && height == getRect().getHeight() && !LLView::sForceReshape) return;
 
-    if (!mIgnoreReshape && mAutoResize == false)
+    if (!mIgnoreReshape && !mAutoResize)
     {
         mTargetDim = (mOrientation == LLLayoutStack::HORIZONTAL) ? width : height;
-        LLLayoutStack* stackp = dynamic_cast<LLLayoutStack*>(getParent());
+        mTargetDim = llmin(mTargetDim, mMaxDim);
+        LLLayoutStack* stackp = getParentAs<LLLayoutStack>();
         if (stackp)
         {
             stackp->mNeedsLayout = true;
@@ -185,7 +202,7 @@ void LLLayoutPanel::reshape( S32 width, S32 height, BOOL called_from_parent /*= 
 
 void LLLayoutPanel::handleReshape(const LLRect& new_rect, bool by_user)
 {
-    LLLayoutStack* stackp = dynamic_cast<LLLayoutStack*>(getParent());
+    LLLayoutStack* stackp = getParentAs<LLLayoutStack>();
     if (stackp)
     {
         if (by_user)
@@ -212,8 +229,10 @@ LLLayoutStack::Params::Params()
     open_time_constant("open_time_constant", 0.02f),
     close_time_constant("close_time_constant", 0.03f),
     resize_bar_overlap("resize_bar_overlap", 1),
-    border_size("border_size", LLUI::getInstance()->mSettingGroups["config"]->getS32("UIResizeBarHeight")),
+    border_size("border_size", LLUI::getInstance()->getControlControlGroup("UIResizeBarHeight").getS32("UIResizeBarHeight")),
     show_drag_handle("show_drag_handle", false),
+    drag_handle_on_hover("drag_handle_on_hover", false),
+    drag_handle_reach("drag_handle_reach", 12),
     drag_handle_first_indent("drag_handle_first_indent", 0),
     drag_handle_second_indent("drag_handle_second_indent", 0),
     drag_handle_thickness("drag_handle_thickness", 5),
@@ -225,16 +244,18 @@ LLLayoutStack::Params::Params()
 
 LLLayoutStack::LLLayoutStack(const LLLayoutStack::Params& p)
 :   LLView(p),
-    mPanelSpacing(p.border_size),
     mOrientation(p.orientation),
+    mPanelSpacing(p.border_size),
+    mAnimatedFrame(LLFrameTimer::getFrameCount() - 1),
     mAnimate(p.animate),
-    mAnimatedThisFrame(false),
-    mNeedsLayout(true),
     mClip(p.clip),
     mOpenTimeConstant(p.open_time_constant),
     mCloseTimeConstant(p.close_time_constant),
+    mNeedsLayout(true),
     mResizeBarOverlap(p.resize_bar_overlap),
     mShowDragHandle(p.show_drag_handle),
+    mDragHandleOnHover(p.drag_handle_on_hover),
+    mDragHandleReach(p.drag_handle_reach),
     mDragHandleFirstIndent(p.drag_handle_first_indent),
     mDragHandleSecondIndent(p.drag_handle_second_indent),
     mDragHandleThickness(p.drag_handle_thickness),
@@ -245,14 +266,54 @@ LLLayoutStack::LLLayoutStack(const LLLayoutStack::Params& p)
 
 LLLayoutStack::~LLLayoutStack()
 {
-    e_panel_list_t panels = mPanels; // copy list of panel pointers
-    mPanels.clear(); // clear so that removeChild() calls don't cause trouble
-    std::for_each(panels.begin(), panels.end(), DeletePointer());
+}
+
+// virtual
+// A hand goes to a divider before it drags one, so the divider is worth
+// drawing then and not before: three of them announcing themselves across
+// a window is three lines that are not about what is in the panes.
+//
+// The bar itself is where it always was and takes the mouse the same way;
+// what appears is the mark saying so.
+void LLLayoutStack::showDragHandlesNear(S32 x, S32 y)
+{
+    if (!mShowDragHandle || !mDragHandleOnHover)
+    {
+        return;
+    }
+    for (LLLayoutPanel* panelp : mPanels)
+    {
+        if (!panelp->mResizeBar)
+        {
+            continue;
+        }
+        LLView* handle = panelp->mResizeBar->findChild<LLView>("resize_handle_bg_panel");
+        if (!handle)
+        {
+            continue;
+        }
+        // The bar is a few pixels wide and a hand is not that accurate,
+        // so what counts as going for it is the bar with a reach around
+        // it -- and a bar being dragged keeps its mark wherever the
+        // mouse has got to.
+        LLRect reach = panelp->mResizeBar->getRect();
+        reach.stretch(mDragHandleReach);
+        handle->setVisible(panelp->mResizeBar->hasMouseCapture()
+                           || reach.pointInRect(x, y));
+    }
 }
 
 void LLLayoutStack::draw()
 {
     updateLayout();
+
+    if (mDragHandleOnHover)
+    {
+        S32 x = 0;
+        S32 y = 0;
+        LLUI::getInstance()->getMousePositionLocal(this, &x, &y);
+        showDragHandlesNear(x, y);
+    }
 
     // always clip to stack itself
     LLLocalClipRect clip(getLocalRect());
@@ -287,8 +348,14 @@ void LLLayoutStack::draw()
     }
 }
 
+// virtual
 void LLLayoutStack::deleteAllChildren()
 {
+    for (LLLayoutPanel* p : mPanels)
+    {
+        p->mResizeBar = nullptr;
+    }
+
     mPanels.clear();
     LLView::deleteAllChildren();
 
@@ -298,40 +365,80 @@ void LLLayoutStack::deleteAllChildren()
     mNeedsLayout = true;
 }
 
+// virtual
 void LLLayoutStack::removeChild(LLView* view)
 {
-    LLLayoutPanel* embedded_panelp = findEmbeddedPanel(dynamic_cast<LLPanel*>(view));
-
-    if (embedded_panelp)
+    if (LLLayoutPanel* embedded_panelp = view->as<LLLayoutPanel>())
     {
-        mPanels.erase(std::find(mPanels.begin(), mPanels.end(), embedded_panelp));
-        LLView::removeChild(view);
-        updateFractionalSizes();
-        mNeedsLayout = true;
+        auto it = std::find(mPanels.begin(), mPanels.end(), embedded_panelp);
+        if (it != mPanels.end())
+        {
+            mPanels.erase(it);
+
+            // The bar belongs to the stack, not to the panel, and a panel that
+            // has left is the last thing that would ever ask for it. Deleting
+            // takes it out of the child list on the way; removing it alone
+            // strands it, since nothing else holds it. Cleared first, so the
+            // removeChild the destructor comes back with finds nothing to do.
+            if (LLResizeBar* resize_barp = embedded_panelp->mResizeBar)
+            {
+                embedded_panelp->mResizeBar = nullptr;
+                delete resize_barp;
+            }
+        }
     }
     else
     {
-        LLView::removeChild(view);
+        // A resize bar, if it is one of ours, is known by address.
+        for (LLLayoutPanel* p : mPanels)
+        {
+            if (p->mResizeBar == view)
+            {
+                p->mResizeBar = nullptr;
+            }
+        }
     }
+
+    LLView::removeChild(view);
+
+    updateFractionalSizes();
+    mNeedsLayout = true;
 }
 
-BOOL LLLayoutStack::postBuild()
+// virtual
+bool LLLayoutStack::postBuild()
 {
     updateLayout();
-    return TRUE;
+    return true;
 }
 
+// virtual
 bool LLLayoutStack::addChild(LLView* child, S32 tab_group)
 {
-    LLLayoutPanel* panelp = dynamic_cast<LLLayoutPanel*>(child);
-    if (panelp)
+    // The move first. LLView::addChild is what takes the panel off whatever
+    // parent it had, and a stack losing a panel is what deletes that panel's
+    // resize bar and clears the pointer -- so a bar built before this point is
+    // the one the old stack goes on to delete, leaving the panel on a list the
+    // layout pass reads with nothing there. That reaches a stack adding a panel
+    // it already holds, too: the removal that arrives from inside would take
+    // the new entry back off the list.
+    bool result = LLView::addChild(child, tab_group);
+
+    if (LLLayoutPanel* panelp = child ? child->as<LLLayoutPanel>() : nullptr)
     {
         panelp->setOrientation(mOrientation);
         mPanels.push_back(panelp);
         createResizeBar(panelp);
         mNeedsLayout = true;
     }
-    BOOL result = LLView::addChild(child, tab_group);
+    else if (result && !child->as<LLResizeBar>())
+    {
+        // A stack draws its panels and their resize bars, and nothing else --
+        // it never reaches LLView::draw. Anything else added here is in the
+        // tree, takes part in hit testing and is never seen.
+        LL_WARNS_ONCE() << "\"" << child->getName() << "\" is not a layout panel; "
+                        << getName() << " will not draw it" << LL_ENDL;
+    }
 
     updateFractionalSizes();
     return result;
@@ -345,11 +452,11 @@ void LLLayoutStack::addPanel(LLLayoutPanel* panel, EAnimate animate)
     if (animate == ANIMATE)
     {
         panel->mVisibleAmt = 0.f;
-        panel->setVisible(TRUE);
+        panel->setVisible(true);
     }
 }
 
-void LLLayoutStack::collapsePanel(LLPanel* panel, BOOL collapsed)
+void LLLayoutStack::collapsePanel(LLPanel* panel, bool collapsed)
 {
     LLLayoutPanel* panel_container = findEmbeddedPanel(panel);
     if (!panel_container) return;
@@ -358,42 +465,27 @@ void LLLayoutStack::collapsePanel(LLPanel* panel, BOOL collapsed)
     mNeedsLayout = true;
 }
 
-class LLImagePanel : public LLPanel
-{
-public:
-    struct Params : public LLInitParam::Block<Params, LLPanel::Params>
-    {
-        Optional<bool> horizontal;
-        Params() : horizontal("horizontal", false) {}
-    };
-    LLImagePanel(const Params& p) : LLPanel(p), mHorizontal(p.horizontal) {}
-    virtual ~LLImagePanel() = default;
-
-    void draw()
-    {
-        const LLRect& parent_rect = getParent()->getRect();
-        const LLRect& rect = getRect();
-        LLRect clip_rect( -rect.mLeft, parent_rect.getHeight() - rect.mBottom - 2
-            , parent_rect.getWidth() - rect.mLeft - (mHorizontal ? 2 : 0), -rect.mBottom);
-        LLLocalClipRect clip(clip_rect);
-        LLPanel::draw();
-    }
-
-private:
-    bool mHorizontal;
-};
-
 void LLLayoutStack::updateLayout()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
     if (!mNeedsLayout) return;
 
+    // How much of the view tree this pass moved. setShape on a panel reshapes
+    // everything under it, and the question a capture cannot otherwise answer
+    // is whether that is many views once or few views many times.
+    const S32 reshapes_before = LLView::sReshapeCount;
+
     bool continue_animating = animatePanels();
     F32 total_visible_fraction = 0.f;
     S32 space_to_distribute = (mOrientation == HORIZONTAL)
                             ? getRect().getWidth()
                             : getRect().getHeight();
+
+    // The gap the loop below takes out after the last panel that is showing.
+    // Nothing follows that panel, so nothing needs the room -- and the panel it
+    // belongs to is not the last on the list once a trailing one is hidden.
+    S32 trailing_spacing = 0;
 
     // first, assign minimum dimensions
     for (LLLayoutPanel* panelp : mPanels)
@@ -402,17 +494,22 @@ void LLLayoutStack::updateLayout()
         {
             panelp->mTargetDim = panelp->getRelevantMinDim();
         }
-        space_to_distribute -= panelp->getVisibleDim() + ll_round((F32)mPanelSpacing * panelp->getVisibleAmount());
+        S32 panel_spacing = ll_round((F32)mPanelSpacing * panelp->getVisibleAmount());
+        space_to_distribute -= panelp->getVisibleDim() + panel_spacing;
+        if (panel_spacing > 0)
+        {
+            trailing_spacing = panel_spacing;
+        }
         total_visible_fraction += panelp->mFractionalSize * panelp->getAutoResizeFactor();
     }
 
-    llassert(total_visible_fraction < 1.05f);
+    // The total is a divisor and nothing else: each panel's share is its own
+    // fraction over this one, so the shares sum to the space however far the
+    // total has drifted from one. A user drag rewrites fractions without
+    // renormalizing, so it does drift.
 
     // don't need spacing after last panel
-    if (!mPanels.empty())
-    {
-        space_to_distribute += ll_round(F32(mPanelSpacing) * mPanels.back()->getVisibleAmount());
-    }
+    space_to_distribute += trailing_spacing;
 
     S32 remaining_space = space_to_distribute;
     if (space_to_distribute > 0 && total_visible_fraction > 0.f)
@@ -424,6 +521,7 @@ void LLLayoutStack::updateLayout()
                 F32 fraction_to_distribute = (panelp->mFractionalSize * panelp->getAutoResizeFactor()) / (total_visible_fraction);
                 S32 delta = ll_round((F32)space_to_distribute * fraction_to_distribute);
                 panelp->mTargetDim += delta;
+                panelp->mTargetDim = llmin(panelp->mTargetDim, panelp->mMaxDim);
                 remaining_space -= delta;
             }
         }
@@ -440,6 +538,7 @@ void LLLayoutStack::updateLayout()
         {
             S32 space_for_panel = remaining_space > 0 ? 1 : -1;
             panelp->mTargetDim += space_for_panel;
+            panelp->mTargetDim = llmin(panelp->mTargetDim, panelp->mMaxDim);
             remaining_space -= space_for_panel;
         }
     }
@@ -448,7 +547,7 @@ void LLLayoutStack::updateLayout()
 
     for (LLLayoutPanel* panelp : mPanels)
     {
-        F32 panel_dim = llmax(panelp->getExpandedMinDim(), panelp->mTargetDim);
+        F32 panel_dim = (F32)llmax(panelp->getExpandedMinDim(), panelp->mTargetDim);
 
         LLRect panel_rect;
         if (mOrientation == HORIZONTAL)
@@ -468,7 +567,7 @@ void LLLayoutStack::updateLayout()
 
         LLRect resize_bar_rect(panel_rect);
         F32 panel_spacing = (F32)mPanelSpacing * panelp->getVisibleAmount();
-        F32 panel_visible_dim = panelp->getVisibleDim();
+        F32 panel_visible_dim = (F32)panelp->getVisibleDim();
         S32 panel_spacing_round = (S32)(ll_round(panel_spacing));
 
         if (mOrientation == HORIZONTAL)
@@ -515,9 +614,14 @@ void LLLayoutStack::updateLayout()
             }
         }
 
+        // Put back what the panel was holding rather than the answer this pass
+        // wants: a caller that told a panel to ignore reshapes said so about
+        // its own work, and would find the flag off again on the far side of
+        // any layout.
+        bool ignore_reshape = panelp->mIgnoreReshape;
         panelp->setIgnoreReshape(true);
         panelp->setShape(panel_rect);
-        panelp->setIgnoreReshape(false);
+        panelp->setIgnoreReshape(ignore_reshape);
         panelp->mResizeBar->setShape(resize_bar_rect);
     }
 
@@ -526,6 +630,8 @@ void LLLayoutStack::updateLayout()
     // clear animation flag at end, since panel resizes will set it
     // and leave it set if there is any animation in progress
     mNeedsLayout = continue_animating;
+
+    LL_PROFILE_ZONE_NUM(LLView::sReshapeCount - reshapes_before);
 } // end LLLayoutStack::updateLayout
 
 void LLLayoutStack::setPanelSpacing(S32 val)
@@ -569,88 +675,54 @@ LLLayoutPanel* LLLayoutStack::findEmbeddedPanelByName(std::string_view name) con
 
 void LLLayoutStack::createResizeBar(LLLayoutPanel* panelp)
 {
-    for (LLLayoutPanel* lp : mPanels)
+    if (!panelp->mResizeBar)
     {
-        if (lp->mResizeBar == NULL)
+        LLResizeBar::Params resize_params;
+        resize_params.name("resize");
+        resize_params.resizing_view(panelp);
+        resize_params.min_size(panelp->getRelevantMinDim());
+        resize_params.side((mOrientation == HORIZONTAL) ? LLResizeBar::RIGHT : LLResizeBar::BOTTOM);
+        resize_params.snapping_enabled(false);
+        LLResizeBar* resize_bar = LLUICtrlFactory::create<LLResizeBar>(resize_params);
+        panelp->mResizeBar = resize_bar;
+        // The bar is the stack's child and goes with it, so the stack
+        // outlives the listener.
+        resize_bar->setResizeDoneListener([this]() { mResizeDone(); });
+
+        if (mShowDragHandle)
         {
-            LLResizeBar::Params resize_params;
-            resize_params.name("resize");
-            resize_params.resizing_view(lp);
-            resize_params.min_size(lp->getRelevantMinDim());
-            resize_params.side((mOrientation == HORIZONTAL) ? LLResizeBar::RIGHT : LLResizeBar::BOTTOM);
-            resize_params.snapping_enabled(false);
-            LLResizeBar* resize_bar = LLUICtrlFactory::create<LLResizeBar>(resize_params);
-            lp->mResizeBar = resize_bar;
+            LLPanel::Params resize_bar_bg_panel_p;
+            resize_bar_bg_panel_p.name = "resize_handle_bg_panel";
+            resize_bar_bg_panel_p.rect = resize_bar->getLocalRect();
+            resize_bar_bg_panel_p.follows.flags = FOLLOWS_ALL;
+            resize_bar_bg_panel_p.tab_stop = false;
+            resize_bar_bg_panel_p.background_visible = true;
+            resize_bar_bg_panel_p.bg_alpha_color = mDragHandleColor;
+            resize_bar_bg_panel_p.has_border = true;
+            resize_bar_bg_panel_p.border.border_thickness = 1;
+            resize_bar_bg_panel_p.border.highlight_light_color = LLUIColorTable::instance().getColor("ResizebarBorderLight");
+            resize_bar_bg_panel_p.border.shadow_dark_color = LLUIColorTable::instance().getColor("ResizebarBorderDark");
 
-            if (mShowDragHandle)
-            {
-                LLPanel::Params resize_bar_bg_panel_p;
-                resize_bar_bg_panel_p.name = "resize_handle_bg_panel";
-                resize_bar_bg_panel_p.rect = lp->mResizeBar->getLocalRect();
-                resize_bar_bg_panel_p.follows.flags = FOLLOWS_ALL;
-                resize_bar_bg_panel_p.tab_stop = false;
-                resize_bar_bg_panel_p.background_visible = true;
-                resize_bar_bg_panel_p.bg_alpha_color = mDragHandleColor;
-                resize_bar_bg_panel_p.has_border = true;
-                resize_bar_bg_panel_p.border.border_thickness = 1;
-                resize_bar_bg_panel_p.border.highlight_light_color = LLUIColorTable::instance().getColor("ResizebarBorderLight");
-                resize_bar_bg_panel_p.border.shadow_dark_color = LLUIColorTable::instance().getColor("ResizebarBorderDark");
+            LLPanel* resize_bar_bg_panel = LLUICtrlFactory::create<LLPanel>(resize_bar_bg_panel_p);
 
-                LLPanel* resize_bar_bg_panel = LLUICtrlFactory::create<LLPanel>(resize_bar_bg_panel_p);
+            LLIconCtrl::Params icon_p;
+            icon_p.name = "resize_handle_image";
+            icon_p.rect = resize_bar->getLocalRect();
+            icon_p.follows.flags = FOLLOWS_ALL;
+            icon_p.image = LLUI::getUIImage(mOrientation == HORIZONTAL ? "Vertical Drag Handle" : "Horizontal Drag Handle");
+            resize_bar_bg_panel->addChild(LLUICtrlFactory::create<LLIconCtrl>(icon_p));
 
-                LLIconCtrl::Params icon_p;
-                icon_p.name = "resize_handle_image";
-                icon_p.rect = lp->mResizeBar->getLocalRect();
-                icon_p.follows.flags = FOLLOWS_ALL;
-                icon_p.image = LLUI::getUIImage(mOrientation == HORIZONTAL ? "Vertical Drag Handle" : "Horizontal Drag Handle");
-                resize_bar_bg_panel->addChild(LLUICtrlFactory::create<LLIconCtrl>(icon_p));
-
-                lp->mResizeBar->addChild(resize_bar_bg_panel);
-            }
-
-            /*if (mShowDragHandle)
-            {
-                LLViewBorder::Params border_params;
-                border_params.border_thickness = 1;
-                border_params.highlight_light_color = LLUIColorTable::instance().getColor("ResizebarBorderLight");
-                border_params.shadow_dark_color = LLUIColorTable::instance().getColor("ResizebarBorderDark");
-
-                addBorder(border_params);
-                setBorderVisible(TRUE);
-
-                LLImagePanel::Params image_panel;
-                mDragHandleImage = LLUI::getUIImage(LLResizeBar::RIGHT == mSide ? "Vertical Drag Handle" : "Horizontal Drag Handle");
-                image_panel.bg_alpha_image = mDragHandleImage;
-                image_panel.background_visible = true;
-                image_panel.horizontal = (LLResizeBar::BOTTOM == mSide);
-                mImagePanel = LLUICtrlFactory::create<LLImagePanel>(image_panel);
-                setImagePanel(mImagePanel);
-            }*/
-
-            //if (mShowDragHandle)
-            //{
-            //  setBackgroundVisible(TRUE);
-            //  setTransparentColor(LLUIColorTable::instance().getColor("ResizebarBody"));
-            //}
-
-            /*if (mShowDragHandle)
-            {
-            S32 image_width = mDragHandleImage->getTextureWidth();
-            S32 image_height = mDragHandleImage->getTextureHeight();
-            const LLRect& panel_rect = getRect();
-            S32 image_left = (panel_rect.getWidth() - image_width) / 2 - 1;
-            S32 image_bottom = (panel_rect.getHeight() - image_height) / 2;
-            mImagePanel->setRect(LLRect(image_left, image_bottom + image_height, image_left + image_width, image_bottom));
-            }*/
-            LLView::addChild(resize_bar, 0);
+            resize_bar_bg_panel->setVisible(!mDragHandleOnHover);
+            resize_bar->addChild(resize_bar_bg_panel);
         }
+
+        LLView::addChild(resize_bar, 0);
     }
     // bring all resize bars to the front so that they are clickable even over the panels
     // with a bit of overlap
-    for (e_panel_list_t::iterator panel_it = mPanels.begin(); panel_it != mPanels.end(); ++panel_it)
+    for (LLLayoutPanel* lp : mPanels)
     {
-        LLResizeBar* resize_barp = (*panel_it)->mResizeBar;
-        sendChildToFront(resize_barp);
+        sendChildToFront(lp->mResizeBar);
     }
 }
 
@@ -664,7 +736,6 @@ void LLLayoutStack::updateClass()
     for (auto& layout : instance_snapshot())
     {
         layout.updateLayout();
-        layout.mAnimatedThisFrame = false;
     }
 }
 
@@ -736,6 +807,17 @@ bool LLLayoutStack::animatePanels()
 {
     bool continue_animating = false;
 
+    // One frame's worth of motion, once a frame, for every panel that wants
+    // it. The interpolant is cached per frame, so the question a later pass
+    // over the same frame has to answer is whether it has already been paid --
+    // asked of the stack, not of the panel, since the panels of one stack move
+    // together.
+    U32 frame = LLFrameTimer::getFrameCount();
+    bool advance = mAnimatedFrame != frame;
+    mAnimatedFrame = frame;
+
+    bool moved = false;
+
     //
     // animate visibility
     //
@@ -745,16 +827,16 @@ bool LLLayoutStack::animatePanels()
         {
             if (mAnimate && panelp->mVisibleAmt < 1.f)
             {
-                if (!mAnimatedThisFrame)
+                if (advance)
                 {
-                    panelp->mVisibleAmt = ll_lerp(panelp->mVisibleAmt, 1.f, LLSmoothInterpolation::getInterpolant(mOpenTimeConstant));
+                    panelp->mVisibleAmt = lerp(panelp->mVisibleAmt, 1.f, LLSmoothInterpolation::getInterpolant(mOpenTimeConstant));
                     if (panelp->mVisibleAmt > 0.99f)
                     {
                         panelp->mVisibleAmt = 1.f;
                     }
+                    moved = true;
                 }
 
-                mAnimatedThisFrame = true;
                 continue_animating = true;
             }
             else
@@ -762,7 +844,7 @@ bool LLLayoutStack::animatePanels()
                 if (panelp->mVisibleAmt != 1.f)
                 {
                     panelp->mVisibleAmt = 1.f;
-                    mAnimatedThisFrame = true;
+                    moved = true;
                 }
             }
         }
@@ -770,24 +852,24 @@ bool LLLayoutStack::animatePanels()
         {
             if (mAnimate && panelp->mVisibleAmt > 0.f)
             {
-                if (!mAnimatedThisFrame)
+                if (advance)
                 {
-                    panelp->mVisibleAmt = ll_lerp(panelp->mVisibleAmt, 0.f, LLSmoothInterpolation::getInterpolant(mCloseTimeConstant));
+                    panelp->mVisibleAmt = lerp(panelp->mVisibleAmt, 0.f, LLSmoothInterpolation::getInterpolant(mCloseTimeConstant));
                     if (panelp->mVisibleAmt < 0.001f)
                     {
                         panelp->mVisibleAmt = 0.f;
                     }
+                    moved = true;
                 }
 
                 continue_animating = true;
-                mAnimatedThisFrame = true;
             }
             else
             {
                 if (panelp->mVisibleAmt != 0.f)
                 {
                     panelp->mVisibleAmt = 0.f;
-                    mAnimatedThisFrame = true;
+                    moved = true;
                 }
             }
         }
@@ -797,9 +879,10 @@ bool LLLayoutStack::animatePanels()
         {
             if (mAnimate)
             {
-                if (!mAnimatedThisFrame)
+                if (advance)
                 {
-                    panelp->mCollapseAmt = ll_lerp(panelp->mCollapseAmt, collapse_state, LLSmoothInterpolation::getInterpolant(mCloseTimeConstant));
+                    panelp->mCollapseAmt = lerp(panelp->mCollapseAmt, collapse_state, LLSmoothInterpolation::getInterpolant(mCloseTimeConstant));
+                    moved = true;
                 }
 
                 if (llabs(panelp->mCollapseAmt - collapse_state) < 0.001f)
@@ -807,18 +890,17 @@ bool LLLayoutStack::animatePanels()
                     panelp->mCollapseAmt = collapse_state;
                 }
 
-                mAnimatedThisFrame = true;
                 continue_animating = true;
             }
             else
             {
                 panelp->mCollapseAmt = collapse_state;
-                mAnimatedThisFrame = true;
+                moved = true;
             }
         }
     }
 
-    if (mAnimatedThisFrame) mNeedsLayout = true;
+    if (moved) mNeedsLayout = true;
     return continue_animating;
 }
 
@@ -837,7 +919,7 @@ void LLLayoutStack::updatePanelRect( LLLayoutPanel* resized_panel, const LLRect&
     LLLayoutPanel* other_resize_panel = NULL;
     LLLayoutPanel* following_panel = NULL;
 
-    for (LLLayoutPanel* panelp : boost::adaptors::reverse(mPanels))
+    BOOST_REVERSE_FOREACH(LLLayoutPanel* panelp, mPanels) // Should replace this when C++20 reverse view adaptor becomes available...
     {
         if (panelp->mAutoResize)
         {
@@ -986,7 +1068,8 @@ void LLLayoutStack::updatePanelRect( LLLayoutPanel* resized_panel, const LLRect&
     //normalizeFractionalSizes();
 }
 
-void LLLayoutStack::reshape(S32 width, S32 height, BOOL called_from_parent)
+// virtual
+void LLLayoutStack::reshape(S32 width, S32 height, bool called_from_parent)
 {
     mNeedsLayout = true;
     LLView::reshape(width, height, called_from_parent);
@@ -995,11 +1078,11 @@ void LLLayoutStack::reshape(S32 width, S32 height, BOOL called_from_parent)
 void LLLayoutStack::updateResizeBarLimits()
 {
     LLLayoutPanel* previous_visible_panelp{ nullptr };
-    for (LLLayoutPanel* visible_panelp : boost::adaptors::reverse(mPanels))
+    BOOST_REVERSE_FOREACH(LLLayoutPanel* visible_panelp, mPanels) // Should replace this when C++20 reverse view adaptor becomes available...
     {
         if (!visible_panelp->getVisible() || visible_panelp->mCollapsed)
         {
-            visible_panelp->mResizeBar->setVisible(FALSE);
+            visible_panelp->mResizeBar->setVisible(false);
             continue;
         }
 
@@ -1009,14 +1092,14 @@ void LLLayoutStack::updateResizeBarLimits()
             && (visible_panelp->mAutoResize || visible_panelp->mUserResize)                         // current panel is resizable
             && (previous_visible_panelp->mAutoResize || previous_visible_panelp->mUserResize))      // previous panel is resizable
         {
-            visible_panelp->mResizeBar->setVisible(TRUE);
+            visible_panelp->mResizeBar->setVisible(true);
             S32 previous_panel_headroom = previous_visible_panelp->getVisibleDim() - previous_visible_panelp->getRelevantMinDim();
             visible_panelp->mResizeBar->setResizeLimits(visible_panelp->getRelevantMinDim(),
                                                         visible_panelp->getVisibleDim() + previous_panel_headroom);
         }
         else
         {
-            visible_panelp->mResizeBar->setVisible(FALSE);
+            visible_panelp->mResizeBar->setVisible(false);
         }
 
         previous_visible_panelp = visible_panelp;

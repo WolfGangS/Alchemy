@@ -37,19 +37,12 @@ class LLFace;
 class LLCharacter;
 class LLTexLayerSet;
 
-typedef enum e_avatar_render_pass
-{
-    AVATAR_RENDER_PASS_SINGLE,
-    AVATAR_RENDER_PASS_CLOTHING_INNER,
-    AVATAR_RENDER_PASS_CLOTHING_OUTER
-} EAvatarRenderPass;
-
 class LLSkinJoint
 {
 public:
     LLSkinJoint();
     ~LLSkinJoint();
-    BOOL setupSkinJoint( LLAvatarJoint *joint);
+    bool setupSkinJoint( LLAvatarJoint *joint);
 
     LLAvatarJoint   *mJoint;
     LLVector3       mRootToJointSkinOffset;
@@ -59,7 +52,7 @@ public:
 //-----------------------------------------------------------------------------
 // class LLViewerJointMesh
 //-----------------------------------------------------------------------------
-class LLAvatarJointMesh : public virtual LLAvatarJoint
+class alignas(16) LLAvatarJointMesh : public virtual LLAvatarJoint
 {
 protected:
     LLColor4                    mColor;         // color value
@@ -69,7 +62,7 @@ protected:
     LLTexLayerSet*              mLayerSet;      // ptr to a layer set owned by the avatar
     U32                         mTestImageName;     // handle to a temporary texture for previewing uploads
     LLPolyMesh*                 mMesh;          // ptr to a global polymesh
-    BOOL                        mCullBackFaces; // true by default
+    bool                        mCullBackFaces; // true by default
     LLFace*                     mFace;          // ptr to a face w/ AGP copy of mesh
 
     U32                         mFaceIndexCount;
@@ -77,12 +70,6 @@ protected:
     U32                         mNumSkinJoints;
     LLSkinJoint*                mSkinJoints;
     S32                         mMeshID;
-
-public:
-    static BOOL                 sPipelineRender;
-    //RN: this is here for testing purposes
-    static U32                  sClothingMaskImageName;
-    static LLColor4             sClothingInnerColor;
 
 public:
     // Constructor
@@ -104,14 +91,14 @@ public:
     // Sets the shape texture
     void setTexture( LLGLTexture *texture );
 
-    BOOL hasGLTexture() const;
+    bool hasGLTexture() const;
 
     void setTestTexture( U32 name ) { mTestImageName = name; }
 
     // Sets layer set responsible for a dynamic shape texture (takes precedence over normal texture)
     void setLayerSet( LLTexLayerSet* layer_set );
 
-    BOOL hasComposite() const;
+    bool hasComposite() const;
 
     // Gets the poly mesh
     LLPolyMesh *getMesh();
@@ -122,20 +109,17 @@ public:
     // Sets up joint matrix data for rendering
     void setupJoint(LLAvatarJoint* current_joint);
 
-    // Render time method to upload batches of joint matrices
-    void uploadJointMatrices();
-
     // Sets ID for picking
     void setMeshID( S32 id ) {mMeshID = id;}
 
     // Gets ID for picking
     S32 getMeshID() { return mMeshID; }
 
-    void setIsTransparent(BOOL is_transparent) { mIsTransparent = is_transparent; }
+    void setIsTransparent(bool is_transparent) { mIsTransparent = is_transparent; }
 
 private:
     // Allocate skin data
-    BOOL allocateSkinData( U32 numSkinJoints );
+    bool allocateSkinData( U32 numSkinJoints );
 
     // Free skin data
     void freeSkinData();

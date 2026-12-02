@@ -22,7 +22,7 @@
 		クリック＆ドラッグで選択している面を伸ばします。
 	</floater.string>
 	<floater.string name="status_move">
-		ドラッグで移動、Shift＋ドラッグでコピーできます。
+		ドラッグで移動、Shift＋ドラッグで複製できます。
 	</floater.string>
 	<floater.string name="status_modifyland">
 		クリックしたままにすることで、地形を変化させることができます。
@@ -45,26 +45,19 @@
 	<floater.string name="status_remaining_capacity">
 		残りの許容数は[LAND_CAPACITY]です。
 	</floater.string>
-	<floater.string name="link_number">
-		リンク数：
-	</floater.string>
-	<floater.string name="selected_faces">
-		面：
-	</floater.string>
 	<button name="button focus" tool_tip="注視"/>
 	<button name="button move" tool_tip="移動"/>
 	<button name="button edit" tool_tip="編集"/>
 	<button name="button create" tool_tip="作成"/>
 	<button name="button land" tool_tip="地形"/>
 	<text name="text status">
-		移動する場合ドラッグ、コピーするにはShiftキーを押しながらドラッグしてください。
+		移動する場合ドラッグ、複製するにはShiftキーを押しながらドラッグしてください。
 	</text>
 	<radio_group name="focus_radio_group">
 		<radio_item label="ズーム" name="radio zoom"/>
 		<radio_item label="旋回（Ctrl）" name="radio orbit"/>
 		<radio_item label="水平・垂直移動 (Ctrl＋Shift)" name="radio pan"/>
 	</radio_group>
-	<slider_bar name="slider zoom"/>
 	<radio_group name="move_radio_group">
 		<radio_item label="移動" name="radio move"/>
 		<radio_item label="持ち上げる（Ctrl）" name="radio lift"/>
@@ -75,24 +68,19 @@
 		<radio_item label="回転（Ctrl）" name="radio rotate"/>
 		<radio_item label="引き延ばす (Ctrl＋Shift)" name="radio stretch"/>
 		<radio_item label="面を選択" name="radio select face"/>
-		<radio_item label="整列" name="radio align"/>
+		<radio_item name="radio align" label="整列"/>
 	</radio_group>
 	<check_box label="リンク部分を編集" name="checkbox edit linked parts"/>
-	<button name="prev_part_btn" tool_tip="前のリンク部分か面を選択します。"/>
-	<button name="next_part_btn" tool_tip="次のリンク部分か面を選択します。"/>
 	<button label="リンク" name="link_btn"/>
 	<button label="リンク解除" name="unlink_btn"/>
 	<combo_box name="combobox grid mode" tool_tip="オブジェクトを配置するグリッドルーラーを選択します。">
-		<combo_box.item label="ワールドグリッド" name="World" value="World"/>
-		<combo_box.item label="ローカルグリッド" name="Local" value="Local"/>
-		<combo_box.item label="リファレンスグリッド" name="Reference" value="Reference"/>
+		<combo_box.item label="ワールドグリッド" name="World"/>
+		<combo_box.item label="ローカルグリッド" name="Local"/>
+		<combo_box.item label="リファレンスグリッド" name="Reference"/>
 	</combo_box>
 	<check_box label="両側を引き伸ばす" name="checkbox uniform"/>
 	<check_box label="テクスチャを引き延ばす" name="checkbox stretch textures"/>
 	<check_box label="グリッドにスナップ" name="checkbox snap to grid"/>
-	<check_box label="軸をルートとして編集" name="checkbox actual root"/>
-	<check_box label="選択のアウトラインを表示" name="checkbox selection"/>
-	<check_box label="反射プローブを選択する" name="checkbox select probes"/>
 	<button name="Options..." tool_tip="グリッドオプションを表示します。"/>
 	<button name="ToolCube" tool_tip="立方体（キューブ）"/>
 	<button name="ToolPrism" tool_tip="三角柱（プリズム）"/>
@@ -110,9 +98,9 @@
 	<button name="ToolTree" tool_tip="樹木"/>
 	<button name="ToolGrass" tool_tip="草"/>
 	<check_box label="ツールの選択を保持" name="checkbox sticky"/>
-	<check_box label="選択をコピー" name="checkbox copy selection"/>
-	<check_box label="中央位置をコピー" name="checkbox copy centers"/>
-	<check_box label="回転をコピー" name="checkbox copy rotates"/>
+	<check_box label="選択を複製" name="checkbox copy selection"/>
+	<check_box label="複製を中央に配置" name="checkbox copy centers"/>
+	<check_box label="複製を回転" name="checkbox copy rotates"/>
 	<radio_group name="land_radio_group">
 		<radio_item label="土地を選択" name="radio select land"/>
 		<radio_item label="平坦にする" name="radio flatten"/>
@@ -132,17 +120,9 @@
 		強度：
 	</text>
 	<button label="適用" label_selected="適用" name="button apply to selection" tool_tip="選択した土地を修正します。"/>
-	<text name="link_num_obj_count" tool_tip="このリンク数は正確でない可能性があります。">
-		[DESC] [NUM]
-	</text>
 	<text name="selection_empty">
 		選択されていません。
 	</text>
-	<text name="selection_count"/>
-	<text name="remaining_capacity">
-		[CAPACITY_STRING] [secondlife:///app/openfloater/object_weights 詳細情報]
-	</text>
-	<view_border name="cost_text_border"/>
 	<tab_container name="Object Info Tabs">
 		<panel label="一般" name="General">
 			<panel.string name="text deed continued">
@@ -187,9 +167,6 @@
 			<panel.string name="Sale Mixed">
 				販売価格
 			</panel.string>
-			<panel.string name="multiple selection">
-				複数の選択
-			</panel.string>
 			<text name="Name:">
 				名前：
 			</text>
@@ -231,15 +208,15 @@
 				<combo_box.item label="オブジェクトを無視" name="Ignoreobject"/>
 				<combo_box.item label="なし" name="None"/>
 			</combo_box>
-			<check_box label="販売対象：" name="checkbox for sale" tool_tip="このオブジェクトやオブジェクトの中身が購入できるようになるか、指定価格でインワールドにコピーできるようになります。"/>
+			<check_box label="販売対象：" name="checkbox for sale" tool_tip="このオブジェクト、その中身、またはその複製を、指定価格でインワールドで購入できるようにします。"/>
 			<spinner name="Edit Cost" label="価格：L$" tool_tip="オブジェクトの価格を設定します。"/>
 			<!-- NEW PRICE SPINNER
 			Objects are allowed to be for sale for L$0 to invoke buy UI behavior
 			even though the user gets a free copy.
 			-->
 			<!-- NEW SALE TYPE COMBO BOX -->
-			<combo_box name="sale type" tool_tip="購入者がコピー、コピーの中身、またはアイテム自体を受け取るのか選択してください。">
-				<combo_box.item label="コピー" name="Copy"/>
+			<combo_box name="sale type" tool_tip="購入者が受け取るのが、複製、中身の複製、アイテム自体のいずれかを選択してください。">
+				<combo_box.item label="複製" name="Copy"/>
 				<combo_box.item label="中身" name="Contents"/>
 				<combo_box.item label="オブジェクトそのもの" name="Original"/>
 			</combo_box>
@@ -252,15 +229,14 @@
 					全員：
 				</text>
 				<check_box label="移動" name="checkbox allow everyone move" tool_tip="オブジェクトは誰でも動かすことができます。"/>
-				<check_box label="コピー" name="checkbox allow everyone copy" tool_tip="オブジェクトのコピーは誰でも受け取ることができます。オブジェクトとそのオブジェクトの中身はすべて、コピーまたは譲渡できるように設定する必要があります。"/>
-				<check_box label="エクスポート" name="checkbox allow export"/>
+				<check_box label="複製" name="checkbox allow everyone copy" tool_tip="誰でもこのオブジェクトの複製を受け取ることができます。オブジェクトとその中身はすべて、複製と譲渡が可能に設定されている必要があります。"/>
 				<text name="Next owner can:">
 					次の所有者：
 				</text>
 				<check_box label="修正" name="checkbox next owner can modify" tool_tip="次の所有者は、アイテム名などのプロパティ内容を編集したり、このオブジェクトのサイズを変更することができます。"/>
-				<check_box label="コピー" name="checkbox next owner can copy" tool_tip="次の所有者は、このオブジェクトを無制限にコピーできます。コピーには制作者の情報が含まれ、コピー元のアイテムと異なり許可設定などに制約があります。"/>
+				<check_box label="複製" name="checkbox next owner can copy" tool_tip="次の所有者は、このオブジェクトを無制限に複製できます。複製には制作者の情報が保持され、複製元のアイテムより緩い権限になることはありません。"/>
 				<check_box label="再販・譲渡" name="checkbox next owner can transfer" tool_tip="次の所有者は、このオブジェクトを他人に譲渡したり再販することができます。"/>
-				<!-- *NOTE: These "B/O/G/E/N/F fields may overlap "perm_modify" above, 
+				<!-- *NOTE: These "B/O/G/E/N/F fields may overlap "perm_modify" above,
 				but that's OK, this is used only for debugging. -->
 				<text name="B:">
 					Ｂ：
@@ -289,50 +265,34 @@
 					物理的
 				</text>
 			</panel>
+			<panel.string name="multiple selection">
+				複数の選択
+			</panel.string>
 		</panel>
 		<!-- Object tab -->
 		<panel label="オブジェクト" name="Object">
-			<panel.string name="paste_position">
-				位置のペースト：[VALUE]
-			</panel.string>
-			<panel.string name="paste_size">
-				サイズのペースト：[VALUE]
-			</panel.string>
-			<panel.string name="paste_rotation">
-				回転のペースト：[VALUE]
-			</panel.string>
 			<check_box label="ロック" name="checkbox locked" tool_tip="オブジェクトの移動や削除を抑止します。意図しない編集を避けるために、ビルド中によく使用されます。"/>
 			<check_box label="物理的" name="Physical Checkbox Ctrl" tool_tip="オブジェクトを押したり、重力の影響を受けるようにします。"/>
 			<check_box label="一時的" name="Temporary Checkbox Ctrl" tool_tip="作成から１分後にオブジェクトを削除します。"/>
 			<check_box label="ファントム" name="Phantom Checkbox Ctrl" tool_tip="オブジェクトが他のオブジェクトやアバターと衝突しないようにします。"/>
-			<view_border name="object_horizontal"/>
 			<text name="label position" tool_tip="位置（メートル）">
 				位置（メートル）
 			</text>
 			<spinner label="Ｘ" name="Pos X"/>
 			<spinner label="Ｙ" name="Pos Y"/>
 			<spinner label="Ｚ" name="Pos Z"/>
-			<button name="copy_position_btn" tool_tip="位置をコピーします。"/>
-			<button name="paste_position_btn" tool_tip="位置をペーストします。"/>
-			<button name="pipette_position_btn" tool_tip="ピペットツールで位置をペーストします。"/>
 			<text name="label size" tool_tip="サイズ（メートル）">
 				サイズ（メートル）
 			</text>
 			<spinner label="Ｘ" name="Scale X"/>
 			<spinner label="Ｙ" name="Scale Y"/>
 			<spinner label="Ｚ" name="Scale Z"/>
-			<button name="copy_size_btn" tool_tip="サイズをコピーします。"/>
-			<button name="paste_size_btn" tool_tip="サイズをペーストします。"/>
-			<button name="pipette_size_btn" tool_tip="ピペットツールでサイズをペーストします。"/>
 			<text name="label rotation" tool_tip="回転（角度）">
 				回転角°
 			</text>
 			<spinner label="Ｘ" name="Rot X"/>
 			<spinner label="Ｙ" name="Rot Y"/>
 			<spinner label="Ｚ" name="Rot Z"/>
-			<button name="copy_rotation_btn" tool_tip="回転をコピーします。"/>
-			<button name="paste_rotation_btn" tool_tip="回転をペーストします。"/>
-			<button name="pipette_rotation_btn" tool_tip="ピペットツールで回転をペーストします。"/>
 			<!--
 			<text name="label basetype">プリムの種類</text>
 			-->
@@ -345,26 +305,21 @@
 				<combo_box.item label="円筒（チューブ）" name="Tube"/>
 				<combo_box.item label="輪（リング）" name="Ring"/>
 				<combo_box.item label="スカルプト" name="Sculpted"/>
-				<combo_item name="PathLineProfileHalfCircle" value="PathLineProfileHalfCircle" label="線→半円"/>
-				<combo_item name="PathCircleProfileHalfCircle" value="PathCircleProfileHalfCircle" label="円→半円"/>
-				<combo_item name="PathCircle2ProfileSquare" value="PathCircle2ProfileSquare" label="円２→正方形"/>
-				<combo_item name="PathCircle2ProfileTriangle" value="PathCircle2ProfileTriangle" label="円２→三角形"/>
-				<combo_item name="PathCircle2ProfileCircle" value="PathCircle2ProfileCircle" label="円２→円"/>
-				<combo_item name="PathCircle2ProfileHalfCircle" value="PathCircle2ProfileHalfCircle" label="円２→半円"/>
-				<combo_item name="PathTestProfileSquare" value="PathTestProfileSquare" label="テスト→正方形"/>
-				<combo_item name="PathTestProfileTriangle" value="PathTestProfileTriangle" label="テスト→三角形"/>
-				<combo_item name="PathTestProfileCircle" value="PathTestProfileCircle" label="テスト→円"/>
-				<combo_item name="PathTestProfileHalfCircle" value="PathTestProfileHalfCircle" label="テスト→半円"/>
-				<!-- Working33 by Gregory Maurer -->
-				<combo_item name="Path33Profile0" value="Path33Profile0" label="３３→円"/>
-				<combo_item name="Path33Profile1" value="Path33Profile1" label="３３→正方形"/>
-				<combo_item name="Path33Profile2" value="Path33Profile2" label="３３→三角形"/>
-				<combo_item name="Path33Profile5" value="Path33Profile5" label="３３→半円"/>
-				<!-- End Working33 by Gregory Maurer -->
+				<combo_box.item name="PathLineProfileHalfCircle" label="線→半円"/>
+				<combo_box.item name="PathCircleProfileHalfCircle" label="円→半円"/>
+				<combo_box.item name="PathCircle2ProfileSquare" label="円２→正方形"/>
+				<combo_box.item name="PathCircle2ProfileTriangle" label="円２→三角形"/>
+				<combo_box.item name="PathCircle2ProfileCircle" label="円２→円"/>
+				<combo_box.item name="PathCircle2ProfileHalfCircle" label="円２→半円"/>
+				<combo_box.item name="PathTestProfileSquare" label="テスト→正方形"/>
+				<combo_box.item name="PathTestProfileTriangle" label="テスト→三角形"/>
+				<combo_box.item name="PathTestProfileCircle" label="テスト→円"/>
+				<combo_box.item name="PathTestProfileHalfCircle" label="テスト→半円"/>
+				<combo_box.item name="Path33Profile0" label="３３→円"/>
+				<combo_box.item name="Path33Profile1" label="３３→正方形"/>
+				<combo_box.item name="Path33Profile2" label="３３→三角形"/>
+				<combo_box.item name="Path33Profile5" label="３３→半円"/>
 			</combo_box>
-			<button name="copy_primparams_btn" tool_tip="プリムのパラメータをコピーします。"/>
-			<button name="paste_primparams_btn" tool_tip="プリムのパラメータをペーストします。"/>
-			<button name="pipette_primparams_btn" tool_tip="ピペットツールでプリムのパラメータをペーストします。"/>
 			<text name="text cut">
 				パスカット（始点と終点）
 			</text>
@@ -376,8 +331,6 @@
 			<text name="text skew">
 				傾斜
 			</text>
-			<spinner name="Scale 1"/>
-			<spinner name="Skew"/>
 			<text name="Hollow Shape">
 				中空の形状
 			</text>
@@ -427,8 +380,6 @@
 			<text name="text revolutions">
 				回転体
 			</text>
-			<spinner name="Radius Offset"/>
-			<spinner name="Revolutions"/>
 			<texture_picker label="スカルプトテクスチャ" name="sculpt texture control" tool_tip="画像を選択してください。"/>
 			<check_box label="ミラー" name="sculpt mirror control" tool_tip="スカルプトプリムをＸ軸に沿って反転させます。"/>
 			<check_box label="裏返す" name="sculpt invert control" tool_tip="スカルプトプリムの法線を反転し、裏返しに見えるようにします。"/>
@@ -441,6 +392,24 @@
 				<combo_box.item label="平面" name="Plane"/>
 				<combo_box.item label="円柱（シリンダー）" name="Cylinder"/>
 			</combo_box>
+			<panel.string name="paste_position">位置のペースト
+[VALUE]</panel.string>
+			<panel.string name="paste_size">サイズのペースト
+[VALUE]</panel.string>
+			<panel.string name="paste_rotation">回転のペースト
+[VALUE]</panel.string>
+			<button name="copy_size_btn" tool_tip="サイズをコピーします。"/>
+			<button name="paste_size_btn" tool_tip="サイズをペーストします。"/>
+			<button name="copy_position_btn" tool_tip="位置をコピー"/>
+			<button name="paste_position_btn" tool_tip="位置をペースト"/>
+			<button name="pipette_position_btn" tool_tip="スポイトツールで位置をペースト"/>
+			<button name="pipette_size_btn" tool_tip="スポイトツールでサイズをペースト"/>
+			<button name="copy_rotation_btn" tool_tip="回転をコピー"/>
+			<button name="paste_rotation_btn" tool_tip="回転をペースト"/>
+			<button name="pipette_rotation_btn" tool_tip="スポイトツールで回転をペースト"/>
+			<button name="copy_primparams_btn" tool_tip="プリミティブのパラメータをコピー"/>
+			<button name="paste_primparams_btn" tool_tip="プリミティブのパラメータをペースト"/>
+			<button name="pipette_primparams_btn" tool_tip="スポイトツールでプリミティブのパラメータをペースト"/>
 		</panel>
 		<panel label="特徴" name="Features">
 			<panel.string name="None">
@@ -452,9 +421,6 @@
 			<panel.string name="Convex Hull">
 				凸包
 			</panel.string>
-			<button name="copy_features_btn" tool_tip="特徴のパラメータをコピーします。"/>
-			<button name="paste_features_btn" tool_tip="特徴のパラメータをペーストします。"/>
-			<button name="pipette_features_btn" tool_tip="ピペットツールで特徴のパラメータをペーストします。"/>
 			<text name="select_single">
 				編集したいプリムを１つだけ選択してください。
 			</text>
@@ -474,10 +440,7 @@
 			<!-- 作用は射影テクスチャマッピングなので意訳 -->
 			<check_box label="射影元" name="Light Checkbox Ctrl" tool_tip="オブジェクトが投影元になります。"/>
 			<color_swatch name="colorswatch" tool_tip="クリックしてカラーピッカーを開きます"/>
-			<texture_picker label="画像" name="light texture control" tool_tip="クリックで射影テクスチャを選択します。（遅延レンダリング有効時のみ）"/>
-			<button name="copy_light_btn" tool_tip="光源と反射プローブのパラメータをコピーします。"/>
-			<button name="paste_light_btn" tool_tip="光源と反射プローブのパラメータをペーストします。"/>
-			<button name="pipette_light_btn" tool_tip="ピペットツールで光源と反射プローブのパラメータをペーストします。"/>
+			<texture_picker label="画像" name="light texture control" tool_tip="クリックで射影テクスチャを選択します。（遅延描画有効時のみ）"/>
 			<spinner label="強度" name="Light Intensity"/>
 			<spinner label="ＦｏＶ" name="Light FOV"/>
 			<spinner label="半径" name="Light Radius"/>
@@ -486,11 +449,19 @@
 			<spinner label="周辺環境光" name="Light Ambiance"/>
 			<check_box label="反射プローブ" name="Reflection Probe" tool_tip="ＰＢＲが有効な場合に、この範囲内のオブジェクトが光の反射をどのように受け取るかを調整します。"/>
 			<combo_box name="Probe Volume Type" tool_tip="プローブの影響量を選択してください。">
-				<combo_box.item label="球状（スフィア）" name="Sphere" value="Sphere"/>
-				<combo_box.item label="箱状（ボックス）" name="Box" value="Box"/>
+				<combo_box.item label="球状（スフィア）" name="Sphere"/>
+				<combo_box.item label="箱状（ボックス）" name="Box"/>
 			</combo_box>
 			<check_box label="動的" name="Probe Dynamic" tool_tip="有効にすると、アバターはこのプローブ範囲内の反射に影響されて表示されます。"/>
-			<check_box label="ミラー" name="Probe Mirror" tool_tip="有効にすると、ミラーはこのプローブをリアルタイムの平面投影ミラープローブに変えますが、周辺光は計算しません。"/>
+			<text name="Probe Update Label">
+				プローブの更新
+			</text>
+			<combo_box name="Probe Update Type" tool_tip="プローブの更新方法を決定します。静的では更新が最も遅く、アバターは表示されません。動的では更新頻度が高く、プローブにアバターが表示されます。ミラー（環境）では、このプローブが、環境のみを反射し、周辺環境を計算しないリアルタイムの平面投影プローブになります。ミラー（すべて）はミラー（環境）と似ていますが、パーティクルとアバターを反射します。">
+				<combo_box.item label="静的" name="Static"/>
+				<combo_box.item label="動的" name="Dynamic"/>
+				<combo_box.item label="ミラー（環境）" name="Mirror"/>
+				<combo_box.item label="ミラー（すべて）" name="Dynamic Mirror"/>
+			</combo_box>
 			<spinner label="周辺環境" name="Probe Ambiance"/>
 			<spinner label="ニアクリップ" name="Probe Near Clip"/>
 			<text name="label physicsshapetype">
@@ -510,11 +481,27 @@
 			<spinner label="摩擦" name="Physics Friction"/>
 			<spinner label="密度（100㎏/㎥）" name="Physics Density"/>
 			<spinner label="復元" name="Physics Restitution"/>
+			<button name="copy_features_btn" tool_tip="機能パラメータをコピー"/>
+			<button name="paste_features_btn" tool_tip="機能パラメータをペースト"/>
+			<button name="pipette_features_btn" tool_tip="スポイトツールで機能パラメータをペースト"/>
+			<button name="copy_light_btn" tool_tip="ライトと反射プローブのパラメータをコピー"/>
+			<button name="paste_light_btn" tool_tip="ライトと反射プローブのパラメータをペースト"/>
+			<button name="pipette_light_btn" tool_tip="スポイトツールでライトと反射プローブのパラメータをペースト"/>
 		</panel>
 		<panel label="テクスチャ" name="Texture"/>
 		<panel label="中身" name="Contents">
-			<button label="新しいスクリプト" label_selected="新しいスクリプト" name="button new script"/>
+			<flyout_button label="新しいスクリプト" name="button new script" tool_tip="このオブジェクトに新しいスクリプトを作成します">
+				<flyout_button.item name="new_lsl_script" label="新規ＬＳＬスクリプト"/>
+				<flyout_button.item name="new_lua_script" label="新規SLuaスクリプト"/>
+			</flyout_button>
 			<button label="権限" name="button permissions"/>
+			<filter_editor label="フィルタテキストを入力" name="contents_filter"/>
+			<button name="button new notecard" label="新しいノートカード"/>
+			<button name="button publish" label="Script Studioで開く" label_selected="編集を終了" tool_tip="このオブジェクトをScript Studioのエクスプローラーで開きます"/>
+			<panel.string name="studio_label">Script Studioで開く</panel.string>
+			<panel.string name="studio_tooltip">このオブジェクトをScript Studioのエクスプローラーで開きます</panel.string>
+			<panel.string name="ide_label">IDEで開く</panel.string>
+			<panel.string name="ide_tooltip">WebSocket同期を通じて、このオブジェクトを外部エディターに公開します</panel.string>
 		</panel>
 	</tab_container>
 	<panel name="land info panel">
@@ -540,5 +527,17 @@
 		<button label="土地の購入" label_selected="土地の購入" name="button buy land"/>
 		<button label="土地の放棄" label_selected="土地の放棄" name="button abandon land"/>
 	</panel>
+	<floater.string name="link_number">
+		リンク数：
+	</floater.string>
+	<floater.string name="selected_faces">
+		面：
+	</floater.string>
+	<button name="prev_part_btn" tool_tip="前のリンク部分か面を選択します。"/>
+	<button name="next_part_btn" tool_tip="次のリンク部分か面を選択します。"/>
+	<check_box name="checkbox actual root" label="軸をルートとして編集"/>
+	<check_box name="checkbox select probes" label="反射プローブを選択する"/>
+	<text name="link_num_obj_count" tool_tip="このリンク数は正確でない可能性があります。"/>
+	<check_box name="checkbox selection" label="選択範囲の輪郭を表示"/>
 	<!-- end of tabs -->
 </floater>

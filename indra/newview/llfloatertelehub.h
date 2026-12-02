@@ -38,18 +38,20 @@ const S32 MAX_SPAWNPOINTS_PER_TELEHUB = 16;
 class LLFloaterTelehub final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterTelehub, LLFloater);
+
     LLFloaterTelehub(const LLSD& key);
     ~LLFloaterTelehub();
 
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& key);
+    bool postBuild() override;
+    void onOpen(const LLSD& key) override;
 
-    /*virtual*/ void draw();
+    void draw() override;
 
-    static BOOL renderBeacons();
+    static bool renderBeacons();
     static void addBeacons();
 
-    void refresh();
+    void refresh() override;
     void sendTelehubInfoRequest();
 
     void onClickConnect();

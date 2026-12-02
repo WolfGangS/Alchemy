@@ -51,13 +51,14 @@ class LLTextEditor :
     protected LLPreeditor
 {
 public:
+    AL_VIEW_TYPE(LLTextEditor, LLTextBase);
+
     struct Params : public LLInitParam::Block<Params, LLTextBase::Params>
     {
         Optional<std::string>   default_text;
         Optional<LLTextValidate::Validator, LLTextValidate::Validators> prevalidator;
 
-        Optional<bool>          embedded_items,
-                                ignore_tab,
+        Optional<bool>          ignore_tab,
                                 commit_on_focus_lost,
                                 show_context_menu,
                                 show_emoji_helper,
@@ -75,101 +76,97 @@ protected:
     LLTextEditor(const Params&);
     friend class LLUICtrlFactory;
 public:
-    //
-    // Constants
-    //
-    static const llwchar FIRST_EMBEDDED_CHAR = 0x100000;
-    static const llwchar LAST_EMBEDDED_CHAR =  0x10ffff;
-    static const S32 MAX_EMBEDDED_ITEMS = LAST_EMBEDDED_CHAR - FIRST_EMBEDDED_CHAR + 1;
-
     virtual ~LLTextEditor();
 
     typedef boost::signals2::signal<void (LLTextEditor* caller)> keystroke_signal_t;
 
     void    setKeystrokeCallback(const keystroke_signal_t::slot_type& callback);
 
-    void    setParseHighlights(BOOL parsing) {mParseHighlights=parsing;}
+    void    setParseHighlights(bool parsing) {mParseHighlights=parsing;}
 
     static S32      spacesPerTab();
 
-    void    insertEmoji(llwchar emoji);
-    void    handleEmojiCommit(llwchar emoji);
+    void    insertEmoji(const std::string& emoji);
+    void    handleEmojiCommit(const std::string& emoji);
+
+    void handleMentionCommit(std::string name_url);
 
     // mousehandler overrides
-    virtual BOOL    handleMouseDown(S32 x, S32 y, MASK mask);
-    virtual BOOL    handleMouseUp(S32 x, S32 y, MASK mask);
-    virtual BOOL    handleRightMouseDown(S32 x, S32 y, MASK mask);
-    virtual BOOL    handleHover(S32 x, S32 y, MASK mask);
-    virtual BOOL    handleDoubleClick(S32 x, S32 y, MASK mask );
-    virtual BOOL    handleMiddleMouseDown(S32 x,S32 y,MASK mask);
+    virtual bool    handleMouseDown(S32 x, S32 y, MASK mask) override;
+    virtual bool    handleMouseUp(S32 x, S32 y, MASK mask) override;
+    virtual bool    handleRightMouseDown(S32 x, S32 y, MASK mask) override;
+    virtual bool    handleHover(S32 x, S32 y, MASK mask) override;
+    virtual bool    handleDoubleClick(S32 x, S32 y, MASK mask ) override;
+    virtual bool    handleMiddleMouseDown(S32 x,S32 y,MASK mask) override;
 
-    virtual BOOL    handleKeyHere(KEY key, MASK mask );
-    virtual BOOL    handleUnicodeCharHere(llwchar uni_char);
+    virtual bool    handleKeyHere(KEY key, MASK mask ) override;
+    virtual bool    handleUnicodeCharHere(llwchar uni_char) override;
 
-    virtual void    onMouseCaptureLost();
+    virtual void    onMouseCaptureLost() override;
 
     // view overrides
-    virtual void    draw();
-    virtual void    onFocusReceived();
-    virtual void    onFocusLost();
-    virtual void    onCommit();
-    virtual void    setEnabled(BOOL enabled);
+    virtual void    draw() override;
+    virtual void    onFocusReceived() override;
+    virtual void    onFocusLost() override;
+    virtual void    onCommit() override;
+    virtual void    setEnabled(bool enabled) override;
 
     // uictrl overrides
-    virtual void    clear();
-    virtual void    setFocus( BOOL b );
-    virtual BOOL    isDirty() const;
+    virtual void    clear() override;
+    virtual void    setFocus( bool b ) override;
+    virtual bool    isDirty() const override;
 
     // LLEditMenuHandler interface
-    virtual void    undo();
-    virtual BOOL    canUndo() const;
-    virtual void    redo();
-    virtual BOOL    canRedo() const;
+    virtual void    undo() override;
+    virtual bool    canUndo() const override;
+    virtual void    redo() override;
+    virtual bool    canRedo() const override;
 
-    virtual void    cut();
-    virtual BOOL    canCut() const;
-    virtual void    copy();
-    virtual BOOL    canCopy() const;
-    virtual void    paste();
-    virtual BOOL    canPaste() const;
+    virtual void    cut() override;
+    virtual bool    canCut() const override;
+    virtual void    copy() override;
+    virtual bool    canCopy() const override;
+    virtual void    paste() override;
+    virtual bool    canPaste() const override;
 
     virtual void    updatePrimary();
     virtual void    copyPrimary();
     virtual void    pastePrimary();
-    virtual BOOL    canPastePrimary() const;
+    virtual bool    canPastePrimary() const;
 
-    virtual void    doDelete();
-    virtual BOOL    canDoDelete() const;
-    virtual void    selectAll();
-    virtual BOOL    canSelectAll()  const;
+    virtual void    doDelete() override;
+    virtual bool    canDoDelete() const override;
+    virtual void    selectAll() override;
+    virtual bool    canSelectAll()  const override;
+    virtual void    deselect() override;
 
     void            selectByCursorPosition(S32 prev_cursor_pos, S32 next_cursor_pos);
+    void            setSelectAllOnFocusReceived(bool b);
 
     virtual bool    canLoadOrSaveToFile();
 
 // [SL:KB] - Patch: UI-FloaterSearchReplace | Checked: 2010-10-29 (Catznip-2.3)
     std::string     getSelectionString() const;
-    bool            selectNext(const std::string& search_text_in, BOOL case_insensitive, BOOL wrap = TRUE, BOOL search_up = FALSE, BOOL keep_selection = FALSE);
-    BOOL            replaceText(const std::string& search_text, const std::string& replace_text, BOOL case_insensitive, BOOL wrap = TRUE, BOOL search_up = FALSE);
+    bool            selectNext(const std::string& search_text_in, bool case_insensitive, bool wrap = true, bool search_up = false, bool keep_selection = false);
+    bool            replaceText(const std::string& search_text, const std::string& replace_text, bool case_insensitive, bool wrap = true, bool search_up = false);
 // [/SL:KB]
-//  void            selectNext(const std::string& search_text_in, BOOL case_insensitive, BOOL wrap = TRUE);
-//  BOOL            replaceText(const std::string& search_text, const std::string& replace_text, BOOL case_insensitive, BOOL wrap = TRUE);
-    void            replaceTextAll(const std::string& search_text, const std::string& replace_text, BOOL case_insensitive);
+//  void            selectNext(const std::string& search_text_in, bool case_insensitive, bool wrap = true);
+//  bool            replaceText(const std::string& search_text, const std::string& replace_text, bool case_insensitive, bool wrap = true);
+    void            replaceTextAll(const std::string& search_text, const std::string& replace_text, bool case_insensitive);
 
     // Undo/redo stack
     void            blockUndo();
 
     // Text editing
     virtual void    makePristine();
-    BOOL            isPristine() const;
-    BOOL            allowsEmbeddedItems() const { return mAllowEmbeddedItems; }
+    bool            isPristine() const;
 
     // Autoreplace (formerly part of LLLineEditor)
-    typedef boost::function<void(S32&, S32&, LLWString&, S32&, const LLWString&)> autoreplace_callback_t;
+    typedef std::function<void(S32&, S32&, std::string&, S32&, const std::string&)> autoreplace_callback_t;
     autoreplace_callback_t mAutoreplaceCallback;
     void            setAutoreplaceCallback(autoreplace_callback_t cb) { mAutoreplaceCallback = cb; }
 
-    /*virtual*/ void    onSpellCheckPerformed();
+    /*virtual*/ void    onSpellCheckPerformed() override;
 
     //
     // Text manipulation
@@ -177,57 +174,46 @@ public:
 
     // inserts text at cursor
     void            insertText(const std::string &text);
-    void            insertText(LLWString &text);
+    void            insertText(std::string &text);
 
-    void            appendWidget(const LLInlineViewSegment::Params& params, const std::string& text, bool allow_undo);
+    void            appendWidget(const LLInlineViewSegment::Params& params, const std::string& text, bool allow_undo) override;
     // Non-undoable
-    void            setText(const LLStringExplicit &utf8str, const LLStyle::Params& input_params = LLStyle::Params());
+    void            setText(ALStringViewExplicit utf8str, const LLStyle::Params& input_params = LLStyle::defaultParams()) override;
 
 
     // Removes text from the end of document
     // Does not change highlight or cursor position.
-    void            removeTextFromEnd(S32 num_chars);
 
-    BOOL            tryToRevertToPristineState();
+    bool            tryToRevertToPristineState();
 
     void            setCursorAndScrollToEnd();
 
-    void            getCurrentLineAndColumn( S32* line, S32* col, BOOL include_wordwrap );
+    void            getCurrentLineAndColumn( S32* line, S32* col, bool include_wordwrap );
 
     // Hacky methods to make it into a word-wrapping, potentially scrolling,
     // read-only text box.
-    void            setCommitOnFocusLost(BOOL b)            { mCommitOnFocusLost = b; }
+    void            setCommitOnFocusLost(bool b)            { mCommitOnFocusLost = b; }
 
-    // Hack to handle Notecards
-    virtual BOOL    importBuffer(const char* buffer, S32 length );
-    virtual BOOL    exportBuffer(std::string& buffer );
-
-// [SL:KB] - Patch: Build-AssetRecovery | Checked: 2013-07-28 (Catznip-3.6)
-    // NOTE-Catznip: doesn't save embedded items, text only
-    bool            loadFromFile(const std::string& filename);
-    bool            writeToFile(const std::string& filename);
-// [/SL:KB]
-
-    const LLUUID&   getSourceID() const                     { return mSourceID; }
 
     const LLTextSegmentPtr  getPreviousSegment() const;
-    const LLTextSegmentPtr  getLastSegment() const;
     void            getSelectedSegments(segment_vec_t& segments) const;
 
     void            setShowContextMenu(bool show) { mShowContextMenu = show; }
     bool            getShowContextMenu() const { return mShowContextMenu; }
+    void            showContextMenu(S32 x, S32 y);
 
     void            showEmojiHelper();
+    void            hideEmojiHelper();
     void            setShowEmojiHelper(bool show);
-    bool            getShowEmojiHelper() const { return mShowEmojiHelper; }
+// [RLVa:KB]
+    void            setShowChatMentionPicker(bool show) { mShowChatMentionPicker = show; }
+// [/RLVa:KB]
+    void            setPassDelete(bool b) { mPassDelete = b; }
 
-    void            setPassDelete(BOOL b) { mPassDelete = b; }
+    std::string     getConvertedText() const;
 
 protected:
-    void            showContextMenu(S32 x, S32 y);
     void            drawPreeditMarker();
-
-    void            assignEmbedded(const std::string &s);
 
     void            removeCharOrTab();
 
@@ -235,23 +221,26 @@ protected:
     S32             indentLine( S32 pos, S32 spaces );
     void            unindentLineBeforeCloseBrace();
 
-    virtual BOOL    handleSpecialKey(const KEY key, const MASK mask);
-    BOOL            handleNavigationKey(const KEY key, const MASK mask);
-    BOOL            handleSelectionKey(const KEY key, const MASK mask);
-    BOOL            handleControlKey(const KEY key, const MASK mask);
+    virtual bool    handleSpecialKey(const KEY key, const MASK mask);
+    bool            handleNavigationKey(const KEY key, const MASK mask);
+    bool            handleSelectionKey(const KEY key, const MASK mask);
+    bool            handleControlKey(const KEY key, const MASK mask);
 
-    BOOL            selectionContainsLineBreaks();
-    void            deleteSelection(BOOL transient_operation);
+    bool            selectionContainsLineBreaks();
+    void            deleteSelection(bool transient_operation);
 
     S32             prevWordPos(S32 cursorPos) const;
     S32             nextWordPos(S32 cursorPos) const;
 
+    // How many characters precede doc_index on its own line. Tab stops are
+    // counted in characters, so the byte offset into the line is the wrong
+    // number the moment anything above ASCII shares the line with them.
+    S32             getLineColumnFromDocIndex(S32 doc_index, bool include_wordwrap = true) const;
+
     void            autoIndent();
 
-    void            findEmbeddedItemSegments(S32 start, S32 end);
     void            getSegmentsInRange(segment_vec_t& segments, S32 start, S32 end, bool include_partial) const;
 
-    virtual llwchar pasteEmbeddedItem(llwchar ext_char) { return ext_char; }
 
 
     // Here's the method that takes and applies text commands.
@@ -260,29 +249,31 @@ protected:
     // Undoable operations
     void            addChar(llwchar c); // at mCursorPos
     S32             addChar(S32 pos, llwchar wc);
-    void            addLineBreakChar(BOOL group_together = FALSE);
     S32             overwriteChar(S32 pos, llwchar wc);
+    void            addLineBreakChar(bool group_together = false);
     void            removeChar();
     S32             removeChar(S32 pos);
-    void            removeWord(bool prev);
-    S32             insert(S32 pos, const LLWString &wstr, bool group_with_next_op, LLTextSegmentPtr segment);
+    S32             insert(S32 pos, std::string_view utf8str, bool group_with_next_op, LLTextSegmentPtr segment);
     S32             remove(S32 pos, S32 length, bool group_with_next_op);
 
     void            tryToShowEmojiHelper();
+    void            tryToShowMentionHelper();
     void            focusLostHelper();
     void            updateAllowingLanguageInput();
-    BOOL            hasPreeditString() const;
+    bool            hasPreeditString() const;
 
     // Overrides LLPreeditor
-    virtual void    resetPreedit();
-    virtual void    updatePreedit(const LLWString &preedit_string,
-                        const segment_lengths_t &preedit_segment_lengths, const standouts_t &preedit_standouts, S32 caret_position);
-    virtual void    markAsPreedit(S32 position, S32 length);
-    virtual void    getPreeditRange(S32 *position, S32 *length) const;
-    virtual void    getSelectionRange(S32 *position, S32 *length) const;
-    virtual BOOL    getPreeditLocation(S32 query_offset, LLCoordGL *coord, LLRect *bounds, LLRect *control) const;
-    virtual S32     getPreeditFontSize() const;
-    virtual LLWString getPreeditString() const { return getWText(); }
+    virtual void    resetPreedit() override;
+    virtual void    updatePreedit(std::string_view preedit_string,
+                        const segment_lengths_t &preedit_segment_lengths, const standouts_t &preedit_standouts, S32 caret_position) override;
+    virtual void    markAsPreedit(S32 position, S32 length) override;
+    virtual void    getPreeditRange(S32 *position, S32 *length) const override;
+    virtual void    getSelectionRange(S32 *position, S32 *length) const override;
+    virtual bool    getPreeditLocation(S32 query_offset, LLCoordGL *coord, LLRect *bounds, LLRect *control) const override;
+    virtual S32     getPreeditFontSize() const override;
+    virtual const std::string& getPreeditStringUtf8() const override { return getText(); }
+
+    virtual bool    useFontBuffers() const { return getReadOnly(); }
     //
     // Protected data
     //
@@ -290,20 +281,17 @@ protected:
     // as possible behind protected accessor methods.
     //
 
-    // Use these to determine if a click on an embedded item is a drag or not.
-    S32             mMouseDownX;
-    S32             mMouseDownY;
-
-    LLWString           mPreeditWString;
-    LLWString           mPreeditOverwrittenWString;
+    std::string         mPreeditString;
+    std::string         mPreeditOverwrittenString;
     std::vector<S32>    mPreeditPositions;
-    std::vector<BOOL>   mPreeditStandouts;
+    LLPreeditor::standouts_t mPreeditStandouts;
 
 protected:
     LLUIColor           mDefaultColor;
 
     bool                mAutoIndent;
     bool                mParseOnTheFly;
+    bool                mShowChatMentionPicker;
 
     void                updateLinkSegments();
     void                keepSelectionOnReturn(bool keep) { mKeepSelectionOnReturn = keep; }
@@ -314,8 +302,8 @@ private:
     // Methods
     //
     void            pasteHelper(bool is_primary);
-    void            cleanStringForPaste(LLWString & clean_string);
-    void            pasteTextWithLinebreaks(LLWString & clean_string);
+    void            cleanStringForPaste(std::string& clean_string);
+    void            pasteTextWithLinebreaks(std::string& clean_string);
 
     void            onKeyStroke();
 
@@ -325,7 +313,7 @@ private:
     class TextCmdOverwriteChar;
     class TextCmdRemove;
 
-    BOOL            mBaseDocIsPristine;
+    bool            mBaseDocIsPristine;
     TextCmd*        mPristineCmd;
 
     TextCmd*        mLastCmd;
@@ -333,20 +321,16 @@ private:
     typedef std::deque<TextCmd*> undo_stack_t;
     undo_stack_t    mUndoStack;
 
-    BOOL            mTabsToNextField;       // if true, tab moves focus to next field, else inserts spaces
-    BOOL            mCommitOnFocusLost;
-    BOOL            mTakesFocus;
+    bool            mTabsToNextField;       // if true, tab moves focus to next field, else inserts spaces
+    bool            mCommitOnFocusLost;
 
-    BOOL            mAllowEmbeddedItems;
     bool            mShowContextMenu;
     bool            mShowEmojiHelper;
     bool            mEnableTooltipPaste;
     bool            mPassDelete;
     bool            mKeepSelectionOnReturn; // disabling of removing selected text after pressing of Enter
-
-    LLUUID          mSourceID;
-
-    LLCoordGL       mLastIMEPosition;       // Last position of the IME editor
+    bool            mSelectAllOnFocusReceived;
+    bool            mSelectedOnFocusReceived;
 
     keystroke_signal_t mKeystrokeSignal;
     LLTextValidate::Validator mPrevalidator;
@@ -357,7 +341,7 @@ private:
 // Build time optimization, generate once in .cpp file
 #ifndef LLTEXTEDITOR_CPP
 extern template class LLTextEditor* LLView::getChild<class LLTextEditor>(
-    std::string_view name, BOOL recurse) const;
+    std::string_view name, bool recurse) const;
 #endif
 
 #endif  // LL_TEXTEDITOR_H

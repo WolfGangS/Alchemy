@@ -34,6 +34,8 @@
 class LLFloaterGroupBulkBan final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterGroupBulkBan, LLFloater);
+
     virtual ~LLFloaterGroupBulkBan();
 
     static void showForGroup(const LLUUID& group_id, uuid_vec_t* agent_ids = NULL);

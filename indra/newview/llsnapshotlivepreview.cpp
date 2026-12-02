@@ -27,6 +27,7 @@
 
 #include "llviewerprecompiledheaders.h"
 
+#include "alcutoutimage.h"
 #include "llagent.h"
 #include "llagentbenefits.h"
 #include "llagentcamera.h"
@@ -42,12 +43,14 @@
 #include "llimagejpeg.h"
 #include "llimagepng.h"
 #include "llimagewebp.h"
+#include "llimageavif.h"
 #include "lllandmarkactions.h"
 #include "lllocalcliprect.h"
 #include "llresmgr.h"
 #include "llnotificationsutil.h"
 #include "llslurl.h"
 #include "llsnapshotlivepreview.h"
+#include "llviewercamera.h"
 #include "lltoolfocus.h"
 #include "llviewercontrol.h"
 #include "llviewermenufile.h"   // upload_new_resource()
@@ -55,21 +58,20 @@
 #include "llviewertexturelist.h"
 #include "llwindow.h"
 #include "llworld.h"
-#include <boost/filesystem.hpp>
 
-const F32 AUTO_SNAPSHOT_TIME_DELAY = 1.f;
+constexpr F32 AUTO_SNAPSHOT_TIME_DELAY = 1.f;
 
-F32 SHINE_TIME = 0.5f;
-F32 SHINE_WIDTH = 0.6f;
-F32 SHINE_OPACITY = 0.3f;
-F32 FALL_TIME = 0.6f;
-S32 BORDER_WIDTH = 6;
-S32 TOP_PANEL_HEIGHT = 30;
+constexpr F32 SHINE_TIME = 0.5f;
+constexpr F32 SHINE_WIDTH = 0.6f;
+constexpr F32 SHINE_OPACITY = 0.3f;
+constexpr F32 FALL_TIME = 0.6f;
+constexpr S32 BORDER_WIDTH = 6;
+constexpr S32 TOP_PANEL_HEIGHT = 30;
 
-const S32 MAX_TEXTURE_SIZE = 1024 ; //max upload texture size 1024 * 1024
+constexpr S32 MAX_TEXTURE_SIZE = 2048 ; //max upload texture size 2048 * 2048
 
 std::set<LLSnapshotLivePreview*> LLSnapshotLivePreview::sList;
-LLPointer<LLImageFormatted> LLSnapshotLivePreview::sSaveLocalImage = NULL;
+LLPointer<LLImageFormatted> LLSnapshotLivePreview::sSaveLocalImage = nullptr;
 
 LLSnapshotLivePreview::LLSnapshotLivePreview (const LLSnapshotLivePreview::Params& p)
     :   LLView(p),
@@ -80,24 +82,24 @@ LLSnapshotLivePreview::LLSnapshotLivePreview (const LLSnapshotLivePreview::Param
     mBigThumbnailImage(NULL) ,
     mThumbnailWidth(0),
     mThumbnailHeight(0),
-    mThumbnailSubsampled(FALSE),
+    mThumbnailSubsampled(false),
     mPreviewImageEncoded(NULL),
     mFormattedImage(NULL),
     mShineCountdown(0),
     mFlashAlpha(0.f),
-    mNeedsFlash(TRUE),
+    mNeedsFlash(true),
     mSnapshotQuality(gSavedSettings.getS32("SnapshotQuality")),
     mDataSize(0),
     mSnapshotType(LLSnapshotModel::SNAPSHOT_POSTCARD),
     mSnapshotFormat(LLSnapshotModel::ESnapshotFormat(gSavedSettings.getS32("SnapshotFormat"))),
-    mSnapshotUpToDate(FALSE),
+    mSnapshotUpToDate(false),
     mCameraPos(LLViewerCamera::getInstance()->getOrigin()),
     mCameraRot(LLViewerCamera::getInstance()->getQuaternion()),
-    mSnapshotActive(FALSE),
+    mSnapshotActive(false),
     mSnapshotBufferType(LLSnapshotModel::SNAPSHOT_TYPE_COLOR),
     mFilterName(""),
-    mAllowRenderUI(TRUE),
-    mAllowFullScreenPreview(TRUE),
+    mAllowRenderUI(true),
+    mAllowFullScreenPreview(true),
     mViewContainer(NULL)
 {
     setSnapshotQuality(gSavedSettings.getS32("SnapshotQuality"));
@@ -110,16 +112,16 @@ LLSnapshotLivePreview::LLSnapshotLivePreview (const LLSnapshotLivePreview::Param
     mWidth[1] = gViewerWindow->getWindowWidthRaw();
     mHeight[0] = gViewerWindow->getWindowHeightRaw();
     mHeight[1] = gViewerWindow->getWindowHeightRaw();
-    mImageScaled[0] = FALSE;
-    mImageScaled[1] = FALSE;
+    mImageScaled[0] = false;
+    mImageScaled[1] = false;
 
     mMaxImageSize = MAX_SNAPSHOT_IMAGE_SIZE ;
     mKeepAspectRatio = gSavedSettings.getBOOL("KeepAspectForSnapshot") ;
-    mThumbnailUpdateLock = FALSE ;
-    mThumbnailUpToDate   = FALSE ;
-    mBigThumbnailUpToDate = FALSE ;
+    mThumbnailUpdateLock = false ;
+    mThumbnailUpToDate   = false ;
+    mBigThumbnailUpToDate = false ;
 
-    mForceUpdateSnapshot = FALSE;
+    mForceUpdateSnapshot = false;
 }
 
 LLSnapshotLivePreview::~LLSnapshotLivePreview()
@@ -154,7 +156,54 @@ F32 LLSnapshotLivePreview::getImageAspect()
     return (mKeepAspectRatio ? ((F32)getRect().getWidth()) / ((F32)getRect().getHeight()) : ((F32)getWidth()) / ((F32)getHeight()));
 }
 
-void LLSnapshotLivePreview::updateSnapshot(BOOL new_snapshot, BOOL new_thumbnail, F32 delay)
+void LLSnapshotLivePreview::setCutout(const std::optional<ALSnapshotCutout>& cutout)
+{
+    if (cutout == mCutout)
+    {
+        return;
+    }
+
+    // A new fill or format, with the same subject drawn the same way, lays
+    // the cutout already drawn over the fill again; a render already waiting
+    // for something else still happens.
+    const bool relay_only = cutout && mCutout && cutout->drawsSameAs(*mCutout) && mCutoutResolved.notNull()
+        && (getSnapshotUpToDate() || mCutoutRelayOnly);
+    mCutout = cutout;
+    if (!relay_only)
+    {
+        // Nothing is known of a cutout until it is drawn.
+        mCutoutDrawn = true;
+    }
+
+    // A little later rather than now: a colour dragged across the fill's
+    // wheel is many changes a second, and each is laid down and encoded anew.
+    constexpr F32 CUTOUT_CHANGE_DELAY = 0.25f;
+    updateSnapshot(true, true, CUTOUT_CHANGE_DELAY);
+    mCutoutRelayOnly = relay_only;
+}
+
+bool LLSnapshotLivePreview::layCutoutOverFill()
+{
+    if (!mCutout || mCutoutResolved.isNull())
+    {
+        return false;
+    }
+
+    LLPointer<LLImageRaw> image;
+    {
+        LLImageDataSharedLock lock(mCutoutResolved);
+        image = new LLImageRaw(mCutoutResolved->getData(), mCutoutResolved->getWidth(), mCutoutResolved->getHeight(),
+                               mCutoutResolved->getComponents());
+    }
+    if (image->isBufferInvalid() || !ALCutoutImage::layOverFill(*image, mCutout->mFill, mCutout->mKeepAlpha))
+    {
+        return false;
+    }
+    mPreviewImage = image;
+    return true;
+}
+
+void LLSnapshotLivePreview::updateSnapshot(bool new_snapshot, bool new_thumbnail, F32 delay)
 {
     LL_DEBUGS("Snapshot") << "updateSnapshot: mSnapshotUpToDate = " << getSnapshotUpToDate() << LL_ENDL;
 
@@ -168,7 +217,10 @@ void LLSnapshotLivePreview::updateSnapshot(BOOL new_snapshot, BOOL new_thumbnail
             setSize(mWidth[old_image_index], mHeight[old_image_index]);
             mFallAnimTimer.start();
         }
-        mSnapshotUpToDate = FALSE;
+        mSnapshotUpToDate = false;
+        // A new snapshot is a render, unless setCutout says after this that
+        // only the fill or the format changed.
+        mCutoutRelayOnly = false;
 
         // Update snapshot source rect depending on whether we keep the aspect ratio.
         LLRect& rect = mImageRect[mCurImageIndex];
@@ -213,15 +265,15 @@ void LLSnapshotLivePreview::updateSnapshot(BOOL new_snapshot, BOOL new_thumbnail
     // Update thumbnail if requested.
     if (new_thumbnail)
     {
-        mThumbnailUpToDate = FALSE ;
-        mBigThumbnailUpToDate = FALSE;
+        mThumbnailUpToDate = false ;
+        mBigThumbnailUpToDate = false;
     }
 }
 
 // Return true if the quality has been changed, false otherwise
 bool LLSnapshotLivePreview::setSnapshotQuality(S32 quality, bool set_by_user)
 {
-    quality = llclamp(quality, 0, 100);
+    llclamp(quality, 0, 100);
     if (quality != mSnapshotQuality)
     {
         mSnapshotQuality = quality;
@@ -237,12 +289,11 @@ bool LLSnapshotLivePreview::setSnapshotQuality(S32 quality, bool set_by_user)
 
 void LLSnapshotLivePreview::drawPreviewRect(S32 offset_x, S32 offset_y, LLColor4 alpha_color)
 {
-    F32 line_width ;
-    glGetFloatv(GL_LINE_WIDTH, &line_width) ;
+    const F32 line_width = gGL.getLineWidth();
     gGL.setLineWidth(2.0f * line_width) ;
     LLColor4 color(0.0f, 0.0f, 0.0f, 1.0f) ;
     gl_rect_2d( mPreviewRect.mLeft + offset_x, mPreviewRect.mTop + offset_y,
-        mPreviewRect.mRight + offset_x, mPreviewRect.mBottom + offset_y, color, FALSE ) ;
+        mPreviewRect.mRight + offset_x, mPreviewRect.mBottom + offset_y, color, false ) ;
     gGL.setLineWidth(line_width) ;
 
     //draw four alpha rectangles to cover areas outside of the snapshot image
@@ -255,20 +306,20 @@ void LLSnapshotLivePreview::drawPreviewRect(S32 offset_x, S32 offset_y, LLColor4
             dwr = mThumbnailWidth - mPreviewRect.getWidth() - dwl ;
 
             gl_rect_2d(mPreviewRect.mLeft + offset_x - dwl, mPreviewRect.mTop + offset_y,
-                mPreviewRect.mLeft + offset_x, mPreviewRect.mBottom + offset_y, alpha_color, TRUE ) ;
+                mPreviewRect.mLeft + offset_x, mPreviewRect.mBottom + offset_y, alpha_color, true ) ;
             gl_rect_2d( mPreviewRect.mRight + offset_x, mPreviewRect.mTop + offset_y,
-                mPreviewRect.mRight + offset_x + dwr, mPreviewRect.mBottom + offset_y, alpha_color, TRUE ) ;
+                mPreviewRect.mRight + offset_x + dwr, mPreviewRect.mBottom + offset_y, alpha_color, true ) ;
         }
 
         if(mThumbnailHeight > mPreviewRect.getHeight())
         {
             S32 dh = (mThumbnailHeight - mPreviewRect.getHeight()) >> 1 ;
             gl_rect_2d(mPreviewRect.mLeft + offset_x - dwl, mPreviewRect.mBottom + offset_y ,
-                mPreviewRect.mRight + offset_x + dwr, mPreviewRect.mBottom + offset_y - dh, alpha_color, TRUE ) ;
+                mPreviewRect.mRight + offset_x + dwr, mPreviewRect.mBottom + offset_y - dh, alpha_color, true ) ;
 
             dh = mThumbnailHeight - mPreviewRect.getHeight() - dh ;
             gl_rect_2d( mPreviewRect.mLeft + offset_x - dwl, mPreviewRect.mTop + offset_y + dh,
-                mPreviewRect.mRight + offset_x + dwr, mPreviewRect.mTop + offset_y, alpha_color, TRUE ) ;
+                mPreviewRect.mRight + offset_x + dwr, mPreviewRect.mTop + offset_y, alpha_color, true ) ;
         }
     }
 }
@@ -276,8 +327,7 @@ void LLSnapshotLivePreview::drawPreviewRect(S32 offset_x, S32 offset_y, LLColor4
 //called when the frame is frozen.
 void LLSnapshotLivePreview::draw()
 {
-    LLViewerTexture* currentImage = getCurrentImage();
-    if (currentImage &&
+    if (getCurrentImage() &&
         mPreviewImageEncoded.notNull() &&
         getSnapshotUpToDate())
     {
@@ -288,28 +338,37 @@ void LLSnapshotLivePreview::draw()
         shadow_rect.stretch(BORDER_WIDTH);
         gl_drop_shadow(shadow_rect.mLeft, shadow_rect.mTop, shadow_rect.mRight, shadow_rect.mBottom, LLColor4(0.f, 0.f, 0.f, mNeedsFlash ? 0.f :0.5f), 10);
 
+        if (hasCutout())
+        {
+            // What a cutout leaves empty reads as empty, as the floater's
+            // thumbnail shows it, rather than as the frozen world behind it.
+            const S32 image_bottom = rect.mBottom + TOP_PANEL_HEIGHT;
+            gl_rect_2d_checkerboard(LLRect(rect.mLeft, image_bottom + rect.getHeight(), rect.mRight, image_bottom));
+        }
+
         LLColor4 image_color(1.f, 1.f, 1.f, 1.f);
         gGL.color4fv(image_color.mV);
-        gGL.getTexUnit(0)->bind(currentImage);
+        gGL.getTextureSlot(0)->bindSampled(getCurrentImage(), ALSamplers::AnisoClamp);
         // calculate UV scale
-        F32 uv_width = isImageScaled() ? 1.f : llmin((F32)getWidth() / (F32)currentImage->getWidth(), 1.f);
-        F32 uv_height = isImageScaled() ? 1.f : llmin((F32)getHeight() / (F32)currentImage->getHeight(), 1.f);
+        F32 uv_width = isImageScaled() ? 1.f : llmin((F32)getWidth() / (F32)getCurrentImage()->getWidth(), 1.f);
+        F32 uv_height = isImageScaled() ? 1.f : llmin((F32)getHeight() / (F32)getCurrentImage()->getHeight(), 1.f);
         gGL.pushMatrix();
         {
             gGL.translatef((F32)rect.mLeft, (F32)rect.mBottom + TOP_PANEL_HEIGHT, 0.f);
             gGL.begin(LLRender::TRIANGLES);
             {
+                gGL.texCoord2f(uv_width, uv_height);
+                gGL.vertex2i(rect.getWidth(), rect.getHeight());
+
                 gGL.texCoord2f(0.f, uv_height);
-                gGL.vertex2i(0, rect.getHeight() );
+                gGL.vertex2i(0, rect.getHeight());
 
                 gGL.texCoord2f(0.f, 0.f);
                 gGL.vertex2i(0, 0);
 
-                gGL.texCoord2f(uv_width, uv_height);
-                gGL.vertex2i(rect.getWidth(), rect.getHeight() );
 
                 gGL.texCoord2f(uv_width, uv_height);
-                gGL.vertex2i(rect.getWidth(), rect.getHeight() );
+                gGL.vertex2i(rect.getWidth(), rect.getHeight());
 
                 gGL.texCoord2f(0.f, 0.f);
                 gGL.vertex2i(0, 0);
@@ -327,16 +386,16 @@ void LLSnapshotLivePreview::draw()
         {
             if (mFlashAlpha < 1.f)
             {
-                mFlashAlpha = ll_lerp(mFlashAlpha, 1.f, LLCriticalDamp::getInterpolant(0.02f));
+                mFlashAlpha = lerp(mFlashAlpha, 1.f, LLCriticalDamp::getInterpolant(0.02f));
             }
             else
             {
-                mNeedsFlash = FALSE;
+                mNeedsFlash = false;
             }
         }
         else
         {
-            mFlashAlpha = ll_lerp(mFlashAlpha, 0.f, LLCriticalDamp::getInterpolant(0.15f));
+            mFlashAlpha = lerp(mFlashAlpha, 0.f, LLCriticalDamp::getInterpolant(0.15f));
         }
 
         // Draw shining animation if appropriate.
@@ -364,18 +423,28 @@ void LLSnapshotLivePreview::draw()
                 S32 y1 = 0;
                 S32 y2 = gViewerWindow->getWindowHeightScaled() + TOP_PANEL_HEIGHT;
 
-                gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-                gGL.begin(LLRender::TRIANGLE_STRIP);
+                gGL.getTextureSlot(0)->unbind();
+                gGL.begin(LLRender::TRIANGLES);
                 {
                     gGL.color4f(1.f, 1.f, 1.f, 0.f);
+                    gGL.vertex2i(x1, y1);
                     gGL.vertex2i(x1 + gViewerWindow->getWindowWidthScaled(), y2);
+                    gGL.color4f(1.f, 1.f, 1.f, SHINE_OPACITY);
+                    gGL.vertex2i(x2 + gViewerWindow->getWindowWidthScaled(), y2);
+
+                    gGL.color4f(1.f, 1.f, 1.f, 0.f);
                     gGL.vertex2i(x1, y1);
                     gGL.color4f(1.f, 1.f, 1.f, SHINE_OPACITY);
                     gGL.vertex2i(x2 + gViewerWindow->getWindowWidthScaled(), y2);
                     gGL.vertex2i(x2, y1);
 
                     gGL.color4f(1.f, 1.f, 1.f, SHINE_OPACITY);
+                    gGL.vertex2i(x2, y1);
                     gGL.vertex2i(x2 + gViewerWindow->getWindowWidthScaled(), y2);
+                    gGL.color4f(1.f, 1.f, 1.f, 0.f);
+                    gGL.vertex2i(x3 + gViewerWindow->getWindowWidthScaled(), y2);
+
+                    gGL.color4f(1.f, 1.f, 1.f, SHINE_OPACITY);
                     gGL.vertex2i(x2, y1);
                     gGL.color4f(1.f, 1.f, 1.f, 0.f);
                     gGL.vertex2i(x3 + gViewerWindow->getWindowWidthScaled(), y2);
@@ -403,10 +472,10 @@ void LLSnapshotLivePreview::draw()
             F32 alpha = clamp_rescale(fall_interp, 0.f, 1.f, 0.8f, 0.4f);
             LLColor4 image_color(1.f, 1.f, 1.f, alpha);
             gGL.color4fv(image_color.mV);
-            gGL.getTexUnit(0)->bind(mViewerImage[old_image_index]);
+            gGL.getTextureSlot(0)->bindSampled(mViewerImage[old_image_index], ALSamplers::AnisoClamp);
             // calculate UV scale
             // *FIX get this to work with old image
-            BOOL rescale = !mImageScaled[old_image_index] && mViewerImage[mCurImageIndex].notNull();
+            bool rescale = !mImageScaled[old_image_index] && mViewerImage[mCurImageIndex].notNull();
             F32 uv_width = rescale ? llmin((F32)mWidth[old_image_index] / (F32)mViewerImage[mCurImageIndex]->getWidth(), 1.f) : 1.f;
             F32 uv_height = rescale ? llmin((F32)mHeight[old_image_index] / (F32)mViewerImage[mCurImageIndex]->getHeight(), 1.f) : 1.f;
             gGL.pushMatrix();
@@ -414,19 +483,25 @@ void LLSnapshotLivePreview::draw()
                 LLRect& rect = mImageRect[old_image_index];
                 gGL.translatef((F32)rect.mLeft, (F32)rect.mBottom - ll_round(getRect().getHeight() * 2.f * (fall_interp * fall_interp)), 0.f);
                 gGL.rotatef(-45.f * fall_interp, 0.f, 0.f, 1.f);
-                gGL.begin(LLRender::TRIANGLE_STRIP);
+                gGL.begin(LLRender::TRIANGLES);
                 {
                     gGL.texCoord2f(uv_width, uv_height);
-                    gGL.vertex2i(rect.getWidth(), rect.getHeight() );
+                    gGL.vertex2i(rect.getWidth(), rect.getHeight());
 
                     gGL.texCoord2f(0.f, uv_height);
-                    gGL.vertex2i(0, rect.getHeight() );
-
-                    gGL.texCoord2f(uv_width, 0.f);
-                    gGL.vertex2i(rect.getWidth(), 0);
+                    gGL.vertex2i(0, rect.getHeight());
 
                     gGL.texCoord2f(0.f, 0.f);
                     gGL.vertex2i(0, 0);
+
+                    gGL.texCoord2f(uv_width, uv_height);
+                    gGL.vertex2i(rect.getWidth(), rect.getHeight());
+
+                    gGL.texCoord2f(0.f, 0.f);
+                    gGL.vertex2i(0, 0);
+
+                    gGL.texCoord2f(uv_width, 0.f);
+                    gGL.vertex2i(rect.getWidth(), 0);
                 }
                 gGL.end();
             }
@@ -436,7 +511,7 @@ void LLSnapshotLivePreview::draw()
 }
 
 /*virtual*/
-void LLSnapshotLivePreview::reshape(S32 width, S32 height, BOOL called_from_parent)
+void LLSnapshotLivePreview::reshape(S32 width, S32 height, bool called_from_parent)
 {
     LLRect old_rect = getRect();
     LLView::reshape(width, height, called_from_parent);
@@ -447,21 +522,22 @@ void LLSnapshotLivePreview::reshape(S32 width, S32 height, BOOL called_from_pare
         {
             // We usually resize only on window reshape, so give it a chance to redraw, assign delay
             updateSnapshot(
-                TRUE, // new snapshot is needed
-                FALSE, // thumbnail will be updated either way.
+                true, // new snapshot is needed
+                false, // thumbnail will be updated either way.
                 AUTO_SNAPSHOT_TIME_DELAY); // shutter delay.
         }
     }
 }
 
-BOOL LLSnapshotLivePreview::setThumbnailImageSize()
+bool LLSnapshotLivePreview::setThumbnailImageSize()
 {
     if (getWidth() < 10 || getHeight() < 10)
     {
-        return FALSE ;
+        return false ;
     }
-    S32 width  = (mThumbnailSubsampled ? mPreviewImage->getWidth()  : gViewerWindow->getWindowWidthRaw());
-    S32 height = (mThumbnailSubsampled ? mPreviewImage->getHeight() : gViewerWindow->getWindowHeightRaw()) ;
+    const bool from_preview = thumbnailScaledFromPreview();
+    S32 width  = (from_preview ? mPreviewImage->getWidth()  : gViewerWindow->getWindowWidthRaw());
+    S32 height = (from_preview ? mPreviewImage->getHeight() : gViewerWindow->getWindowHeightRaw()) ;
 
     F32 aspect_ratio = ((F32)width) / ((F32)height);
 
@@ -482,9 +558,12 @@ BOOL LLSnapshotLivePreview::setThumbnailImageSize()
         mThumbnailWidth = ll_round((F32)max_height * aspect_ratio);
     }
 
-    if (mThumbnailWidth > width || mThumbnailHeight > height)
+    // A screen grab can be no bigger than the window, so a window smaller than
+    // the thumbnail skips updating it. One made from the preview is scaled,
+    // and a small preview -- a 128x128 texture -- is scaled up.
+    if (!from_preview && (mThumbnailWidth > width || mThumbnailHeight > height))
     {
-        return FALSE ;//if the window is too small, ignore thumbnail updating.
+        return false ;//if the window is too small, ignore thumbnail updating.
     }
 
     S32 left = 0 , top = mThumbnailHeight, right = mThumbnailWidth, bottom = 0 ;
@@ -508,10 +587,22 @@ BOOL LLSnapshotLivePreview::setThumbnailImageSize()
     }
     mPreviewRect.set(left - 1, top + 1, right + 1, bottom - 1) ;
 
-    return TRUE ;
+    return true ;
 }
 
-void LLSnapshotLivePreview::generateThumbnailImage(BOOL force_update)
+bool LLSnapshotLivePreview::thumbnailScaledFromPreview() const
+{
+    // A cutout's thumbnail is the cutout made smaller, not a render of its
+    // own: that would reallocate every screen buffer a second time for the
+    // same frame. Its shape is the cutout's, then, not the window's -- a
+    // square texture's preview drawn to the window's shape is stretched.
+    // Not before a cutout has been drawn, though: a preview made but never
+    // filled, by a cutout that failed, is 0x0 and has no shape to take.
+    return mThumbnailSubsampled
+        || (mCutout && mPreviewImage.notNull() && mPreviewImage->getWidth() > 0 && mPreviewImage->getHeight() > 0);
+}
+
+void LLSnapshotLivePreview::generateThumbnailImage(bool force_update)
 {
     if(mThumbnailUpdateLock) //in the process of updating
     {
@@ -527,17 +618,17 @@ void LLSnapshotLivePreview::generateThumbnailImage(BOOL force_update)
     }
 
     ////lock updating
-    mThumbnailUpdateLock = TRUE ;
+    mThumbnailUpdateLock = true ;
 
     if(!setThumbnailImageSize())
     {
-        mThumbnailUpdateLock = FALSE ;
-        mThumbnailUpToDate = TRUE ;
+        mThumbnailUpdateLock = false ;
+        mThumbnailUpToDate = true ;
         return ;
     }
 
     // Invalidate the big thumbnail when we regenerate the small one
-    mBigThumbnailUpToDate = FALSE;
+    mBigThumbnailUpToDate = false;
 
     if(mThumbnailImage)
     {
@@ -546,15 +637,16 @@ void LLSnapshotLivePreview::generateThumbnailImage(BOOL force_update)
 
     LLPointer<LLImageRaw> raw = new LLImageRaw;
 
-    if (mThumbnailSubsampled)
+    if (thumbnailScaledFromPreview())
     {
         // The thumbnail is be a subsampled version of the preview (used in SL Share previews, i.e. Flickr, Twitter)
         raw->resize( mPreviewImage->getWidth(),
                      mPreviewImage->getHeight(),
                      mPreviewImage->getComponents());
         raw->copy(mPreviewImage);
-        // Scale to the thumbnail size
-        if (!raw->scale(mThumbnailWidth, mThumbnailHeight))
+        // Scale to the thumbnail size. Straight alpha, as a cutout's is, is
+        // scaled without averaging what its empty texels hold into its edges.
+        if (!ALCutoutImage::scaleStraightAlpha(*raw, mThumbnailWidth, mThumbnailHeight))
         {
             raw = NULL ;
         }
@@ -566,7 +658,7 @@ void LLSnapshotLivePreview::generateThumbnailImage(BOOL force_update)
                                          mThumbnailWidth, mThumbnailHeight,
                                          mAllowRenderUI && gSavedSettings.getBOOL("RenderUIInSnapshot"),
                                          gSavedSettings.getBOOL("RenderHUDInSnapshot"),
-                                         FALSE,
+                                         false,
                                          gSavedSettings.getBOOL("RenderSnapshotNoPost"),
                                          mSnapshotBufferType) )
         {
@@ -593,12 +685,12 @@ void LLSnapshotLivePreview::generateThumbnailImage(BOOL force_update)
         }
         // Scale to a power of 2 so it can be mapped to a texture
         raw->expandToPowerOfTwo();
-        mThumbnailImage = LLViewerTextureManager::getLocalTexture(raw.get(), FALSE);
-        mThumbnailUpToDate = TRUE ;
+        mThumbnailImage = LLViewerTextureManager::getLocalTexture(raw.get(), false);
+        mThumbnailUpToDate = true ;
     }
 
     //unlock updating
-    mThumbnailUpdateLock = FALSE ;
+    mThumbnailUpdateLock = false ;
 }
 
 LLViewerTexture* LLSnapshotLivePreview::getBigThumbnailImage()
@@ -641,69 +733,73 @@ LLViewerTexture* LLSnapshotLivePreview::getBigThumbnailImage()
         }
         // Scale to a power of 2 so it can be mapped to a texture
         raw->expandToPowerOfTwo();
-        mBigThumbnailImage = LLViewerTextureManager::getLocalTexture(raw.get(), FALSE);
-        mBigThumbnailUpToDate = TRUE ;
+        mBigThumbnailImage = LLViewerTextureManager::getLocalTexture(raw.get(), false);
+        mBigThumbnailUpToDate = true ;
     }
 
     return mBigThumbnailImage ;
 }
 
 // Called often. Checks whether it's time to grab a new snapshot and if so, does it.
-// Returns TRUE if new snapshot generated, FALSE otherwise.
+// Returns true if new snapshot generated, false otherwise.
 //static
-BOOL LLSnapshotLivePreview::onIdle( void* snapshot_preview )
+bool LLSnapshotLivePreview::onIdle( void* snapshot_preview )
 {
-    BOOL success = FALSE;
     LLSnapshotLivePreview* previewp = (LLSnapshotLivePreview*)snapshot_preview;
     if (previewp->getWidth() == 0 || previewp->getHeight() == 0)
     {
         LL_WARNS("Snapshot") << "Incorrect dimensions: " << previewp->getWidth() << "x" << previewp->getHeight() << LL_ENDL;
-        return success;
+        return false;
     }
 
     if (previewp->mSnapshotDelayTimer.getStarted()) // Wait for a snapshot delay timer
     {
         if (!previewp->mSnapshotDelayTimer.hasExpired())
         {
-            return success;
+            return false;
         }
         previewp->mSnapshotDelayTimer.stop();
     }
 
     if (LLToolCamera::getInstance()->hasMouseCapture()) // Hide full-screen preview while camming, either don't take snapshots while ALT-zoom active
     {
-        previewp->setVisible(FALSE);
-        return success;
+        previewp->setVisible(false);
+        return false;
     }
+
+    static LLCachedControl<bool> auto_snapshot(gSavedSettings, "AutoSnapshot", false);
+    static LLCachedControl<bool> freeze_time(gSavedSettings, "FreezeTime", false);
+    static LLCachedControl<bool> use_freeze_frame(gSavedSettings, "UseFreezeFrame", false);
+    static LLCachedControl<bool> render_ui(gSavedSettings, "RenderUIInSnapshot", false);
+    static LLCachedControl<bool> render_balance(gSavedSettings, "RenderBalanceInSnapshot", false);
+    static LLCachedControl<bool> render_hud(gSavedSettings, "RenderHUDInSnapshot", false);
+    static LLCachedControl<bool> render_no_post(gSavedSettings, "RenderSnapshotNoPost", false);
 
     // If we're in freeze-frame and/or auto update mode and camera has moved, update snapshot.
     LLVector3 new_camera_pos = LLViewerCamera::getInstance()->getOrigin();
     LLQuaternion new_camera_rot = LLViewerCamera::getInstance()->getQuaternion();
     if (previewp->mForceUpdateSnapshot ||
-        (((ALControlCache::AutoSnapshot && LLView::isAvailable(previewp->mViewContainer)) ||
-        (LLPipeline::FreezeTime && previewp->mAllowFullScreenPreview)) &&
+        (((auto_snapshot && LLView::isAvailable(previewp->mViewContainer)) ||
+        (freeze_time && previewp->mAllowFullScreenPreview)) &&
         (new_camera_pos != previewp->mCameraPos || dot(new_camera_rot, previewp->mCameraRot) < 0.995f)))
     {
         previewp->mCameraPos = new_camera_pos;
         previewp->mCameraRot = new_camera_rot;
         // request a new snapshot whenever the camera moves, with a time delay
-        BOOL new_snapshot = ALControlCache::AutoSnapshot || previewp->mForceUpdateSnapshot;
+        bool new_snapshot = auto_snapshot || previewp->mForceUpdateSnapshot;
         LL_DEBUGS("Snapshot") << "camera moved, updating thumbnail" << LL_ENDL;
         previewp->updateSnapshot(
             new_snapshot, // whether a new snapshot is needed or merely invalidate the existing one
-            FALSE, // or if 1st arg is false, whether to produce a new thumbnail image.
+            false, // or if 1st arg is false, whether to produce a new thumbnail image.
             new_snapshot ? AUTO_SNAPSHOT_TIME_DELAY : 0.f); // shutter delay if 1st arg is true.
-        previewp->mForceUpdateSnapshot = FALSE;
+        previewp->mForceUpdateSnapshot = false;
     }
 
     if (previewp->getSnapshotUpToDate() && previewp->getThumbnailUpToDate())
     {
-        return success;
+        return false;
     }
 
-    auto last_image = previewp->mFormattedImage;
-    auto last_preview = previewp->mPreviewImage;
-    auto last_preview_encoded = previewp->mPreviewImageEncoded;
     // time to produce a snapshot
     if(!previewp->getSnapshotUpToDate())
     {
@@ -713,28 +809,58 @@ BOOL LLSnapshotLivePreview::onIdle( void* snapshot_preview )
             previewp->mPreviewImage = new LLImageRaw;
         }
 
-        previewp->mSnapshotActive = TRUE;
+        // Only the cutout's fill or format changed: the cutout already drawn
+        // is laid down again, and nothing is rendered.
+        bool produced = false;
+        if (previewp->mCutoutRelayOnly)
+        {
+            previewp->mCutoutRelayOnly = false;
+            previewp->setImageScaled(false);
+            produced = previewp->layCutoutOverFill();
+        }
 
-        previewp->setVisible(FALSE);
-        previewp->setEnabled(FALSE);
+        if (!produced)
+        {
+            previewp->mSnapshotActive = true;
 
-        previewp->getWindow()->incBusyCount();
-        previewp->setImageScaled(FALSE);
+            previewp->setVisible(false);
+            previewp->setEnabled(false);
 
-        // grab the raw image
-        success = gViewerWindow->rawSnapshot(
+            previewp->getWindow()->incBusyCount();
+            previewp->setImageScaled(false);
+
+            // A render replaces the cutout last drawn, whatever it draws.
+            previewp->mCutoutResolved = nullptr;
+
+            // grab the raw image
+            produced = gViewerWindow->rawSnapshot(
                 previewp->mPreviewImage,
                 previewp->getWidth(),
                 previewp->getHeight(),
                 previewp->mKeepAspectRatio,//gSavedSettings.getBOOL("KeepAspectForSnapshot"),
                 previewp->getSnapshotType() == LLSnapshotModel::SNAPSHOT_TEXTURE,
-                previewp->mAllowRenderUI && gSavedSettings.getBOOL("RenderUIInSnapshot"),
-                gSavedSettings.getBOOL("RenderHUDInSnapshot"),
-                FALSE,
-                gSavedSettings.getBOOL("RenderSnapshotNoPost"),
+                previewp->mAllowRenderUI && render_ui,
+                render_hud,
+                false,
+                render_no_post,
+                render_balance,
                 previewp->mSnapshotBufferType,
-                previewp->getMaxImageSize());
-        if (success)
+                previewp->getMaxImageSize(),
+                previewp->mCutout ? &*previewp->mCutout : nullptr,
+                &previewp->mCutoutDrawn);
+
+            if (produced && previewp->mCutout)
+            {
+                // A cutout comes back resolved and not yet over its fill. It is
+                // kept that way, and the preview is a copy laid over the fill.
+                previewp->mCutoutResolved = previewp->mPreviewImage;
+                produced = previewp->layCutoutOverFill();
+            }
+
+            previewp->getWindow()->decBusyCount();
+        }
+
+        if (produced)
         {
             // Invalidate/delete any existing encoded image
             previewp->mPreviewImageEncoded = NULL;
@@ -744,54 +870,43 @@ BOOL LLSnapshotLivePreview::onIdle( void* snapshot_preview )
             previewp->estimateDataSize();
 
             // Full size preview is set: get the decoded image result and save it for animation
-            if (gSavedSettings.getBOOL("UseFreezeFrame") && previewp->mAllowFullScreenPreview)
+            if (use_freeze_frame && previewp->mAllowFullScreenPreview)
             {
                 previewp->prepareFreezeFrame();
             }
 
             // The snapshot is updated now...
-            previewp->mSnapshotUpToDate = TRUE;
+            previewp->mSnapshotUpToDate = true;
 
             // We need to update the thumbnail though
             previewp->setThumbnailImageSize();
-
-            previewp->generateThumbnailImage(TRUE) ;
-            previewp->getWindow()->decBusyCount();
-            previewp->setVisible(gSavedSettings.getBOOL("UseFreezeFrame") && previewp->mAllowFullScreenPreview); // only show fullscreen preview when in freeze frame mode
-            previewp->mSnapshotActive = FALSE;
-            LL_DEBUGS("Snapshot") << "done creating snapshot" << LL_ENDL;
+            previewp->generateThumbnailImage(true) ;
         }
-        else
-        {
-            LL_WARNS() << "Failed creating snapshot" << LL_ENDL;
-            previewp->mSnapshotDelayTimer.stop();
-
-            // previewp->setVisible(gSavedSettings.getBOOL("UseFreezeFrame") && previewp->mAllowFullScreenPreview); // only show fullscreen preview when in freeze frame mode
-            // Restore the old data
-            previewp->mSnapshotActive = FALSE;
-            previewp->mThumbnailUpdateLock = FALSE;
-            previewp->mSnapshotUpToDate = TRUE;
-            previewp->mThumbnailUpToDate = TRUE;
-            previewp->mFormattedImage = last_image;
-            previewp->mPreviewImageEncoded = last_preview;
-            previewp->mPreviewImageEncoded = last_preview_encoded;
-            previewp->generateThumbnailImage(FALSE);
-            previewp->getWindow()->decBusyCount();
-        }
+        previewp->setVisible(use_freeze_frame && previewp->mAllowFullScreenPreview); // only show fullscreen preview when in freeze frame mode
+        previewp->mSnapshotActive = false;
+        LL_DEBUGS("Snapshot") << "done creating snapshot" << LL_ENDL;
     }
+
+    if (!previewp->getThumbnailUpToDate())
+    {
+        previewp->generateThumbnailImage() ;
+    }
+
     // Tell the floater container that the snapshot is updated now
     if (previewp->mViewContainer)
     {
         previewp->mViewContainer->notify(LLSD().with("snapshot-updated", true));
     }
 
-    return success;
+    return true;
 }
 
 void LLSnapshotLivePreview::prepareFreezeFrame()
 {
     // Get the decoded version of the formatted image
     getEncodedImage();
+
+    LLImageDataSharedLock lock(mPreviewImageEncoded);
 
     // We need to scale that a bit for display...
     LLPointer<LLImageRaw> scaled = new LLImageRaw(
@@ -807,20 +922,23 @@ void LLSnapshotLivePreview::prepareFreezeFrame()
         {
             // go ahead and shrink image to appropriate power of 2 for display
             scaled->biasedScaleToPowerOfTwo(1024);
-            setImageScaled(TRUE);
+            setImageScaled(true);
         }
         else
         {
             // expand image but keep original image data intact
-            scaled->expandToPowerOfTwo(1024, FALSE);
+            scaled->expandToPowerOfTwo(1024, false);
         }
 
-        mViewerImage[mCurImageIndex] = LLViewerTextureManager::getLocalTexture(scaled.get(), FALSE);
+        mViewerImage[mCurImageIndex] = LLViewerTextureManager::getLocalTexture(scaled.get(), false);
         LLPointer<LLViewerTexture> curr_preview_image = mViewerImage[mCurImageIndex];
-        gGL.getTexUnit(0)->bind(curr_preview_image);
-        curr_preview_image->setFilteringOption(getSnapshotType() == LLSnapshotModel::SNAPSHOT_TEXTURE ? LLTexUnit::TFO_ANISOTROPIC : LLTexUnit::TFO_POINT);
-        curr_preview_image->setAddressMode(LLTexUnit::TAM_CLAMP);
+        // Named at the bind instead of written onto the image: this is a per-preview
+        // choice, and the texture may be shown elsewhere.
+        const ALSampler preview_sampler =
+            (getSnapshotType() == LLSnapshotModel::SNAPSHOT_TEXTURE) ? ALSamplers::AnisoClamp
+                                                                    : ALSamplers::PointClamp;
 
+        gGL.getTextureSlot(0)->bindSampled(curr_preview_image, preview_sampler);
 
         if (gSavedSettings.getBOOL("UseFreezeFrame") && mAllowFullScreenPreview)
         {
@@ -852,6 +970,8 @@ LLPointer<LLImageRaw> LLSnapshotLivePreview::getEncodedImage()
 {
     if (!mPreviewImageEncoded)
     {
+        LLImageDataSharedLock lock(mPreviewImage);
+
         mPreviewImageEncoded = new LLImageRaw;
 
         mPreviewImageEncoded->resize(
@@ -872,7 +992,7 @@ LLPointer<LLImageRaw> LLSnapshotLivePreview::getEncodedImage()
                                                           mPreviewImage->getComponents());
             // Scale it as required by J2C
             scaled->biasedScaleToPowerOfTwo(MAX_TEXTURE_SIZE);
-            setImageScaled(TRUE);
+            setImageScaled(true);
             // Compress to J2C
             if (formatted->encode(scaled, 0.f))
             {
@@ -885,7 +1005,9 @@ LLPointer<LLImageRaw> LLSnapshotLivePreview::getEncodedImage()
         else
         {
             // Update mFormattedImage if necessary
-            getFormattedImage();
+            lock.unlock();
+            getFormattedImage(); // will apply filters to mPreviewImage with a lock
+            lock.lock();
             if (getSnapshotFormat() == LLSnapshotModel::SNAPSHOT_FORMAT_BMP)
             {
                 // BMP hack : copy instead of decode otherwise decode will crash.
@@ -927,13 +1049,19 @@ void LLSnapshotLivePreview::estimateDataSize()
                 break;
             case LLSnapshotModel::SNAPSHOT_FORMAT_JPEG:
                 // Observed from JPG compression tests
-                ratio = (110 - mSnapshotQuality) / 2;
+                ratio = (F32)(110 - mSnapshotQuality) / 2.f;
                 break;
             case LLSnapshotModel::SNAPSHOT_FORMAT_BMP:
                 ratio = 1.0;    // No compression with BMP
                 break;
             case LLSnapshotModel::SNAPSHOT_FORMAT_WEBP:
                 ratio = 4.0;    // Average observed WebP compression ratio
+                break;
+            case LLSnapshotModel::SNAPSHOT_FORMAT_AVIF:
+                ratio = 8.0;    // Lossy AVIF compresses substantially better
+                break;
+            case LLSnapshotModel::SNAPSHOT_FORMAT_AVIF_LOSSLESS:
+                ratio = 3.0;    // Lossless AVIF, roughly PNG-class sizes
                 break;
         }
     }
@@ -963,21 +1091,7 @@ LLPointer<LLImageFormatted> LLSnapshotLivePreview::getFormattedImage()
         LLSnapshotModel::ESnapshotFormat format = getSnapshotFormat();
         LL_DEBUGS("Snapshot") << "Encoding new image of format " << format << LL_ENDL;
 
-        switch (format)
-        {
-            case LLSnapshotModel::SNAPSHOT_FORMAT_PNG:
-                mFormattedImage = new LLImagePNG();
-                break;
-            case LLSnapshotModel::SNAPSHOT_FORMAT_JPEG:
-                mFormattedImage = new LLImageJPEG(mSnapshotQuality);
-                break;
-            case LLSnapshotModel::SNAPSHOT_FORMAT_BMP:
-                mFormattedImage = new LLImageBMP();
-                break;
-            case LLSnapshotModel::SNAPSHOT_FORMAT_WEBP:
-                mFormattedImage = new LLImageWebP();
-                break;
-        }
+        mFormattedImage = createFormattedImage(format, mSnapshotQuality);
         if (mFormattedImage->encode(mPreviewImage, 0))
         {
             // We can update the data size precisely at that point
@@ -1009,8 +1123,10 @@ void LLSnapshotLivePreview::getSize(S32& w, S32& h) const
     h = getHeight();
 }
 
-void LLSnapshotLivePreview::saveTexture(BOOL outfit_snapshot, std::string name)
+void LLSnapshotLivePreview::saveTexture(bool outfit_snapshot, std::string name)
 {
+    LLImageDataSharedLock lock(mPreviewImage);
+
     LL_DEBUGS("Snapshot") << "saving texture: " << mPreviewImage->getWidth() << "x" << mPreviewImage->getHeight() << LL_ENDL;
     // gen a new uuid for this asset
     LLTransactionID tid;
@@ -1049,17 +1165,17 @@ void LLSnapshotLivePreview::saveTexture(BOOL outfit_snapshot, std::string name)
         LLAgentUI::buildLocationString(pos_string, LLAgentUI::LOCATION_FORMAT_FULL);
         std::string who_took_it;
         LLAgentUI::buildFullname(who_took_it);
-        S32 expected_upload_cost = LLAgentBenefitsMgr::current().getTextureUploadCost();
+        S32 expected_upload_cost = LLAgentBenefitsMgr::current().getTextureUploadCost(scaled->getWidth(), scaled->getHeight());
         std::string res_name = outfit_snapshot ? name : "Snapshot : " + pos_string;
         std::string res_desc = outfit_snapshot ? "" : "Taken by " + who_took_it + " at " + pos_string;
         LLFolderType::EType folder_type = outfit_snapshot ? LLFolderType::FT_NONE : LLFolderType::FT_SNAPSHOT_CATEGORY;
         LLInventoryType::EType inv_type = outfit_snapshot ? LLInventoryType::IT_NONE : LLInventoryType::IT_SNAPSHOT;
 
-        LLResourceUploadInfo::ptr_t assetUploadInfo(new LLResourceUploadInfo(
+        LLResourceUploadInfo::ptr_t assetUploadInfo = std::make_shared<LLResourceUploadInfo>(
             tid, LLAssetType::AT_TEXTURE, res_name, res_desc, 0,
             folder_type, inv_type,
             PERM_ALL, LLFloaterPerms::getGroupPerms("Uploads"), LLFloaterPerms::getEveryonePerms("Uploads"),
-            expected_upload_cost, !outfit_snapshot));
+            expected_upload_cost, LLUUID::null, !outfit_snapshot);
 
         upload_new_resource(assetUploadInfo);
 
@@ -1085,10 +1201,32 @@ void LLSnapshotLivePreview::saveLocal(const snapshot_saved_signal_t::slot_type& 
     saveLocal(mFormattedImage, success_cb, failure_cb);
 }
 
+// static
+LLPointer<LLImageFormatted> LLSnapshotLivePreview::createFormattedImage(LLSnapshotModel::ESnapshotFormat format, S32 quality)
+{
+    switch (format)
+    {
+    case LLSnapshotModel::SNAPSHOT_FORMAT_PNG:
+        return new LLImagePNG();
+    case LLSnapshotModel::SNAPSHOT_FORMAT_JPEG:
+        return new LLImageJPEG(quality);
+    case LLSnapshotModel::SNAPSHOT_FORMAT_BMP:
+        return new LLImageBMP();
+    case LLSnapshotModel::SNAPSHOT_FORMAT_WEBP:
+        return new LLImageWebP();
+    case LLSnapshotModel::SNAPSHOT_FORMAT_AVIF:
+        return new LLImageAVIF(quality);
+    case LLSnapshotModel::SNAPSHOT_FORMAT_AVIF_LOSSLESS:
+        return new LLImageAVIF(100); // quality 100 == lossless
+    }
+    LL_WARNS() << "Unknown local snapshot format: " << format << LL_ENDL;
+    return new LLImagePNG();
+}
+
 //Check if failed due to insufficient memory
 void LLSnapshotLivePreview::saveLocal(LLPointer<LLImageFormatted> image, const snapshot_saved_signal_t::slot_type& success_cb, const snapshot_saved_signal_t::slot_type& failure_cb)
 {
     sSaveLocalImage = image;
 
-    gViewerWindow->saveImageNumbered(sSaveLocalImage, FALSE, success_cb, failure_cb);
+    gViewerWindow->saveImageNumbered(sSaveLocalImage, false, success_cb, failure_cb);
 }

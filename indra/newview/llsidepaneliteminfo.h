@@ -46,14 +46,18 @@ class LLObjectInventoryObserver;
 class LLViewerObject;
 class LLPermissions;
 class LLTextBox;
+class LLTextEditor;
+class LLLineEditor;
 
-class LLSidepanelItemInfo : public LLPanel, public LLInventoryObserver
+class LLSidepanelItemInfo final : public LLPanel, public LLInventoryObserver
 {
 public:
+    AL_VIEW_TYPE(LLSidepanelItemInfo, LLPanel);
+
     LLSidepanelItemInfo(const LLPanel::Params& p = getDefaultParams());
     virtual ~LLSidepanelItemInfo();
 
-    /*virtual*/ BOOL postBuild() override;
+    /*virtual*/ bool postBuild() override;
     /*virtual*/ void reset();
 
     void setObjectID(const LLUUID& object_id);
@@ -70,12 +74,15 @@ public:
     void dirty();
 
     static void onIdle( void* user_data );
-    void updateOwnerName(const LLUUID& owner_id, const LLAvatarName& owner_name, const LLStyle::Params& style_params);
-    void updateCreatorName(const LLUUID& creator_id, const LLAvatarName& creator_name, const LLStyle::Params& style_params);
+// [RLVa:KB] - Checked: RLVa-2.0.1
+//  void updateOwnerName(const LLUUID& owner_id, const LLAvatarName& owner_name, const LLStyle::Params& style_params);
+//  void updateCreatorName(const LLUUID& creator_id, const LLAvatarName& creator_name, const LLStyle::Params& style_params);
+    void updateOwnerName(const LLUUID& owner_id, const LLAvatarName& owner_name, const LLStyle::Params& style_params, bool rlv_restricted);
+    void updateCreatorName(const LLUUID& creator_id, const LLAvatarName& creator_name, const LLStyle::Params& style_params, bool rlv_restricted);
+// [/RLVa:KB]
 
 protected:
     void refresh() override;
-    void save();
 
     LLViewerInventoryItem* findItem() const;
     LLViewerObject*  findObject() const;
@@ -105,6 +112,8 @@ private:
     LLIconCtrl* mItemTypeIcon;
     LLTextBox* mLabelOwnerName;
     LLTextBox* mLabelCreatorName;
+    LLTextEditor* mLabelItemDescMultiLine;
+    LLLineEditor* mLabelItemDescSingleLine;
 
     //
     // UI Elements

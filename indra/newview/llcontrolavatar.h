@@ -30,7 +30,7 @@
 #include "llvoavatar.h"
 #include "llvovolume.h"
 
-class LLControlAvatar final :
+class LLControlAvatar:
     public LLVOAvatar
 {
     LOG_CLASS(LLControlAvatar);
@@ -46,6 +46,16 @@ public:
     // If this is an attachment, return the avatar it is attached to. Otherwise NULL.
     virtual const LLVOAvatar *getAttachedAvatar() const;
     virtual LLVOAvatar *getAttachedAvatar();
+
+private:
+    // The walk up the parent chain is asked for four times a frame; the chain
+    // it walks is rebuilt by object updates, which land between frames.
+    LLVOAvatar *findAttachedAvatar() const;
+
+    mutable LLVOAvatar *mAttachedAvatar;
+    mutable S32         mAttachedAvatarFrame;
+
+public:
 
     void getNewConstraintFixups(LLVector3& new_pos_constraint, F32& new_scale_constraint) const;
     void matchVolumeTransform();
@@ -69,9 +79,9 @@ public:
     virtual LLViewerObject* lineSegmentIntersectRiggedAttachments(
         const LLVector4a& start, const LLVector4a& end,
         S32 face = -1,                    // which face to check, -1 = ALL_SIDES
-        BOOL pick_transparent = FALSE,
-        BOOL pick_rigged = FALSE,
-        BOOL pick_unselectable = TRUE,
+        bool pick_transparent = false,
+        bool pick_rigged = false,
+        bool pick_unselectable = true,
         S32* face_hit = NULL,             // which face was hit
         LLVector4a* intersection = NULL,   // return the intersection point
         LLVector2* tex_coord = NULL,      // return the texture coordinates of the intersection point
@@ -84,9 +94,9 @@ public:
 
     virtual bool shouldRenderRigged() const;
 
-    virtual BOOL isImpostor();
-
-    bool isTooComplex() const;
+    virtual bool isImpostor();
+    virtual bool isInView() const;
+    virtual bool isBuddy() const { return false; }
 
     bool mPlaying;
 
@@ -112,7 +122,7 @@ typedef std::map<LLUUID, S32> signaled_animation_map_t;
 typedef std::map<LLUUID, signaled_animation_map_t> object_signaled_animation_map_t;
 
 // Stores information about previously requested animations, by object id.
-class LLObjectSignaledAnimationMap final : public LLSingleton<LLObjectSignaledAnimationMap>
+class LLObjectSignaledAnimationMap: public LLSingleton<LLObjectSignaledAnimationMap>
 {
     LLSINGLETON_EMPTY_CTOR(LLObjectSignaledAnimationMap);
 

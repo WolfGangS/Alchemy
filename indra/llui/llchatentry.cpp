@@ -45,12 +45,14 @@ LLChatEntry::LLChatEntry(const Params& p)
     mExpandLinesCount(p.expand_lines_count),
     mPrevLinesCount(0),
     mSingleLineMode(false),
-    mPrevExpandedLineCount(S32_MAX)
+    mPrevExpandedLineCount(S32_MAX),
+    mCurrentInput("")
 {
     // Initialize current history line iterator
     mCurrentHistoryLine = mLineHistory.begin();
 
     mAutoIndent = false;
+    mShowChatMentionPicker = true;
     keepSelectionOnReturn(true);
 }
 
@@ -133,7 +135,7 @@ void LLChatEntry::updateHistory()
     // reset current history line number.
     // Be sure only to remember lines that are not empty and that are
     // different from the last on the list.
-    if (mHasHistory && getLength())
+    if (mHasHistory && getLengthBytes())
     {
         // Add text to history, ignoring duplicates
         if (mLineHistory.empty() || getText() != mLineHistory.back())
@@ -147,7 +149,7 @@ void LLChatEntry::updateHistory()
 
 void LLChatEntry::beforeValueChange()
 {
-    if(this->getLength() == 0 && !mLabel.empty())
+    if(this->getLengthBytes() == 0 && !mLabel.empty())
     {
         this->clearSegments();
     }
@@ -161,7 +163,7 @@ void LLChatEntry::onValueChange(S32 start, S32 end)
 
 bool LLChatEntry::useLabel() const
 {
-    return !getLength() && !mLabel.empty();
+    return !getLengthBytes() && !mLabel.empty();
 }
 
 void LLChatEntry::onFocusReceived()
@@ -176,9 +178,9 @@ void LLChatEntry::onFocusLost()
     LLUICtrl::onFocusLost();
 }
 
-BOOL LLChatEntry::handleSpecialKey(const KEY key, const MASK mask)
+bool LLChatEntry::handleSpecialKey(const KEY key, const MASK mask)
 {
-    BOOL handled = FALSE;
+    bool handled = false;
 
     LLTextEditor::handleSpecialKey(key, mask);
 
@@ -189,6 +191,7 @@ BOOL LLChatEntry::handleSpecialKey(const KEY key, const MASK mask)
         {
             needsReflow();
         }
+        mCurrentInput = "";
         break;
 
     case KEY_UP:
@@ -196,38 +199,42 @@ BOOL LLChatEntry::handleSpecialKey(const KEY key, const MASK mask)
         {
             if (!mLineHistory.empty() && mCurrentHistoryLine > mLineHistory.begin())
             {
+                if (mCurrentHistoryLine == mLineHistory.end())
+                {
+                    mCurrentInput = getText();
+                }
+
                 setText(*(--mCurrentHistoryLine));
                 endOfDoc();
             }
             else
             {
-                LLUI::reportBadKeystroke();
+                LLUI::getInstance()->reportBadKeystroke();
             }
-            handled = TRUE;
+            handled = true;
         }
         break;
 
     case KEY_DOWN:
         if (mHasHistory && MASK_CONTROL == mask)
         {
-            if (!mLineHistory.empty() && mCurrentHistoryLine < (mLineHistory.end() - 1) )
+            if (!mLineHistory.empty() && mCurrentHistoryLine < (mLineHistory.end() - 1))
             {
                 setText(*(++mCurrentHistoryLine));
                 endOfDoc();
             }
-            else if (!mLineHistory.empty() && mCurrentHistoryLine == (mLineHistory.end() - 1) )
+            else if (!mLineHistory.empty() && mCurrentHistoryLine == (mLineHistory.end() - 1))
             {
                 mCurrentHistoryLine++;
-                std::string empty("");
-                setText(empty);
+                setText(mCurrentInput);
                 needsReflow();
                 endOfDoc();
             }
             else
             {
-                LLUI::reportBadKeystroke();
+                LLUI::getInstance()->reportBadKeystroke();
             }
-            handled = TRUE;
+            handled = true;
         }
         break;
 

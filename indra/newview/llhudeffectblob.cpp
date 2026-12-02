@@ -67,7 +67,7 @@ void LLHUDEffectBlob::render()
     LLViewerCamera::instance().getPixelVectors(pos_agent, pixel_up, pixel_right);
 
     LLGLSPipelineAlpha gls_pipeline_alpha;
-    gGL.getTexUnit(0)->bind(mImage->getImage());
+    gGL.getTextureSlot(0)->bindSampled(mImage->getImage(), ALSamplers::AnisoWrap);
 
     LLColor4U color = mColor;
     color.mV[VALPHA] = (U8)clamp_rescale(time, 0.f, mDuration, 255.f, 0.f);
@@ -78,21 +78,23 @@ void LLHUDEffectBlob::render()
         LLVector3 u_scale = pixel_right * (F32)mPixelSize;
         LLVector3 v_scale = pixel_up * (F32)mPixelSize;
 
-        { gGL.begin(LLRender::TRIANGLES);
+        gGL.begin(LLRender::TRIANGLES);
+        {
             gGL.texCoord2f(0.f, 1.f);
             gGL.vertex3fv((v_scale - u_scale).mV);
-            gGL.texCoord2f(0.f, 0.f);
-            gGL.vertex3fv((-v_scale - u_scale).mV);
-            gGL.texCoord2f(1.f, 1.f);
-            gGL.vertex3fv((v_scale + u_scale).mV);
-            gGL.texCoord2f(1.f, 1.f);
-            gGL.vertex3fv((v_scale + u_scale).mV);
             gGL.texCoord2f(0.f, 0.f);
             gGL.vertex3fv((-v_scale - u_scale).mV);
             gGL.texCoord2f(1.f, 0.f);
             gGL.vertex3fv((-v_scale + u_scale).mV);
 
-        } gGL.end();
+            gGL.texCoord2f(0.f, 1.f);
+            gGL.vertex3fv((v_scale - u_scale).mV);
+            gGL.texCoord2f(1.f, 0.f);
+            gGL.vertex3fv((-v_scale + u_scale).mV);
+            gGL.texCoord2f(1.f, 1.f);
+            gGL.vertex3fv((v_scale + u_scale).mV);
+        }
+        gGL.end();
 
     } gGL.popMatrix();
 }

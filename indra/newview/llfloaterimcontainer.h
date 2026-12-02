@@ -32,11 +32,11 @@
 
 #include "llimview.h"
 #include "llevents.h"
-#include "llfloater.h"
-#include "llmultifloater.h"
+#include "../llui/llfloater.h"
+#include "../llui/llmultifloater.h"
 #include "llavatarpropertiesprocessor.h"
 #include "llgroupmgr.h"
-#include "lltrans.h"
+#include "../llui/lltrans.h"
 #include "llconversationmodel.h"
 #include "llconversationview.h"
 
@@ -53,37 +53,38 @@ class LLFloaterIMContainer final
     , public LLIMSessionObserver
 {
 public:
+    AL_VIEW_TYPE(LLFloaterIMContainer, LLMultiFloater);
+
     LLFloaterIMContainer(const LLSD& seed, const Params& params = getDefaultParams());
     virtual ~LLFloaterIMContainer();
 
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& key);
-    /*virtual*/ void draw();
-    /*virtual*/ void setMinimized(BOOL b);
-    /*virtual*/ void setVisible(BOOL visible);
-    /*virtual*/ void setVisibleAndFrontmost(BOOL take_focus=TRUE, const LLSD& key = LLSD());
-    /*virtual*/ void updateResizeLimits();
-    /*virtual*/ void handleReshape(const LLRect& rect, bool by_user);
+    /*virtual*/ bool postBuild() override;
+    /*virtual*/ void onOpen(const LLSD& key) override;
+    /*virtual*/ void draw() override;
+    /*virtual*/ void setMinimized(bool b) override;
+    /*virtual*/ void setVisible(bool visible) override;
+    /*virtual*/ void setVisibleAndFrontmost(bool take_focus=true, const LLSD& key = LLSD()) override;
+    /*virtual*/ void updateResizeLimits() override;
+    /*virtual*/ void handleReshape(const LLRect& rect, bool by_user) override;
 
     void onCloseFloater(LLUUID& id);
 
     /*virtual*/ void addFloater(LLFloater* floaterp,
-                                BOOL select_added_floater,
-                                LLTabContainer::eInsertionPoint insertion_point = LLTabContainer::END);
+                                bool select_added_floater,
+                                LLTabContainer::eInsertionPoint insertion_point = LLTabContainer::END) override;
     void returnFloaterToHost();
     void showConversation(const LLUUID& session_id);
     void selectConversation(const LLUUID& session_id);
     void selectNextConversationByID(const LLUUID& session_id);
-    BOOL selectConversationPair(const LLUUID& session_id, bool select_widget, bool focus_floater = true);
+    bool selectConversationPair(const LLUUID& session_id, bool select_widget, bool focus_floater = true, bool force_select_widget = false);
     void clearAllFlashStates();
     bool selectAdjacentConversation(bool focus_selected);
     bool selectNextorPreviousConversation(bool select_next, bool focus_selected = true);
     void expandConversation();
 
-    /*virtual*/ void tabClose();
+    /*virtual*/ void tabClose() override;
     void showStub(bool visible);
 
-    static LLFloater* getCurrentVoiceFloater();
     static LLFloaterIMContainer* findInstance();
     static LLFloaterIMContainer* getInstance();
 
@@ -97,11 +98,11 @@ public:
     static void idle(void* user_data);
 
     // LLIMSessionObserver observe triggers
-    /*virtual*/ void sessionAdded(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id, BOOL has_offline_msg);
-    /*virtual*/ void sessionActivated(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id);
-    /*virtual*/ void sessionVoiceOrIMStarted(const LLUUID& session_id);
-    /*virtual*/ void sessionRemoved(const LLUUID& session_id);
-    /*virtual*/ void sessionIDUpdated(const LLUUID& old_session_id, const LLUUID& new_session_id);
+    /*virtual*/ void sessionAdded(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id, bool has_offline_msg) override;
+    /*virtual*/ void sessionActivated(const LLUUID& session_id, const std::string& name, const LLUUID& other_participant_id) override;
+    /*virtual*/ void sessionVoiceOrIMStarted(const LLUUID& session_id) override;
+    /*virtual*/ void sessionRemoved(const LLUUID& session_id) override;
+    /*virtual*/ void sessionIDUpdated(const LLUUID& old_session_id, const LLUUID& new_session_id) override;
 
     LLConversationViewModel& getRootViewModel() { return mConversationViewModel; }
     LLUUID getSelectedSession() { return mSelectedSession; }
@@ -116,19 +117,19 @@ public:
     void doToParticipants(const std::string& item, uuid_vec_t& selectedIDS);
 
     void assignResizeLimits();
-    virtual BOOL handleKeyHere(KEY key, MASK mask );
-    /*virtual*/ void closeFloater(bool app_quitting = false);
-    void closeAllConversations();
+    virtual bool handleKeyHere(KEY key, MASK mask ) override;
+    /*virtual*/ void closeFloater(bool app_quitting = false) override;
+    void closeAllConversations(bool app_quitting);
     void closeSelectedConversations(const uuid_vec_t& ids);
-    /*virtual*/ BOOL isFrontmost();
+    /*virtual*/ bool isFrontmost() override;
 
 
 private:
-    typedef boost::unordered_flat_map<LLUUID,LLFloater*> avatarID_panel_map_t;
+    typedef std::map<LLUUID,LLFloater*> avatarID_panel_map_t;
     avatarID_panel_map_t mSessions;
     boost::signals2::connection mNewMessageConnection;
 
-    /*virtual*/ void computeResizeLimits(S32& new_min_width, S32& new_min_height) {}
+    /*virtual*/ void computeResizeLimits(S32& new_min_width, S32& new_min_height) override {}
 
     void onNewMessageReceived(const LLSD& data);
 
@@ -137,8 +138,8 @@ private:
     void processParticipantsStyleUpdate();
     void onSpeakButtonPressed();
     void onSpeakButtonReleased();
-    /*virtual*/ void onClickCloseBtn(bool app_quitting = false);
-    /*virtual*/ void closeHostedFloater();
+    /*virtual*/ void onClickCloseBtn(bool app_quitting = false) override;
+    /*virtual*/ void closeHostedFloater() override;
 
     void collapseConversationsPane(bool collapse, bool save_is_allowed=true);
 
@@ -147,7 +148,7 @@ private:
     void onAddButtonClicked();
     void onAvatarPicked(const uuid_vec_t& ids);
 
-    BOOL isActionChecked(const LLSD& userdata);
+    bool isActionChecked(const LLSD& userdata);
     void onCustomAction (const LLSD& userdata);
     void setSortOrderSessions(const LLConversationFilter::ESortOrderType order);
     void setSortOrderParticipants(const LLConversationFilter::ESortOrderType order);
@@ -179,6 +180,7 @@ private:
     void banSelectedMember(const LLUUID& participant_uuid);
     void openNearbyChat();
     bool isParticipantListExpanded();
+    bool isNearbyChatSpeakerSelected();
 
     void idleUpdate(); // for convenience (self) from static idle
     void idleProcessEvents();
@@ -208,12 +210,13 @@ public:
     void setNearbyDistances();
     void reSelectConversation();
     void updateSpeakBtnState();
+    void updateTypingState(const LLUUID& session_id, bool typing);
     static bool isConversationLoggingAllowed();
-    void flashConversationItemWidget(const LLUUID& session_id, bool is_flashes);
+    void flashConversationItemWidget(const LLUUID& session_id, bool is_flashes, bool alternate_color = false);
     void highlightConversationItemWidget(const LLUUID& session_id, bool is_highlighted);
     bool isScrolledOutOfSight(LLConversationViewSession* conversation_item_widget);
     boost::signals2::connection mMicroChangedSignal;
-    S32 getConversationListItemSize() { return mConversationsWidgets.size(); }
+    S32 getConversationListItemSize() { return static_cast<S32>(mConversationsWidgets.size()); }
     typedef std::list<LLFloater*> floater_list_t;
     void getDetachedConversationFloaters(floater_list_t& floaters);
 
@@ -235,6 +238,7 @@ private:
     conversations_items_deque mConversationEventQueue;
 
     LLTimer mParticipantRefreshTimer;
+    bool mGeneralTitleInUse = true;
 };
 
 #endif // LL_LLFLOATERIMCONTAINER_H

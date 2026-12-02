@@ -50,6 +50,8 @@ void clear_signals();
 
 #endif
 
+extern LL_COMMON_API bool gDisconnected;
+
 class LL_COMMON_API LLApp
 {
 public:
@@ -94,34 +96,6 @@ public:
      * @return Returns the option data.
      */
     LLSD getOption(const std::string& name) const;
-
-    /**
-     * @brief Parse ASCII command line options and insert them into
-     * application command line options.
-     *
-     * The name inserted into the option will have leading option
-     * identifiers (a minus or double minus) stripped. All options
-     * with values will be stored as a string, while all options
-     * without values will be stored as true.
-     * @param argc The argc passed into main().
-     * @param argv The argv passed into main().
-     * @return Returns true if the parse succeeded.
-     */
-    bool parseCommandOptions(int argc, char** argv);
-
-    /**
-     * @brief Parse Unicode command line options and insert them into
-     * application command line options.
-     *
-     * The name inserted into the option will have leading option
-     * identifiers (a minus or double minus) stripped. All options
-     * with values will be stored as a string, while all options
-     * without values will be stored as true.
-     * @param argc The argc passed into main().
-     * @param wargv The wargv passed into main().
-     * @return Returns true if the parse succeeded.
-     */
-    bool parseCommandOptions(int argc, wchar_t** wargv);
 
     /**
      * @brief Keep track of live files automatically.
@@ -202,6 +176,8 @@ public:
     static bool isExiting(); // Either quitting or error (app is exiting, cleanly or not)
     static int getPid();
 
+    static void notifyOutOfDiskSpace();
+
     //
     // Sleep for specified time while still running
     //
@@ -260,8 +236,13 @@ public:
     void setDebugFileNames(const std::string &path);
 
     // Return the Google Breakpad minidump filename after a crash.
+    char *getMiniDumpFilename() { return mMinidumpPath; }
     std::string* getStaticDebugFile() { return &mStaticDebugFileName; }
     std::string* getDynamicDebugFile() { return &mDynamicDebugFileName; }
+
+    // Write out a Google Breakpad minidump file.
+    void writeMiniDump();
+
 
     /**
       * @brief Get a reference to the application runner
@@ -274,7 +255,14 @@ public:
       */
     LLRunner& getRunner() { return mRunner; }
 
-    virtual void setCrashUserMetadata(const LLUUID& user_id, const std::string& avatar_name) {};
+#ifdef LL_WINDOWS
+    // A structured-exception filter on a worker thread hands the exception
+    // here before deciding; a crash reporter that takes it does not return.
+    virtual bool reportCrash(void* exception_pointers /*EXCEPTION_POINTERS*/) { return false; }
+#endif
+    // The watchdog's finding, reported without ending the process; false
+    // leaves the watchdog to end it.
+    virtual bool reportFreeze(const std::string& description) { return false; }
 
 public:
     typedef std::map<std::string, std::string> string_map;
@@ -284,14 +272,22 @@ protected:
 
     static void setStatus(EAppStatus status);       // Use this to change the application status.
     static LLScalarCond<EAppStatus> sStatus; // Reflects current application status
-    static BOOL sDisableCrashlogger; // Let the OS handle crashes for us.
+    static bool sDisableCrashlogger; // Let the OS handle crashes for us.
+    std::wstring mCrashReportPipeStr;  //Name of pipe to use for crash reporting.
+
+    std::string mDumpPath;  //output path for google breakpad.  Dependency workaround.
 
     /**
       * @brief This method is called once a frame to do once a frame tasks.
       */
     void stepFrame();
 
+    virtual void sendOutOfDiskSpaceNotification();
+
 private:
+    // Contains the filename of the minidump file after a crash.
+    char mMinidumpPath[MAX_MINDUMP_PATH_LENGTH];
+
     std::string mStaticDebugFileName;
     std::string mDynamicDebugFileName;
 
@@ -322,8 +318,12 @@ private:
     friend void default_unix_signal_handler(int signum, siginfo_t *info, void *);
 #endif
 
-public:
-    static BOOL sLogInSignal;
+private:
+#ifdef LL_RELEASE_FOR_DOWNLOAD
+    static constexpr bool sLogInSignal = false;
+#else
+    static constexpr bool sLogInSignal = true;
+#endif
 };
 
 #endif // LL_LLAPP_H

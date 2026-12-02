@@ -26,20 +26,15 @@
 
 #include "linden_common.h"
 
-#include <array>
-
 #include "llmodel.h"
+#include "almeshfacepack.h"
 #include "llmemory.h"
 #include "llconvexdecomposition.h"
 #include "llsdserialize.h"
 #include "llvector4a.h"
 #include "hbxxh.h"
 
-#if defined(LL_USESYSTEMLIBS) || defined(LL_LINUX)
-# include <zlib.h>
-#else
-# include "zlib/zlib.h"
-#endif
+#include <zlib.h>
 
 std::string model_names[] =
 {
@@ -68,7 +63,12 @@ LLModel::~LLModel()
 {
     if (mDecompID >= 0)
     {
-        LLConvexDecomposition::getInstance()->deleteDecomposition(mDecompID);
+        // can be null on shutdown
+        LLConvexDecomposition* decomp = LLConvexDecomposition::getInstance();
+        if (decomp)
+        {
+            decomp->deleteDecomposition(mDecompID);
+        }
     }
     mPhysics.mMesh.clear();
 }
@@ -93,36 +93,24 @@ std::string LLModel::getStatusString(U32 status)
 }
 
 
-void LLModel::offsetMesh( const LLVector3& pivotPoint )
+void LLModel::offsetMesh(const LLVector3& pivotPoint)
 {
-    LLVector4a pivot( pivotPoint[VX], pivotPoint[VY], pivotPoint[VZ] );
+    LLVector4a pivot(pivotPoint[VX], pivotPoint[VY], pivotPoint[VZ]);
 
-    for (std::vector<LLVolumeFace>::iterator faceIt = mVolumeFaces.begin(); faceIt != mVolumeFaces.end(); )
+    for (LLVolumeFace& face : mVolumeFaces)
     {
-        std::vector<LLVolumeFace>:: iterator currentFaceIt = faceIt++;
-        LLVolumeFace& face = *currentFaceIt;
-        LLVector4a *pos = (LLVector4a*) face.mPositions;
-
-        for (U32 i=0; i<face.mNumVertices; ++i )
+        for (S32 i = 0; i < face.mNumVertices; ++i)
         {
-            pos[i].add( pivot );
+            face.mPositions[i].add(pivot);
         }
     }
 }
 
 void LLModel::remapVolumeFaces()
 {
-    for (U32 i = 0; i < getNumVolumeFaces(); ++i)
+    for (S32 i = 0; i < getNumVolumeFaces(); ++i)
     {
         mVolumeFaces[i].remap();
-    }
-}
-
-void LLModel::optimizeVolumeFaces()
-{
-    for (U32 i = 0; i < getNumVolumeFaces(); ++i)
-    {
-        mVolumeFaces[i].optimize();
     }
 }
 
@@ -175,7 +163,7 @@ void LLModel::trimVolumeFacesToSize(U32 new_count, LLVolume::face_list_t* remain
 {
     llassert(new_count <= LL_SCULPT_MESH_MAX_FACES);
 
-    if (new_count && (getNumVolumeFaces() > new_count))
+    if (new_count > 0 && ((U32)getNumVolumeFaces() > new_count))
     {
         // Copy out remaining volume faces for alternative handling, if provided
         //
@@ -226,7 +214,7 @@ void LLModel::normalizeVolumeFaces()
                 min_tc = face.mTexCoords[0];
                 max_tc = face.mTexCoords[0];
 
-                for (U32 j = 1; j < face.mNumVertices; ++j)
+                for (S32 j = 1; j < face.mNumVertices; ++j)
                 {
                     update_min_max(min_tc, max_tc, face.mTexCoords[j]);
                 }
@@ -301,7 +289,7 @@ void LLModel::normalizeVolumeFaces()
             LLVector4a* norm = (LLVector4a*) face.mNormals;
             LLVector4a* t = (LLVector4a*)face.mTangents;
 
-            for (U32 j = 0; j < face.mNumVertices; ++j)
+            for (S32 j = 0; j < face.mNumVertices; ++j)
             {
                 pos[j].add(trans);
                 pos[j].mul(scale);
@@ -340,7 +328,163 @@ void LLModel::normalizeVolumeFaces()
     }
 }
 
-void LLModel::getNormalizedScaleTranslation(LLVector3& scale_out, LLVector3& translation_out)
+void LLModel::normalizeVolumeFacesAndWeights()
+{
+    if (!mVolumeFaces.empty())
+    {
+        LLVector4a min, max;
+
+        // For all of the volume faces
+        // in the model, loop over
+        // them and see what the extents
+        // of the volume along each axis.
+        min = mVolumeFaces[0].mExtents[0];
+        max = mVolumeFaces[0].mExtents[1];
+
+        for (U32 i = 1; i < mVolumeFaces.size(); ++i)
+        {
+            LLVolumeFace& face = mVolumeFaces[i];
+
+            update_min_max(min, max, face.mExtents[0]);
+            update_min_max(min, max, face.mExtents[1]);
+
+            if (face.mTexCoords)
+            {
+                LLVector2& min_tc = face.mTexCoordExtents[0];
+                LLVector2& max_tc = face.mTexCoordExtents[1];
+
+                min_tc = face.mTexCoords[0];
+                max_tc = face.mTexCoords[0];
+
+                for (S32 j = 1; j < face.mNumVertices; ++j)
+                {
+                    update_min_max(min_tc, max_tc, face.mTexCoords[j]);
+                }
+            }
+            else
+            {
+                face.mTexCoordExtents[0].set(0, 0);
+                face.mTexCoordExtents[1].set(1, 1);
+            }
+        }
+
+        // Now that we have the extents of the model
+        // we can compute the offset needed to center
+        // the model at the origin.
+
+        // Compute center of the model
+        // and make it negative to get translation
+        // needed to center at origin.
+        LLVector4a trans;
+        trans.setAdd(min, max);
+        trans.mul(-0.5f);
+
+        // Compute the total size along all
+        // axes of the model.
+        LLVector4a size;
+        size.setSub(max, min);
+
+        // Prevent division by zero.
+        F32 x = size[0];
+        F32 y = size[1];
+        F32 z = size[2];
+        F32 w = size[3];
+        if (fabs(x) < F_APPROXIMATELY_ZERO)
+        {
+            x = 1.0;
+        }
+        if (fabs(y) < F_APPROXIMATELY_ZERO)
+        {
+            y = 1.0;
+        }
+        if (fabs(z) < F_APPROXIMATELY_ZERO)
+        {
+            z = 1.0;
+        }
+        size.set(x, y, z, w);
+
+        // Compute scale as reciprocal of size
+        LLVector4a scale;
+        scale.splat(1.f);
+        scale.div(size);
+
+        LLVector4a inv_scale(1.f);
+        inv_scale.div(scale);
+
+        for (U32 i = 0; i < mVolumeFaces.size(); ++i)
+        {
+            LLVolumeFace& face = mVolumeFaces[i];
+
+            // We shrink the extents so
+            // that they fall within
+            // the unit cube.
+            // VFExtents change
+            face.mExtents[0].add(trans);
+            face.mExtents[0].mul(scale);
+
+            face.mExtents[1].add(trans);
+            face.mExtents[1].mul(scale);
+
+            // For all the positions, we scale
+            // the positions to fit within the unit cube.
+            LLVector4a* pos = (LLVector4a*)face.mPositions;
+            LLVector4a* norm = (LLVector4a*)face.mNormals;
+            LLVector4a* t = (LLVector4a*)face.mTangents;
+
+            for (S32 j = 0; j < face.mNumVertices; ++j)
+            {
+                pos[j].add(trans);
+                pos[j].mul(scale);
+                if (norm && !norm[j].equals3(LLVector4a::getZero()))
+                {
+                    norm[j].mul(inv_scale);
+                    norm[j].normalize3();
+                }
+
+                if (t)
+                {
+                    F32 w = t[j].getF32ptr()[3];
+                    t[j].mul(inv_scale);
+                    t[j].normalize3();
+                    t[j].getF32ptr()[3] = w;
+                }
+            }
+        }
+
+        weight_map old_weights = mSkinWeights;
+        mSkinWeights.clear();
+        mPosition.clear();
+
+        for (auto& weights : old_weights)
+        {
+            LLVector4a pos(weights.first.mV[VX], weights.first.mV[VY], weights.first.mV[VZ]);
+            pos.add(trans);
+            pos.mul(scale);
+            LLVector3 scaled_pos(pos.getF32ptr());
+            mPosition.push_back(scaled_pos);
+            mSkinWeights[scaled_pos] = weights.second;
+        }
+
+        // mNormalizedScale is the scale at which
+        // we would need to multiply the model
+        // by to get the original size of the
+        // model instead of the normalized size.
+        LLVector4a normalized_scale;
+        normalized_scale.splat(1.f);
+        normalized_scale.div(scale);
+        mNormalizedScale.set(normalized_scale.getF32ptr());
+        mNormalizedTranslation.set(trans.getF32ptr());
+        mNormalizedTranslation *= -1.f;
+
+        // remember normalized scale so original dimensions can be recovered for mesh processing (i.e. tangent generation)
+        for (auto& face : mVolumeFaces)
+        {
+            face.mNormalizedScale = mNormalizedScale;
+        }
+    }
+}
+
+void LLModel::getNormalizedScaleTranslation(LLVector3& scale_out, LLVector3& translation_out) const
 {
     scale_out = mNormalizedScale;
     translation_out = mNormalizedTranslation;
@@ -353,7 +497,7 @@ LLVector3 LLModel::getTransformedCenter(const LLMatrix4& mat)
     if (!mVolumeFaces.empty())
     {
         LLMatrix4a m;
-        m.loadu(mat);
+        m.set(mat);
 
         LLVector4a minv,maxv;
 
@@ -365,7 +509,7 @@ LLVector3 LLModel::getTransformedCenter(const LLMatrix4& mat)
         {
             LLVolumeFace& face = mVolumeFaces[i];
 
-            for (U32 j = 0; j < face.mNumVertices; ++j)
+            for (S32 j = 0; j < face.mNumVertices; ++j)
             {
                 m.affineTransform(face.mPositions[j],t);
                 update_min_max(minv, maxv, t);
@@ -446,207 +590,21 @@ void LLModel::addFace(const LLVolumeFace& face)
 }
 
 
+namespace
+{
+    // Passes of meshoptimizer's normal smoothing after the crease angle has
+    // joined each smooth region's corners.
+    constexpr F32 NORMAL_SMOOTHING = 0.f;
+}
+
 void LLModel::generateNormals(F32 angle_cutoff)
 {
-    //generate normals for all faces by:
-    // 1 - Create faceted copy of face with no texture coordinates
-    // 2 - Weld vertices in faceted copy that are shared between triangles with less than "angle_cutoff" difference between normals
-    // 3 - Generate smoothed set of normals based on welding results
-    // 4 - Create faceted copy of face with texture coordinates
-    // 5 - Copy smoothed normals to faceted copy, using closest normal to triangle normal where more than one normal exists for a given position
-    // 6 - Remove redundant vertices from new faceted (now smooth) copy
-
-    angle_cutoff = cosf(angle_cutoff);
-    for (U32 j = 0; j < mVolumeFaces.size(); ++j)
+    for (LLVolumeFace& face : mVolumeFaces)
     {
-        LLVolumeFace& vol_face = mVolumeFaces[j];
-
-        if (vol_face.mNumIndices > 65535)
+        if (face.mNumIndices >= 3 && !face.generateNormals(angle_cutoff, NORMAL_SMOOTHING))
         {
-            LL_WARNS("MESHSKININFO") << "Too many vertices for normal generation to work." << LL_ENDL;
-            continue;
+            LL_WARNS("MESHSKININFO") << "Kept the normals of a face of " << mLabel << " that normal generation could not make" << LL_ENDL;
         }
-
-        //create faceted copy of current face with no texture coordinates (step 1)
-        LLVolumeFace faceted;
-
-        LLVector4a* src_pos = (LLVector4a*) vol_face.mPositions;
-        //LLVector4a* src_norm = (LLVector4a*) vol_face.mNormals;
-
-
-        faceted.resizeVertices(vol_face.mNumIndices);
-        faceted.resizeIndices(vol_face.mNumIndices);
-        //bake out triangles into temporary face, clearing texture coordinates
-        for (U32 i = 0; i < vol_face.mNumIndices; ++i)
-        {
-            U32 idx = vol_face.mIndices[i];
-
-            faceted.mPositions[i] = src_pos[idx];
-            faceted.mTexCoords[i] = LLVector2(0,0);
-            faceted.mIndices[i] = i;
-        }
-
-        //generate normals for temporary face
-        for (U32 i = 0; i < faceted.mNumIndices; i += 3)
-        { //for each triangle
-            U16 i0 = faceted.mIndices[i+0];
-            U16 i1 = faceted.mIndices[i+1];
-            U16 i2 = faceted.mIndices[i+2];
-
-            LLVector4a& p0 = faceted.mPositions[i0];
-            LLVector4a& p1 = faceted.mPositions[i1];
-            LLVector4a& p2 = faceted.mPositions[i2];
-
-            LLVector4a& n0 = faceted.mNormals[i0];
-            LLVector4a& n1 = faceted.mNormals[i1];
-            LLVector4a& n2 = faceted.mNormals[i2];
-
-            LLVector4a lhs, rhs;
-            lhs.setSub(p1, p0);
-            rhs.setSub(p2, p0);
-
-            n0.setCross3(lhs, rhs);
-            n0.normalize3();
-            n1 = n0;
-            n2 = n0;
-        }
-
-        //weld vertices in temporary face, respecting angle_cutoff (step 2)
-        faceted.optimize(angle_cutoff);
-
-        //generate normals for welded face based on new topology (step 3)
-
-        for (U32 i = 0; i < faceted.mNumVertices; i++)
-        {
-            faceted.mNormals[i].clear();
-        }
-
-        for (U32 i = 0; i < faceted.mNumIndices; i += 3)
-        { //for each triangle
-            U16 i0 = faceted.mIndices[i+0];
-            U16 i1 = faceted.mIndices[i+1];
-            U16 i2 = faceted.mIndices[i+2];
-
-            LLVector4a& p0 = faceted.mPositions[i0];
-            LLVector4a& p1 = faceted.mPositions[i1];
-            LLVector4a& p2 = faceted.mPositions[i2];
-
-            LLVector4a& n0 = faceted.mNormals[i0];
-            LLVector4a& n1 = faceted.mNormals[i1];
-            LLVector4a& n2 = faceted.mNormals[i2];
-
-            LLVector4a lhs, rhs;
-            lhs.setSub(p1, p0);
-            rhs.setSub(p2, p0);
-
-            LLVector4a n;
-            n.setCross3(lhs, rhs);
-
-            n0.add(n);
-            n1.add(n);
-            n2.add(n);
-        }
-
-        //normalize normals and build point map
-        LLVolumeFace::VertexMapData::PointMap point_map;
-
-        for (U32 i = 0; i < faceted.mNumVertices; ++i)
-        {
-            faceted.mNormals[i].normalize3();
-
-            LLVolumeFace::VertexMapData v;
-            v.setPosition(faceted.mPositions[i]);
-            v.setNormal(faceted.mNormals[i]);
-
-            point_map[LLVector3(v.getPosition().getF32ptr())].push_back(v);
-        }
-
-        //create faceted copy of current face with texture coordinates (step 4)
-        LLVolumeFace new_face;
-
-        //bake out triangles into new face
-        new_face.resizeIndices(vol_face.mNumIndices);
-        new_face.resizeVertices(vol_face.mNumIndices);
-
-        for (U32 i = 0; i < vol_face.mNumIndices; ++i)
-        {
-            U32 idx = vol_face.mIndices[i];
-            LLVolumeFace::VertexData v;
-            new_face.mPositions[i] = vol_face.mPositions[idx];
-            new_face.mNormals[i].clear();
-            new_face.mIndices[i] = i;
-        }
-
-        if (vol_face.mTexCoords)
-        {
-            for (U32 i = 0; i < vol_face.mNumIndices; i++)
-            {
-                U32 idx = vol_face.mIndices[i];
-                new_face.mTexCoords[i] = vol_face.mTexCoords[idx];
-            }
-        }
-        else
-        {
-            //ll_aligned_free_16(new_face.mTexCoords);
-            new_face.mTexCoords = NULL;
-        }
-
-        //generate normals for new face
-        for (U32 i = 0; i < new_face.mNumIndices; i += 3)
-        { //for each triangle
-            U16 i0 = new_face.mIndices[i+0];
-            U16 i1 = new_face.mIndices[i+1];
-            U16 i2 = new_face.mIndices[i+2];
-
-            LLVector4a& p0 = new_face.mPositions[i0];
-            LLVector4a& p1 = new_face.mPositions[i1];
-            LLVector4a& p2 = new_face.mPositions[i2];
-
-            LLVector4a& n0 = new_face.mNormals[i0];
-            LLVector4a& n1 = new_face.mNormals[i1];
-            LLVector4a& n2 = new_face.mNormals[i2];
-
-            LLVector4a lhs, rhs;
-            lhs.setSub(p1, p0);
-            rhs.setSub(p2, p0);
-
-            n0.setCross3(lhs, rhs);
-            n0.normalize3();
-            n1 = n0;
-            n2 = n0;
-        }
-
-        //swap out normals in new_face with best match from point map (step 5)
-        for (U32 i = 0; i < new_face.mNumVertices; ++i)
-        {
-            //LLVolumeFace::VertexData v = new_face.mVertices[i];
-
-            LLVector4a ref_norm = new_face.mNormals[i];
-
-            LLVolumeFace::VertexMapData::PointMap::iterator iter = point_map.find(LLVector3(new_face.mPositions[i].getF32ptr()));
-
-            if (iter != point_map.end())
-            {
-                F32 best = -2.f;
-                for (U32 k = 0; k < iter->second.size(); ++k)
-                {
-                    LLVector4a& n = iter->second[k].getNormal();
-
-                    F32 cur = n.dot3(ref_norm).getF32();
-
-                    if (cur > best)
-                    {
-                        best = cur;
-                        new_face.mNormals[i] = n;
-                    }
-                }
-            }
-        }
-
-        //remove redundant vertices from new face (step 6)
-        new_face.optimize();
-
-        mVolumeFaces[j] = new_face;
     }
 }
 
@@ -665,12 +623,15 @@ LLSD LLModel::writeModel(
     LLModel* low,
     LLModel* impostor,
     const LLModel::Decomposition& decomp,
-    BOOL upload_skin,
-    BOOL upload_joints,
-    BOOL lock_scale_if_joint_position,
-    BOOL nowrite,
-    BOOL as_slm,
-    int submodel_id)
+    bool upload_skin,
+    bool upload_joints,
+    bool lock_scale_if_joint_position,
+    EWriteModelMode write_mode,
+    bool as_slm,
+    int submodel_id,
+    EBlockPacking packing,
+    ALMeshFacePack::Weights weights,
+    const LLVector3& position_offset) // <SK:Nexii> Mesh uploader pivot
 {
     LLSD mdl;
 
@@ -708,12 +669,25 @@ LLSD LLModel::writeModel(
         model[LLModel::LOD_PHYSICS] = NULL;
     }
 
+    // <SK:Nexii> Mesh uploader pivot: the sim keeps analyzed hulls in their domain but fits the bounding hull to the box
+    if (!decomp.mHull.empty() && mdl.has("physics_convex"))
+    {
+        LLSD& convex = mdl["physics_convex"];
+        convex["Min"] = (LLVector3(convex["Min"]) + position_offset).getValue();
+        convex["Max"] = (LLVector3(convex["Max"]) + position_offset).getValue();
+    }
+    // </SK:Nexii>
+
     if (as_slm)
     { //save material list names
         for (U32 i = 0; i < high->mMaterialList.size(); ++i)
         {
             mdl["material_list"][i] = high->mMaterialList[i];
         }
+        // The box the model was normalized from, which places the file's
+        // origin within it for the uploader's pivot
+        mdl["normalized_scale"] = high->mNormalizedScale.getValue();
+        mdl["normalized_translation"] = high->mNormalizedTranslation.getValue();
     }
 
     for (U32 idx = 0; idx < MODEL_NAMES_LENGTH; ++idx)
@@ -727,13 +701,19 @@ LLSD LLModel::writeModel(
             for (S32 i = 0; i < model[idx]->getNumVolumeFaces(); ++i)
             { //for each face
                 const LLVolumeFace& face = model[idx]->getVolumeFace(i);
-                for (U32 j = 0; j < face.mNumVertices; ++j)
+                for (S32 j = 0; j < face.mNumVertices; ++j)
                 {
                     update_min_max(min_pos, max_pos, face.mPositions[j].getF32ptr());
                 }
             }
 
             LLVector3 pos_range = max_pos - min_pos;
+
+            // O(1) per-vertex weight lookup for the skinning block below; without
+            // it the per-vertex getJointInfluences() scan makes this loop O(V^2)
+            // and freezes the uploader on dense rigged meshes. Built once per
+            // model (empty/cheap when unskinned).
+            JointWeightCache weight_cache(*model[idx]);
 
             for (S32 i = 0; i < model[idx]->getNumVolumeFaces(); ++i)
             { //for each face
@@ -764,7 +744,7 @@ LLSD LLModel::writeModel(
                     max_tc = min_tc;
 
                     //get texture coordinate domain
-                    for (U32 j = 0; j < face.mNumVertices; ++j)
+                    for (S32 j = 0; j < face.mNumVertices; ++j)
                     {
                         update_min_max(min_tc, max_tc, ftc[j]);
                     }
@@ -772,7 +752,7 @@ LLSD LLModel::writeModel(
 
                 LLVector2 tc_range = max_tc - min_tc;
 
-                for (U32 j = 0; j < face.mNumVertices; ++j)
+                for (S32 j = 0; j < face.mNumVertices; ++j)
                 { //for each vert
 
                     F32* pos = face.mPositions[j].getF32ptr();
@@ -842,7 +822,7 @@ LLSD LLModel::writeModel(
                 }
 
                 U32 idx_idx = 0;
-                for (U32 j = 0; j < face.mNumIndices; ++j)
+                for (S32 j = 0; j < face.mNumIndices; ++j)
                 {
                     U8* buff = (U8*) &(face.mIndices[j]);
                     indices[idx_idx++] = buff[0];
@@ -850,8 +830,10 @@ LLSD LLModel::writeModel(
                 }
 
                 //write out face data
-                mdl[model_names[idx]][i]["PositionDomain"]["Min"] = min_pos.getValue();
-                mdl[model_names[idx]][i]["PositionDomain"]["Max"] = max_pos.getValue();
+                // <SK:Nexii> Mesh uploader pivot: the quantized positions stay, only their domain moves
+                mdl[model_names[idx]][i]["PositionDomain"]["Min"] = (min_pos + position_offset).getValue();
+                mdl[model_names[idx]][i]["PositionDomain"]["Max"] = (max_pos + position_offset).getValue();
+                // </SK:Nexii>
                 mdl[model_names[idx]][i]["NormalizedScale"] = face.mNormalizedScale.getValue();
 
                 mdl[model_names[idx]][i]["Position"] = verts;
@@ -889,14 +871,14 @@ LLSD LLModel::writeModel(
                         // a bone index of 0xFF signifies no more influences for this vertex
 
                         std::stringstream ostr;
-                        for (U32 j = 0; j < face.mNumVertices; ++j)
+                        for (S32 j = 0; j < face.mNumVertices; ++j)
                         {
                             LLVector3 pos(face.mPositions[j].getF32ptr());
 
-                            weight_list& weights = model[idx]->getJointInfluences(pos);
+                            const weight_list& weights = weight_cache.influences(pos);
 
                             S32 count = 0;
-                            for (weight_list::iterator iter = weights.begin(); iter != weights.end(); ++iter)
+                            for (weight_list::const_iterator iter = weights.begin(); iter != weights.end(); ++iter)
                             {
                                 // Note joint index cannot exceed 255.
                                 if (iter->mJointIdx < 255 && iter->mJointIdx >= 0)
@@ -920,7 +902,7 @@ LLSD LLModel::writeModel(
                         //copy ostr to binary buffer
                         std::string data = ostr.str();
                         const U8* buff = (U8*)data.data();
-                        U32 bytes = data.size();
+                        U32 bytes = static_cast<U32>(data.size());
 
                         LLSD::Binary w(bytes);
                         for (U32 j = 0; j < bytes; ++j)
@@ -947,11 +929,14 @@ LLSD LLModel::writeModel(
         }
     }
 
-    return writeModelToStream(ostr, mdl, nowrite, as_slm);
+    return writeModelToStream(ostr, mdl, write_mode, as_slm, packing, weights);
 }
 
-LLSD LLModel::writeModelToStream(std::ostream& ostr, LLSD& mdl, BOOL nowrite, BOOL as_slm)
+LLSD LLModel::writeModelToStream(std::ostream& ostr, LLSD& mdl, EWriteModelMode write_mode, bool as_slm, EBlockPacking packing,
+                                 ALMeshFacePack::Weights weights)
 {
+    auto zip = [packing](LLSD& block) { return packing == PACK_PLAIN ? zip_llsd(block) : zip_llsd_model(block); };
+
     std::string::size_type cur_offset = 0;
 
     LLSD header;
@@ -961,13 +946,19 @@ LLSD LLModel::writeModelToStream(std::ostream& ostr, LLSD& mdl, BOOL nowrite, BO
         header["material_list"] = mdl["material_list"];
     }
 
+    if (as_slm && mdl.has("normalized_scale") && mdl.has("normalized_translation"))
+    {
+        header["normalized_scale"] = mdl["normalized_scale"];
+        header["normalized_translation"] = mdl["normalized_translation"];
+    }
+
     std::string skin;
 
     if (mdl.has("skin"))
     { //write out skin block
-        skin = zip_llsd(mdl["skin"]);
+        skin = zip(mdl["skin"]);
 
-        U32 size = skin.size();
+        U32 size = static_cast<U32>(skin.size());
         if (size > 0)
         {
             header["skin"]["offset"] = (LLSD::Integer) cur_offset;
@@ -980,9 +971,9 @@ LLSD LLModel::writeModelToStream(std::ostream& ostr, LLSD& mdl, BOOL nowrite, BO
 
     if (mdl.has("physics_convex"))
     { //write out convex decomposition
-        decomposition = zip_llsd(mdl["physics_convex"]);
+        decomposition = zip(mdl["physics_convex"]);
 
-        U32 size = decomposition.size();
+        U32 size = static_cast<U32>(decomposition.size());
         if (size > 0)
         {
             header["physics_convex"]["offset"] = (LLSD::Integer) cur_offset;
@@ -993,7 +984,7 @@ LLSD LLModel::writeModelToStream(std::ostream& ostr, LLSD& mdl, BOOL nowrite, BO
 
         if (mdl.has("submodel_id"))
         { //write out submodel id
-            header["submodel_id"] = (LLSD::Integer)mdl["submodel_id"];
+        header["submodel_id"] = (LLSD::Integer)mdl["submodel_id"];
         }
 
     std::string out[MODEL_NAMES_LENGTH];
@@ -1002,9 +993,20 @@ LLSD LLModel::writeModelToStream(std::ostream& ostr, LLSD& mdl, BOOL nowrite, BO
     {
         if (mdl.has(model_names[i]))
         {
-            out[i] = zip_llsd(mdl[model_names[i]]);
+            LLSD& block = mdl[model_names[i]];
+            if (packing != PACK_PLAIN)
+            {
+                const ALMeshFacePack::Normals normals = packing == PACK_SMALL_NORMALS_12 ? ALMeshFacePack::Normals::SNAP_12_BITS
+                                                        : packing == PACK_SMALL_NORMALS_10 ? ALMeshFacePack::Normals::SNAP_10_BITS
+                                                                                           : ALMeshFacePack::Normals::KEEP;
+                for (LLSD::array_iterator face = block.beginArray(); face != block.endArray(); ++face)
+                {
+                    ALMeshFacePack::repack(*face, normals, weights);
+                }
+            }
+            out[i] = zip(block);
 
-            U32 size = out[i].size();
+            U32 size = static_cast<U32>(out[i].size());
 
             header[model_names[i]]["offset"] = (LLSD::Integer) cur_offset;
             header[model_names[i]]["size"] = (LLSD::Integer) size;
@@ -1012,7 +1014,11 @@ LLSD LLModel::writeModelToStream(std::ostream& ostr, LLSD& mdl, BOOL nowrite, BO
         }
     }
 
-    if (!nowrite)
+    if (write_mode == WRITE_HUMAN)
+    {
+        ostr << mdl;
+    }
+    else if (write_mode == WRITE_BINARY)
     {
         LLSDSerialize::toBinary(header, ostr);
 
@@ -1087,7 +1093,7 @@ LLModel::weight_list& LLModel::getJointInfluences(const LLVector3& pos)
             --best;
         }
 
-        F32 min_dist = (best->first - pos).magVec();
+        F32 min_dist = (iter->first - pos).magVec();
 
         bool done = false;
         while (!done)
@@ -1136,11 +1142,71 @@ LLModel::weight_list& LLModel::getJointInfluences(const LLVector3& pos)
     }
 }
 
+LLModel::JointWeightCache::JointWeightCache(LLModel& model)
+    : mModel(model)
+{
+    mCells.reserve(model.mSkinWeights.size());
+    for (const weight_map::value_type& entry : model.mSkinWeights)
+    {
+        mCells[cellKey(entry.first)].push_back(&entry);
+    }
+}
+
+LLModel::JointWeightCache::CellKey LLModel::JointWeightCache::cellKey(const LLVector3& p)
+{
+    return { llfloor(p.mV[VX] / WELD_EPSILON),
+             llfloor(p.mV[VY] / WELD_EPSILON),
+             llfloor(p.mV[VZ] / WELD_EPSILON) };
+}
+
+const LLModel::weight_list& LLModel::JointWeightCache::influences(const LLVector3& pos) const
+{
+    // Match radius == cell size == the weld epsilon, so a key within epsilon of
+    // pos is in pos's cell or an immediate neighbour. Scan the 3x3x3 block,
+    // counting in-epsilon candidates and tracking the closest.
+    const CellKey base = cellKey(pos);
+    const weight_list* best = nullptr;
+    F32 best_dist = WELD_EPSILON;
+    S32 in_epsilon = 0;
+    for (S32 dx = -1; dx <= 1; ++dx)
+    {
+        for (S32 dy = -1; dy <= 1; ++dy)
+        {
+            for (S32 dz = -1; dz <= 1; ++dz)
+            {
+                auto it = mCells.find({ base.x + dx, base.y + dy, base.z + dz });
+                if (it == mCells.end())
+                {
+                    continue;
+                }
+                for (const weight_map::value_type* e : it->second)
+                {
+                    const F32 d = (e->first - pos).length();
+                    if (d < WELD_EPSILON)
+                    {
+                        ++in_epsilon;
+                        if (d < best_dist)
+                        {
+                            best_dist = d;
+                            best = &e->second;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Defer to the full search unless we found exactly one in-epsilon match.
+    // getJointInfluences() returns the FIRST weld-epsilon match in map order, so
+    // on a miss (closest-point fallback) or an ambiguous tie (multiple keys
+    // within epsilon) we mirror it exactly instead of guessing the closest.
+    return (best && in_epsilon == 1) ? *best : mModel.getJointInfluences(pos);
+}
+
 void LLModel::setConvexHullDecomposition(
-    const LLModel::convex_hull_decomposition& decomp)
+    const LLModel::convex_hull_decomposition& decomp, const std::vector<LLModel::PhysicsMesh>& decomp_mesh)
 {
     mPhysics.mHull = decomp;
-    mPhysics.mMesh.clear();
+    mPhysics.mMesh = decomp_mesh;
     updateHullCenters();
 }
 
@@ -1161,7 +1227,7 @@ void LLModel::updateHullCenters()
         mCenterOfHullCenters += cur_center;
         cur_center *= 1.f/mPhysics.mHull[i].size();
         mHullCenter[i] = cur_center;
-        mHullPoints += mPhysics.mHull[i].size();
+        mHullPoints += static_cast<U32>(mPhysics.mHull[i].size());
     }
 
     if (mHullPoints > 0)
@@ -1184,30 +1250,40 @@ bool LLModel::loadModel(std::istream& is)
         }
     }
 
-    const auto& header_map = header.asMap();
-
-    auto it = header_map.find("material_list");
-    if (it != header_map.end())
+    if (header.has("material_list"))
     { //load material list names
         mMaterialList.clear();
-        for (U32 i = 0; i < it->second.size(); ++i)
+        for (U32 i = 0; i < header["material_list"].size(); ++i)
         {
-            mMaterialList.push_back(it->second[i].asString());
+            mMaterialList.push_back(header["material_list"][i].asString());
         }
     }
 
-    it = header_map.find("submodel_id");
-    mSubmodelID = it != header_map.end() ? it->second.asInteger() : false;
+    if (header.has("normalized_scale") && header.has("normalized_translation"))
+    { // an .slm's: the box the model was normalized from
+        const LLVector3 scale(header["normalized_scale"]);
+        const LLVector3 translation(header["normalized_translation"]);
+        if (scale.isFinite() && translation.isFinite())
+        {
+            mNormalizedScale = scale;
+            mNormalizedTranslation = translation;
+        }
+    }
 
-    static const std::array<std::string, 5> lod_name = {{
+    mSubmodelID = header.has("submodel_id") ? header["submodel_id"].asInteger() : false;
+
+    static const std::string lod_name[] =
+    {
         "lowest_lod",
         "low_lod",
         "medium_lod",
         "high_lod",
         "physics_mesh",
-    }};
+    };
 
-    S32 lod = llclamp(static_cast<S32>(mDetail), 0, static_cast<S32>(lod_name.size()) - 1);
+    const S32 MODEL_LODS = 5;
+
+    S32 lod = llclamp((S32) mDetail, 0, MODEL_LODS);
 
     if (header[lod_name[lod]]["offset"].asInteger() == -1 ||
         header[lod_name[lod]]["size"].asInteger() == 0 )
@@ -1283,14 +1359,14 @@ bool LLModel::loadModel(std::istream& is)
 
 bool LLModel::isMaterialListSubset( LLModel* ref )
 {
-    int refCnt = ref->mMaterialList.size();
-    int modelCnt = mMaterialList.size();
+    auto refCnt = ref->mMaterialList.size();
+    auto modelCnt = mMaterialList.size();
 
-    for (U32 src = 0; src < modelCnt; ++src)
+    for (size_t src = 0; src < modelCnt; ++src)
     {
         bool foundRef = false;
 
-        for (U32 dst = 0; dst < refCnt; ++dst)
+        for (size_t dst = 0; dst < refCnt; ++dst)
         {
             //LL_INFOS()<<mMaterialList[src]<<" "<<ref->mMaterialList[dst]<<LL_ENDL;
             foundRef = mMaterialList[src] == ref->mMaterialList[dst];
@@ -1451,7 +1527,7 @@ LLMeshSkinInfo::LLMeshSkinInfo():
 {
 }
 
-LLMeshSkinInfo::LLMeshSkinInfo(const LLSD& skin):
+LLMeshSkinInfo::LLMeshSkinInfo(LLSD& skin):
     mPelvisOffset(0.0),
     mLockScaleIfJointPosition(false),
     mInvalidJointsScrubbed(false),
@@ -1460,7 +1536,7 @@ LLMeshSkinInfo::LLMeshSkinInfo(const LLSD& skin):
     fromLLSD(skin);
 }
 
-LLMeshSkinInfo::LLMeshSkinInfo(const LLUUID& mesh_id, const LLSD& skin) :
+LLMeshSkinInfo::LLMeshSkinInfo(const LLUUID& mesh_id, LLSD& skin) :
     mMeshID(mesh_id),
     mPelvisOffset(0.0),
     mLockScaleIfJointPosition(false),
@@ -1470,57 +1546,31 @@ LLMeshSkinInfo::LLMeshSkinInfo(const LLUUID& mesh_id, const LLSD& skin) :
     fromLLSD(skin);
 }
 
-void LLMeshSkinInfo::fromLLSD(const LLSD& skin)
+void LLMeshSkinInfo::fromLLSD(LLSD& skin)
 {
-    const auto& skin_map = skin.asMap();
-
-    auto it = skin_map.find("joint_names");
-    if (it != skin_map.end())
+    if (skin.has("joint_names"))
     {
-        const auto& joint_names = it->second;
-        for(const auto& jnt_llsd : joint_names.asArray())
+        for (U32 i = 0; i < skin["joint_names"].size(); ++i)
         {
-            mJointNames.emplace_back(jnt_llsd.asString());
-            mJointNums.emplace_back(-1);
+            mJointNames.push_back(skin["joint_names"][i]);
+            mJointNums.push_back(-1);
         }
     }
 
-    it = skin_map.find("bind_shape_matrix");
-    if (it != skin_map.end())
+    if (skin.has("inverse_bind_matrix"))
     {
-        const auto& bind_shape_mat = it->second.asArray();
-        LLMatrix4 mat;
-        for (auto j = 0; j < 4; j++)
-        {
-            for (auto k = 0; k < 4; k++)
-            {
-                mat.mMatrix[j][k] = bind_shape_mat[j*4+k].asReal();
-            }
-        }
-        mBindShapeMatrix.loadu(mat);
-    }
-
-    it = skin_map.find("inverse_bind_matrix");
-    if (it != skin_map.end())
-    {
-        const auto& inv_bind_mat = it->second.asArray();
-        for (size_t i = 0, size = inv_bind_mat.size(); i < size; ++i)
+        for (U32 i = 0; i < skin["inverse_bind_matrix"].size(); ++i)
         {
             LLMatrix4 mat;
-            for (auto j = 0; j < 4; j++)
+            for (U32 j = 0; j < 4; j++)
             {
-                for (auto k = 0; k < 4; k++)
+                for (U32 k = 0; k < 4; k++)
                 {
-                    mat.mMatrix[j][k] = inv_bind_mat[i][j*4+k].asReal();
+                    mat.mMatrix[j][k] = (F32)skin["inverse_bind_matrix"][i][j*4+k].asReal();
                 }
             }
 
-            LLMatrix4a inv_bind(mat);
-            mInvBindMatrix.push_back(inv_bind);
-
-            LLMatrix4a inv_bind_shape;
-            inv_bind_shape.setMul(inv_bind, mBindShapeMatrix);
-            mInvBindShapeMatrix.push_back(inv_bind_shape);
+            mInvBindMatrix.push_back(LLMatrix4a(mat));
         }
 
         if (mJointNames.size() != mInvBindMatrix.size())
@@ -1532,18 +1582,29 @@ void LLMeshSkinInfo::fromLLSD(const LLSD& skin)
         }
     }
 
-    it = skin_map.find("alt_inverse_bind_matrix");
-    if (it != skin_map.end())
+    if (skin.has("bind_shape_matrix"))
     {
-        const auto& alt_inv_bind_mat = it->second.asArray();
-        for (size_t i = 0, size = alt_inv_bind_mat.size(); i < size; ++i)
+        LLMatrix4 mat;
+        for (U32 j = 0; j < 4; j++)
+        {
+            for (U32 k = 0; k < 4; k++)
+            {
+                mat.mMatrix[j][k] = (F32)skin["bind_shape_matrix"][j*4+k].asReal();
+            }
+        }
+        mBindShapeMatrix.set(mat);
+    }
+
+    if (skin.has("alt_inverse_bind_matrix"))
+    {
+        for (U32 i = 0; i < skin["alt_inverse_bind_matrix"].size(); ++i)
         {
             LLMatrix4 mat;
-            for (auto j = 0; j < 4; j++)
+            for (U32 j = 0; j < 4; j++)
             {
-                for (auto k = 0; k < 4; k++)
+                for (U32 k = 0; k < 4; k++)
                 {
-                    mat.mMatrix[j][k] = alt_inv_bind_mat[i][j*4+k].asReal();
+                    mat.mMatrix[j][k] = (F32)skin["alt_inverse_bind_matrix"][i][j*4+k].asReal();
                 }
             }
 
@@ -1551,20 +1612,25 @@ void LLMeshSkinInfo::fromLLSD(const LLSD& skin)
         }
     }
 
-    it = skin_map.find("pelvis_offset");
-    if (it != skin_map.end())
+    if (skin.has("pelvis_offset"))
     {
-        mPelvisOffset = it->second.asReal();
+        mPelvisOffset = (F32)skin["pelvis_offset"].asReal();
     }
 
-    it = skin_map.find("lock_scale_if_joint_position");
-    if (it != skin_map.end())
+    if (skin.has("lock_scale_if_joint_position"))
     {
-        mLockScaleIfJointPosition = it->second.asBoolean();
+        mLockScaleIfJointPosition = skin["lock_scale_if_joint_position"].asBoolean();
     }
     else
     {
         mLockScaleIfJointPosition = false;
+    }
+
+    // combine mBindShapeMatrix and mInvBindMatrix into mBindPoseMatrix
+    mBindPoseMatrix.resize(mInvBindMatrix.size());
+    for (U32 i = 0; i < mInvBindMatrix.size(); ++i)
+    {
+        mBindPoseMatrix[i].setMul(mBindShapeMatrix, mInvBindMatrix[i]);
     }
 
     updateHash();
@@ -1574,40 +1640,56 @@ LLSD LLMeshSkinInfo::asLLSD(bool include_joints, bool lock_scale_if_joint_positi
 {
     LLSD ret;
 
-    for (auto i = 0; i < mJointNames.size(); ++i)
+    for (U32 i = 0; i < mJointNames.size(); ++i)
     {
         ret["joint_names"][i] = mJointNames[i];
 
-        alignas(16) F32 inv_bind_mat[16];
-        mInvBindMatrix[i].store4a(inv_bind_mat);
-        for (auto j = 0; j < 4; j++)
+        // For model to work at all there must be a matching bind matrix,
+        // so supply an indentity one if it isn't true
+        // Note: can build an actual bind matrix from joints
+        const LLMatrix4a& inv_bind = mInvBindMatrix.size() > i ? mInvBindMatrix[i] : LLMatrix4a::identity();
+        if (i >= mInvBindMatrix.size())
         {
-            for (auto k = 0; k < 4; k++)
+            LL_WARNS("MESHSKININFO") << "Joint index " << i << " (" << mJointNames[i] << ") exceeds inverse bind matrix size "
+                                     << mInvBindMatrix.size() << LL_ENDL;
+        }
+
+        for (U32 j = 0; j < 4; j++)
+        {
+            for (U32 k = 0; k < 4; k++)
             {
-                ret["inverse_bind_matrix"][i][j * 4 + k] = inv_bind_mat[j * 4 + k];
+                ret["inverse_bind_matrix"][i][j * 4 + k] = inv_bind.mMatrix[j][k];
             }
         }
     }
 
-    alignas(16) F32 bind_shape_mat[16];
-    mBindShapeMatrix.store4a(bind_shape_mat);
-    for (auto i = 0; i < 4; i++)
+    for (U32 i = 0; i < 4; i++)
     {
-        for (auto j = 0; j < 4; j++)
+        for (U32 j = 0; j < 4; j++)
         {
-            ret["bind_shape_matrix"][i * 4 + j] = bind_shape_mat[i * 4  + j];
+            ret["bind_shape_matrix"][i*4+j] = mBindShapeMatrix.mMatrix[i][j];
         }
     }
 
-    if ( include_joints && !mAlternateBindMatrix.empty())
+    // optional 'joint overrides'
+    if (include_joints && mAlternateBindMatrix.size() > 0)
     {
-        for (auto i = 0; i < mJointNames.size(); ++i)
+        for (U32 i = 0; i < mJointNames.size(); ++i)
         {
-            for (auto j = 0; j < 4; j++)
+            // If there is not enough to match mJointNames,
+            // either supply no alternate matrixes at all or supply
+            // replacements
+            const LLMatrix4a& alt_bind = mAlternateBindMatrix.size() > i ? mAlternateBindMatrix[i] : LLMatrix4a::identity();
+            if (i >= mAlternateBindMatrix.size())
             {
-                for (auto k = 0; k < 4; k++)
+                LL_WARNS("MESHSKININFO") << "Joint index " << i << " (" << mJointNames[i] << ") exceeds alternate bind matrix size "
+                                         << mAlternateBindMatrix.size() << LL_ENDL;
+            }
+            for (U32 j = 0; j < 4; j++)
+            {
+                for (U32 k = 0; k < 4; k++)
                 {
-                    ret["alt_inverse_bind_matrix"][i][j*4+k] = mAlternateBindMatrix[i].mMatrix[j][k];
+                    ret["alt_inverse_bind_matrix"][i][j * 4 + k] = alt_bind.mMatrix[j][k];
                 }
             }
         }
@@ -1638,12 +1720,14 @@ void LLMeshSkinInfo::updateHash()
     hash.update((const void*)mJointNums.data(), sizeof(S32) * mJointNums.size());
 
     //mInvBindMatrix
-    F32* src = mInvBindMatrix[0].getF32ptr();
-
-    for (size_t i = 0, count = mInvBindMatrix.size() * 16; i < count; ++i)
+    for (const LLMatrix4a& matrix : mInvBindMatrix)
     {
-        S32 t = ll_round(src[i] * 10000.f);
-        hash.update((const void*)&t, sizeof(S32));
+        const F32* src = matrix.getF32ptr();
+        for (size_t i = 0; i < 16; ++i)
+        {
+            S32 t = ll_round(src[i] * 10000.f);
+            hash.update((const void*)&t, sizeof(S32));
+        }
     }
     //hash.update((const void*)mInvBindMatrix.data(), sizeof(LLMatrix4a) * mInvBindMatrix.size());
 
@@ -1654,15 +1738,15 @@ U32 LLMeshSkinInfo::sizeBytes() const
 {
     U32 res = sizeof(LLUUID); // mMeshID
 
-    res += sizeof(std::vector<std::string>) + sizeof(std::string) * mJointNames.size();
+    res += sizeof(std::vector<std::string>) + sizeof(std::string) * static_cast<U32>(mJointNames.size());
     for (U32 i = 0; i < mJointNames.size(); ++i)
     {
-        res += mJointNames[i].size(); // actual size, not capacity
+        res += static_cast<U32>(mJointNames[i].size()); // actual size, not capacity
     }
 
-    res += sizeof(std::vector<S32>) + sizeof(S32) * mJointNums.size();
-    res += sizeof(std::vector<LLMatrix4>) + 16 * sizeof(float) * mInvBindMatrix.size();
-    res += sizeof(std::vector<LLMatrix4>) + 16 * sizeof(float) * mAlternateBindMatrix.size();
+    res += sizeof(std::vector<S32>) + sizeof(S32) * static_cast<U32>(mJointNums.size());
+    res += sizeof(std::vector<LLMatrix4>) + 16 * sizeof(float) * static_cast<U32>(mInvBindMatrix.size());
+    res += sizeof(std::vector<LLMatrix4>) + 16 * sizeof(float) * static_cast<U32>(mAlternateBindMatrix.size());
     res += 16 * sizeof(float); //mBindShapeMatrix
     res += sizeof(float) + 3 * sizeof(bool);
 
@@ -1682,7 +1766,12 @@ void LLModel::Decomposition::fromLLSD(LLSD& decomp)
         const LLSD::Binary& hulls = decomp["HullList"].asBinary();
         const LLSD::Binary& position = decomp["Positions"].asBinary();
 
-        U16* p = (U16*) &position[0];
+        // The on-disk Positions blob is a `std::vector<U8>` packed as
+        // 3-U16 little-endian tuples. The earlier `(U16*) &position[0]`
+        // alias was strict-aliasing UB; cursor through the bytes and
+        // memcpy each point into a U16 triple instead.
+        const U8* p_bytes = position.data();
+        const size_t point_bytes = 3 * sizeof(U16);
 
         mHull.resize(hulls.size());
 
@@ -1714,6 +1803,9 @@ void LLModel::Decomposition::fromLLSD(LLSD& decomp)
 
             for (U32 j = 0; j < count; ++j)
             {
+                U16 p[3];
+                std::memcpy(p, p_bytes, point_bytes);
+
                 U64 test = (U64) p[0] | ((U64) p[1] << 16) | ((U64) p[2] << 32);
                 //point must be unique
                 //llassert(valid.find(test) == valid.end());
@@ -1723,9 +1815,7 @@ void LLModel::Decomposition::fromLLSD(LLSD& decomp)
                     (F32) p[0]/65535.f*range.mV[0]+min.mV[0],
                     (F32) p[1]/65535.f*range.mV[1]+min.mV[1],
                     (F32) p[2]/65535.f*range.mV[2]+min.mV[2]));
-                p += 3;
-
-
+                p_bytes += point_bytes;
             }
 
             //each hull must contain at least 4 unique points
@@ -1737,7 +1827,9 @@ void LLModel::Decomposition::fromLLSD(LLSD& decomp)
     {
         const LLSD::Binary& position = decomp["BoundingVerts"].asBinary();
 
-        U16* p = (U16*) &position[0];
+        // Same packing as the HullList Positions blob above.
+        const U8* p_bytes = position.data();
+        const size_t point_bytes = 3 * sizeof(U16);
 
         LLVector3 min;
         LLVector3 max;
@@ -1760,11 +1852,14 @@ void LLModel::Decomposition::fromLLSD(LLSD& decomp)
 
         for (U32 j = 0; j < count; ++j)
         {
+            U16 p[3];
+            std::memcpy(p, p_bytes, point_bytes);
+
             mBaseHull.push_back(LLVector3(
                 (F32) p[0]/65535.f*range.mV[0]+min.mV[0],
                 (F32) p[1]/65535.f*range.mV[1]+min.mV[1],
                 (F32) p[2]/65535.f*range.mV[2]+min.mV[2]));
-            p += 3;
+            p_bytes += point_bytes;
         }
     }
     else
@@ -1779,15 +1874,15 @@ U32 LLModel::Decomposition::sizeBytes() const
 {
     U32 res = sizeof(LLUUID); // mMeshID
 
-    res += sizeof(LLModel::convex_hull_decomposition) + sizeof(std::vector<LLVector3>) * mHull.size();
+    res += sizeof(LLModel::convex_hull_decomposition) + sizeof(std::vector<LLVector3>) * static_cast<U32>(mHull.size());
     for (U32 i = 0; i < mHull.size(); ++i)
     {
-        res += mHull[i].size() * sizeof(LLVector3);
+        res += static_cast<U32>(mHull[i].size()) * sizeof(LLVector3);
     }
 
-    res += sizeof(LLModel::hull) + sizeof(LLVector3) * mBaseHull.size();
+    res += sizeof(LLModel::hull) + sizeof(LLVector3) * static_cast<U32>(mBaseHull.size());
 
-    res += sizeof(std::vector<LLModel::PhysicsMesh>) + sizeof(std::vector<LLModel::PhysicsMesh>) * mMesh.size();
+    res += sizeof(std::vector<LLModel::PhysicsMesh>) + sizeof(std::vector<LLModel::PhysicsMesh>) * static_cast<U32>(mMesh.size());
     for (U32 i = 0; i < mMesh.size(); ++i)
     {
         res += mMesh[i].sizeBytes();
@@ -1838,7 +1933,7 @@ LLSD LLModel::Decomposition::asLLSD() const
 
     for (U32 i = 0; i < mHull.size(); ++i)
     {
-        U32 size = mHull[i].size();
+        U32 size = static_cast<U32>(mHull[i].size());
         total += size;
         hulls[i] = (U8) (size);
 
@@ -2039,7 +2134,7 @@ bool ll_is_degenerate(const LLVector4a& a, const LLVector4a& b, const LLVector4a
 
 bool validate_face(const LLVolumeFace& face)
 {
-    for (U32 i = 0; i < face.mNumIndices; ++i)
+    for (S32 i = 0; i < face.mNumIndices; ++i)
     {
         if (face.mIndices[i] >= face.mNumVertices)
         {
@@ -2139,6 +2234,10 @@ LLSD LLModelInstance::asLLSD()
     return ret;
 }
 
+
+LLImportMaterial::~LLImportMaterial()
+{
+}
 
 LLImportMaterial::LLImportMaterial(LLSD& data)
 {

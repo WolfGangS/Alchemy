@@ -65,7 +65,6 @@ HttpOperation::HttpOperation():
     mTracing(HTTP_TRACE_OFF),
     mMyHandle(LLCORE_HTTP_HANDLE_INVALID)
 {
-    mMetricCreated = totalTime();
 }
 
 
@@ -210,10 +209,14 @@ void HttpOperation::addAsReply()
                            << LL_ENDL;
     }
 
-    if (mReplyQueue)
+    // An op replies once, and lets go of the queue as it does: the queue holds the op
+    // until it is fetched, and the two holding each other would outlive a request that
+    // went with a reply still on its way.
+    HttpReplyQueuePtr_t reply_queue = std::move(mReplyQueue);
+    if (reply_queue)
     {
         HttpOperation::ptr_t op = shared_from_this();
-        mReplyQueue->addOp(op);
+        reply_queue->addOp(op);
     }
 }
 
@@ -225,6 +228,10 @@ void HttpOperation::addAsReply()
 
 HttpOpStop::HttpOpStop()
     : HttpOperation()
+{}
+
+
+HttpOpStop::~HttpOpStop()
 {}
 
 
@@ -248,6 +255,10 @@ HttpOpNull::HttpOpNull()
 {}
 
 
+HttpOpNull::~HttpOpNull()
+{}
+
+
 void HttpOpNull::stageFromRequest(HttpService * service)
 {
     // Perform op
@@ -268,6 +279,10 @@ void HttpOpNull::stageFromRequest(HttpService * service)
 HttpOpSpin::HttpOpSpin(int mode)
     : HttpOperation(),
       mMode(mode)
+{}
+
+
+HttpOpSpin::~HttpOpSpin()
 {}
 
 

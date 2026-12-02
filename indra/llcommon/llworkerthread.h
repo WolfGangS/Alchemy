@@ -26,6 +26,7 @@
 #ifndef LL_LLWORKERTHREAD_H
 #define LL_LLWORKERTHREAD_H
 
+#include <atomic>
 #include <list>
 #include <map>
 #include <queue>
@@ -50,10 +51,10 @@ class LL_COMMON_API LLWorkerThread : public LLQueuedThread
 {
     friend class LLWorkerClass;
 public:
-    class WorkRequest final : public LLQueuedThread::QueuedRequest
+    class WorkRequest : public LLQueuedThread::QueuedRequest
     {
     protected:
-        virtual ~WorkRequest() = default; // use deleteRequest()
+        virtual ~WorkRequest(); // use deleteRequest()
 
     public:
         WorkRequest(handle_t handle, LLWorkerClass* workerclass, S32 param);
@@ -69,6 +70,7 @@ public:
 
         /*virtual*/ bool processRequest();
         /*virtual*/ void finishRequest(bool completed);
+        /*virtual*/ bool waitsForWake();
         /*virtual*/ void deleteRequest();
 
     private:
@@ -137,7 +139,7 @@ public:
     LLWorkerClass(LLWorkerThread* workerthread, const std::string& name);
     virtual ~LLWorkerClass();
 
-    // pure virtual, called from WORKER THREAD, returns TRUE if done
+    // pure virtual, called from WORKER THREAD, returns true if done
     virtual bool doWork(S32 param)=0; // Called from WorkRequest::processRequest()
     // virtual, called from finishRequest() after completed or aborted
     virtual void finishWork(S32 param, bool completed); // called from finishRequest() (WORK THREAD)
@@ -173,12 +175,25 @@ protected:
     // checkWork(): if doWork is complete or aborted, call endWork() and return true
     bool checkWork(bool aborting = false);
 
+    // wakeWork(): any thread, with no lock needed: what doWork() returned
+    // false to wait on has happened, so it runs again now rather than at its
+    // next retry
+    void wakeWork();
+
+    // waitForWake(): from doWork() only, before it returns false to wait on
+    // something that calls wakeWork() when it happens: its retry is then only
+    // a fallback, in case the wake never comes
+    void waitForWake() { mWaitsForWake = true; }
+
 private:
-    void setFlags(U32 flags) { mWorkFlags = mWorkFlags | flags; }
-    void clearFlags(U32 flags) { mWorkFlags = mWorkFlags & ~flags; }
-    U32  getFlags() { return mWorkFlags; }
+    // Each is one atomic read-modify-write. The flags are written from the work thread without
+    // mMutex (WorkRequest::finishRequest) and from the main thread with and without it, so a
+    // load and a separate store would drop whichever bit another thread wrote in between.
+    void setFlags(U32 flags) { mWorkFlags.fetch_or(flags); }
+    void clearFlags(U32 flags) { mWorkFlags.fetch_and(~flags); }
+    U32  getFlags() { return mWorkFlags.load(); }
 public:
-    bool getFlags(U32 flags) { return mWorkFlags & flags ? true : false; }
+    bool getFlags(U32 flags) { return (mWorkFlags.load() & flags) != 0; }
 
 private:
     // pure virtuals
@@ -188,11 +203,14 @@ private:
 protected:
     LLWorkerThread* mWorkerThread;
     std::string mWorkerClassName;
-    handle_t mRequestHandle;
+    // Written under mMutex; atomic so that wakeWork() can read it from a
+    // callback without taking a lock in the callback's own lock order.
+    std::atomic<handle_t> mRequestHandle;
 
 private:
     LLMutex mMutex;
-    LLAtomicU32 mWorkFlags;
+    std::atomic<U32> mWorkFlags;
+    bool mWaitsForWake = false; // the work thread only: set by doWork() for its last turn
 };
 
 //============================================================================

@@ -48,7 +48,6 @@
 #include "llstl.h"
 #include "llstring.h"
 #include "llkeyboard.h"
-#include "llkeywords.h"
 #include "llundo.h"
 #include "llviewborder.h"
 #include "llcontrol.h"
@@ -60,6 +59,8 @@
 #include "llurlregistry.h"
 #include "lltooltip.h"
 #include "llmenugl.h"
+#include "llchatmentionhelper.h"
+#include "llgestureautocompletehelper.h"
 
 #include <queue>
 #include "llcombobox.h"
@@ -71,7 +72,7 @@ static LLDefaultChildRegistry::Register<LLTextEditor> r("simple_text_editor");
 
 // Compiler optimization, generate extern template
 template class LLTextEditor* LLView::getChild<class LLTextEditor>(
-    std::string_view name, BOOL recurse) const;
+    std::string_view name, bool recurse) const;
 
 //
 // Constants
@@ -84,85 +85,90 @@ const F32   SPELLCHECK_DELAY = 0.5f;    // delay between the last keypress and s
 class LLTextEditor::TextCmdInsert : public LLTextBase::TextCmd
 {
 public:
-    TextCmdInsert(S32 pos, BOOL group_with_next, const LLWString &ws, LLTextSegmentPtr segment)
-        : TextCmd(pos, group_with_next, segment), mWString(ws)
+    TextCmdInsert(S32 pos, bool group_with_next, std::string_view utf8str, LLTextSegmentPtr segment)
+        : TextCmd(pos, group_with_next, segment), mString(utf8str)
     {
     }
-    virtual ~TextCmdInsert() = default;
-    virtual BOOL execute( LLTextBase* editor, S32* delta )
+    virtual ~TextCmdInsert() {}
+    virtual bool execute( LLTextBase* editor, S32* delta )
     {
-        *delta = insert(editor, getPosition(), mWString );
-        LLWStringUtil::truncate(mWString, *delta);
-        //mWString = wstring_truncate(mWString, *delta);
+        *delta = insert(editor, getPosition(), mString );
+        // Trimmed to what the document actually took, which the editor can
+        // clamp below what was offered. A byte count is not a place to cut a
+        // string: undo and redo replay this text verbatim, so half a character
+        // stored here is half a character put back into the document.
+        mString = utf8str_truncate(mString, *delta);
         return (*delta != 0);
     }
     virtual S32 undo( LLTextBase* editor )
     {
-        remove(editor, getPosition(), mWString.length() );
+        remove(editor, getPosition(), static_cast<S32>(mString.length()));
         return getPosition();
     }
     virtual S32 redo( LLTextBase* editor )
     {
-        insert(editor, getPosition(), mWString );
-        return getPosition() + mWString.length();
+        insert(editor, getPosition(), mString);
+        return getPosition() + static_cast<S32>(mString.length());
     }
 
 private:
-    LLWString mWString;
+    std::string mString;
 };
 
 ///////////////////////////////////////////////////////////////////
 class LLTextEditor::TextCmdAddChar : public LLTextBase::TextCmd
 {
 public:
-    TextCmdAddChar( S32 pos, BOOL group_with_next, llwchar wc, LLTextSegmentPtr segment)
-        : TextCmd(pos, group_with_next, segment), mWString(1, wc), mBlockExtensions(FALSE)
+    TextCmdAddChar( S32 pos, bool group_with_next, llwchar wc, LLTextSegmentPtr segment)
+        : TextCmd(pos, group_with_next, segment), mString(utf8str_from_cp(wc)), mBlockExtensions(false)
     {
     }
     virtual void blockExtensions()
     {
-        mBlockExtensions = TRUE;
+        mBlockExtensions = true;
     }
-    virtual BOOL canExtend(S32 pos) const
+    virtual bool canExtend(S32 pos) const
     {
         // cannot extend text with custom segments
-        if (!mSegments.empty()) return FALSE;
+        if (!mSegments.empty()) return false;
 
-        return !mBlockExtensions && (pos == getPosition() + (S32)mWString.length());
+        return !mBlockExtensions && (pos == getPosition() + (S32)mString.length());
     }
-    virtual BOOL execute( LLTextBase* editor, S32* delta )
+    virtual bool execute( LLTextBase* editor, S32* delta )
     {
-        *delta = insert(editor, getPosition(), mWString);
-        LLWStringUtil::truncate(mWString, *delta);
-        //mWString = wstring_truncate(mWString, *delta);
+        *delta = insert(editor, getPosition(), mString);
+        // Trimmed to what the document actually took, which the editor can
+        // clamp below what was offered. A byte count is not a place to cut a
+        // string: undo and redo replay this text verbatim, so half a character
+        // stored here is half a character put back into the document.
+        mString = utf8str_truncate(mString, *delta);
         return (*delta != 0);
     }
-    virtual BOOL extendAndExecute( LLTextBase* editor, S32 pos, llwchar wc, S32* delta )
+    virtual bool extendAndExecute( LLTextBase* editor, S32 pos, llwchar wc, S32* delta )
     {
-        LLWString ws;
-        ws += wc;
+        const std::string added = utf8str_from_cp(wc);
 
-        *delta = insert(editor, pos, ws);
+        *delta = insert(editor, pos, added);
         if( *delta > 0 )
         {
-            mWString += wc;
+            mString += added;
         }
         return (*delta != 0);
     }
     virtual S32 undo( LLTextBase* editor )
     {
-        remove(editor, getPosition(), mWString.length() );
+        remove(editor, getPosition(), static_cast<S32>(mString.length()));
         return getPosition();
     }
     virtual S32 redo( LLTextBase* editor )
     {
-        insert(editor, getPosition(), mWString );
-        return getPosition() + mWString.length();
+        insert(editor, getPosition(), mString);
+        return getPosition() + static_cast<S32>(mString.length());
     }
 
 private:
-    LLWString   mWString;
-    BOOL        mBlockExtensions;
+    std::string mString;
+    bool        mBlockExtensions;
 
 };
 
@@ -171,15 +177,17 @@ private:
 class LLTextEditor::TextCmdOverwriteChar : public LLTextBase::TextCmd
 {
 public:
-    TextCmdOverwriteChar( S32 pos, BOOL group_with_next, llwchar wc)
+    TextCmdOverwriteChar( S32 pos, bool group_with_next, llwchar wc)
         : TextCmd(pos, group_with_next), mChar(wc), mOldChar(0) {}
 
-    virtual BOOL execute( LLTextBase* editor, S32* delta )
+    virtual bool execute( LLTextBase* editor, S32* delta )
     {
-        mOldChar = editor->getWText()[getPosition()];
-        overwrite(editor, getPosition(), mChar);
-        *delta = 0;
-        return TRUE;
+        // The character being replaced, whole: the overwrite is a replacement
+        // now, so undoing it has to put back however many bytes it took, and
+        // the document's length moves by the difference rather than not at all.
+        mOldChar = utf8str_decode_at(editor->getText(), (size_t)getPosition()).cp;
+        *delta = overwrite(editor, getPosition(), mChar);
+        return true;
     }
     virtual S32 undo( LLTextBase* editor )
     {
@@ -189,7 +197,7 @@ public:
     virtual S32 redo( LLTextBase* editor )
     {
         overwrite(editor, getPosition(), mChar);
-        return getPosition()+1;
+        return getPosition() + wchar_utf8_length(mChar);
     }
 
 private:
@@ -202,21 +210,28 @@ private:
 class LLTextEditor::TextCmdRemove : public LLTextBase::TextCmd
 {
 public:
-    TextCmdRemove( S32 pos, BOOL group_with_next, S32 len, segment_vec_t& segments ) :
+    TextCmdRemove( S32 pos, bool group_with_next, S32 len, segment_vec_t& segments ) :
         TextCmd(pos, group_with_next), mLen(len)
     {
         std::swap(mSegments, segments);
     }
-    virtual BOOL execute( LLTextBase* editor, S32* delta )
+    virtual bool execute( LLTextBase* editor, S32* delta )
     {
-        mWString = editor->getWText().substr(getPosition(), mLen);
-        *delta = remove(editor, getPosition(), mLen );
+        try
+        {
+            mString = editor->getText().substr(getPosition(), mLen);
+            *delta = remove(editor, getPosition(), mLen);
+        }
+        catch (std::out_of_range&)
+        {
+            return false;
+        }
         return (*delta != 0);
     }
     virtual S32 undo( LLTextBase* editor )
     {
-        insert(editor, getPosition(), mWString);
-        return getPosition() + mWString.length();
+        insert(editor, getPosition(), mString);
+        return getPosition() + static_cast<S32>(mString.length());
     }
     virtual S32 redo( LLTextBase* editor )
     {
@@ -224,7 +239,7 @@ public:
         return getPosition();
     }
 private:
-    LLWString   mWString;
+    std::string mString;
     S32             mLen;
 };
 
@@ -233,7 +248,6 @@ private:
 LLTextEditor::Params::Params()
 :   default_text("default_text"),
     prevalidator("prevalidator"),
-    embedded_items("embedded_items", false),
     ignore_tab("ignore_tab", true),
     auto_indent("auto_indent", true),
     default_color("default_color"),
@@ -249,26 +263,24 @@ LLTextEditor::Params::Params()
 LLTextEditor::LLTextEditor(const LLTextEditor::Params& p) :
     LLTextBase(p),
     mAutoreplaceCallback(),
-    mBaseDocIsPristine(TRUE),
+    mBaseDocIsPristine(true),
     mPristineCmd( NULL ),
     mLastCmd( NULL ),
     mDefaultColor( p.default_color() ),
     mAutoIndent(p.auto_indent),
     mParseOnTheFly(false),
     mCommitOnFocusLost( p.commit_on_focus_lost),
-    mAllowEmbeddedItems( p.embedded_items ),
-    mMouseDownX(0),
-    mMouseDownY(0),
     mTabsToNextField(p.ignore_tab),
     mPrevalidator(p.prevalidator()),
     mShowContextMenu(p.show_context_menu),
     mShowEmojiHelper(p.show_emoji_helper),
+    mShowChatMentionPicker(false),
     mEnableTooltipPaste(p.enable_tooltip_paste),
     mPassDelete(false),
-    mKeepSelectionOnReturn(false)
+    mKeepSelectionOnReturn(false),
+    mSelectAllOnFocusReceived(false),
+    mSelectedOnFocusReceived(false)
 {
-    mSourceID.generate();
-
     //FIXME: use image?
     LLViewBorder::Params params;
     params.name = "text ed border";
@@ -318,7 +330,7 @@ LLTextEditor::~LLTextEditor()
 // LLTextEditor
 // Public methods
 
-void LLTextEditor::setText(const LLStringExplicit &utf8str, const LLStyle::Params& input_params)
+void LLTextEditor::setText(ALStringViewExplicit utf8str, const LLStyle::Params& input_params)
 {
     // validate incoming text if necessary
     if (mPrevalidator)
@@ -348,13 +360,13 @@ std::string LLTextEditor::getSelectionString() const
 {
     S32 idxSel = 0, lenSel = 0;
     getSelectionRange(&idxSel, &lenSel);
-    return (lenSel > 0) ? wstring_to_utf8str(getWText().substr(idxSel, lenSel)) : LLStringUtil::null;
+    return (lenSel > 0) ? getText().substr(idxSel, lenSel) : LLStringUtil::null;
 }
 // [/SL:KB]
 
-//void LLTextEditor::selectNext(const std::string& search_text_in, BOOL case_insensitive, BOOL wrap)
+//void LLTextEditor::selectNext(const std::string& search_text_in, bool case_insensitive, bool wrap)
 // [SL:KB] - Patch: UI-FloaterSearchReplace | Checked: 2010-10-29 (Catznip-2.3)
-bool LLTextEditor::selectNext(const std::string& search_text_in, BOOL case_insensitive, BOOL wrap, BOOL search_up, BOOL keep_selection)
+bool LLTextEditor::selectNext(const std::string& search_text_in, bool case_insensitive, bool wrap, bool search_up, bool keep_selection)
 // [/SL:KB]
 {
     if (search_text_in.empty())
@@ -365,17 +377,44 @@ bool LLTextEditor::selectNext(const std::string& search_text_in, BOOL case_insen
 //      return;
     }
 
-    LLWString text = getWText();
-    LLWString search_text = utf8str_to_wstring(search_text_in);
+    // `loc` below indexes `text` and is then handed to setCursorPos, so when a
+    // case-insensitive search folds the document the offset has to be mapped
+    // back: lowercasing is not length-preserving (U+0130 becomes two
+    // codepoints), and every position after such a character would otherwise
+    // be off by the difference.
+    const std::string& doc = getText();
+    std::string search_text = search_text_in;
+    std::string folded;
     if (case_insensitive)
     {
-        LLWStringUtil::toLower(text);
-        LLWStringUtil::toLower(search_text);
+        folded = utf8str_tolower(doc);
+        search_text = utf8str_tolower(search_text);
     }
+    const std::string_view text = case_insensitive ? std::string_view(folded)
+                                                   : std::string_view(doc);
+    const auto to_folded = [&](S32 at) -> size_t
+    {
+        const size_t pos = llmin((size_t)llmax(at, 0), doc.size());
+        // A view of the prefix, not a copy of it -- only the folded length is
+        // wanted, and this runs once per search step.
+        return case_insensitive
+            ? utf8str_tolower(std::string_view(doc).substr(0, pos)).size()
+            : pos;
+    };
+    const auto to_document = [&](size_t folded_at) -> S32
+    {
+        return case_insensitive
+            ? (S32)utf8str_bytes_from_cased_bytes(doc, folded_at, false)
+            : (S32)llmin(folded_at, doc.size());
+    };
 
     if (mIsSelecting)
     {
-        LLWString selected_text = text.substr(mSelectionEnd, mSelectionStart - mSelectionEnd);
+        const size_t sel_begin = to_folded(mSelectionEnd);
+        const size_t sel_end = to_folded(mSelectionStart);
+        const std::string_view selected_text = (sel_end > sel_begin)
+            ? text.substr(sel_begin, sel_end - sel_begin)
+            : std::string_view();
 
         if (selected_text == search_text)
         {
@@ -392,14 +431,17 @@ bool LLTextEditor::selectNext(const std::string& search_text_in, BOOL case_insen
             }
 // [/SL:KB]
 //          // We already have this word selected, we are searching for the next.
-//          setCursorPos(mCursorPos + search_text.size());
+//          setCursorPos(mCursorPos + static_cast<S32>(search_text.size()));
         }
     }
 
 // [SL:KB] - Patch: UI-FloaterSearchReplace | Checked: 2010-10-29 (Catznip-2.3)
-    size_t loc = (search_up) ? text.rfind(search_text, llmax(0, mCursorPos - (S32)search_text.size())) : text.find(search_text,mCursorPos);
+    const size_t folded_cursor = to_folded(mCursorPos);
+    const size_t rfind_from = (folded_cursor >= search_text.size())
+        ? folded_cursor - search_text.size() : 0;
+    size_t loc = (search_up) ? text.rfind(search_text, rfind_from) : text.find(search_text, folded_cursor);
 // [/SL:KB]
-//  S32 loc = text.find(search_text,mCursorPos);
+//  size_t loc = text.find(search_text,mCursorPos);
 
     // If Maybe we wrapped, search again
     if (wrap && (std::string::npos == loc))
@@ -416,19 +458,19 @@ bool LLTextEditor::selectNext(const std::string& search_text_in, BOOL case_insen
 // [SL:KB] - Patch: Chat-Logs | Checked: Catznip-5.2
         if (!keep_selection)
         {
-            mIsSelecting = FALSE;
+            mIsSelecting = false;
             mSelectionEnd = 0;
             mSelectionStart = 0;
         }
         return false;
 // [/SL:KB]
-//      mIsSelecting = FALSE;
+//      mIsSelecting = false;
 //      mSelectionEnd = 0;
 //      mSelectionStart = 0;
 //      return;
     }
 
-    setCursorPos(loc);
+    setCursorPos(to_document(loc));
 // [SL:KB] - Patch: UI-FloaterSearchReplace | Checked: 2010-11-05 (Catznip-2.3)
     if (mReadOnly)
     {
@@ -436,43 +478,46 @@ bool LLTextEditor::selectNext(const std::string& search_text_in, BOOL case_insen
     }
 // [/SL:KB]
 
-    mIsSelecting = TRUE;
+    mIsSelecting = true;
+    mSelectedOnFocusReceived = false;
     mSelectionEnd = mCursorPos;
-    mSelectionStart = llmin((S32)getLength(), (S32)(mCursorPos + search_text.size()));
+    // The match's far edge comes back through the map too: search_text.size()
+    // counts bytes of the folded copy, which is not what the document is
+    // indexed in.
+    mSelectionStart = llmin((S32)getLengthBytes(), to_document(loc + search_text.size()));
 // [SL:KB] - Patch: Chat-Logs | Checked: Catznip-5.2
     return true;
 // [/SL:KB]
 }
 
-//BOOL LLTextEditor::replaceText(const std::string& search_text_in, const std::string& replace_text,
-//                             BOOL case_insensitive, BOOL wrap)
+//bool LLTextEditor::replaceText(const std::string& search_text_in, const std::string& replace_text,
+//                               bool case_insensitive, bool wrap)
 // [SL:KB] - Patch: UI-FloaterSearchReplace | Checked: 2010-10-29 (Catznip-2.3)
-BOOL LLTextEditor::replaceText(const std::string& search_text_in, const std::string& replace_text, BOOL case_insensitive, BOOL wrap, BOOL search_up)
+bool LLTextEditor::replaceText(const std::string& search_text_in, const std::string& replace_text, bool case_insensitive, bool wrap, bool search_up)
 // [/SL:KB]
 {
-    BOOL replaced = FALSE;
+    bool replaced = false;
 
     if (search_text_in.empty())
     {
         return replaced;
     }
 
-    LLWString search_text = utf8str_to_wstring(search_text_in);
+    std::string search_text = search_text_in;
     if (mIsSelecting)
     {
-        const LLWString& text = getWText();
-        LLWString selected_text = text.substr(mSelectionEnd, mSelectionStart - mSelectionEnd);
+        std::string selected_text = getText().substr(mSelectionEnd, mSelectionStart - mSelectionEnd);
 
         if (case_insensitive)
         {
-            LLWStringUtil::toLower(selected_text);
-            LLWStringUtil::toLower(search_text);
+            LLStringUtil::toLower(selected_text);
+            LLStringUtil::toLower(search_text);
         }
 
         if (selected_text == search_text)
         {
             insertText(replace_text);
-            replaced = TRUE;
+            replaced = true;
         }
     }
 
@@ -483,44 +528,37 @@ BOOL LLTextEditor::replaceText(const std::string& search_text_in, const std::str
     return replaced;
 }
 
-void LLTextEditor::replaceTextAll(const std::string& search_text, const std::string& replace_text, BOOL case_insensitive)
+void LLTextEditor::replaceTextAll(const std::string& search_text, const std::string& replace_text, bool case_insensitive)
 {
     startOfDoc();
-    selectNext(search_text, case_insensitive, FALSE);
+    selectNext(search_text, case_insensitive, false);
 
-    BOOL replaced = TRUE;
+    bool replaced = true;
     while ( replaced )
     {
-        replaced = replaceText(search_text,replace_text, case_insensitive, FALSE);
+        replaced = replaceText(search_text,replace_text, case_insensitive, false);
     }
+}
+
+S32 LLTextEditor::getLineColumnFromDocIndex(S32 doc_index, bool include_wordwrap) const
+{
+    const std::string& text = getText();
+    doc_index = llclamp(doc_index, 0, static_cast<S32>(text.size()));
+    const S32 line_start = llclamp(
+        doc_index - getLineOffsetFromDocIndex(doc_index, include_wordwrap), 0, doc_index);
+    const S32 span = doc_index - line_start;
+    return (S32)utf8str_codepoint_count(
+        std::string_view(text).substr((size_t)line_start, (size_t)span));
 }
 
 S32 LLTextEditor::prevWordPos(S32 cursorPos) const
 {
-    const LLWString& wtext = getWText();
-    while( (cursorPos > 0) && (wtext[cursorPos-1] == ' ') )
-    {
-        cursorPos--;
-    }
-    while( (cursorPos > 0) && LLWStringUtil::isPartOfWord( wtext[cursorPos-1] ) )
-    {
-        cursorPos--;
-    }
-    return cursorPos;
+    return (S32)utf8str_caret_word_backward(getText(), (size_t)llmax(cursorPos, 0));
 }
 
 S32 LLTextEditor::nextWordPos(S32 cursorPos) const
 {
-    const LLWString& wtext = getWText();
-    while( (cursorPos < getLength()) && LLWStringUtil::isPartOfWord( wtext[cursorPos] ) )
-    {
-        cursorPos++;
-    }
-    while( (cursorPos < getLength()) && (wtext[cursorPos] == ' ') )
-    {
-        cursorPos++;
-    }
-    return cursorPos;
+    return (S32)utf8str_caret_word_forward(getText(), (size_t)llmax(cursorPos, 0));
 }
 
 const LLTextSegmentPtr  LLTextEditor::getPreviousSegment() const
@@ -579,23 +617,23 @@ void LLTextEditor::setShowEmojiHelper(bool show)
     mShowEmojiHelper = show;
 }
 
-BOOL LLTextEditor::selectionContainsLineBreaks()
+bool LLTextEditor::selectionContainsLineBreaks()
 {
     if (hasSelection())
     {
         S32 left = llmin(mSelectionStart, mSelectionEnd);
         S32 right = left + llabs(mSelectionStart - mSelectionEnd);
 
-        const LLWString& wtext = getWText();
+        const std::string& text = getText();
         for( S32 i = left; i < right; i++ )
         {
-            if (wtext[i] == '\n')
+            if (text[i] == '\n')
             {
-                return TRUE;
+                return true;
             }
         }
     }
-    return FALSE;
+    return false;
 }
 
 
@@ -606,7 +644,7 @@ S32 LLTextEditor::indentLine( S32 pos, S32 spaces )
     // Returns the actual number of characters added or removed.
 
     llassert(pos >= 0);
-    llassert(pos <= getLength() );
+    llassert(pos <= getLengthBytes() );
 
     S32 delta_spaces = 0;
 
@@ -620,13 +658,15 @@ S32 LLTextEditor::indentLine( S32 pos, S32 spaces )
     }
     else
     {
-        // Unindent
+        // Unindent. remove() reports a negative delta, as addChar reports a
+        // positive one, so both branches accumulate the same way and the
+        // result carries the sign the caller adds to its bounds.
         for(S32 i=0; i < -spaces; i++)
         {
-            const LLWString& wtext = getWText();
-            if (wtext[pos] == ' ')
+            const std::string& text = getText();
+            if (text[pos] == ' ')
             {
-                delta_spaces += remove( pos, 1, FALSE );
+                delta_spaces += remove( pos, 1, false );
             }
         }
     }
@@ -638,10 +678,12 @@ void LLTextEditor::indentSelectedLines( S32 spaces )
 {
     if( hasSelection() )
     {
-        LLWString text = getWText();
+        // A reference, so the indentLine() calls below are visible through it
+        // without re-copying the document once per line.
+        const std::string& text = getText();
         S32 left = llmin( mSelectionStart, mSelectionEnd );
         S32 right = left + llabs( mSelectionStart - mSelectionEnd );
-        BOOL cursor_on_right = (mSelectionEnd > mSelectionStart);
+        bool cursor_on_right = (mSelectionEnd > mSelectionStart);
         S32 cur = left;
 
         // Expand left to start of line
@@ -662,7 +704,11 @@ void LLTextEditor::indentSelectedLines( S32 spaces )
         }
         else
         {
-            while( (text[right] != '\n') && (right <= getLength() ) )
+            // Bound first. Indexing before the test reads text[right] at the
+            // end of the document, which is the terminator and so never the
+            // newline the loop is looking for -- and the test that followed
+            // admitted one more step past that.
+            while( (right < getLengthBytes()) && (text[right] != '\n') )
             {
                 right++;
             }
@@ -687,8 +733,6 @@ void LLTextEditor::indentSelectedLines( S32 spaces )
             }
             right += delta_spaces;
 
-            text = getWText();
-
             // Find the next new line
             while( (cur < right) && (text[cur] != '\n') )
             {
@@ -699,7 +743,7 @@ void LLTextEditor::indentSelectedLines( S32 spaces )
 
         mParseOnTheFly = true;
 
-        if( (right < getLength()) && (text[right] == '\n') )
+        if( (right < getLengthBytes()) && (text[right] == '\n') )
         {
             right++;
         }
@@ -720,15 +764,22 @@ void LLTextEditor::indentSelectedLines( S32 spaces )
 }
 
 //virtual
-BOOL LLTextEditor::canSelectAll() const
+bool LLTextEditor::canSelectAll() const
 {
-    return TRUE;
+    return true;
+}
+
+//virtual
+void LLTextEditor::deselect()
+{
+    LLTextBase::deselect();
+    mSelectedOnFocusReceived = false;
 }
 
 // virtual
 void LLTextEditor::selectAll()
 {
-    mSelectionStart = getLength();
+    mSelectionStart = getLengthBytes();
     mSelectionEnd = 0;
     setCursorPos(mSelectionEnd);
     updatePrimary();
@@ -742,22 +793,42 @@ void LLTextEditor::selectByCursorPosition(S32 prev_cursor_pos, S32 next_cursor_p
     endSelection();
 }
 
-void LLTextEditor::insertEmoji(llwchar emoji)
+void LLTextEditor::setSelectAllOnFocusReceived(bool b)
 {
-    LL_INFOS() << "LLTextEditor::insertEmoji(" << wchar_utf8_preview(emoji) << ")" << LL_ENDL;
-    auto styleParams = getStyleParams();
-    styleParams.font = LLFontGL::getFont(LLFontDescriptor("Emoji", mFont->getFontDesc().getSize(), 0).normalize());
-    // ALCHEMY
-    // styleParams.font = LLFontGL::getFontEmojiLarge();
-    auto segment = new LLEmojiTextSegment(new LLStyle(styleParams), mCursorPos, mCursorPos + 1, *this);
-    insert(mCursorPos, LLWString(1, emoji), false, segment);
-    setCursorPos(mCursorPos + 1);
+    mSelectAllOnFocusReceived = b;
 }
 
-void LLTextEditor::handleEmojiCommit(llwchar emoji)
+void LLTextEditor::insertEmoji(const std::string& emoji)
+{
+    if (emoji.empty())
+        return;
+    LL_INFOS() << "LLTextEditor::insertEmoji(" << wchar_utf8_preview(emoji[0])
+               << (emoji.size() > 1 ? " +" : "")
+               << (emoji.size() > 1 ? std::to_string(emoji.size() - 1) : std::string())
+               << ")" << LL_ENDL;
+    const S32 span = static_cast<S32>(emoji.size());
+    // Inherit the style of whatever segment the cursor sits in so the emoji
+    // renders at the surrounding text's font; fall back to the editor default
+    // when no segment exists at the cursor (e.g. empty document, end-of-buffer).
+    LLStyleConstSP style;
+    segment_set_t::iterator seg_it = getSegIterContaining(mCursorPos);
+    if (seg_it != mSegments.end() && (*seg_it)->getStyle().notNull())
+    {
+        style = (*seg_it)->getStyle();
+    }
+    else
+    {
+        style = getDefaultStyle();
+    }
+    auto segment = new LLNormalTextSegment(style, mCursorPos, mCursorPos + span, *this);
+    insert(mCursorPos, emoji, false, segment);
+    setCursorPos(mCursorPos + span);
+}
+
+void LLTextEditor::handleEmojiCommit(const std::string& emoji)
 {
     S32 shortCodePos;
-    if (LLEmojiHelper::isCursorInEmojiCode(getWText(), mCursorPos, &shortCodePos))
+    if (LLEmojiHelper::isCursorInEmojiCode(getText(), mCursorPos, &shortCodePos))
     {
         remove(shortCodePos, mCursorPos - shortCodePos, true);
         setCursorPos(shortCodePos);
@@ -766,15 +837,39 @@ void LLTextEditor::handleEmojiCommit(llwchar emoji)
     }
 }
 
-BOOL LLTextEditor::handleMouseDown(S32 x, S32 y, MASK mask)
+void LLTextEditor::handleMentionCommit(std::string name_url)
 {
-    BOOL    handled = FALSE;
+    S32 mention_start_pos;
+    if (LLChatMentionHelper::instance().isCursorInNameMention(getText(), mCursorPos, &mention_start_pos))
+    {
+        remove(mention_start_pos, mCursorPos - mention_start_pos, true);
+        insert(mention_start_pos, name_url, false, LLTextSegmentPtr());
+
+        std::string new_text(getConvertedText());
+        clear();
+        appendTextImpl(new_text, LLStyle::Params(), true);
+
+        segment_set_t::const_iterator it = getSegIterContaining(mention_start_pos);
+        if (it != mSegments.end())
+        {
+            setCursorPos((*it)->getEnd() + 1);
+        }
+        else
+        {
+            setCursorPos(mention_start_pos);
+        }
+    }
+}
+
+bool LLTextEditor::handleMouseDown(S32 x, S32 y, MASK mask)
+{
+    bool    handled = false;
 
     // set focus first, in case click callbacks want to change it
     // RN: do we really need to have a tab stop?
     if (hasTabStop())
     {
-        setFocus( TRUE );
+        setFocus( true );
     }
 
     // Let scrollbar have first dibs
@@ -787,7 +882,7 @@ BOOL LLTextEditor::handleMouseDown(S32 x, S32 y, MASK mask)
             deselect();
         }
 
-        BOOL start_select = TRUE;
+        bool start_select = true;
         if( start_select )
         {
             // If we're not scrolling (handled by child), then we're selecting
@@ -806,7 +901,7 @@ BOOL LLTextEditor::handleMouseDown(S32 x, S32 y, MASK mask)
                     mSelectionEnd = mCursorPos;
                 }
                 // assume we're starting a drag select
-                mIsSelecting = TRUE;
+                mIsSelecting = true;
             }
             else
             {
@@ -815,24 +910,32 @@ BOOL LLTextEditor::handleMouseDown(S32 x, S32 y, MASK mask)
             }
         }
 
-        handled = TRUE;
+        handled = true;
     }
 
     // Delay cursor flashing
     resetCursorBlink();
 
+    mSelectedOnFocusReceived = false;
     if (handled && !gFocusMgr.getMouseCapture())
     {
+        if (!mask && mSelectAllOnFocusReceived)
+        {
+            mIsSelecting = false;
+            mSelectionStart = getLengthBytes();
+            mSelectionEnd = 0;
+            mSelectedOnFocusReceived = true;
+        }
         gFocusMgr.setMouseCapture( this );
     }
     return handled;
 }
 
-BOOL LLTextEditor::handleRightMouseDown(S32 x, S32 y, MASK mask)
+bool LLTextEditor::handleRightMouseDown(S32 x, S32 y, MASK mask)
 {
     if (hasTabStop())
     {
-        setFocus(TRUE);
+        setFocus(true);
     }
 
     bool show_menu = false;
@@ -840,8 +943,13 @@ BOOL LLTextEditor::handleRightMouseDown(S32 x, S32 y, MASK mask)
     // Prefer editor menu if it has selection. See EXT-6806.
     if (hasSelection())
     {
-        S32 click_pos = getDocIndexFromLocalCoord(x, y, FALSE);
-        if (click_pos > mSelectionStart && click_pos < mSelectionEnd)
+        const S32 click_pos = getDocIndexFromLocalCoord(x, y, false);
+        // mSelectionStart/End aren't ordered — reverse-direction drags
+        // (right-to-left) leave start > end, in which case the strict
+        // comparison below would always be false. Normalise to left/right.
+        const S32 sel_left  = llmin(mSelectionStart, mSelectionEnd);
+        const S32 sel_right = llmax(mSelectionStart, mSelectionEnd);
+        if (click_pos > sel_left && click_pos < sel_right)
         {
             show_menu = true;
         }
@@ -858,16 +966,16 @@ BOOL LLTextEditor::handleRightMouseDown(S32 x, S32 y, MASK mask)
         showContextMenu(x, y);
     }
 
-    return TRUE;
+    return true;
 }
 
 
 
-BOOL LLTextEditor::handleMiddleMouseDown(S32 x, S32 y, MASK mask)
+bool LLTextEditor::handleMiddleMouseDown(S32 x, S32 y, MASK mask)
 {
     if (hasTabStop())
     {
-        setFocus(TRUE);
+        setFocus(true);
     }
 
     if (!LLTextBase::handleMouseDown(x, y, mask))
@@ -879,13 +987,13 @@ BOOL LLTextEditor::handleMiddleMouseDown(S32 x, S32 y, MASK mask)
             pastePrimary();
         }
     }
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLTextEditor::handleHover(S32 x, S32 y, MASK mask)
+bool LLTextEditor::handleHover(S32 x, S32 y, MASK mask)
 {
-    BOOL handled = FALSE;
+    bool handled = false;
 
     if(hasMouseCapture() )
     {
@@ -897,14 +1005,15 @@ BOOL LLTextEditor::handleHover(S32 x, S32 y, MASK mask)
             }
             S32 clamped_x = llclamp(x, mVisibleTextRect.mLeft, mVisibleTextRect.mRight);
             S32 clamped_y = llclamp(y, mVisibleTextRect.mBottom, mVisibleTextRect.mTop);
-            setCursorAtLocalPos( clamped_x, clamped_y, true );
+            dragSelectCursorTo(clamped_x, clamped_y);
             mSelectionEnd = mCursorPos;
         }
-#ifdef SHOW_DEBUG
         LL_DEBUGS("UserInput") << "hover handled by " << getName() << " (active)" << LL_ENDL;
-#endif
-        getWindow()->setCursor(UI_CURSOR_IBEAM);
-        handled = TRUE;
+        if (LLWindow* window = getWindow())
+        {
+            window->setCursor(UI_CURSOR_IBEAM);
+        }
+        handled = true;
     }
 
     if( !handled )
@@ -921,17 +1030,20 @@ BOOL LLTextEditor::handleHover(S32 x, S32 y, MASK mask)
 
     if( !handled )
     {
-        getWindow()->setCursor(UI_CURSOR_IBEAM);
-        handled = TRUE;
+        if (LLWindow* window = getWindow())
+        {
+            window->setCursor(UI_CURSOR_IBEAM);
+        }
+        handled = true;
     }
 
     return handled;
 }
 
 
-BOOL LLTextEditor::handleMouseUp(S32 x, S32 y, MASK mask)
+bool LLTextEditor::handleMouseUp(S32 x, S32 y, MASK mask)
 {
-    BOOL    handled = FALSE;
+    bool    handled = false;
 
     // if I'm not currently selecting text
     if (!(mIsSelecting && hasMouseCapture()))
@@ -950,14 +1062,14 @@ BOOL LLTextEditor::handleMouseUp(S32 x, S32 y, MASK mask)
             }
             S32 clamped_x = llclamp(x, mVisibleTextRect.mLeft, mVisibleTextRect.mRight);
             S32 clamped_y = llclamp(y, mVisibleTextRect.mBottom, mVisibleTextRect.mTop);
-            setCursorAtLocalPos( clamped_x, clamped_y, true );
+            dragSelectCursorTo(clamped_x, clamped_y);
             endSelection();
         }
 
         // take selection to 'primary' clipboard
         updatePrimary();
 
-        handled = TRUE;
+        handled = true;
     }
 
     // Delay cursor flashing
@@ -967,16 +1079,16 @@ BOOL LLTextEditor::handleMouseUp(S32 x, S32 y, MASK mask)
     {
         gFocusMgr.setMouseCapture( NULL );
 
-        handled = TRUE;
+        handled = true;
     }
 
     return handled;
 }
 
 
-BOOL LLTextEditor::handleDoubleClick(S32 x, S32 y, MASK mask)
+bool LLTextEditor::handleDoubleClick(S32 x, S32 y, MASK mask)
 {
-    BOOL    handled = FALSE;
+    bool    handled = false;
 
     // let scrollbar and text segments have first dibs
     handled = LLTextBase::handleDoubleClick(x, y, mask);
@@ -986,35 +1098,57 @@ BOOL LLTextEditor::handleDoubleClick(S32 x, S32 y, MASK mask)
         setCursorAtLocalPos( x, y, false );
         deselect();
 
-        LLWString text = getWText();
+        const std::string& text = getText();
 
-        if( LLWStringUtil::isPartOfWord( text[mCursorPos] ) )
+        // Prefer selecting a whole emoji cluster — covers both halves of the
+        // glyph hit-test (cursor lands at cluster_start or cluster_end after
+        // setCursorAtLocalPos) and avoids splitting a multi-codepoint cluster
+        // like 🏳️‍⚧️ into base scalar + tail.
+        auto cluster = utf8str_emoji_range_at(text, (size_t)mCursorPos);
+        if (cluster.first == cluster.second && mCursorPos > 0)
         {
-            // Select word the cursor is over
-            while ((mCursorPos > 0) && LLWStringUtil::isPartOfWord(text[mCursorPos-1]))
-            {
-                if (!setCursorPos(mCursorPos - 1)) break;
-            }
+            // Somewhere inside the character just passed; any position within
+            // a cluster reports the whole of it, but only once the offset is
+            // back on a character start -- a continuation byte decodes to no
+            // pictograph at all and the lookup comes back empty.
+            const size_t before = utf8str_grapheme_align_backward(text, (size_t)mCursorPos - 1);
+            const auto prev = utf8str_emoji_range_at(text, before);
+            if ((S32)prev.second == mCursorPos)
+                cluster = prev;
+        }
+
+        if (cluster.first != cluster.second)
+        {
+            setCursorPos((S32)cluster.first);
             startSelection();
-
-            while ((mCursorPos < (S32)text.length()) && LLWStringUtil::isPartOfWord( text[mCursorPos] ) )
-            {
-                if (!setCursorPos(mCursorPos + 1)) break;
-            }
-
+            setCursorPos((S32)cluster.second);
             mSelectionEnd = mCursorPos;
         }
-        else if ((mCursorPos < (S32)text.length()) && !iswspace( text[mCursorPos]) )
+        else if (const auto word = utf8str_word_range_at(text, (size_t)mCursorPos);
+                 word.first != word.second)
         {
-            // Select the character the cursor is over
+            // Select the word the cursor is over, as Unicode bounds it: a
+            // contraction comes out whole, and a script without spaces still
+            // yields a word rather than the run up to the next punctuation.
+            setCursorPos((S32)word.first);
             startSelection();
-            setCursorPos(mCursorPos + 1);
+            setCursorPos((S32)word.second);
+            mSelectionEnd = mCursorPos;
+        }
+        else if ((mCursorPos < (S32)text.length())
+                 && !LLStringOps::isSpace(utf8str_decode_at(text, (size_t)mCursorPos).cp))
+        {
+            // Single non-word, non-space, non-emoji char (punctuation etc.) —
+            // select the lone glyph. Step one grapheme to be defensive about
+            // anything utf8str_emoji_range_at didn't classify as a cluster.
+            startSelection();
+            setCursorPos((S32)utf8str_step_grapheme_forward(text, (size_t)mCursorPos));
             mSelectionEnd = mCursorPos;
         }
 
         // We don't want handleMouseUp() to "finish" the selection (and thereby
         // set mSelectionEnd to where the mouse is), so we finish the selection here.
-        mIsSelecting = FALSE;
+        mIsSelecting = false;
 
         // delay cursor flashing
         resetCursorBlink();
@@ -1022,7 +1156,7 @@ BOOL LLTextEditor::handleDoubleClick(S32 x, S32 y, MASK mask)
         // take selection to 'primary' clipboard
         updatePrimary();
 
-        handled = TRUE;
+        handled = true;
     }
 
     return handled;
@@ -1051,7 +1185,7 @@ S32 LLTextEditor::execute( TextCmd* cmd )
         mUndoStack.push_front(cmd);
         mLastCmd = cmd;
 
-        bool need_to_rollback = mPrevalidator && !mPrevalidator.validate(getViewModel()->getStringValue());
+        bool need_to_rollback = mPrevalidator && !mPrevalidator.validate(getViewModel()->getDisplayUtf8());
         if (need_to_rollback)
         {
             LLUI::getInstance()->reportBadKeystroke();
@@ -1077,37 +1211,37 @@ S32 LLTextEditor::execute( TextCmd* cmd )
     return delta;
 }
 
-S32 LLTextEditor::insert(S32 pos, const LLWString &wstr, bool group_with_next_op, LLTextSegmentPtr segment)
+S32 LLTextEditor::insert(S32 pos, std::string_view utf8str, bool group_with_next_op, LLTextSegmentPtr segment)
 {
-    return execute( new TextCmdInsert( pos, group_with_next_op, wstr, segment ) );
+    return execute( new TextCmdInsert( pos, group_with_next_op, utf8str, segment ) );
 }
 
 S32 LLTextEditor::remove(S32 pos, S32 length, bool group_with_next_op)
 {
     S32 end_pos = getEditableIndex(pos + length, true);
-    BOOL removedChar = FALSE;
 
     segment_vec_t segments_to_remove;
     // store text segments
     getSegmentsInRange(segments_to_remove, pos, pos + length, false);
 
-    if (pos <= end_pos)
+    if (pos > end_pos)
     {
-        removedChar = execute( new TextCmdRemove( pos, group_with_next_op, end_pos - pos, segments_to_remove ) );
+        return 0;
     }
 
-    return removedChar;
+    // Negative, being a removal: the count the document shrank by, in bytes.
+    return execute( new TextCmdRemove( pos, group_with_next_op, end_pos - pos, segments_to_remove ) );
 }
 
 S32 LLTextEditor::overwriteChar(S32 pos, llwchar wc)
 {
-    if ((S32)getLength() == pos)
+    if ((S32)getLengthBytes() == pos)
     {
         return addChar(pos, wc);
     }
     else
     {
-        return execute(new TextCmdOverwriteChar(pos, FALSE, wc));
+        return execute(new TextCmdOverwriteChar(pos, false, wc));
     }
 }
 
@@ -1124,11 +1258,11 @@ void LLTextEditor::removeCharOrTab()
     {
         S32 chars_to_remove = 1;
 
-        LLWString text = getWText();
+        const std::string& text = getText();
         if (text[mCursorPos - 1] == ' ')
         {
             // Try to remove a "tab"
-            S32 offset = getLineOffsetFromDocIndex(mCursorPos);
+            S32 offset = getLineColumnFromDocIndex(mCursorPos);
             if (offset > 0)
             {
                 chars_to_remove = offset % SPACES_PER_TAB;
@@ -1152,15 +1286,28 @@ void LLTextEditor::removeCharOrTab()
 
         for (S32 i = 0; i < chars_to_remove; i++)
         {
-            setCursorPos(mCursorPos - 1);
-            remove(mCursorPos, 1, false);
+            // The pseudo-tab branch (chars_to_remove > 1) is only entered
+            // when the preceding characters are all spaces, which never form
+            // a grapheme cluster, so stepping by 1 each iter is correct.
+            // The single-codepoint branch (chars_to_remove == 1) uses the
+            // cluster-aware step so backspace on an emoji removes the whole
+            // ZWJ/flag/keycap/tag sequence in one press.
+            S32 span = 1;
+            if (chars_to_remove == 1)
+            {
+                const size_t new_pos = utf8str_step_grapheme_backward(getText(), (size_t)mCursorPos);
+                span = mCursorPos - (S32)new_pos;
+            }
+            setCursorPos(mCursorPos - span);
+            remove(mCursorPos, span, false);
         }
 
         tryToShowEmojiHelper();
+        tryToShowMentionHelper();
     }
     else
     {
-        LLUI::reportBadKeystroke();
+        LLUI::getInstance()->reportBadKeystroke();
     }
 }
 
@@ -1179,47 +1326,23 @@ void LLTextEditor::removeChar()
 
     if (mCursorPos > 0)
     {
-        setCursorPos(mCursorPos - 1);
-        removeChar(mCursorPos);
+        const size_t new_pos = utf8str_step_grapheme_backward(getText(), (size_t)mCursorPos);
+        const S32 span = mCursorPos - (S32)new_pos;
+        setCursorPos((S32)new_pos);
+        remove(mCursorPos, span, false);
         tryToShowEmojiHelper();
+        tryToShowMentionHelper();
     }
     else
     {
-        LLUI::reportBadKeystroke();
-    }
-}
-
-// Remove a word (set of characters up to next space/punctuation) from the text
-void LLTextEditor::removeWord(bool prev)
-{
-    const S32 pos(mCursorPos);
-    if (prev ? pos > 0 : pos < getLength())
-    {
-        S32 new_pos(prev ? prevWordPos(pos) : nextWordPos(pos));
-        if (new_pos == pos) // Other character we don't jump over
-            new_pos = prev ? prevWordPos(new_pos-1) : nextWordPos(new_pos+1);
-
-        const S32 diff(llabs((pos - new_pos)));
-        if (prev)
-        {
-            remove(new_pos, diff, false);
-            setCursorPos(new_pos);
-        }
-        else
-        {
-            remove(pos, diff, false);
-        }
-    }
-    else
-    {
-        LLUI::reportBadKeystroke();
+        LLUI::getInstance()->reportBadKeystroke();
     }
 }
 
 // Add a single character to the text
 S32 LLTextEditor::addChar(S32 pos, llwchar wc)
 {
-    if ((wstring_utf8_length(getWText()) + wchar_utf8_length(wc)) > mMaxTextByteLength)
+    if (((S32)getText().size() + wchar_utf8_length(wc)) > mMaxTextByteLength)
     {
         LLUI::getInstance()->reportBadKeystroke();
         return 0;
@@ -1230,11 +1353,11 @@ S32 LLTextEditor::addChar(S32 pos, llwchar wc)
         if (mPrevalidator)
         {
             // get a copy of current text contents
-            LLWString test_string(getViewModel()->getDisplay());
+            std::string test_string(getViewModel()->getDisplayUtf8());
 
             // modify text contents as if this addChar succeeded
             llassert(pos <= (S32)test_string.size());
-            test_string.insert(pos, 1, wc);
+            test_string.insert(pos, utf8str_from_cp(wc));
             if (!mPrevalidator.validate(test_string))
             {
                 LLUI::getInstance()->reportBadKeystroke();
@@ -1249,7 +1372,7 @@ S32 LLTextEditor::addChar(S32 pos, llwchar wc)
         return delta;
     }
 
-    return execute(new TextCmdAddChar(pos, FALSE, wc, LLTextSegmentPtr()));
+    return execute(new TextCmdAddChar(pos, false, wc, LLTextSegmentPtr()));
 }
 
 void LLTextEditor::addChar(llwchar wc)
@@ -1261,24 +1384,33 @@ void LLTextEditor::addChar(llwchar wc)
 
     if (hasSelection())
     {
-        deleteSelection(TRUE);
+        deleteSelection(true);
     }
     else if (LL_KIM_OVERWRITE == gKeyboard->getInsertMode())
     {
-        removeChar(mCursorPos);
+        // Overwrite the whole grapheme cluster, not just one codepoint —
+        // otherwise typing over an emoji like 🏳️‍⚧️ peels off only the base
+        // (🏳) and leaves the variation selector / ZWJ / payload behind.
+        const std::string& text = getText();
+        const S32 span = (S32)utf8str_step_grapheme_forward(text, (size_t)mCursorPos) - mCursorPos;
+        if (span > 0)
+        {
+            remove(mCursorPos, span, false);
+        }
     }
 
     setCursorPos(mCursorPos + addChar( mCursorPos, wc ));
     tryToShowEmojiHelper();
+    tryToShowMentionHelper();
 
-    if (!mReadOnly && mAutoreplaceCallback != NULL)
+    if (!mReadOnly && mAutoreplaceCallback != nullptr)
     {
         // autoreplace the text, if necessary
         S32 replacement_start;
         S32 replacement_length;
-        LLWString replacement_string;
+        std::string replacement_string;
         S32 new_cursor_pos = mCursorPos;
-        mAutoreplaceCallback(replacement_start, replacement_length, replacement_string, new_cursor_pos, getWText());
+        mAutoreplaceCallback(replacement_start, replacement_length, replacement_string, new_cursor_pos, getText());
 
         if (replacement_length > 0 || !replacement_string.empty())
         {
@@ -1295,8 +1427,16 @@ void LLTextEditor::showEmojiHelper()
         return;
 
     const LLRect cursorRect(getLocalRectFromDocIndex(mCursorPos));
-    auto cb = [this](llwchar emoji) { insertEmoji(emoji); };
+    auto cb = [this](const std::string& emoji) { insertEmoji(emoji); };
     LLEmojiHelper::instance().showHelper(this, cursorRect.mLeft, cursorRect.mTop, LLStringUtil::null, cb);
+}
+
+void LLTextEditor::hideEmojiHelper()
+{
+    if (mShowEmojiHelper)
+    {
+        LLEmojiHelper::instance().hideHelper(this);
+    }
 }
 
 void LLTextEditor::tryToShowEmojiHelper()
@@ -1305,13 +1445,12 @@ void LLTextEditor::tryToShowEmojiHelper()
         return;
 
     S32 shortCodePos;
-    LLWString wtext(getWText());
-    if (LLEmojiHelper::isCursorInEmojiCode(wtext, mCursorPos, &shortCodePos))
+    const std::string& text = getText();
+    if (LLEmojiHelper::isCursorInEmojiCode(text, mCursorPos, &shortCodePos))
     {
         const LLRect cursorRect(getLocalRectFromDocIndex(shortCodePos));
-        const LLWString wpart(wtext.substr(shortCodePos, mCursorPos - shortCodePos));
-        const std::string part(wstring_to_utf8str(wpart));
-        auto cb = [this](llwchar emoji) { handleEmojiCommit(emoji); };
+        const std::string part(text.substr(shortCodePos, mCursorPos - shortCodePos));
+        auto cb = [this](const std::string& emoji) { handleEmojiCommit(emoji); };
         LLEmojiHelper::instance().showHelper(this, cursorRect.mLeft, cursorRect.mTop, part, cb);
     }
     else
@@ -1320,7 +1459,32 @@ void LLTextEditor::tryToShowEmojiHelper()
     }
 }
 
-void LLTextEditor::addLineBreakChar(BOOL group_together)
+void LLTextEditor::tryToShowMentionHelper()
+{
+    if (mReadOnly || !mShowChatMentionPicker)
+        return;
+
+    S32 mention_start_pos;
+    const std::string& text = getText();
+    if (LLChatMentionHelper::instance().isCursorInNameMention(text, mCursorPos, &mention_start_pos))
+    {
+        const LLRect cursor_rect(getLocalRectFromDocIndex(mention_start_pos));
+        std::string name_part(text.substr(mention_start_pos, mCursorPos - mention_start_pos));
+        name_part.erase(0, 1);
+        auto cb = [this](std::string name_url)
+        {
+            handleMentionCommit(name_url);
+        };
+        LLChatMentionHelper::instance().showHelper(this, cursor_rect.mLeft, cursor_rect.mTop, name_part, cb);
+    }
+    else
+    {
+        LLChatMentionHelper::instance().hideHelper();
+    }
+}
+
+
+void LLTextEditor::addLineBreakChar(bool group_together)
 {
     if( !getEnabled() )
     {
@@ -1328,11 +1492,18 @@ void LLTextEditor::addLineBreakChar(BOOL group_together)
     }
     if( hasSelection() )
     {
-        deleteSelection(TRUE);
+        deleteSelection(true);
     }
     else if (LL_KIM_OVERWRITE == gKeyboard->getInsertMode())
     {
-        removeChar(mCursorPos);
+        // Mirror addChar's cluster-aware overwrite: an Enter pressed in
+        // overwrite mode over an emoji should consume the whole cluster.
+        const std::string& text = getText();
+        const S32 span = (S32)utf8str_step_grapheme_forward(text, (size_t)mCursorPos) - mCursorPos;
+        if (span > 0)
+        {
+            remove(mCursorPos, span, false);
+        }
     }
 
     LLStyleConstSP sp(new LLStyle(LLStyle::Params()));
@@ -1343,13 +1514,14 @@ void LLTextEditor::addLineBreakChar(BOOL group_together)
     setCursorPos(mCursorPos + pos);
 }
 
-BOOL LLTextEditor::handleSelectionKey(const KEY key, const MASK mask)
+
+bool LLTextEditor::handleSelectionKey(const KEY key, const MASK mask)
 {
-    BOOL handled = FALSE;
+    bool handled = false;
 
     if( mask & MASK_SHIFT )
     {
-        handled = TRUE;
+        handled = true;
 
         switch( key )
         {
@@ -1357,24 +1529,20 @@ BOOL LLTextEditor::handleSelectionKey(const KEY key, const MASK mask)
             if( 0 < mCursorPos )
             {
                 startSelection();
-                setCursorPos(mCursorPos - 1);
-                if( mask & MASK_CONTROL )
-                {
-                    setCursorPos(prevWordPos(mCursorPos));
-                }
+                setCursorPos((mask & MASK_CONTROL)
+                    ? prevWordPos(mCursorPos)
+                    : (S32)utf8str_step_grapheme_backward(getText(), (size_t)mCursorPos));
                 mSelectionEnd = mCursorPos;
             }
             break;
 
         case KEY_RIGHT:
-            if( mCursorPos < getLength() )
+            if( mCursorPos < getLengthBytes() )
             {
                 startSelection();
-                setCursorPos(mCursorPos + 1);
-                if( mask & MASK_CONTROL )
-                {
-                    setCursorPos(nextWordPos(mCursorPos));
-                }
+                setCursorPos((mask & MASK_CONTROL)
+                    ? nextWordPos(mCursorPos)
+                    : (S32)utf8str_step_grapheme_forward(getText(), (size_t)mCursorPos));
                 mSelectionEnd = mCursorPos;
             }
             break;
@@ -1420,7 +1588,7 @@ BOOL LLTextEditor::handleSelectionKey(const KEY key, const MASK mask)
             startSelection();
             if( mask & MASK_CONTROL )
             {
-                setCursorPos(getLength());
+                setCursorPos(getLengthBytes());
             }
             else
             {
@@ -1430,7 +1598,7 @@ BOOL LLTextEditor::handleSelectionKey(const KEY key, const MASK mask)
             break;
 
         default:
-            handled = FALSE;
+            handled = false;
             break;
         }
     }
@@ -1444,14 +1612,14 @@ BOOL LLTextEditor::handleSelectionKey(const KEY key, const MASK mask)
     return handled;
 }
 
-BOOL LLTextEditor::handleNavigationKey(const KEY key, const MASK mask)
+bool LLTextEditor::handleNavigationKey(const KEY key, const MASK mask)
 {
-    BOOL handled = FALSE;
+    bool handled = false;
 
     // Ignore capslock key
     if( MASK_NONE == mask )
     {
-        handled = TRUE;
+        handled = true;
         switch( key )
         {
         case KEY_UP:
@@ -1488,11 +1656,11 @@ BOOL LLTextEditor::handleNavigationKey(const KEY key, const MASK mask)
             {
                 if( 0 < mCursorPos )
                 {
-                    setCursorPos(mCursorPos - 1);
+                    setCursorPos((S32)utf8str_step_grapheme_backward(getText(), (size_t)mCursorPos));
                 }
                 else
                 {
-                    LLUI::reportBadKeystroke();
+                    LLUI::getInstance()->reportBadKeystroke();
                 }
             }
             break;
@@ -1504,19 +1672,19 @@ BOOL LLTextEditor::handleNavigationKey(const KEY key, const MASK mask)
             }
             else
             {
-                if( mCursorPos < getLength() )
+                if( mCursorPos < getLengthBytes() )
                 {
-                    setCursorPos(mCursorPos + 1);
+                    setCursorPos((S32)utf8str_step_grapheme_forward(getText(), (size_t)mCursorPos));
                 }
                 else
                 {
-                    LLUI::reportBadKeystroke();
+                    LLUI::getInstance()->reportBadKeystroke();
                 }
             }
             break;
 
         default:
-            handled = FALSE;
+            handled = false;
             break;
         }
     }
@@ -1529,7 +1697,7 @@ BOOL LLTextEditor::handleNavigationKey(const KEY key, const MASK mask)
     return handled;
 }
 
-void LLTextEditor::deleteSelection(BOOL group_with_next_op )
+void LLTextEditor::deleteSelection(bool group_with_next_op )
 {
     if( getEnabled() && hasSelection() )
     {
@@ -1544,7 +1712,7 @@ void LLTextEditor::deleteSelection(BOOL group_with_next_op )
 }
 
 // virtual
-BOOL LLTextEditor::canCut() const
+bool LLTextEditor::canCut() const
 {
     return !mReadOnly && hasSelection();
 }
@@ -1558,13 +1726,13 @@ void LLTextEditor::cut()
     }
     S32 left_pos = llmin( mSelectionStart, mSelectionEnd );
     S32 length = llabs( mSelectionStart - mSelectionEnd );
-    LLClipboard::instance().copyToClipboard( getWText(), left_pos, length);
-    deleteSelection( FALSE );
+    LLClipboard::instance().copyToClipboard( getText(), left_pos, length);
+    deleteSelection( false );
 
     onKeyStroke();
 }
 
-BOOL LLTextEditor::canCopy() const
+bool LLTextEditor::canCopy() const
 {
     return hasSelection();
 }
@@ -1578,10 +1746,10 @@ void LLTextEditor::copy()
     }
     S32 left_pos = llmin( mSelectionStart, mSelectionEnd );
     S32 length = llabs( mSelectionStart - mSelectionEnd );
-    LLClipboard::instance().copyToClipboard(getWText(), left_pos, length);
+    LLClipboard::instance().copyToClipboard(getText(), left_pos, length);
 }
 
-BOOL LLTextEditor::canPaste() const
+bool LLTextEditor::canPaste() const
 {
     return !mReadOnly && LLClipboard::instance().isTextAvailable();
 }
@@ -1625,7 +1793,7 @@ void LLTextEditor::pasteHelper(bool is_primary)
         return;
     }
 
-    LLWString paste;
+    std::string paste;
     LLClipboard::instance().pasteFromClipboard(paste, is_primary);
 
     if (paste.empty())
@@ -1636,11 +1804,11 @@ void LLTextEditor::pasteHelper(bool is_primary)
     // Delete any selected characters (the paste replaces them)
     if( (!is_primary) && hasSelection() )
     {
-        deleteSelection(TRUE);
+        deleteSelection(true);
     }
 
     // Clean up string (replace tabs and remove characters that our fonts don't support).
-    LLWString clean_string(paste);
+    std::string clean_string(paste);
     cleanStringForPaste(clean_string);
 
     // Insert the new text into the existing text.
@@ -1655,59 +1823,38 @@ void LLTextEditor::pasteHelper(bool is_primary)
 
 
 // Clean up string (replace tabs and remove characters that our fonts don't support).
-void LLTextEditor::cleanStringForPaste(LLWString & clean_string)
+void LLTextEditor::cleanStringForPaste(std::string& clean_string)
 {
-    std::string clean_string_utf = wstring_to_utf8str(clean_string);
-    std::replace( clean_string_utf.begin(), clean_string_utf.end(), '\r', '\n');
-    clean_string = utf8str_to_wstring(clean_string_utf);
-
-    LLWStringUtil::replaceTabsWithSpaces(clean_string, SPACES_PER_TAB);
-    if( mAllowEmbeddedItems )
-    {
-        const llwchar LF = 10;
-        S32 len = clean_string.length();
-        for( S32 i = 0; i < len; i++ )
-        {
-            llwchar wc = clean_string[i];
-            if( (wc < LLFontFreetype::FIRST_CHAR) && (wc != LF) )
-            {
-                clean_string[i] = LL_UNKNOWN_CHAR;
-            }
-            else if (wc >= FIRST_EMBEDDED_CHAR && wc <= LAST_EMBEDDED_CHAR)
-            {
-                clean_string[i] = pasteEmbeddedItem(wc);
-            }
-        }
-    }
+    LLStringUtil::replaceChar(clean_string, '\r', '\n');
+    LLStringUtil::replaceTabsWithSpaces(clean_string, SPACES_PER_TAB);
 }
 
 
-void LLTextEditor::pasteTextWithLinebreaks(LLWString & clean_string)
+void LLTextEditor::pasteTextWithLinebreaks(std::string& clean_string)
 {
-    std::basic_string<llwchar>::size_type start = 0;
-    std::basic_string<llwchar>::size_type pos = clean_string.find('\n',start);
+    // Newline is ASCII, so no byte of a multi-byte character can be mistaken
+    // for one and these splits always land on character boundaries.
+    std::string::size_type start = 0;
+    std::string::size_type pos   = clean_string.find('\n', start);
 
-    while((pos != std::basic_string<llwchar>::npos) && (pos != clean_string.length() -1))
+    while (pos != std::string::npos)
     {
-        if(pos!=start)
+        if (pos != start)
         {
-            std::basic_string<llwchar> str = std::basic_string<llwchar>(clean_string,start,pos-start);
-            setCursorPos(mCursorPos + insert(mCursorPos, str, TRUE, LLTextSegmentPtr()));
+            setCursorPos(mCursorPos + insert(mCursorPos,
+                std::string_view(clean_string).substr(start, pos - start), true, LLTextSegmentPtr()));
         }
-        addLineBreakChar(TRUE);         // Add a line break and group with the next addition.
+        const bool trailing_linebreak = (pos == clean_string.length() - 1);
+        addLineBreakChar(!trailing_linebreak);
 
         start = pos+1;
         pos = clean_string.find('\n',start);
     }
 
-    if (pos != start)
+    if (start < clean_string.length())
     {
-        std::basic_string<llwchar> str = std::basic_string<llwchar>(clean_string,start,clean_string.length()-start);
-        setCursorPos(mCursorPos + insert(mCursorPos, str, FALSE, LLTextSegmentPtr()));
-    }
-    else
-    {
-        addLineBreakChar(FALSE);        // Add a line break and end the grouping.
+        setCursorPos(mCursorPos + insert(mCursorPos,
+            std::string_view(clean_string).substr(start), false, LLTextSegmentPtr()));
     }
 }
 
@@ -1720,10 +1867,10 @@ void LLTextEditor::copyPrimary()
     }
     S32 left_pos = llmin( mSelectionStart, mSelectionEnd );
     S32 length = llabs( mSelectionStart - mSelectionEnd );
-    LLClipboard::instance().copyToClipboard(getWText(), left_pos, length, true);
+    LLClipboard::instance().copyToClipboard(getText(), left_pos, length, true);
 }
 
-BOOL LLTextEditor::canPastePrimary() const
+bool LLTextEditor::canPastePrimary() const
 {
     return !mReadOnly && LLClipboard::instance().isTextAvailable(true);
 }
@@ -1736,13 +1883,13 @@ void LLTextEditor::updatePrimary()
     }
 }
 
-BOOL LLTextEditor::handleControlKey(const KEY key, const MASK mask)
+bool LLTextEditor::handleControlKey(const KEY key, const MASK mask)
 {
-    BOOL handled = FALSE;
+    bool handled = false;
 
     if( mask & MASK_CONTROL )
     {
-        handled = TRUE;
+        handled = true;
 
         switch( key )
         {
@@ -1783,13 +1930,13 @@ BOOL LLTextEditor::handleControlKey(const KEY key, const MASK mask)
             }
 
         case KEY_RIGHT:
-            if( mCursorPos < getLength() )
+            if( mCursorPos < getLengthBytes() )
             {
                 // Ctrl-Home, Ctrl-Left, Ctrl-Right, Ctrl-Down
                 // all move the cursor as if clicking, so should deselect.
                 deselect();
 
-                setCursorPos(nextWordPos(mCursorPos + 1));
+                setCursorPos(nextWordPos(mCursorPos));
             }
             break;
 
@@ -1801,12 +1948,12 @@ BOOL LLTextEditor::handleControlKey(const KEY key, const MASK mask)
                 // all move the cursor as if clicking, so should deselect.
                 deselect();
 
-                setCursorPos(prevWordPos(mCursorPos - 1));
+                setCursorPos(prevWordPos(mCursorPos));
             }
             break;
 
         default:
-            handled = FALSE;
+            handled = false;
             break;
         }
     }
@@ -1820,11 +1967,11 @@ BOOL LLTextEditor::handleControlKey(const KEY key, const MASK mask)
 }
 
 
-BOOL LLTextEditor::handleSpecialKey(const KEY key, const MASK mask)
+bool LLTextEditor::handleSpecialKey(const KEY key, const MASK mask)
     {
-    BOOL handled = TRUE;
+    bool handled = true;
 
-    if (mReadOnly) return FALSE;
+    if (mReadOnly) return false;
 
     switch( key )
     {
@@ -1838,39 +1985,26 @@ BOOL LLTextEditor::handleSpecialKey(const KEY key, const MASK mask)
     case KEY_BACKSPACE:
         if( hasSelection() )
         {
-            deleteSelection(FALSE);
+            deleteSelection(false);
         }
         else
         if( 0 < mCursorPos )
         {
-            if (mask == MASK_CONTROL)
-                removeWord(true);
-            else
-                removeCharOrTab();
+            removeCharOrTab();
         }
         else
         {
-            LLUI::reportBadKeystroke();
+            LLUI::getInstance()->reportBadKeystroke();
         }
         break;
 
-    case KEY_DELETE:
-        if (getEnabled() && mask == MASK_CONTROL)
-        {
-            removeWord(false);
-        }
-        else
-        {
-            handled = false;
-        }
-        break;
 
     case KEY_RETURN:
         if (mask == MASK_NONE)
         {
             if( hasSelection() && !mKeepSelectionOnReturn )
             {
-                deleteSelection(FALSE);
+                deleteSelection(false);
             }
             if (mAutoIndent)
             {
@@ -1879,14 +2013,12 @@ BOOL LLTextEditor::handleSpecialKey(const KEY key, const MASK mask)
         }
         else if (mask == MASK_SHIFT)
         {
-            {
-                addLineBreakChar();
-                handled = TRUE;
-            }
+            addLineBreakChar();
+            handled = true;
         }
         else
         {
-            handled = FALSE;
+            handled = false;
             break;
         }
         break;
@@ -1894,7 +2026,7 @@ BOOL LLTextEditor::handleSpecialKey(const KEY key, const MASK mask)
     case KEY_TAB:
         if (mask & MASK_CONTROL)
         {
-            handled = FALSE;
+            handled = false;
             break;
         }
         if( hasSelection() && selectionContainsLineBreaks() )
@@ -1905,10 +2037,10 @@ BOOL LLTextEditor::handleSpecialKey(const KEY key, const MASK mask)
         {
             if( hasSelection() )
             {
-                deleteSelection(FALSE);
+                deleteSelection(false);
             }
 
-            S32 offset = getLineOffsetFromDocIndex(mCursorPos);
+            S32 offset = getLineColumnFromDocIndex(mCursorPos);
 
             S32 spaces_needed = SPACES_PER_TAB - (offset % SPACES_PER_TAB);
             for( S32 i=0; i < spaces_needed; i++ )
@@ -1919,7 +2051,7 @@ BOOL LLTextEditor::handleSpecialKey(const KEY key, const MASK mask)
         break;
 
     default:
-        handled = FALSE;
+        handled = false;
         break;
     }
 
@@ -1935,7 +2067,7 @@ void LLTextEditor::unindentLineBeforeCloseBrace()
 {
     if( mCursorPos >= 1 )
     {
-        const LLWString& text = getWText();
+        const std::string& text = getText();
         if( ' ' == text[ mCursorPos - 1 ] )
         {
             S32 line = getLineNumFromDocIndex(mCursorPos, false);
@@ -1957,15 +2089,16 @@ void LLTextEditor::unindentLineBeforeCloseBrace()
 }
 
 
-BOOL LLTextEditor::handleKeyHere(KEY key, MASK mask )
+bool LLTextEditor::handleKeyHere(KEY key, MASK mask )
 {
-    BOOL    handled = FALSE;
+    bool    handled = false;
 
     // Special case for TAB.  If want to move to next field, report
     // not handled and let the parent take care of field movement.
     if (KEY_TAB == key && mTabsToNextField)
     {
-        return FALSE;
+        return (mShowChatMentionPicker && LLChatMentionHelper::instance().handleKey(this, key, mask))
+            || LLGestureAutocompleteHelper::instance().handleKey(this, key, mask);
     }
 
     if (mReadOnly && mScroller)
@@ -1976,9 +2109,14 @@ BOOL LLTextEditor::handleKeyHere(KEY key, MASK mask )
     }
     else
     {
-        if (!mReadOnly && mShowEmojiHelper && LLEmojiHelper::instance().handleKey(this, key, mask))
+        if (!mReadOnly)
         {
-            return TRUE;
+            if ((mShowEmojiHelper && LLEmojiHelper::instance().handleKey(this, key, mask)) ||
+                (mShowChatMentionPicker && LLChatMentionHelper::instance().handleKey(this, key, mask)) ||
+                LLGestureAutocompleteHelper::instance().handleKey(this, key, mask))
+            {
+                return true;
+            }
         }
 
         if (mEnableTooltipPaste &&
@@ -1988,26 +2126,26 @@ BOOL LLTextEditor::handleKeyHere(KEY key, MASK mask )
         {   // Paste the first line of a tooltip into the editor
             std::string message;
             LLToolTipMgr::instance().getToolTipMessage(message);
-            LLWString tool_tip_text(utf8str_to_wstring(message));
+            std::string tool_tip_text(message);
 
             if (tool_tip_text.size() > 0)
             {
                 // Delete any selected characters (the tooltip text replaces them)
                 if(hasSelection())
                 {
-                    deleteSelection(TRUE);
+                    deleteSelection(true);
                 }
 
-                std::basic_string<llwchar>::size_type pos = tool_tip_text.find('\n',0);
-                if (pos != std::basic_string<llwchar>::npos)
+                std::string::size_type pos = tool_tip_text.find('\n',0);
+                if (pos != std::string::npos)
                 {   // Extract the first line of the tooltip
-                    tool_tip_text = std::basic_string<llwchar>(tool_tip_text, 0, pos);
+                    tool_tip_text.resize(pos);
                 }
 
                 // Add the text
                 cleanStringForPaste(tool_tip_text);
                 pasteTextWithLinebreaks(tool_tip_text);
-                handled = TRUE;
+                handled = true;
             }
         }
         else
@@ -2035,21 +2173,21 @@ BOOL LLTextEditor::handleKeyHere(KEY key, MASK mask )
 }
 
 
-BOOL LLTextEditor::handleUnicodeCharHere(llwchar uni_char)
+bool LLTextEditor::handleUnicodeCharHere(llwchar uni_char)
 {
     if ((uni_char < 0x20) || (uni_char == 0x7F)) // Control character or DEL
     {
-        return FALSE;
+        return false;
     }
 
-    BOOL    handled = FALSE;
+    bool    handled = false;
 
     // Handle most keys only if the text editor is writeable.
     if( !mReadOnly )
     {
         if (mShowEmojiHelper && uni_char < 0x80 && LLEmojiHelper::instance().handleKey(this, (KEY)uni_char, MASK_NONE))
         {
-            return TRUE;
+            return true;
         }
 
         if( mAutoIndent && '}' == uni_char )
@@ -2061,9 +2199,12 @@ BOOL LLTextEditor::handleUnicodeCharHere(llwchar uni_char)
         addChar( uni_char );
 
         // Keys that add characters temporarily hide the cursor
-        getWindow()->hideCursorUntilMouseMove();
+        if (LLWindow* window = getWindow())
+        {
+            window->hideCursorUntilMouseMove();
+        }
 
-        handled = TRUE;
+        handled = true;
     }
 
     if( handled )
@@ -2081,9 +2222,9 @@ BOOL LLTextEditor::handleUnicodeCharHere(llwchar uni_char)
 
 
 // virtual
-BOOL LLTextEditor::canDoDelete() const
+bool LLTextEditor::canDoDelete() const
 {
-    return !mReadOnly && ( !mPassDelete || ( hasSelection() || (mCursorPos < getLength())) );
+    return !mReadOnly && ( !mPassDelete || ( hasSelection() || (mCursorPos < getLengthBytes())) );
 }
 
 void LLTextEditor::doDelete()
@@ -2094,18 +2235,18 @@ void LLTextEditor::doDelete()
     }
     if( hasSelection() )
     {
-        deleteSelection(FALSE);
+        deleteSelection(false);
     }
     else
-    if( mCursorPos < getLength() )
+    if( mCursorPos < getLengthBytes() )
     {
         S32 i;
         S32 chars_to_remove = 1;
-        const LLWString& text = getWText();
-        if( (text[ mCursorPos ] == ' ') && (mCursorPos + SPACES_PER_TAB < getLength()) )
+        const std::string& text = getText();
+        if( (text[ mCursorPos ] == ' ') && (mCursorPos + SPACES_PER_TAB < getLengthBytes()) )
         {
             // Try to remove a full tab's worth of spaces
-            S32 offset = getLineOffsetFromDocIndex(mCursorPos);
+            S32 offset = getLineColumnFromDocIndex(mCursorPos);
             chars_to_remove = SPACES_PER_TAB - (offset % SPACES_PER_TAB);
             if( chars_to_remove == 0 )
             {
@@ -2124,7 +2265,20 @@ void LLTextEditor::doDelete()
 
         for( i = 0; i < chars_to_remove; i++ )
         {
-            setCursorPos(mCursorPos + 1);
+            // See removeCharOrTab: the pseudo-tab branch only runs on plain
+            // spaces, so stepping by 1 stays correct there. The single-char
+            // branch uses the cluster-aware forward step so Delete on an
+            // emoji peels off the whole ZWJ/flag/keycap sequence at once —
+            // removeChar() is itself cluster-aware for the backward direction,
+            // so after moving the cursor past the cluster it deletes the
+            // whole span.
+            S32 span = 1;
+            if (chars_to_remove == 1)
+            {
+                const size_t forward = utf8str_step_grapheme_forward(getText(), (size_t)mCursorPos);
+                span = (S32)forward - mCursorPos;
+            }
+            setCursorPos(mCursorPos + span);
             removeChar();
         }
 
@@ -2138,14 +2292,14 @@ void LLTextEditor::doDelete()
 
 void LLTextEditor::blockUndo()
 {
-    mBaseDocIsPristine = FALSE;
+    mBaseDocIsPristine = false;
     mLastCmd = NULL;
     std::for_each(mUndoStack.begin(), mUndoStack.end(), DeletePointer());
     mUndoStack.clear();
 }
 
 // virtual
-BOOL LLTextEditor::canUndo() const
+bool LLTextEditor::canUndo() const
 {
     return !mReadOnly && mLastCmd != NULL;
 }
@@ -2176,7 +2330,7 @@ void LLTextEditor::undo()
     onKeyStroke();
 }
 
-BOOL LLTextEditor::canRedo() const
+bool LLTextEditor::canRedo() const
 {
     return !mReadOnly && (mUndoStack.size() > 0) && (mLastCmd != mUndoStack.front());
 }
@@ -2234,13 +2388,21 @@ void LLTextEditor::focusLostHelper()
         gEditMenuHandler = NULL;
     }
 
+    if (mSelectedOnFocusReceived)
+    {
+        deselect();
+    }
+
     if (mCommitOnFocusLost)
     {
         onCommit();
     }
 
     // Make sure cursor is shown again
-    getWindow()->showCursorFromMouseMove();
+    if (LLWindow* window = getWindow())
+    {
+        window->showCursorFromMouseMove();
+    }
 }
 
 void LLTextEditor::onFocusLost()
@@ -2255,7 +2417,7 @@ void LLTextEditor::onCommit()
     LLTextBase::onCommit();
 }
 
-void LLTextEditor::setEnabled(BOOL enabled)
+void LLTextEditor::setEnabled(bool enabled)
 {
     // just treat enabled as read-only flag
     bool read_only = !enabled;
@@ -2288,7 +2450,7 @@ void LLTextEditor::showContextMenu(S32 x, S32 y)
     // Route menu to this class
     // previously this was done in ::handleRightMoseDown:
     //if(hasTabStop())
-    // setFocus(TRUE)  - why? weird...
+    // setFocus(true)  - why? weird...
     // and then inside setFocus
     // ....
     //    gEditMenuHandler = this;
@@ -2322,7 +2484,7 @@ void LLTextEditor::showContextMenu(S32 x, S32 y)
 
         // If the cursor is on a misspelled word, retrieve suggestions for it
         std::string misspelled_word = getMisspelledWord(mCursorPos);
-        if ((is_misspelled = !misspelled_word.empty()) == true)
+        if ((is_misspelled = !misspelled_word.empty()))
         {
             LLSpellChecker::instance().getSuggestions(misspelled_word, mSuggestionList);
         }
@@ -2352,9 +2514,8 @@ void LLTextEditor::drawPreeditMarker()
         return;
     }
 
-    const LLWString& textString = getWText();
-    const llwchar *text = textString.c_str();
-    const S32 text_len = getLength();
+    const std::string& text = getText();
+    const S32 text_len = getLengthBytes();
     const S32 num_lines = getLineCount();
 
     S32 cur_line = getFirstVisibleLine();
@@ -2363,7 +2524,9 @@ void LLTextEditor::drawPreeditMarker()
         return;
     }
 
-    const S32 line_height = mFont->getLineHeight();
+    // Use full line spacing (face->height) so multi-line iteration matches
+    // what segment layout produced via LLNormalTextSegment::mFontHeight.
+    const S32 line_height = mFont->getLineSpacing();
 
     S32 line_start = getLineStart(cur_line);
     S32 line_y = mVisibleTextRect.mTop - line_height;
@@ -2407,32 +2570,32 @@ void LLTextEditor::drawPreeditMarker()
                 S32 preedit_left = text_rect.mLeft;
                 if (left > line_start)
                 {
-                    preedit_left += mFont->getWidth(text, line_start, left - line_start);
+                    preedit_left += mFont->getWidthBytes(text, line_start, left - line_start);
                 }
                 S32 preedit_right = text_rect.mLeft;
                 if (right < line_end)
                 {
-                    preedit_right += mFont->getWidth(text, line_start, right - line_start);
+                    preedit_right += mFont->getWidthBytes(text, line_start, right - line_start);
                 }
                 else
                 {
-                    preedit_right += mFont->getWidth(text, line_start, line_end - line_start);
+                    preedit_right += mFont->getWidthBytes(text, line_start, line_end - line_start);
                 }
 
                 if (mPreeditStandouts[i])
                 {
                     gl_rect_2d(preedit_left + preedit_standout_gap,
-                               text_rect.mBottom + mFont->getDescenderHeight() - 1,
+                               text_rect.mBottom + (S32)mFont->getDescenderHeight() - 1,
                                preedit_right - preedit_standout_gap - 1,
-                               text_rect.mBottom + mFont->getDescenderHeight() - 1 - preedit_standout_thickness,
+                               text_rect.mBottom + (S32)mFont->getDescenderHeight() - 1 - preedit_standout_thickness,
                                (mCursorColor.get() * preedit_standout_brightness + mWriteableBgColor.get() * (1 - preedit_standout_brightness)).setAlpha(1.0f));
                 }
                 else
                 {
                     gl_rect_2d(preedit_left + preedit_marker_gap,
-                               text_rect.mBottom + mFont->getDescenderHeight() - 1,
+                               text_rect.mBottom + (S32)mFont->getDescenderHeight() - 1,
                                preedit_right - preedit_marker_gap - 1,
-                               text_rect.mBottom + mFont->getDescenderHeight() - 1 - preedit_marker_thickness,
+                               text_rect.mBottom + (S32)mFont->getDescenderHeight() - 1 - preedit_marker_thickness,
                                (mCursorColor.get() * preedit_marker_brightness + mWriteableBgColor.get() * (1 - preedit_marker_brightness)).setAlpha(1.0f));
                 }
             }
@@ -2466,9 +2629,9 @@ void LLTextEditor::draw()
 
 // Start or stop the editor from accepting text-editing keystrokes
 // see also LLLineEditor
-void LLTextEditor::setFocus( BOOL new_state )
+void LLTextEditor::setFocus( bool new_state )
 {
-    BOOL old_state = hasFocus();
+    bool old_state = hasFocus();
 
     // Don't change anything if the focus state didn't change
     if (new_state == old_state) return;
@@ -2476,7 +2639,10 @@ void LLTextEditor::setFocus( BOOL new_state )
     // Notify early if we are losing focus.
     if (!new_state)
     {
-        getWindow()->allowLanguageTextInput(this, FALSE);
+        if (LLWindow* window = getWindow())
+        {
+            window->allowLanguageTextInput(this, false);
+        }
     }
 
     LLTextBase::setFocus( new_state );
@@ -2508,10 +2674,10 @@ void LLTextEditor::setCursorAndScrollToEnd()
     endOfDoc();
 }
 
-void LLTextEditor::getCurrentLineAndColumn( S32* line, S32* col, BOOL include_wordwrap )
+void LLTextEditor::getCurrentLineAndColumn( S32* line, S32* col, bool include_wordwrap )
 {
     *line = getLineNumFromDocIndex(mCursorPos, include_wordwrap);
-    *col = getLineOffsetFromDocIndex(mCursorPos, include_wordwrap);
+    *col = getLineColumnFromDocIndex(mCursorPos, include_wordwrap);
 }
 
 void LLTextEditor::autoIndent()
@@ -2522,7 +2688,7 @@ void LLTextEditor::autoIndent()
     S32 space_count = 0;
     S32 i;
 
-    const LLWString& text = getWText();
+    const std::string& text = getText();
     S32 offset = getLineOffsetFromDocIndex(mCursorPos);
     while(( ' ' == text[line_start] ) && (space_count < offset))
     {
@@ -2550,32 +2716,32 @@ void LLTextEditor::autoIndent()
 // Inserts new text at the cursor position
 void LLTextEditor::insertText(const std::string &new_text)
 {
-    BOOL enabled = getEnabled();
-    setEnabled( TRUE );
+    bool enabled = getEnabled();
+    setEnabled( true );
 
     // Delete any selected characters (the insertion replaces them)
     if( hasSelection() )
     {
-        deleteSelection(TRUE);
+        deleteSelection(true);
     }
 
-    setCursorPos(mCursorPos + insert( mCursorPos, utf8str_to_wstring(new_text), FALSE, LLTextSegmentPtr() ));
+    setCursorPos(mCursorPos + insert( mCursorPos, new_text, false, LLTextSegmentPtr() ));
 
     setEnabled( enabled );
 }
 
-void LLTextEditor::insertText(LLWString &new_text)
+void LLTextEditor::insertText(std::string &new_text)
 {
-    BOOL enabled = getEnabled();
-    setEnabled( TRUE );
+    bool enabled = getEnabled();
+    setEnabled( true );
 
     // Delete any selected characters (the insertion replaces them)
     if( hasSelection() )
     {
-        deleteSelection(TRUE);
+        deleteSelection(true);
     }
 
-    setCursorPos(mCursorPos + insert( mCursorPos, new_text, FALSE, LLTextSegmentPtr() ));
+    setCursorPos(mCursorPos + insert( mCursorPos, new_text, false, LLTextSegmentPtr() ));
 
     setEnabled( enabled );
 }
@@ -2585,19 +2751,17 @@ void LLTextEditor::appendWidget(const LLInlineViewSegment::Params& params, const
     // Save old state
     S32 selection_start = mSelectionStart;
     S32 selection_end = mSelectionEnd;
-    BOOL was_selecting = mIsSelecting;
+    bool was_selecting = mIsSelecting;
     S32 cursor_pos = mCursorPos;
-    S32 old_length = getLength();
-    BOOL cursor_was_at_end = (mCursorPos == old_length);
+    S32 old_length = getLengthBytes();
+    bool cursor_was_at_end = (mCursorPos == old_length);
 
     deselect();
 
     setCursorPos(old_length);
 
-    LLWString widget_wide_text = utf8str_to_wstring(text);
-
-    LLTextSegmentPtr segment = new LLInlineViewSegment(params, old_length, old_length + widget_wide_text.size());
-    insert(getLength(), widget_wide_text, FALSE, segment);
+    LLTextSegmentPtr segment = new LLInlineViewSegment(params, old_length, old_length + static_cast<S32>(text.size()));
+    insert(getLengthBytes(), text, false, segment);
 
     // Set the cursor and scroll position
     if( selection_start != selection_end )
@@ -2610,7 +2774,7 @@ void LLTextEditor::appendWidget(const LLInlineViewSegment::Params& params, const
     }
     else if( cursor_was_at_end )
     {
-        setCursorPos(getLength());
+        setCursorPos(getLengthBytes());
     }
     else
     {
@@ -2623,27 +2787,13 @@ void LLTextEditor::appendWidget(const LLInlineViewSegment::Params& params, const
     }
 }
 
-void LLTextEditor::removeTextFromEnd(S32 num_chars)
-{
-    if (num_chars <= 0) return;
-
-    remove(getLength() - num_chars, num_chars, FALSE);
-
-    S32 len = getLength();
-    setCursorPos (llclamp(mCursorPos, 0, len));
-    mSelectionStart = llclamp(mSelectionStart, 0, len);
-    mSelectionEnd = llclamp(mSelectionEnd, 0, len);
-
-    needsScroll();
-}
-
 //----------------------------------------------------------------------------
 
 void LLTextEditor::onSpellCheckPerformed()
 {
     if (isPristine())
     {
-        mBaseDocIsPristine = FALSE;
+        mBaseDocIsPristine = false;
     }
 }
 
@@ -2660,7 +2810,7 @@ void LLTextEditor::makePristine()
     }
 }
 
-BOOL LLTextEditor::isPristine() const
+bool LLTextEditor::isPristine() const
 {
     if( mPristineCmd )
     {
@@ -2673,7 +2823,7 @@ BOOL LLTextEditor::isPristine() const
     }
 }
 
-BOOL LLTextEditor::tryToRevertToPristineState()
+bool LLTextEditor::tryToRevertToPristineState()
 {
     if( !isPristine() )
     {
@@ -2702,15 +2852,14 @@ BOOL LLTextEditor::tryToRevertToPristineState()
         }
     }
 
-    return isPristine(); // TRUE => success
+    return isPristine(); // true => success
 }
 
 void LLTextEditor::updateLinkSegments()
 {
-    const LLWString& wtext = getWText();
+    const std::string& text = getText();
 
     // update any segments that contain a link
-    auto& url_registry = LLUrlRegistry::instance();
     for (segment_set_t::iterator it = mSegments.begin(); it != mSegments.end(); ++it)
     {
         LLTextSegment *segment = *it;
@@ -2718,19 +2867,19 @@ void LLTextEditor::updateLinkSegments()
         {
             LLStyleConstSP style = segment->getStyle();
             LLStyleSP new_style(new LLStyle(*style));
-            LLWString url_label = wtext.substr(segment->getStart(), segment->getEnd()-segment->getStart());
+            std::string url_label = text.substr(segment->getStart(), segment->getEnd()-segment->getStart());
 
             segment_set_t::const_iterator next_it = mSegments.upper_bound(segment);
             LLTextSegment *next_segment = *next_it;
             if (next_segment)
             {
-                LLWString next_url_label = wtext.substr(next_segment->getStart(), next_segment->getEnd()-next_segment->getStart());
-                std::string link_check = wstring_to_utf8str(url_label) + wstring_to_utf8str(next_url_label);
+                std::string next_url_label = text.substr(next_segment->getStart(), next_segment->getEnd()-next_segment->getStart());
+                std::string link_check = url_label + next_url_label;
                 LLUrlMatch match;
 
-                if (url_registry.findUrl(link_check, match))
+                if ( LLUrlRegistry::instance().findUrl(link_check, match))
                 {
-                    if(match.getQuery() == wstring_to_utf8str(next_url_label))
+                    if(match.getQuery() == next_url_label)
                     {
                         continue;
                     }
@@ -2740,9 +2889,9 @@ void LLTextEditor::updateLinkSegments()
             // if the link's label (what the user can edit) is a valid Url,
             // then update the link's HREF to be the same as the label text.
             // This lets users edit Urls in-place.
-            if (acceptsTextInput() && url_registry.hasUrl(url_label))
+            if (acceptsTextInput() && LLUrlRegistry::instance().hasUrl(url_label))
             {
-                std::string new_url = wstring_to_utf8str(url_label);
+                std::string new_url = url_label;
                 LLStringUtil::trim(new_url);
                 new_style->setLinkHREF(new_url);
                 LLStyleConstSP sp(new_style);
@@ -2759,173 +2908,6 @@ void LLTextEditor::onMouseCaptureLost()
     endSelection();
 }
 
-///////////////////////////////////////////////////////////////////
-// Hack for Notecards
-
-BOOL LLTextEditor::importBuffer(const char* buffer, S32 length )
-{
-    std::istringstream instream(buffer);
-
-    // Version 1 format:
-    //      Linden text version 1\n
-    //      {\n
-    //          <EmbeddedItemList chunk>
-    //          Text length <bytes without \0>\n
-    //          <text without \0> (text may contain ext_char_values)
-    //      }\n
-
-    char tbuf[MAX_STRING];  /* Flawfinder: ignore */
-
-    S32 version = 0;
-    instream.getline(tbuf, MAX_STRING);
-    if( 1 != sscanf(tbuf, "Linden text version %d", &version) )
-    {
-        LL_WARNS() << "Invalid Linden text file header " << LL_ENDL;
-        return FALSE;
-    }
-
-    if( 1 != version )
-    {
-        LL_WARNS() << "Invalid Linden text file version: " << version << LL_ENDL;
-        return FALSE;
-    }
-
-    instream.getline(tbuf, MAX_STRING);
-    if( 0 != sscanf(tbuf, "{") )
-    {
-        LL_WARNS() << "Invalid Linden text file format" << LL_ENDL;
-        return FALSE;
-    }
-
-    S32 text_len = 0;
-    instream.getline(tbuf, MAX_STRING);
-    if( 1 != sscanf(tbuf, "Text length %d", &text_len) )
-    {
-        LL_WARNS() << "Invalid Linden text length field" << LL_ENDL;
-        return FALSE;
-    }
-
-    if( text_len > mMaxTextByteLength )
-    {
-        LL_WARNS() << "Invalid Linden text length: " << text_len << LL_ENDL;
-        return FALSE;
-    }
-
-    BOOL success = TRUE;
-
-    char* text = new char[ text_len + 1];
-    if (text == NULL)
-    {
-        LLError::LLUserWarningMsg::showOutOfMemory();
-        LL_ERRS() << "Memory allocation failure." << LL_ENDL;
-        return FALSE;
-    }
-    instream.get(text, text_len + 1, '\0');
-    text[text_len] = '\0';
-    if( text_len != (S32)strlen(text) )/* Flawfinder: ignore */
-    {
-        LL_WARNS() << llformat("Invalid text length: %d != %d ",strlen(text),text_len) << LL_ENDL;/* Flawfinder: ignore */
-        success = FALSE;
-    }
-
-    instream.getline(tbuf, MAX_STRING);
-    if( success && (0 != sscanf(tbuf, "}")) )
-    {
-        LL_WARNS() << "Invalid Linden text file format: missing terminal }" << LL_ENDL;
-        success = FALSE;
-    }
-
-    if( success )
-    {
-        // Actually set the text
-        setText( LLStringExplicit(text) );
-    }
-
-    delete[] text;
-
-    startOfDoc();
-    deselect();
-
-    return success;
-}
-
-BOOL LLTextEditor::exportBuffer(std::string &buffer )
-{
-    std::ostringstream outstream(buffer);
-
-    outstream << "Linden text version 1\n";
-    outstream << "{\n";
-
-    outstream << llformat("Text length %d\n", getLength() );
-    outstream << getText();
-    outstream << "}\n";
-
-    return TRUE;
-}
-
-// [SL:KB] - Patch: Build-AssetRecovery | Checked: 2013-07-28 (Catznip-3.6)
-
-// Copy/paste from LLScriptEdCore
-bool LLTextEditor::loadFromFile(const std::string& filename)
-{
-    if (filename.empty())
-    {
-        LL_WARNS() << "Empty file name" << LL_ENDL;
-        return false;
-    }
-
-    LLFILE* file = LLFile::fopen(filename, "rb");       /*Flawfinder: ignore*/
-    if (!file)
-    {
-        LL_WARNS() << "Error opening " << filename << LL_ENDL;
-        return false;
-    }
-
-    // read in the whole file
-    fseek(file, 0L, SEEK_END);
-    size_t file_length = (size_t) ftell(file);
-    fseek(file, 0L, SEEK_SET);
-    char* buffer = new char[file_length+1];
-    size_t nread = fread(buffer, 1, file_length, file);
-    if (nread < file_length)
-    {
-        LL_WARNS() << "Short read" << LL_ENDL;
-    }
-    buffer[nread] = '\0';
-    fclose(file);
-
-    std::string text = std::string(buffer);
-    LLStringUtil::replaceTabsWithSpaces(text, LLTextEditor::spacesPerTab());
-
-    setText(LLStringExplicit(text));
-    delete[] buffer;
-
-    return true;
-}
-
-// Copy/paste from LLScriptEdCore
-bool LLTextEditor::writeToFile(const std::string& filename)
-{
-    LLFILE* fp = LLFile::fopen(filename, "wb");
-    if (!fp)
-    {
-        return false;
-    }
-
-    std::string utf8text = getText();
-
-    // Special case for a completely empty script - stuff in one space so it can store properly.  See SL-46889
-    if (utf8text.size() == 0)
-    {
-        utf8text = " ";
-    }
-
-    fputs(utf8text.c_str(), fp);
-    fclose(fp);
-    return true;
-}
-// [/SL:KB]
-
 void LLTextEditor::updateAllowingLanguageInput()
 {
     LLWindow* window = getWindow();
@@ -2936,17 +2918,17 @@ void LLTextEditor::updateAllowingLanguageInput()
     }
     if (hasFocus() && !mReadOnly)
     {
-        window->allowLanguageTextInput(this, TRUE);
+        window->allowLanguageTextInput(this, true);
     }
     else
     {
-        window->allowLanguageTextInput(this, FALSE);
+        window->allowLanguageTextInput(this, false);
     }
 }
 
 // Preedit is managed off the undo/redo command stack.
 
-BOOL LLTextEditor::hasPreeditString() const
+bool LLTextEditor::hasPreeditString() const
 {
     return (mPreeditPositions.size() > 1);
 }
@@ -2962,7 +2944,7 @@ void LLTextEditor::resetPreedit()
         }
         else
         {
-            deleteSelection(TRUE);
+            deleteSelection(true);
         }
     }
     if (hasPreeditString())
@@ -2973,12 +2955,19 @@ void LLTextEditor::resetPreedit()
             deselect();
         }
 
-        setCursorPos(mPreeditPositions.front());
-        removeStringNoUndo(mCursorPos, mPreeditPositions.back() - mCursorPos);
-        insertStringNoUndo(mCursorPos, mPreeditOverwrittenWString);
+        // Cut where the preedit was recorded as starting, not where the caret
+        // ends up being put. setCursorPos aligns to a grapheme, so a preedit
+        // whose first codepoint clusters with the character before it -- a
+        // combining mark, a variation selector -- would move the caret back
+        // over that character and take it away with the composition.
+        const S32 preedit_begin = mPreeditPositions.front();
+        const S32 preedit_end   = mPreeditPositions.back();
+        removeStringNoUndo(preedit_begin, preedit_end - preedit_begin);
+        insertStringNoUndo(preedit_begin, mPreeditOverwrittenString);
+        setCursorPos(preedit_begin);
 
-        mPreeditWString.clear();
-        mPreeditOverwrittenWString.clear();
+        mPreeditString.clear();
+        mPreeditOverwrittenString.clear();
         mPreeditPositions.clear();
 
         // A call to updatePreedit should soon follow under a
@@ -2988,7 +2977,7 @@ void LLTextEditor::resetPreedit()
     }
 }
 
-void LLTextEditor::updatePreedit(const LLWString &preedit_string,
+void LLTextEditor::updatePreedit(std::string_view preedit_string,
         const segment_lengths_t &preedit_segment_lengths, const standouts_t &preedit_standouts, S32 caret_position)
 {
     // Just in case.
@@ -2997,37 +2986,46 @@ void LLTextEditor::updatePreedit(const LLWString &preedit_string,
         return;
     }
 
-    getWindow()->hideCursorUntilMouseMove();
+    if (LLWindow* window = getWindow())
+    {
+        window->hideCursorUntilMouseMove();
+    }
 
     S32 insert_preedit_at = mCursorPos;
 
-    mPreeditWString = preedit_string;
+    mPreeditString.assign(preedit_string);
     mPreeditPositions.resize(preedit_segment_lengths.size() + 1);
     S32 position = insert_preedit_at;
     for (segment_lengths_t::size_type i = 0; i < preedit_segment_lengths.size(); i++)
     {
         mPreeditPositions[i] = position;
-        position += preedit_segment_lengths[i];
+        position += llmax(0, preedit_segment_lengths[i]);
     }
     mPreeditPositions.back() = position;
 
     if (LL_KIM_OVERWRITE == gKeyboard->getInsertMode())
     {
-        mPreeditOverwrittenWString = getWText().substr(insert_preedit_at, mPreeditWString.length());
-        removeStringNoUndo(insert_preedit_at, mPreeditWString.length());
+        // As much of the document as the preedit will cover, backed off to a
+        // whole character so the overwrite cannot end inside one.
+        const S32 overwritten = (S32)utf8str_grapheme_align_backward(
+            getText(),
+            llmin((size_t)insert_preedit_at + preedit_string.length(),
+                  (size_t)getLengthBytes())) - insert_preedit_at;
+        mPreeditOverwrittenString = getText().substr(insert_preedit_at, overwritten);
+        removeStringNoUndo(insert_preedit_at, overwritten);
     }
     else
     {
-        mPreeditOverwrittenWString.clear();
+        mPreeditOverwrittenString.clear();
     }
 
     segment_vec_t segments;
     //pass empty segments to let "insertStringNoUndo" make new LLNormalTextSegment and insert it, if needed.
-    insertStringNoUndo(insert_preedit_at, mPreeditWString, &segments);
+    insertStringNoUndo(insert_preedit_at, mPreeditString, &segments);
 
     mPreeditStandouts = preedit_standouts;
 
-    setCursorPos(insert_preedit_at + caret_position);
+    setCursorPos(insert_preedit_at + llmax(0, caret_position));
 
     // Update of the preedit should be caused by some key strokes.
     resetCursorBlink();
@@ -3035,13 +3033,13 @@ void LLTextEditor::updatePreedit(const LLWString &preedit_string,
     onKeyStroke();
 }
 
-BOOL LLTextEditor::getPreeditLocation(S32 query_offset, LLCoordGL *coord, LLRect *bounds, LLRect *control) const
+bool LLTextEditor::getPreeditLocation(S32 query_offset, LLCoordGL *coord, LLRect *bounds, LLRect *control) const
 {
     if (control)
     {
         LLRect control_rect_screen;
         localRectToScreen(mVisibleTextRect, &control_rect_screen);
-        LLUI::screenRectToGL(control_rect_screen, control);
+        LLUI::getInstance()->screenRectToGL(control_rect_screen, control);
     }
 
     S32 preedit_left_position, preedit_right_position;
@@ -3058,13 +3056,13 @@ BOOL LLTextEditor::getPreeditLocation(S32 query_offset, LLCoordGL *coord, LLRect
     const S32 query = (query_offset >= 0 ? preedit_left_position + query_offset : mCursorPos);
     if (query < preedit_left_position || query > preedit_right_position)
     {
-        return FALSE;
+        return false;
     }
 
     const S32 first_visible_line = getFirstVisibleLine();
     if (query < getLineStart(first_visible_line))
     {
-        return FALSE;
+        return false;
     }
 
     S32 current_line = first_visible_line;
@@ -3085,17 +3083,17 @@ BOOL LLTextEditor::getPreeditLocation(S32 query_offset, LLCoordGL *coord, LLRect
         current_line++;
     }
 
-    const LLWString& textString = getWText();
-    const llwchar * const text = textString.c_str();
-    const S32 line_height = mFont->getLineHeight();
+    const std::string& text = getText();
+    // Multi-line iteration: match segment layout's line spacing (see above).
+    const S32 line_height = mFont->getLineSpacing();
 
     if (coord)
     {
-        const S32 query_x = mVisibleTextRect.mLeft + mFont->getWidth(text, current_line_start, query - current_line_start);
+        const S32 query_x = mVisibleTextRect.mLeft + mFont->getWidthBytes(text, current_line_start, query - current_line_start);
         const S32 query_y = mVisibleTextRect.mTop - (current_line - first_visible_line) * line_height - line_height / 2;
         S32 query_screen_x, query_screen_y;
         localPointToScreen(query_x, query_y, &query_screen_x, &query_screen_y);
-        LLUI::screenPointToGL(query_screen_x, query_screen_y, &coord->mX, &coord->mY);
+        LLUI::getInstance()->screenPointToGL(query_screen_x, query_screen_y, &coord->mX, &coord->mY);
     }
 
     if (bounds)
@@ -3103,17 +3101,17 @@ BOOL LLTextEditor::getPreeditLocation(S32 query_offset, LLCoordGL *coord, LLRect
         S32 preedit_left = mVisibleTextRect.mLeft;
         if (preedit_left_position > current_line_start)
         {
-            preedit_left += mFont->getWidth(text, current_line_start, preedit_left_position - current_line_start);
+            preedit_left += mFont->getWidthBytes(text, current_line_start, preedit_left_position - current_line_start);
         }
 
         S32 preedit_right = mVisibleTextRect.mLeft;
         if (preedit_right_position < current_line_end)
         {
-            preedit_right += mFont->getWidth(text, current_line_start, preedit_right_position - current_line_start);
+            preedit_right += mFont->getWidthBytes(text, current_line_start, preedit_right_position - current_line_start);
         }
         else
         {
-            preedit_right += mFont->getWidth(text, current_line_start, current_line_end - current_line_start);
+            preedit_right += mFont->getWidthBytes(text, current_line_start, current_line_end - current_line_start);
         }
 
         const S32 preedit_top = mVisibleTextRect.mTop - (current_line - first_visible_line) * line_height;
@@ -3122,10 +3120,10 @@ BOOL LLTextEditor::getPreeditLocation(S32 query_offset, LLCoordGL *coord, LLRect
         const LLRect preedit_rect_local(preedit_left, preedit_top, preedit_right, preedit_bottom);
         LLRect preedit_rect_screen;
         localRectToScreen(preedit_rect_local, &preedit_rect_screen);
-        LLUI::screenRectToGL(preedit_rect_screen, bounds);
+        LLUI::getInstance()->screenRectToGL(preedit_rect_screen, bounds);
     }
 
-    return TRUE;
+    return true;
 }
 
 void LLTextEditor::getSelectionRange(S32 *position, S32 *length) const
@@ -3147,31 +3145,34 @@ void LLTextEditor::getPreeditRange(S32 *position, S32 *length) const
     if (hasPreeditString())
     {
         *position = mPreeditPositions.front();
-        *length = mPreeditPositions.back() - mPreeditPositions.front();
+        *length   = mPreeditPositions.back() - mPreeditPositions.front();
     }
     else
     {
         *position = mCursorPos;
-        *length = 0;
+        *length   = 0;
     }
 }
 
 void LLTextEditor::markAsPreedit(S32 position, S32 length)
 {
+    const S32 begin = position;
+    const S32 end   = position + length;
+
     deselect();
-    setCursorPos(position);
+    setCursorPos(begin);
     if (hasPreeditString())
     {
         LL_WARNS() << "markAsPreedit invoked when hasPreeditString is true." << LL_ENDL;
     }
-    mPreeditWString = LLWString( getWText(), position, length );
-    if (length > 0)
+    mPreeditString = getText().substr(begin, end - begin);
+    if (end > begin)
     {
         mPreeditPositions.resize(2);
-        mPreeditPositions[0] = position;
-        mPreeditPositions[1] = position + length;
+        mPreeditPositions[0] = begin;
+        mPreeditPositions[1] = end;
         mPreeditStandouts.resize(1);
-        mPreeditStandouts[0] = FALSE;
+        mPreeditStandouts[0] = false;
     }
     else
     {
@@ -3180,11 +3181,11 @@ void LLTextEditor::markAsPreedit(S32 position, S32 length)
     }
     if (LL_KIM_OVERWRITE == gKeyboard->getInsertMode())
     {
-        mPreeditOverwrittenWString = mPreeditWString;
+        mPreeditOverwrittenString = mPreeditString;
     }
     else
     {
-        mPreeditOverwrittenWString.clear();
+        mPreeditOverwrittenString.clear();
     }
 }
 
@@ -3193,11 +3194,11 @@ S32 LLTextEditor::getPreeditFontSize() const
     return ll_round((F32)mFont->getLineHeight() * LLUI::getScaleFactor().mV[VY]);
 }
 
-BOOL LLTextEditor::isDirty() const
+bool LLTextEditor::isDirty() const
 {
     if(mReadOnly)
     {
-        return FALSE;
+        return false;
     }
 
     if( mPristineCmd )
@@ -3226,7 +3227,7 @@ void LLTextEditor::onKeyStroke()
 //virtual
 void LLTextEditor::clear()
 {
-    getViewModel()->setDisplay(LLWStringUtil::null);
+    getViewModel()->setDisplayUtf8(LLStringUtil::null);
     clearSegments();
 }
 
@@ -3238,4 +3239,24 @@ bool LLTextEditor::canLoadOrSaveToFile()
 S32 LLTextEditor::spacesPerTab()
 {
     return SPACES_PER_TAB;
+}
+
+std::string LLTextEditor::getConvertedText() const
+{
+    std::string text = getText();
+    S32 diff = 0;
+    for (auto segment : mSegments)
+    {
+        if (segment && segment->getStyle() && segment->getStyle()->getDrawHighlightBg())
+        {
+            S32 seg_length = segment->getEnd() - segment->getStart();
+            const std::string& slurl = segment->getStyle()->getLinkHREF();
+
+            text.replace(segment->getStart() + diff, seg_length, slurl);
+            // Both terms are bytes, because that is what `text` and the segment
+            // offsets are.
+            diff += (S32)slurl.size() - seg_length;
+        }
+    }
+    return text;
 }

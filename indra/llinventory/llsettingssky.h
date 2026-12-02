@@ -76,6 +76,13 @@ public:
     static const std::string SETTING_SUN_SCALE;
     static const std::string SETTING_SUN_TEXTUREID;
 
+    // Physical atmosphere. The radii are in kilometres. Each profile is an array of density
+    // layers stacked upward from the ground: a layer covers `width` metres and the last one
+    // covers the rest of the atmosphere whatever its width, so width 0 means "to the top".
+    // A layer's density at altitude h metres is
+    //     exp_term * exp(exp_scale * h) + linear_term * h + constant_term
+    // with exp_scale and linear_term in inverse metres. The first Mie layer's anisotropy is the
+    // Mie phase function's asymmetry g.
     static const std::string SETTING_PLANET_RADIUS;
     static const std::string SETTING_SKY_BOTTOM_RADIUS;
     static const std::string SETTING_SKY_TOP_RADIUS;
@@ -103,27 +110,32 @@ public:
 
     static const LLUUID DEFAULT_ASSET_ID;
 
+    static const F32 DEFAULT_AUTO_ADJUST_PROBE_AMBIANCE;
     static F32 sAutoAdjustProbeAmbiance;
 
     typedef PTR_NAMESPACE::shared_ptr<LLSettingsSky> ptr_t;
 
     //---------------------------------------------------------------------
     LLSettingsSky(const LLSD &data);
-    virtual ~LLSettingsSky() = default;
+    virtual ~LLSettingsSky() { };
 
-    virtual ptr_t   buildClone() const = 0;
+    virtual ptr_t   buildClone() = 0;
 
     //---------------------------------------------------------------------
     virtual std::string getSettingsType() const SETTINGS_OVERRIDE { return std::string("sky"); }
     virtual LLSettingsType::type_e getSettingsTypeValue() const SETTINGS_OVERRIDE { return LLSettingsType::ST_SKY; }
 
     // Settings status
-    virtual void blend(const LLSettingsBase::ptr_t &end, F64 blendf) SETTINGS_OVERRIDE;
+    virtual void blend(LLSettingsBase::ptr_t &end, F64 blendf) SETTINGS_OVERRIDE;
 
     virtual void replaceSettings(LLSD settings) SETTINGS_OVERRIDE;
+    virtual void replaceSettings(const LLSettingsBase::ptr_t& other_sky) override;
 
-    void replaceWithSky(LLSettingsSky::ptr_t pother);
+    void replaceWithSky(const LLSettingsSky::ptr_t& pother);
     static LLSD defaults(const LLSettingsBase::TrackPosition& position = 0.0f);
+
+    void loadValuesFromLLSD() override;
+    void saveValuesToLLSD() override;
 
     F32 getPlanetRadius() const;
     F32 getSkyBottomRadius() const;
@@ -139,7 +151,7 @@ public:
     // auto_adjust - if true and canAutoAdjust() is true, return 1.0
     F32 getReflectionProbeAmbiance(bool auto_adjust = false) const;
 
-    // Return first (only) profile layer represented in LLSD
+    // Return the first layer of the profile, or undefined when it has none
     LLSD getRayleighConfig() const;
     LLSD getMieConfig() const;
     LLSD getAbsorptionConfig() const;
@@ -149,7 +161,12 @@ public:
     LLSD getMieConfigs() const;
     LLSD getAbsorptionConfigs() const;
 
+    // The profile's layers as one flat array, however deeply they are nested. Skies edited by
+    // earlier Density tabs hold a layer array nested inside the absorption profile.
+    static LLSD flattenDensityProfile(const LLSD& profile);
+
     LLUUID getBloomTextureId() const;
+    void setBloomTextureId(LLUUID id);
     LLUUID getRainbowTextureId() const;
     LLUUID getHaloTextureId() const;
 
@@ -205,6 +222,9 @@ public:
 
     F32 getGamma() const;
 
+    F32 getTonemapMix(bool auto_adjust = false) const;
+    void setTonemapMix(F32 mix);
+
     void setGamma(F32 val);
 
     LLColor3 getGlow() const;
@@ -252,8 +272,8 @@ public:
     virtual void loadTextures() { };
 
     //=====================================================================
-    virtual const validation_list_t& getValidationList() const SETTINGS_OVERRIDE;
-    static const validation_list_t& validationList();
+    virtual validation_list_t getValidationList() const SETTINGS_OVERRIDE;
+    static validation_list_t validationList();
 
     static LLSD translateLegacySettings(const LLSD& legacy);
 
@@ -261,11 +281,9 @@ public:
     static LLSD translateLegacyHazeSettings(const LLSD& legacy);
 
     LLColor3 getLightAttenuation(F32 distance) const;
-    LLColor3 getLightAttenuationFast(F32 density_multiplier, const LLColor3& blue_density, F32 haze_density, F32 distance) const;
     LLColor3 getLightTransmittance(F32 distance) const;
     LLColor3 getLightTransmittanceFast(const LLColor3& total_density, const F32 density_multiplier, const F32 distance) const;
     LLColor3 getTotalDensity() const;
-    LLColor3 getTotalDensityFast(const LLColor3& blue_density, F32 haze_density) const;
     LLColor3 gammaCorrect(const LLColor3& in,const F32 &gamma) const;
 
     LLColor3 getBlueDensity() const;
@@ -308,7 +326,12 @@ public:
     LLColor3 getSunlightColorClamped() const;
     LLColor3 getAmbientColorClamped() const;
 
-    virtual LLSettingsBase::ptr_t buildDerivedClone() const SETTINGS_OVERRIDE { return buildClone(); }
+    // The sun's and moon's light as lit geometry takes it, LLPipeline's light 0 and the
+    // Environment block's atmospheric terms alike: each held to 1 by its brightest channel and
+    // clamped to [0, 1], and both black while neither is up.
+    void getLitLightColors(LLColor3& sun, LLColor3& moon) const;
+
+    virtual LLSettingsBase::ptr_t buildDerivedClone() SETTINGS_OVERRIDE { return buildClone(); }
 
     static LLUUID GetDefaultAssetId();
     static LLUUID GetDefaultSunTextureId();
@@ -350,6 +373,12 @@ protected:
     virtual const stringset_t& getSlerpKeys() const SETTINGS_OVERRIDE;
     virtual const stringset_t& getSkipInterpolateKeys() const SETTINGS_OVERRIDE;
 
+    LLUUID      mSunTextureId;
+    LLUUID      mMoonTextureId;
+    LLUUID      mCloudTextureId;
+    LLUUID      mBloomTextureId;
+    LLUUID      mRainbowTextureId;
+    LLUUID      mHaloTextureId;
     LLUUID      mNextSunTextureId;
     LLUUID      mNextMoonTextureId;
     LLUUID      mNextCloudTextureId;
@@ -357,17 +386,65 @@ protected:
     LLUUID      mNextRainbowTextureId;
     LLUUID      mNextHaloTextureId;
 
+    bool mCanAutoAdjust;
+    LLQuaternion mSunRotation;
+    LLQuaternion mMoonRotation;
+    LLColor3 mSunlightColor;
+    LLColor3 mGlow;
+    F32 mReflectionProbeAmbiance;
+    F32 mSunScale;
+    F32 mStarBrightness;
+    F32 mMoonBrightness;
+    F32 mMoonScale;
+    F32 mMaxY;
+    F32 mGamma;
+    F32 mCloudVariance;
+    F32 mCloudShadow;
+    F32 mCloudScale;
+    F32 mTonemapMix;
+    LLVector2 mScrollRate;
+    LLColor3 mCloudPosDensity1;
+    LLColor3 mCloudPosDensity2;
+    LLColor3 mCloudColor;
+    LLSD mAbsorptionConfigs;
+    LLSD mMieConfigs;
+    LLSD mRayleighConfigs;
+    F32 mSunArcRadians;
+    F32 mSkyTopRadius;
+    F32 mSkyBottomRadius;
+    F32 mSkyMoistureLevel;
+    F32 mSkyDropletRadius;
+    F32 mSkyIceLevel;
+    F32 mPlanetRadius;
+
+    F32 mHazeHorizon;
+    F32 mHazeDensity;
+    F32 mDistanceMultiplier;
+    F32 mDensityMultiplier;
+    LLColor3 mBlueHorizon;
+    LLColor3 mBlueDensity;
+    LLColor3 mAmbientColor;
+
+    bool mHasLegacyHaze;
+    bool mLegacyHazeHorizon;
+    bool mLegacyHazeDensity;
+    bool mLegacyDistanceMultiplier;
+    bool mLegacyDensityMultiplier;
+    bool mLegacyBlueHorizon;
+    bool mLegacyBlueDensity;
+    bool mLegacyAmbientColor;
+
 private:
     static LLSD rayleighConfigDefault();
     static LLSD absorptionConfigDefault();
     static LLSD mieConfigDefault();
 
-    LLColor3 getColor(const std::string& key, const LLColor3& default_value) const;
-    F32      getFloat(const std::string& key, F32 default_value) const;
+    LLColor3 getColor(const std::string& key, const LLColor3& default_value);
+    F32      getFloat(const std::string& key, F32 default_value);
 
     void        calculateHeavenlyBodyPositions() const;
     void        calculateLightSettings() const;
-    void        clampColor(LLColor3& color, F32 gamma, const F32 scale = 1.0f) const;
+    static void clampColor(LLColor3& color, F32 gamma, const F32 scale = 1.0f);
 
     mutable LLVector3   mSunDirection;
     mutable LLVector3   mMoonDirection;

@@ -6,6 +6,9 @@
  * Second Life Viewer Source Code
  * Copyright (C) 2010, Linden Research, Inc.
  *
+ * Alchemy Viewer Source Code
+ * Copyright © 2026, Rye <rye@alchemyviewer.org>
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation;
@@ -26,9 +29,8 @@
 
 #include "llviewerprecompiledheaders.h"
 
-#include <boost/assign/list_of.hpp>
-
 #include "llpresetsmanager.h"
+#include "alcurvemodel.h"
 
 #include "lldiriterator.h"
 #include "llfloater.h"
@@ -42,11 +44,77 @@
 #include "llagentcamera.h"
 #include "llfile.h"
 
+#if !LL_RELEASE_FOR_DOWNLOAD
+// The Looks whitelist, the settings declarations, and the bundled Look files
+// must stay in lockstep by hand, and every consumer fails silent on drift:
+// loadLooksPreset writes only keys present in BOTH the whitelist and the
+// file, so a bundled Look that falls behind quietly stops resetting the keys
+// it lacks -- and "Neutral" stops meaning neutral. Say so loudly at startup
+// instead. One parse of a handful of small files, once per session.
+static void audit_bundled_looks(const std::vector<std::string>& whitelist)
+{
+    const std::string app_dir = gDirUtilp->getExpandedFilename(LL_PATH_APP_SETTINGS, PRESETS_LOOKS);
+    std::string file;
+    LLDirIterator look_iter(app_dir, "*.xml");
+    while (look_iter.next(file))
+    {
+        llifstream look_stream(gDirUtilp->add(app_dir, file));
+        if (!look_stream.is_open())
+        {
+            continue;
+        }
+        LLSD look;
+        LLSDSerialize::fromXML(look, look_stream);
+        if (!look.isMap())
+        {
+            LL_WARNS("Presets") << "Bundled Look '" << file << "' is not a settings map" << LL_ENDL;
+            continue;
+        }
+        for (const std::string& name : whitelist)
+        {
+            if (!look.has(name))
+            {
+                LL_WARNS("Presets") << "Bundled Look '" << file << "' is missing whitelisted key '"
+                                    << name << "'; applying it will leave that setting untouched" << LL_ENDL;
+                continue;
+            }
+
+            // Presence is not the only way these files rot. Each Look carries
+            // a full copy of every setting's Comment, and nothing reads those
+            // copies -- loadLooksPreset takes only Value -- so a reworded
+            // description in settings_alchemy.xml leaves three stale duplicates
+            // behind with no symptom at all until someone diffs them by hand.
+            const LLControlVariable* ctrl = gSavedSettings.getControl(name).get();
+            if (ctrl && look[name].isMap() && look[name].has("Comment")
+                && look[name]["Comment"].asString() != ctrl->getComment())
+            {
+                LL_WARNS("Presets") << "Bundled Look '" << file << "' has a stale Comment for '"
+                                    << name << "'; it no longer matches the setting's own description"
+                                    << LL_ENDL;
+            }
+        }
+    }
+}
+#endif // !LL_RELEASE_FOR_DOWNLOAD
+
 LLPresetsManager::LLPresetsManager()
 {
+    copyDefaultLooks();
+
+#if !LL_RELEASE_FOR_DOWNLOAD
+    // Developer check, not a runtime one: it verifies that files in the source
+    // tree agree with each other, which a shipped build can do nothing about.
+    {
+        std::vector<std::string> looks_whitelist;
+        getLooksControlNames(looks_whitelist);
+        audit_bundled_looks(looks_whitelist);
+    }
+#endif
+
     // Connect preset signals
     startWatching(PRESETS_GRAPHIC);
     startWatching(PRESETS_CAMERA);
+    startWatching(PRESETS_LOOKS);
 }
 
 LLPresetsManager::~LLPresetsManager()
@@ -63,6 +131,12 @@ LLPresetsManager::~LLPresetsManager()
         signal.disconnect();
     }
     mCameraChangedSignals.clear();
+
+    for (auto& signal : mLooksChangedSignals)
+    {
+        signal.disconnect();
+    }
+    mLooksChangedSignals.clear();
 }
 
 void LLPresetsManager::triggerChangeCameraSignal()
@@ -73,6 +147,11 @@ void LLPresetsManager::triggerChangeCameraSignal()
 void LLPresetsManager::triggerChangeSignal()
 {
     mPresetListChangeSignal();
+}
+
+void LLPresetsManager::triggerChangeLooksSignal()
+{
+    mPresetListChangeLooksSignal();
 }
 
 void LLPresetsManager::createMissingDefault(const std::string& subdirectory)
@@ -108,6 +187,99 @@ void LLPresetsManager::createCameraDefaultPresets()
     if (is_default_created)
     {
         triggerChangeCameraSignal();
+    }
+}
+
+void LLPresetsManager::copyDefaultLooks()
+{
+    // Seed each bundled Look once ever, and remember which ones.
+    //
+    // This used to skip the whole step as soon as the user's directory held any
+    // .xml at all. That kept the property that matters -- a Look you delete
+    // stays deleted -- but it also meant a Look bundled in a later release
+    // could never reach anybody who had ever saved one of their own, which is
+    // to say anybody who uses the feature.
+    //
+    // Recording the names instead keeps both. Nothing is ever copied over a
+    // file that already exists, so an edited starter Look is safe too.
+    const std::string user_dir = getPresetsDir(PRESETS_LOOKS);
+    const std::string app_dir  = gDirUtilp->getExpandedFilename(LL_PATH_APP_SETTINGS, PRESETS_LOOKS);
+    const std::string record   = gDirUtilp->getExpandedFilename(LL_PATH_USER_SETTINGS, SEEDED_LOOKS_FILE);
+
+    // Deliberately not inside the looks directory: anything named *.xml in
+    // there is enumerated as a Look.
+    LLSD seeded;
+    const bool have_record = LLFile::isfile(record);
+    if (have_record)
+    {
+        llifstream in(record);
+        if (in.is_open())
+        {
+            LLSDSerialize::fromXML(seeded, in);
+        }
+    }
+    if (!seeded.isMap())
+    {
+        seeded = LLSD::emptyMap();
+    }
+
+    // Upgrading with Looks already present means this user has been through the
+    // old first-run seeding. Adopt every bundled name as already done rather
+    // than copying: whatever they deleted back then stays deleted, and only
+    // names bundled after this point will ever seed for them.
+    bool adopt_only = false;
+    if (!have_record)
+    {
+        LLDirIterator user_iter(user_dir, "*.xml");
+        std::string   existing;
+        adopt_only = user_iter.next(existing);
+    }
+
+    bool        changed = false;
+    std::string file;
+    LLDirIterator app_iter(app_dir, "*.xml");
+    while (app_iter.next(file))
+    {
+        if (seeded.has(file))
+        {
+            continue;
+        }
+
+        if (!adopt_only && !LLFile::isfile(gDirUtilp->add(user_dir, file)))
+        {
+            LL_INFOS("Presets") << "Seeding bundled Look '" << file << "'" << LL_ENDL;
+            if (!LLFile::copy(gDirUtilp->add(app_dir, file), gDirUtilp->add(user_dir, file)))
+            {
+                // Recording a copy that did not happen would burn the name
+                // forever -- seeding is once-per-name by design, so there
+                // would be no second chance. Leave it unrecorded and the next
+                // startup simply tries again.
+                LL_WARNS("Presets") << "Could not seed bundled Look '" << file
+                                    << "'; leaving it for the next run" << LL_ENDL;
+                continue;
+            }
+        }
+
+        seeded.insert(file, true);
+        changed = true;
+    }
+
+    if (changed)
+    {
+        llofstream out(record.c_str());
+        if (out.is_open())
+        {
+            LLPointer<LLSDFormatter> formatter = new LLSDXMLFormatter();
+            formatter->format(seeded, out, LLSDFormatter::OPTIONS_PRETTY);
+            out.close();
+        }
+        else
+        {
+            // Not fatal, but say so: without the record the next startup will
+            // re-adopt rather than re-seed, so a newly bundled Look is missed
+            // rather than duplicated.
+            LL_WARNS("Presets") << "Could not write the seeded-Looks record at " << record << LL_ENDL;
+        }
     }
 }
 
@@ -172,6 +344,36 @@ void LLPresetsManager::startWatching(const std::string& subdirectory)
             }
         }
     }
+    else if (PRESETS_LOOKS == subdirectory)
+    {
+        std::vector<std::string> name_list;
+        getLooksControlNames(name_list);
+
+        for (const std::string& ctrl_name : name_list)
+        {
+            if (gSavedSettings.controlExists(ctrl_name))
+            {
+                LLPointer<LLControlVariable> cntrl_ptr = gSavedSettings.getControl(ctrl_name);
+                if (cntrl_ptr.isNull())
+                {
+                    // Cannot happen while controlExists and getControl agree;
+                    // guarded anyway, exactly as the camera and graphics
+                    // branches above guard it.
+                    LL_WARNS("Presets") << "Unable to set signal on Looks control '" << ctrl_name << "'" << LL_ENDL;
+                }
+                else
+                {
+                    mLooksChangedSignals.push_back(cntrl_ptr->getCommitSignal()->connect(boost::bind(&LLPresetsManager::looksSettingChanged, this)));
+                }
+            }
+            else
+            {
+                // Loud on purpose: a renamed setting must not silently fall
+                // out of the Looks whitelist.
+                LL_WARNS("Presets") << "Looks control does not exist: '" << ctrl_name << "'" << LL_ENDL;
+            }
+        }
+    }
 }
 
 std::string LLPresetsManager::getPresetsDir(const std::string& subdirectory)
@@ -191,6 +393,7 @@ void LLPresetsManager::loadPresetNamesFromDir(const std::string& subdirectory, p
 {
     bool IS_CAMERA = (PRESETS_CAMERA == subdirectory);
     bool IS_GRAPHIC = (PRESETS_GRAPHIC == subdirectory);
+    bool IS_LOOKS = (PRESETS_LOOKS == subdirectory);
 
     std::string dir = LLPresetsManager::getInstance()->getPresetsDir(subdirectory);
     LL_INFOS("AppInit") << "Loading list of preset names from " << dir << LL_ENDL;
@@ -249,7 +452,16 @@ void LLPresetsManager::loadPresetNamesFromDir(const std::string& subdirectory, p
                     }
                 }
             }
+            if (IS_LOOKS)
+            {
+                mPresetNames.push_back(name);
+            }
         }
+    }
+
+    if (IS_LOOKS)
+    {
+        mPresetNames.sort(LLStringUtil::precedesDict);
     }
 
     if (IS_CAMERA)
@@ -277,6 +489,17 @@ void LLPresetsManager::graphicsSettingChanged()
     }
 }
 
+void LLPresetsManager::looksSettingChanged()
+{
+    static LLCachedControl<std::string> looks_preset_active(gSavedSettings, "PresetLooksActive", "");
+    if (!looks_preset_active().empty() && !mIgnoreChangedSignal)
+    {
+        gSavedSettings.setString("PresetLooksActive", "");
+
+        triggerChangeLooksSignal();
+    }
+}
+
 void LLPresetsManager::cameraSettingChanged()
 {
     static LLCachedControl<std::string> preset_camera_active(gSavedSettings, "PresetCameraActive", "");
@@ -292,38 +515,40 @@ void LLPresetsManager::getGraphicsControlNames(std::vector<std::string>& names)
 {
     const std::vector<std::string> camera_controls = {
         // From panel_preferences_graphics.xml
-        "AlwaysRenderFriends",
         "RenderAnisotropicLevel",
+        "RenderAvatarComplexityMode",
         "RenderAvatarLODFactor",
         "RenderAvatarMaxComplexity",
         "RenderAvatarMaxNonImpostors",
         "RenderAvatarPhysicsLODFactor",
-        "RenderColorGradeLUT",
         "RenderDeferredSSAO",
         "RenderDepthOfField",
+        "RenderDisableVintageMode",
         "RenderFSAASamples",
+        "RenderFSAAType",
         "RenderFarClip",
         "RenderFlexTimeFactor",
         "RenderGlowResolutionPow",
-        "RenderLocalLights",
         "RenderLocalLightCount",
         "RenderMaxPartCount",
+        "RenderMaxTextureResolution",
         "RenderQualityPerformance",
         "RenderShadowDetail",
         "RenderTerrainLODFactor",
         "RenderExposure",
-        "RenderToneMapType",
+        "AlchemyRenderTonemapType",
+        "RenderTonemapMix",
         "RenderTransparentWater",
         "RenderTreeLODFactor",
         "RenderVolumeLODFactor",
-        "WLSkyDetail",
         "RenderScreenSpaceReflections",
+        "RenderReflectionProbeCount",
         "RenderReflectionProbeDetail",
-        "RenderReflectionProbeLevel"
-        "RenderSharpenMethod",
-        "RenderSharpenDLSSharpness",
-        "RenderSharpenDLSDenoise",
-        "RenderSharpenCASSharpness",
+        "RenderReflectionProbeLevel",
+        "RenderMirrors",
+        "RenderCASSharpness",
+        "RenderHeroProbeResolution",
+        "RenderHeroProbeUpdateRate",
     };
     names = camera_controls;
 }
@@ -346,10 +571,200 @@ void LLPresetsManager::getCameraControlNames(std::vector<std::string>& names)
     names = camera_controls;
 }
 
+void LLPresetsManager::getLooksControlNames(std::vector<std::string>& names)
+{
+    // The single source of truth for what a Look carries. Aesthetic-only by
+    // design: scene/performance/quality keys belong to graphics presets, and
+    // session-scoped (Persist=0) or buffer-shape keys would create phantom
+    // dirty state. Any new aesthetic setting exposed in panel_lightbox_look
+    // or panel_lightbox_lens MUST be added here; Scene-tab keys must not be.
+    // Applying a Look writes only keys on this list, so a shared Look file
+    // cannot smuggle unrelated settings.
+    //
+    // Static: the list never changes, and callers include per-save and
+    // per-apply paths, so build the ~110 strings once rather than every call.
+    static const std::vector<std::string> looks_controls = {
+        // Exposure & tone
+        "RenderExposure",
+        "AlchemyRenderTonemapType",
+        "RenderTonemapMix",
+        "RenderTonemapACESWhite",
+        "RenderTonemapReinhardWhite",
+        "RenderTonemapFilmicWhite",
+        "RenderTonemapAgxContrast",
+        "RenderTonemapAgxWhite",
+        "RenderDynamicExposureEnabled",
+        "AlchemyExposureCompensation",
+        "AlchemyExposureMinEV",
+        "AlchemyExposureMaxEV",
+        "AlchemyExposureLowPercent",
+        "AlchemyExposureHighPercent",
+        "AlchemyExposureSpeedUp",
+        "AlchemyExposureSpeedDown",
+        "AlchemyExposureMeteringMode",
+        "AlchemyExposureSkyWeight",
+        // Color LUT
+        "RenderColorGrade",
+        "RenderColorGradeLUT",
+        "RenderColorGradeLUTStrength",
+        // Basic grade, white balance, curves
+        "RenderColorGradeBrightness",
+        "RenderColorGradeContrast",
+        "RenderColorGradeSaturation",
+        "RenderColorGradeVibrance",
+        "RenderColorGradeHighlights",
+        "RenderColorGradeShadows",
+        "RenderColorGradeHueShift",
+        "RenderColorGradeBlackPoint",
+        "RenderColorGradeWhitePoint",
+        "RenderColorGradeWhiteBalanceCCT",
+        "RenderColorGradeWhiteBalanceDuv",
+        "RenderColorGradeLift",
+        "RenderColorGradeGamma",
+        "RenderColorGradeGain",
+        ALToneCurveSet::settingName(ALToneCurveSet::CH_MASTER),
+        ALToneCurveSet::settingName(ALToneCurveSet::CH_RED),
+        ALToneCurveSet::settingName(ALToneCurveSet::CH_GREEN),
+        ALToneCurveSet::settingName(ALToneCurveSet::CH_BLUE),
+        "RenderColorGradeCurveAmount",
+        // Split toning
+        "RenderSplitToneAmount",
+        "RenderSplitToneBalance",
+        "RenderSplitToneShadowTint",
+        "RenderSplitToneHighlightTint",
+        "RenderSplitToneMidtoneTint",
+        "RenderSplitToneMidtoneAmount",
+        "RenderSplitToneShadowWidth",
+        "RenderSplitToneHighlightWidth",
+        // HDR bloom aesthetics (not the structural mip/resolution knobs)
+        "RenderBloomStrength",
+        "RenderBloomThreshold",
+        "RenderBloomKnee",
+        "RenderBloomScatter",
+        "RenderBloomAlphaGlowBoost",
+        "RenderBloomHalation",
+        "RenderBloomHalationStrength",
+        "RenderBloomHalationTint",
+        // Legacy glow (minus RenderGlowResolutionPow, owned by graphics presets)
+        "RenderGlow",
+        "RenderGlowStrength",
+        "RenderGlowWidth",
+        "RenderGlowIterations",
+        "RenderGlowLumWeights",
+        "RenderGlowMaxExtractAlpha",
+        "RenderGlowMinLuminance",
+        "RenderGlowHDR",
+        "RenderGlowWarmthAmount",
+        "RenderGlowWarmthWeights",
+        "RenderGlowNoise",
+        // Lens flare
+        "RenderLensFlareStrength",
+        "RenderLensFlareStreakLength",
+        "RenderLensFlareStreakFalloff",
+        "RenderLensFlareStreakThickness",
+        "RenderLensFlareStreakIntensity",
+        "RenderLensFlareStreakTint",
+        "RenderLensFlareChromaticSpread",
+        "RenderLensFlareGlow",
+        "RenderLensFlareGlowRadius",
+        "RenderLensFlareGlowFalloff",
+        "RenderLensFlareGhost",
+        "RenderLensFlareGhostCount",
+        "RenderLensFlareGhostSpacing",
+        "RenderLensFlareHalo",
+        "RenderLensFlareHaloRadius",
+        "RenderLensFlareHaloWidth",
+        "RenderLensFlareStarburst",
+        "RenderLensFlareStarburstSpikes",
+        "RenderLensFlareStarburstSharpness",
+        "RenderLensFlareStarburstLength",
+        "RenderLensFlareOcclusionScale",
+        "RenderLensFlareFadeTime",
+        // Chromatic aberration
+        "RenderChromaticAberrationStrength",
+        "RenderChromaticAberrationFalloff",
+        "RenderChromaticAberrationAngle",
+        "RenderChromaticAberrationAnisotropy",
+        "RenderChromaticAberrationOffsetRX",
+        "RenderChromaticAberrationOffsetRY",
+        "RenderChromaticAberrationOffsetBX",
+        "RenderChromaticAberrationOffsetBY",
+        // Lens distortion
+        "RenderLensDistortionAmount",
+        "RenderLensDistortionK1",
+        "RenderLensDistortionK2",
+        "RenderLensDistortionSqueeze",
+        "RenderLensDistortionFit",
+        "RenderLensDistortionCenter",
+        "RenderLensDistortionTangential",
+        // Bokeh aesthetics. The camera optics themselves (CameraFNumber,
+        // CameraFocalLength and friends) are deliberately absent from this
+        // list -- a Look is an aesthetic, not a shot setup -- and
+        // RenderBokehHighlightClamp stays out for a third reason: it is a
+        // firefly guard like RenderBloomFireflyClamp, a stability control
+        // rather than a look.
+        "RenderBokehHighlightGain",
+        "RenderBokehHighlightThreshold",
+        "RenderBokehApertureBlades",
+        "RenderBokehApertureRotation",
+        "RenderBokehApertureCurvature",
+        "RenderBokehAnamorphicSqueeze",
+        "RenderBokehCatEyeAmount",
+        "RenderBokehFringeAmount",
+        "RenderBokehFringeNearTint",
+        "RenderBokehFringeFarTint",
+        // Aberrations contributed by the glass rather than the iris
+        "RenderBokehSphericalAberration",
+        "RenderBokehFieldStretch",
+        "RenderBokehFieldFalloff",
+        "RenderBokehComaAsymmetry",
+        // Cross-screen filter
+        "RenderCrossFilterStrength",
+        "RenderCrossFilterPoints",
+        "RenderCrossFilterAngle",
+        "RenderCrossFilterLength",
+        "RenderCrossFilterFalloff",
+        "RenderCrossFilterChromatic",
+        // Lens dirt
+        "RenderLensDirtStrength",
+        "RenderLensDirtBloomResponse",
+        "RenderLensDirtFlareResponse",
+        "RenderLensDirtGrime",
+        "RenderLensDirtMoteScale",
+        "RenderLensDirtSmudge",
+        "RenderLensDirtScratches",
+        "RenderLensDirtSeed",
+        "RenderLensDirtToe",
+        "RenderLensDirtGain",
+        // Vignette
+        "RenderVignetteAmount",
+        "RenderVignetteCenter",
+        "RenderVignetteColor",
+        "RenderVignetteCorrectAspect",
+        "RenderVignetteFeather",
+        "RenderVignetteMidColor",
+        "RenderVignetteMidPoint",
+        "RenderVignetteRadius",
+        "RenderVignetteShape",
+        "RenderVignetteSoft",
+        // Film grain
+        "RenderFilmGrainAmount",
+        "RenderFilmGrainAnimated",
+        "RenderFilmGrainRange",
+        "RenderFilmGrainSize",
+        "RenderFilmGrainStyle",
+        "RenderFilmGrainTint",
+        // Sharpen
+        "RenderCASSharpness",
+    };
+    names = looks_controls;
+}
+
 bool LLPresetsManager::savePreset(const std::string& subdirectory, std::string name, bool createDefault)
 {
     bool IS_CAMERA = (PRESETS_CAMERA == subdirectory);
     bool IS_GRAPHIC = (PRESETS_GRAPHIC == subdirectory);
+    bool IS_LOOKS = (PRESETS_LOOKS == subdirectory);
 
     if (LLTrans::getString(PRESETS_DEFAULT) == name)
     {
@@ -386,6 +801,14 @@ bool LLPresetsManager::savePreset(const std::string& subdirectory, std::string n
         name_list.clear();
         getCameraControlNames(name_list);
         name_list.push_back("PresetCameraActive");
+    }
+    else if (IS_LOOKS)
+    {
+        // The active-name tracking settings are deliberately not embedded in
+        // the file: Looks are shared as files, and the filtered apply sets
+        // them explicitly.
+        name_list.clear();
+        getLooksControlNames(name_list);
     }
     else
     {
@@ -483,7 +906,7 @@ bool LLPresetsManager::savePreset(const std::string& subdirectory, std::string n
         llofstream presetsXML(pathName.c_str());
         if (presetsXML.is_open())
         {
-            LLPointer<LLSDFormatter> formatter = new LLSDXMLFormatter(false, true);
+            LLPointer<LLSDFormatter> formatter = new LLSDXMLFormatter();
             formatter->format(paramsData, presetsXML, LLSDFormatter::OPTIONS_PRETTY);
             presetsXML.close();
             saved = true;
@@ -502,6 +925,14 @@ bool LLPresetsManager::savePreset(const std::string& subdirectory, std::string n
                 gSavedSettings.setString("PresetCameraActive", name);
                 // signal interested parties
                 triggerChangeCameraSignal();
+            }
+
+            if (IS_LOOKS)
+            {
+                gSavedSettings.setString("PresetLooksActive", name);
+                gSavedSettings.setString("PresetLooksLastApplied", name);
+                // signal interested parties
+                triggerChangeLooksSignal();
             }
         }
         else
@@ -522,7 +953,7 @@ bool LLPresetsManager::setPresetNamesInComboBox(const std::string& subdirectory,
     bool sts = true;
 
     combo->clearRows();
-    combo->setEnabled(TRUE);
+    combo->setEnabled(true);
 
     std::list<std::string> preset_names;
     loadPresetNamesFromDir(subdirectory, preset_names, default_option);
@@ -597,6 +1028,100 @@ void LLPresetsManager::loadPreset(const std::string& subdirectory, std::string n
     }
 }
 
+bool LLPresetsManager::loadLooksPreset(std::string name)
+{
+    std::string full_path(getPresetsDir(PRESETS_LOOKS) + gDirUtilp->getDirDelimiter() + LLURI::escape(name) + ".xml");
+
+    llifstream preset_file(full_path.c_str());
+    if (!preset_file.is_open())
+    {
+        LL_WARNS("Presets") << "Cannot open Look '" << name << "' at '" << full_path << "'" << LL_ENDL;
+        return false;
+    }
+
+    LLSD params;
+    LLSDSerialize::fromXML(params, preset_file);
+    preset_file.close();
+    if (!params.isMap() || params.size() == 0)
+    {
+        LL_WARNS("Presets") << "Look '" << name << "' is not a valid preset file" << LL_ENDL;
+        return false;
+    }
+
+    // Whitelist-filtered apply: only recognized aesthetic keys are ever
+    // written, so a shared Look file cannot alter unrelated settings.
+    std::vector<std::string> allowed;
+    getLooksControlNames(allowed);
+
+    auto carries = [&params](const std::string& ctrl_name)
+    {
+        if (!params.has(ctrl_name))
+        {
+            return false;
+        }
+        const LLSD& entry = params[ctrl_name];
+        return entry.isMap() && entry.has("Value");
+    };
+
+    S32 applied = 0;
+    mIgnoreChangedSignal = true;
+    for (const std::string& ctrl_name : allowed)
+    {
+        if (!carries(ctrl_name))
+        {
+            continue;
+        }
+        LLControlVariable* ctrl = gSavedSettings.getControl(ctrl_name).get();
+        if (ctrl)
+        {
+            ctrl->set(params[ctrl_name]["Value"]);
+            ++applied;
+        }
+    }
+
+    // A Look is a full snapshot of the whitelist, so a whitelisted key the
+    // file does not mention was saved before that key existed and the Look
+    // never had it: apply its default rather than leave whatever the previous
+    // grade set, or a seeded copy of Neutral that predates a setting keeps it
+    // and stops meaning neutral. Three fences keep that from doing damage.
+    // Only a file carrying at least half the whitelist counts as a snapshot,
+    // so a truncated or hand-trimmed file applies what it has and touches
+    // nothing else. A key that is present but malformed is skipped, as it
+    // always was, rather than reset. And the master switch is left alone: a
+    // file that omits it was edited by hand, and its other keys are evidently
+    // meant to be seen. resetToDefault fires only on a real change.
+    const bool snapshot = applied * 2 >= static_cast<S32>(allowed.size());
+    if (snapshot)
+    {
+        for (const std::string& ctrl_name : allowed)
+        {
+            if (params.has(ctrl_name) || ctrl_name == "RenderColorGrade")
+            {
+                continue;
+            }
+            LLControlVariable* ctrl = gSavedSettings.getControl(ctrl_name).get();
+            if (ctrl)
+            {
+                ctrl->resetToDefault(true);
+            }
+        }
+    }
+    mIgnoreChangedSignal = false;
+
+    if (applied == 0)
+    {
+        LL_WARNS("Presets") << "Look '" << name << "' contained no applicable settings" << LL_ENDL;
+        return false;
+    }
+
+    LL_DEBUGS("Presets") << "Applied Look '" << name << "'; " << applied << " settings" << LL_ENDL;
+    gSavedSettings.setString("PresetLooksActive", name);
+    gSavedSettings.setString("PresetLooksLastApplied", name);
+    triggerChangeLooksSignal();
+
+    return true;
+}
+
 bool LLPresetsManager::deletePreset(const std::string& subdirectory, std::string name)
 {
     if (LLTrans::getString(PRESETS_DEFAULT) == name)
@@ -638,6 +1163,20 @@ bool LLPresetsManager::deletePreset(const std::string& subdirectory, std::string
         }
         // signal interested parties
         triggerChangeCameraSignal();
+    }
+
+    if(PRESETS_LOOKS == subdirectory)
+    {
+        if (gSavedSettings.getString("PresetLooksActive") == name)
+        {
+            gSavedSettings.setString("PresetLooksActive", "");
+        }
+        if (gSavedSettings.getString("PresetLooksLastApplied") == name)
+        {
+            gSavedSettings.setString("PresetLooksLastApplied", "");
+        }
+        // signal interested parties
+        triggerChangeLooksSignal();
     }
 
     return sts;
@@ -687,4 +1226,9 @@ boost::signals2::connection LLPresetsManager::setPresetListChangeCameraCallback(
 boost::signals2::connection LLPresetsManager::setPresetListChangeCallback(const preset_list_signal_t::slot_type& cb)
 {
     return mPresetListChangeSignal.connect(cb);
+}
+
+boost::signals2::connection LLPresetsManager::setPresetListChangeLooksCallback(const preset_list_signal_t::slot_type& cb)
+{
+    return mPresetListChangeLooksSignal.connect(cb);
 }

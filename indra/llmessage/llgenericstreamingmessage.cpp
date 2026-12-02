@@ -54,18 +54,29 @@ void LLGenericStreamingMessage::send(LLMessageSystem* msg)
 
 void LLGenericStreamingMessage::unpack(LLMessageSystem* msg)
 {
-    U16* m = (U16*)&mMethod; // squirrely pass enum as U16 by reference
-    msg->getU16Fast(_PREHASH_MethodData, _PREHASH_Method, *m);
+    // Round-trip the enum value through a real U16 -- aliasing the enum
+    // storage as U16 to satisfy getU16Fast's U16& parameter is
+    // strict-aliasing UB.
+    U16 method = 0;
+    msg->getU16Fast(_PREHASH_MethodData, _PREHASH_Method, method);
+    mMethod = static_cast<decltype(mMethod)>(method);
 
     constexpr int MAX_SIZE = 7 * 1024;
 
     char buffer[MAX_SIZE];
 
     // NOTE: don't use getStringFast to avoid 1200 byte truncation
-    U32 size = msg->getSizeFast(_PREHASH_DataBlock, _PREHASH_Data);
+    // A negative size is an error code: no such block or variable.
+    const S32 size = msg->getSizeFast(_PREHASH_DataBlock, _PREHASH_Data);
+    if (size <= 0)
+    {
+        mData.clear();
+        return;
+    }
     msg->getBinaryDataFast(_PREHASH_DataBlock, _PREHASH_Data, buffer, size, 0, MAX_SIZE);
 
-    mData.assign(buffer, size);
+    // getBinaryData() copies no more than MAX_SIZE, and the sender sets size
+    mData.assign(buffer, llmin(size, MAX_SIZE));
 }
 
 

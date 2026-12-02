@@ -34,12 +34,14 @@
 #include "llstring.h"
 #include "lluiimage.h"
 #include "llview.h"
+#include "llfonttextcache.h"
 
 //
 // Declarations
 //
 
 class LLFontGL;
+class LLFontTextCache;
 class LLScrollContainer;
 class LLUICtrlFactory;
 
@@ -91,6 +93,8 @@ class LLBadge final
 : public LLUICtrl
 {
 public:
+    AL_VIEW_TYPE(LLBadge, LLUICtrl);
+
     struct Params
     : public LLInitParam::Block<Params, LLUICtrl::Params>
     {
@@ -102,7 +106,6 @@ public:
         Optional< LLUIImage* >          image;
         Optional< LLUIColor >           image_color;
 
-        Optional< std::string >         label;
         Optional< LLUIColor >           label_color;
 
         Optional< S32 >                 label_offset_horiz;
@@ -128,13 +131,13 @@ protected:
 
 public:
 
-    ~LLBadge() = default;
+    ~LLBadge();
 
     bool                addToView(LLView * view);
 
-    virtual void        draw();
+    virtual void        draw() override;
 
-    //const std::string&    getLabel() const { return mLabel.getString(); }
+    const std::string&  getLabel() const { return mLabel.getString(); }
     void                setLabel( const LLStringExplicit& label);
 
     void                setDrawAtParentTop(bool draw_at_top) { mDrawAtParentTop = draw_at_top;}
@@ -144,11 +147,12 @@ private:
     LLUIColor               mBorderColor;
 
     const LLFontGL*         mGLFont;
+    LLFontTextCache      mFontBuffer;
 
     LLPointer< LLUIImage >  mImage;
     LLUIColor               mImageColor;
 
-    LLWString               mLabel;
+    LLUIString              mLabel;
     LLUIColor               mLabelColor;
 
     S32                     mLabelOffsetHoriz;
@@ -171,7 +175,7 @@ private:
 
 // Build time optimization, generate once in .cpp file
 #ifndef LLBADGE_CPP
-extern template class LLBadge* LLView::getChild<class LLBadge>(std::string_view name, BOOL recurse) const;
+extern template class LLBadge* LLView::getChild<class LLBadge>(std::string_view name, bool recurse) const;
 #endif
 
 #endif  // LL_LLBADGE_H

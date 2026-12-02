@@ -61,10 +61,11 @@ class LLFindWearablesOfType;
 class LLWearableItemTypeNameComparator;
 class LLLoadingIndicator;
 
-class LLPanelOutfitEdit : public LLPanel
+class LLPanelOutfitEdit final : public LLPanel
 {
     LOG_CLASS(LLPanelOutfitEdit);
 public:
+    AL_VIEW_TYPE(LLPanelOutfitEdit, LLPanel);
 
     // NOTE: initialize mFolderViewItemTypes at the index of any new enum you add in the LLPanelOutfitEdit() constructor
     typedef enum e_folder_view_item_type
@@ -125,8 +126,8 @@ public:
     LLPanelOutfitEdit();
     /*virtual*/ ~LLPanelOutfitEdit();
 
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& key);
+    /*virtual*/ bool postBuild() override;
+    /*virtual*/ void onOpen(const LLSD& key) override;
 
     void moveWearable(bool closer_to_body);
 
@@ -144,7 +145,9 @@ public:
     void onListViewFilterCommitted(LLUICtrl* ctrl);
     void onSearchEdit(const std::string& string);
     void updatePlusButton();
-    void onPlusBtnClicked(void);
+    // Wears the selected items. "Wear Item" replaces what is worn; items opened by
+    // double-click replace or add as the inventory settings choose.
+    void wearSelectedItems(bool opened);
 
     void onVisibilityChanged(const LLSD &in_visible_chain);
 
@@ -182,14 +185,12 @@ public:
 
     void resetAccordionState();
 
-    virtual BOOL    handleDragAndDrop(S32 x, S32 y, MASK mask, BOOL drop,
+    virtual bool    handleDragAndDrop(S32 x, S32 y, MASK mask, bool drop,
                                       EDragAndDropType cargo_type,
                                       void* cargo_data,
                                       EAcceptance* accept,
-                                      std::string& tooltip_msg);
+                                      std::string& tooltip_msg) override;
 
-
-    void updateAvatarComplexity(U32 complexity);
 private:
     void onAddMoreButtonClicked();
     void showFilteredWearablesListView(LLWearableType::EType type);
@@ -221,9 +222,14 @@ private:
     LLButton*           mFolderViewBtn;
     LLButton*           mListViewBtn;
     LLButton*           mPlusBtn;
+    LLButton*           mShowAddWearablesBtn = nullptr;
+    LLButton*           mFilterBtn = nullptr;
     LLPanel*            mAddWearablesPanel;
-    LLTextBox*          mAvatarComplexityLabel;
-    LLTextBox*          mAvatarComplexityAddingLabel;
+    LLPanel*            mOutfitNameStatusPanel = nullptr;
+    LLLoadingIndicator* mLoadingIndicator = nullptr;
+    LLView*             mFilterPanel = nullptr;
+    LLUICtrl*           mNoAddWearablesButtonBar = nullptr;
+    LLUICtrl*           mAddWearablesButtonBar = nullptr;
 
     LLComboBox*         mFolderViewFilterCmbBox;
     LLComboBox*         mListViewFilterCmbBox;
@@ -244,8 +250,6 @@ private:
     bool                mInitialized;
     LLMenuButton*       mWearablesGearMenuBtn;
     LLMenuButton*       mGearMenuBtn;
-    LLLoadingIndicator* mLoadingIndicator = nullptr;
-    LLPanel*            mOutfitNameStatusPanel = nullptr;
 
 };
 

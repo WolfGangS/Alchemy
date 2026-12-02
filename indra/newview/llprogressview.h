@@ -36,8 +36,9 @@ class LLImageRaw;
 class LLButton;
 class LLProgressBar;
 class LLViewerTexture;
+class LLTextBox;
 
-class LLProgressView :
+class LLProgressView final :
     public LLPanel,
     public LLViewerMediaObserver
 
@@ -45,21 +46,22 @@ class LLProgressView :
     LOG_CLASS(LLProgressView);
 
 public:
+    AL_VIEW_TYPE(LLProgressView, LLPanel);
+
     LLProgressView();
     virtual ~LLProgressView();
 
-    BOOL postBuild();
+    bool postBuild() override;
 
-    /*virtual*/ void draw();
+    /*virtual*/ void draw() override;
     void drawStartTexture(F32 alpha);
-    void drawLogos(F32 alpha);
 
-    /*virtual*/ BOOL handleHover(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL handleKeyHere(KEY key, MASK mask);
-    /*virtual*/ void setVisible(BOOL visible);
+    /*virtual*/ bool handleHover(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ bool handleKeyHere(KEY key, MASK mask) override;
+    /*virtual*/ void setVisible(bool visible) override;
 
     // inherited from LLViewerMediaObserver
-    /*virtual*/ void handleMediaEvent(LLPluginClassMedia* self, EMediaEvent event);
+    /*virtual*/ void handleMediaEvent(LLPluginClassMedia* self, EMediaEvent event) override;
 
     void setText(const std::string& text);
     void setPercent(const F32 percent);
@@ -76,7 +78,7 @@ public:
     void initTextures(S32 location_id, bool is_in_production);
     void releaseTextures();
 
-    void setCancelButtonVisible(BOOL b, const std::string& label);
+    void setCancelButtonVisible(bool b, const std::string& label);
 
     static void onCancelButtonClicked( void* );
     static void onClickMessage(void*);
@@ -85,12 +87,21 @@ public:
 protected:
     LLProgressBar* mProgressBar;
     LLMediaCtrl* mMediaCtrl;
+    LLTextBox* mProgressText = nullptr;
+    LLTextBox* mMessageText = nullptr;
     F32 mPercentDone;
     std::string mMessage;
     LLButton*   mCancelBtn;
     LLFrameTimer mFadeToWorldTimer;
     LLFrameTimer mFadeFromLoginTimer;
     LLRect mOutlineRect;
+    LLView* mLayoutPanel4 = nullptr;
+    LLView* mLayoutMOTD = nullptr;
+    // Rects for resizing purposes
+    LLRect mMessageTextRectInitial;
+    LLRect mLayoutPanel4RectInitial;
+    LLRect mLayoutMOTDRectInitial;
+
     bool mMouseDownInActiveArea;
     bool mStartupComplete;
 
@@ -101,25 +112,8 @@ protected:
 
     bool handleUpdate(const LLSD& event_data);
     static void onIdle(void* user_data);
-    void loadLogo(const std::string &path, const U8 image_codec, const LLRect &pos_rect, const LLRectf &clip_rect, const LLRectf &offset_rect);
-    // logos have unusual location and need to be preloaded to not appear grey, then deleted
-    void initLogos();
     // Loads a bitmap to display during load
     void initStartTexture(S32 location_id, bool is_in_production);
-
-private:
-    // We need to draw textures on login, but only once.
-    // So this vector gets filled up for textures to render and gets cleaned later
-    // Some textures have unusual requirements, so we are rendering directly
-    class TextureData
-    {
-    public:
-        LLPointer<LLViewerTexture> mTexturep;
-        LLRect mDrawRect;
-        LLRectf mClipRect;
-        LLRectf mOffsetRect;
-    };
-    std::vector<TextureData> mLogosList;
 };
 
 #endif // LL_LLPROGRESSVIEW_H

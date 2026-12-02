@@ -44,18 +44,19 @@ class LLFloaterBuyContents final
 : public LLFloater, public LLVOInventoryListener
 {
 public:
+    AL_VIEW_TYPE(LLFloaterBuyContents, LLFloater);
+
     static void show(const LLSaleInfo& sale_info);
 
     LLFloaterBuyContents(const LLSD& key);
     ~LLFloaterBuyContents();
-    /*virtual*/ BOOL    postBuild();
+    bool postBuild() override;
 
 protected:
-    void requestObjectInventories();
-    /*virtual*/ void inventoryChanged(LLViewerObject* obj,
-                                 LLInventoryObject::object_list_t* inv,
-                                 S32 serial_num,
-                                 void* data);
+    void inventoryChanged(LLViewerObject* obj,
+        LLInventoryObject::object_list_t* inv,
+        S32 serial_num,
+        void* data) override;
 
     void onClickBuy();
     void onClickCancel();

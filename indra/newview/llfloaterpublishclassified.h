@@ -33,10 +33,12 @@
 class LLFloaterPublishClassified final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterPublishClassified, LLFloater);
+
     LLFloaterPublishClassified(const LLSD& key);
     ~LLFloaterPublishClassified() override = default;
 
-    BOOL postBuild() override;
+    bool postBuild() override;
 
     void setPrice(S32 price);
     S32 getPrice();

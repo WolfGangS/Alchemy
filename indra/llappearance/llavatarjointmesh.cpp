@@ -28,7 +28,6 @@
 // Header Files
 //-----------------------------------------------------------------------------
 #include "linden_common.h"
-#include "llfasttimer.h"
 #include "llrender.h"
 
 #include "llavatarjointmesh.h"
@@ -102,7 +101,7 @@ LLSkinJoint::~LLSkinJoint()
 //-----------------------------------------------------------------------------
 // LLSkinJoint::setupSkinJoint()
 //-----------------------------------------------------------------------------
-BOOL LLSkinJoint::setupSkinJoint( LLAvatarJoint *joint)
+bool LLSkinJoint::setupSkinJoint( LLAvatarJoint *joint)
 {
     // find the named joint
     mJoint = joint;
@@ -119,7 +118,7 @@ BOOL LLSkinJoint::setupSkinJoint( LLAvatarJoint *joint)
     mRootToParentJointSkinOffset = totalSkinOffset(getBaseSkeletonAncestor(joint));
     mRootToParentJointSkinOffset = -mRootToParentJointSkinOffset;
 
-    return TRUE;
+    return true;
 }
 
 
@@ -128,10 +127,6 @@ BOOL LLSkinJoint::setupSkinJoint( LLAvatarJoint *joint)
 // LLAvatarJointMesh
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
-
-BOOL LLAvatarJointMesh::sPipelineRender = FALSE;
-U32 LLAvatarJointMesh::sClothingMaskImageName = 0;
-LLColor4 LLAvatarJointMesh::sClothingInnerColor;
 
 //-----------------------------------------------------------------------------
 // LLAvatarJointMesh()
@@ -149,7 +144,7 @@ LLAvatarJointMesh::LLAvatarJointMesh()
     mColor[2] = 1.0f;
     mColor[3] = 1.0f;
     mShiny = 0.0f;
-    mCullBackFaces = TRUE;
+    mCullBackFaces = true;
 
     mMesh = NULL;
 
@@ -159,11 +154,11 @@ LLAvatarJointMesh::LLAvatarJointMesh()
     mFace = NULL;
 
     mMeshID = 0;
-    mUpdateXform = FALSE;
+    setUpdateXform(false);
 
-    mValid = FALSE;
+    mValid = false;
 
-    mIsTransparent = FALSE;
+    mIsTransparent = false;
 }
 
 
@@ -182,11 +177,11 @@ LLAvatarJointMesh::~LLAvatarJointMesh()
 //-----------------------------------------------------------------------------
 // LLAvatarJointMesh::allocateSkinData()
 //-----------------------------------------------------------------------------
-BOOL LLAvatarJointMesh::allocateSkinData( U32 numSkinJoints )
+bool LLAvatarJointMesh::allocateSkinData( U32 numSkinJoints )
 {
     mSkinJoints = new LLSkinJoint[ numSkinJoints ];
     mNumSkinJoints = numSkinJoints;
-    return TRUE;
+    return true;
 }
 
 //-----------------------------------------------------------------------------
@@ -247,12 +242,12 @@ void LLAvatarJointMesh::setTexture( LLGLTexture *texture )
     {
         mLayerSet = NULL;
         //texture->bindTexture(0);
-        //texture->setClamp(TRUE, TRUE);
+        //texture->setClamp(true, true);
     }
 }
 
 
-BOOL LLAvatarJointMesh::hasGLTexture() const
+bool LLAvatarJointMesh::hasGLTexture() const
 {
     return mTexture.notNull() && mTexture->hasGLTexture();
 }
@@ -272,7 +267,7 @@ void LLAvatarJointMesh::setLayerSet( LLTexLayerSet* layer_set )
     }
 }
 
-BOOL LLAvatarJointMesh::hasComposite() const
+bool LLAvatarJointMesh::hasComposite() const
 {
     return (mLayerSet && mLayerSet->hasComposite());
 }
@@ -361,19 +356,19 @@ void LLAvatarJointMesh::setupJoint(LLAvatarJoint* current_joint)
         // additional extended-skeleton joints lie between this joint
         // and the original parent.
         LLJoint *ancestor = getBaseSkeletonAncestor(current_joint);
-        if(jrd.size() && jrd.back()->mWorldMatrix == &ancestor->getWorldMatrix())
+        if(jrd.size() && jrd.back()->mJoint == ancestor)
         {
             // ...then just add ourselves
             LLAvatarJoint* jointp = js.mJoint;
-            jrd.push_back(new LLJointRenderData(&jointp->getWorldMatrix(), &js));
+            jrd.push_back(new LLJointRenderData(jointp, &js));
             LL_DEBUGS("Avatar") << "add joint[" << (jrd.size()-1) << "] = " << js.mJoint->getName() << LL_ENDL;
         }
         // otherwise add our ancestor and ourselves
         else
         {
-            jrd.push_back(new LLJointRenderData(&ancestor->getWorldMatrix(), NULL));
+            jrd.push_back(new LLJointRenderData(ancestor, NULL));
             LL_DEBUGS("Avatar") << "add2 ancestor joint[" << (jrd.size()-1) << "] = " << ancestor->getName() << LL_ENDL;
-            jrd.push_back(new LLJointRenderData(&current_joint->getWorldMatrix(), &js));
+            jrd.push_back(new LLJointRenderData(current_joint, &js));
             LL_DEBUGS("Avatar") << "add2 joint[" << (jrd.size()-1) << "] = " << current_joint->getName() << LL_ENDL;
         }
     }

@@ -14,6 +14,7 @@
 
 #include "llcoros.h"
 #include "llexception.h"
+#include "llhandle.h"
 #include "llinstancetracker.h"
 #include "llinstancetrackersubclass.h"
 #include "threadsafeschedule.h"
@@ -21,6 +22,9 @@
 #include <exception>                // std::current_exception
 #include <functional>               // std::function
 #include <string>
+
+class LLEventPumps;
+
 
 namespace LL
 {
@@ -31,7 +35,7 @@ namespace LL
     /**
      * A typical WorkQueue has a string name that can be used to find it.
      */
-    class WorkQueueBase: public LLInstanceTracker<WorkQueueBase, std::string>
+    class LL_COMMON_API WorkQueueBase : public LLInstanceTracker<WorkQueueBase, std::string>
     {
     private:
         using super = LLInstanceTracker<WorkQueueBase, std::string>;
@@ -51,7 +55,9 @@ namespace LL
          * You may omit the WorkQueueBase name, in which case a unique name is
          * synthesized; for practical purposes that makes it anonymous.
          */
-        WorkQueueBase(const std::string& name);
+        WorkQueueBase(const std::string& name, bool auto_shutdown);
+
+        virtual ~WorkQueueBase();
 
         /**
          * Since the point of WorkQueue is to pass work to some other worker
@@ -87,11 +93,19 @@ namespace LL
          * post work, unless the queue is closed before we can post
          */
         virtual bool post(const Work&) = 0;
+        /**
+         * the same, moving the work in. Copied, what it captures would have
+         * a second owner on this thread, going as this thread lets go of it
+         * while the queue's thread runs the work: an LLSD's count of its
+         * owners is no atomic.
+         */
+        virtual bool post(Work&&) = 0;
 
         /**
          * post work, unless the queue is full
          */
         virtual bool tryPost(const Work&) = 0;
+        virtual bool tryPost(Work&&) = 0;
 
         /**
          * Post work to another WorkQueue, which may or may not still exist
@@ -152,6 +166,15 @@ namespace LL
         bool runOne();
 
         /**
+         * runNext() waits until a TimedWork item is ready, then runs it. It
+         * returns true if the queue remains open, false if the queue has been
+         * closed, which also ends the wait. This could be used by a thread
+         * that serves the queue alongside some other source of work, at a
+         * time the queue is its only one.
+         */
+        bool runNext();
+
+        /**
          * runFor() runs a subset of ready TimedWork items, until the
          * timeslice has been exceeded. It returns true if the queue remains
          * open, false if the queue has been closed. This could be used by a
@@ -197,12 +220,17 @@ namespace LL
     private:
         virtual Work pop_() = 0;
         virtual bool tryPop_(Work&) = 0;
+
+        // Name used for the LLApp event listener (empty if not registered)
+        std::string mListenerName;
+        // Due to shutdown order issues, store by handle
+        LLHandle<LLEventPumps> mPumpHandle;
     };
 
 /*****************************************************************************
 *   WorkQueue: no timestamped task support
 *****************************************************************************/
-    class WorkQueue: public LLInstanceTrackerSubclass<WorkQueue, WorkQueueBase>
+    class LL_COMMON_API WorkQueue : public LLInstanceTrackerSubclass<WorkQueue, WorkQueueBase>
     {
     private:
         using super = LLInstanceTrackerSubclass<WorkQueue, WorkQueueBase>;
@@ -212,7 +240,7 @@ namespace LL
          * You may omit the WorkQueue name, in which case a unique name is
          * synthesized; for practical purposes that makes it anonymous.
          */
-        WorkQueue(const std::string& name = std::string(), size_t capacity=1024);
+        WorkQueue(const std::string& name = std::string(), size_t capacity=1024, bool auto_shutdown = true);
 
         /**
          * Since the point of WorkQueue is to pass work to some other worker
@@ -248,11 +276,21 @@ namespace LL
          * post work, unless the queue is closed before we can post
          */
         bool post(const Work&) override;
+        bool post(Work&&) override;
 
         /**
-         * post work, unless the queue is full
+         * post work, unless the queue is full -- or its lock is held at
+         * that moment, by a consumer popping as likely as not
          */
         bool tryPost(const Work&) override;
+        bool tryPost(Work&&) override;
+
+        /**
+         * post work, waiting no longer than timeout for the queue's lock
+         * and for room in it: false where it was not posted in that time,
+         * or the queue is closed
+         */
+        bool tryPostFor(const std::chrono::milliseconds& timeout, const Work&);
 
     private:
         using Queue = LLThreadSafeQueue<Work>;
@@ -265,12 +303,16 @@ namespace LL
 /*****************************************************************************
 *   WorkSchedule: add support for timestamped tasks
 *****************************************************************************/
-    class WorkSchedule: public LLInstanceTrackerSubclass<WorkSchedule, WorkQueueBase>
+    class LL_COMMON_API WorkSchedule : public LLInstanceTrackerSubclass<WorkSchedule, WorkQueueBase>
     {
     private:
         using super = LLInstanceTrackerSubclass<WorkSchedule, WorkQueueBase>;
         using Queue = ThreadSafeSchedule<Work>;
         // helper for postEvery()
+        // NOT LL_COMMON_API: BackJack is instantiated with caller-local types
+        // (the lambda passed to postEvery()), so each consumer must emit its own
+        // instantiation -- tagging it makes consumers try to import an
+        // instantiation the DLL can never contain.
         template <typename Rep, typename Period, typename CALLABLE>
         class BackJack;
 
@@ -282,7 +324,7 @@ namespace LL
          * You may omit the WorkSchedule name, in which case a unique name is
          * synthesized; for practical purposes that makes it anonymous.
          */
-        WorkSchedule(const std::string& name = std::string(), size_t capacity=1024);
+        WorkSchedule(const std::string& name = std::string(), size_t capacity=1024, bool auto_shutdown = true);
 
         /**
          * Since the point of WorkSchedule is to pass work to some other worker
@@ -318,22 +360,26 @@ namespace LL
          * post work, unless the queue is closed before we can post
          */
         bool post(const Work& callable) override;
+        bool post(Work&& callable) override;
 
         /**
          * post work for a particular time, unless the queue is closed before
          * we can post
          */
         bool post(const Work& callable, const TimePoint& time);
+        bool post(Work&& callable, const TimePoint& time);
 
         /**
          * post work, unless the queue is full
          */
         bool tryPost(const Work& callable) override;
+        bool tryPost(Work&& callable) override;
 
         /**
          * post work for a particular time, unless the queue is full
          */
         bool tryPost(const Work& callable, const TimePoint& time);
+        bool tryPost(Work&& callable, const TimePoint& time);
 
         /**
          * Launch a callable returning bool that will trigger repeatedly at
@@ -525,7 +571,11 @@ namespace LL
                         reply,
                         // Bind the current exception to transport back to the
                         // originating WorkQueue. Once there, rethrow it.
-                        [exc = std::current_exception()](){ std::rethrow_exception(exc); });
+                        [exc = std::current_exception()]()
+                    {
+                        LL_INFOS("LLCoros") << "Rethrowing exception from WorkQueueBase::postTo" << LL_ENDL;
+                        std::rethrow_exception(exc);
+                    });
                 }
             },
             // if caller passed a TimePoint, pass it along to post()

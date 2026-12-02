@@ -27,14 +27,14 @@
 #include "llviewerprecompiledheaders.h"
 #include "lluuid.h"
 #include "llmachineid.h"
-#include <system_error>
 #if LL_WINDOWS
-#  define _WIN32_DCOM
-#  include <comdef.h>
-#  include <Wbemidl.h>
+#define _WIN32_DCOM
+#include <iostream>
+#include <comdef.h>
+#include <Wbemidl.h>
 #elif LL_DARWIN
 #include <CoreFoundation/CoreFoundation.h>
-#include <IOKit/IOKitLib.h>
+#include "llwindowmacosx_iokit.h"
 #endif
 unsigned char static_unique_id[] =  {0,0,0,0,0,0};
 unsigned char static_legacy_id[] =  {0,0,0,0,0,0};
@@ -113,9 +113,21 @@ void LLWMIMethods::initCOMObjects()
 
     if (FAILED(mHR))
     {
-        LL_WARNS("AppInit") << "Failed to initialize security. Error code = 0x" << std::hex << mHR << LL_ENDL;
-        CoUninitialize();
-        return;               // Program has failed.
+        // RPC_E_TOO_LATE means process-wide COM security was already initialized
+        // before we got here — which is harmless, WMI works with the existing
+        // settings. This happens under the SDL window backend, where SDL brings
+        // COM up during video init (and DXGI/DirectInput marshal interfaces)
+        // before machine-id generation runs. Only a genuine failure is fatal.
+        if (mHR == RPC_E_TOO_LATE)
+        {
+            LL_DEBUGS("AppInit") << "COM security already initialized; continuing with existing settings." << LL_ENDL;
+        }
+        else
+        {
+            LL_WARNS("AppInit") << "Failed to initialize security. Error code = 0x" << std::hex << mHR << LL_ENDL;
+            CoUninitialize();
+            return;               // Program has failed.
+        }
     }
 
     // Step 3: ---------------------------------------------------
@@ -293,7 +305,7 @@ bool LLWMIMethods::getGenericSerialNumber(const BSTR &select, const LPCWSTR &var
         if (validate_as_uuid)
         {
             std::wstring ws(serialNumber, serial_size);
-            std::string str(ws.begin(), ws.end());
+            std::string str = ll_convert<std::string>(ws);
 
             if (!LLUUID::validate(str))
             {
@@ -315,7 +327,7 @@ bool LLWMIMethods::getGenericSerialNumber(const BSTR &select, const LPCWSTR &var
                 continue;
             }
         }
-        LL_DEBUGS("AppInit") << " Serial Number : " << ll_convert_wide_to_string(vtProp.bstrVal) << LL_ENDL;
+        LL_DEBUGS("AppInit") << " Serial Number : " << ll_convert_wide_to_string(std::wstring(vtProp.bstrVal, SysStringLen(vtProp.bstrVal))) << LL_ENDL;
 
         unsigned int j = 0;
 
@@ -350,15 +362,8 @@ bool LLWMIMethods::getGenericSerialNumber(const BSTR &select, const LPCWSTR &var
 bool getSerialNumber(unsigned char *unique_id, size_t len)
 {
     CFStringRef serial_cf_str = NULL;
-    io_service_t platformExpert = NULL;
-    if (__builtin_available(macOS 12.0, *)) {
-        platformExpert = IOServiceGetMatchingService(kIOMainPortDefault,
-                                                                  IOServiceMatching("IOPlatformExpertDevice"));
-    } else {
-        platformExpert = IOServiceGetMatchingService(kIOMasterPortDefault,
-                                                                  IOServiceMatching("IOPlatformExpertDevice"));
-    }
-
+    io_service_t platformExpert = IOServiceGetMatchingService(kLLIOMainPort,
+                                                                 IOServiceMatching("IOPlatformExpertDevice"));
     if (platformExpert)
     {
         serial_cf_str = (CFStringRef) IORegistryEntryCreateCFProperty(platformExpert,
@@ -405,6 +410,8 @@ bool getSerialNumber(unsigned char *unique_id, size_t len)
 
 S32 LLMachineID::init()
 {
+    LL_PROFILE_ZONE_SCOPED;
+
     size_t len = sizeof(static_unique_id);
     memset(static_unique_id, 0, len);
     S32 ret_code = 0;

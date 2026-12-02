@@ -56,7 +56,7 @@ public:
     static S32 getVolumeDetailFromScale(F32 scale);
 
     LLVolume* refLOD(const S32 detail);
-    BOOL derefLOD(LLVolume *volumep);
+    bool derefLOD(LLVolume *volumep);
     S32 getNumRefs() const { return mRefs; }
 
     const LLVolumeParams* getVolumeParams() const { return &mVolumeParams; };
@@ -67,6 +67,8 @@ public:
 protected:
     LLVolumeParams mVolumeParams;
 
+    // Every LOD of LOD-invariant parameters refs one volume, the highest LOD's.
+    bool mLODInvariant;
     S32 mRefs;
     S32 mLODRefs[NUM_LODS];
     LLPointer<LLVolume> mVolumeLODs[NUM_LODS];
@@ -80,7 +82,7 @@ class LLVolumeMgr
 public:
     LLVolumeMgr();
     virtual ~LLVolumeMgr();
-    BOOL cleanup();         // Cleanup all volumes being managed, returns TRUE if no dangling references
+    bool cleanup();         // Cleanup all volumes being managed, returns true if no dangling references
 
     virtual LLVolumeLODGroup* getGroup( const LLVolumeParams& volume_params ) const;
 

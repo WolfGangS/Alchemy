@@ -28,10 +28,16 @@
 #ifndef LL_STATIC_STRING_TABLE_H
 #define LL_STATIC_STRING_TABLE_H
 
+#include "llpreprocessor.h"
+
 #include "lldefs.h"
-#include "boost/unordered/unordered_flat_map.hpp"
 #include "llstl.h"
 
+#include <boost/unordered_map.hpp>
+
+// Header-only: all methods are inline/defaulted, so do NOT tag LL_COMMON_API.
+// Tagging would make consumers import a dtor (and, via the table below, boost
+// unordered_map methods) that the DLL never emits.
 class LLStaticHashedString
 {
 public:
@@ -41,6 +47,7 @@ public:
         string_hash = makehash(s);
         string      = s;
     }
+    ~LLStaticHashedString() = default;
 
     const std::string&  String() const { return string;     }
     size_t              Hash()   const { return string_hash;  }
@@ -51,7 +58,14 @@ protected:
 
     size_t makehash(const std::string& s)
     {
-        return boost::hash<std::string>{}(s);
+        size_t len = s.size();
+        const char* c = s.c_str();
+        size_t hashval = 0;
+        for (size_t i=0; i<len; i++)
+        {
+            hashval = ((hashval<<5) + hashval) + *c++;
+        }
+        return hashval;
     }
 
     std::string string;
@@ -60,12 +74,16 @@ protected:
 
 struct LLStaticStringHasher
 {
+    enum { bucket_size = 8 };
     size_t operator()(const LLStaticHashedString& key_value) const { return key_value.Hash(); }
     bool   operator()(const LLStaticHashedString& left, const LLStaticHashedString& right) const { return left.Hash() < right.Hash(); }
 };
 
 template< typename MappedObject >
-using LLStaticStringTable = boost::unordered_flat_map<LLStaticHashedString, MappedObject, LLStaticStringHasher>;
+class LLStaticStringTable
+    : public boost::unordered_map< LLStaticHashedString, MappedObject, LLStaticStringHasher >
+{
+};
 
 #endif
 

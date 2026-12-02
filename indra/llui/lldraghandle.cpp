@@ -57,9 +57,11 @@ LLDragHandle::LLDragHandle(const LLDragHandle::Params& p)
     mLastMouseScreenY( 0 ),
     mTitleBox( NULL ),
     mMaxTitleWidth( 0 ),
-    mForeground( TRUE ),
+    mForeground( true ),
     mDragHighlightColor(p.drag_highlight_color()),
-    mDragShadowColor(p.drag_shadow_color())
+    mDragShadowColor(p.drag_shadow_color()),
+    mFont(p.font),
+    mLabelVPad(p.label_vpad())
 
 {
     static LLUICachedControl<S32> snap_margin ("SnapMargin", 0);
@@ -79,7 +81,16 @@ void LLDragHandle::initFromParams(const LLDragHandle::Params& p)
     setTitle( p.label );
 }
 
-void LLDragHandle::setTitleVisible(BOOL visible)
+void LLDragHandle::setForeground(bool b)
+{
+    mForeground = b;
+    if (mTitleBox)
+    {
+        mTitleBox->setEnabled(b);
+    }
+}
+
+void LLDragHandle::setTitleVisible(bool visible)
 {
     if(mTitleBox)
     {
@@ -98,17 +109,17 @@ void LLDragHandleTop::setTitle(const std::string& title)
     }
     else
     {
-        const LLFontGL* font = LLFontGL::getFontSansSerif();
         LLTextBox::Params params;
         params.name("Drag Handle Title");
         params.rect(getRect());
         params.initial_value(trimmed_title);
-        params.font(font);
+        params.font(mFont);
         params.follows.flags(FOLLOWS_TOP | FOLLOWS_LEFT | FOLLOWS_RIGHT);
-        params.font_shadow(LLFontGL::DROP_SHADOW_SOFT);
+        params.font_shadow(LLFontGL::NO_SHADOW);
         params.use_ellipses = true;
         params.parse_urls = false; //cancel URL replacement in floater title
         mTitleBox = LLUICtrlFactory::create<LLTextBox> (params);
+        mTitleBox->setEnabled(getForeground());
         addChild( mTitleBox );
     }
 
@@ -160,7 +171,7 @@ void LLDragHandleTop::draw()
 
         LLRect title_rect = mTitleBox->getRect();
         S32 title_right = title_rect.mLeft + mTitleWidth;
-        BOOL show_right_side = title_right < getRect().getWidth();
+        bool show_right_side = title_right < getRect().getWidth();
 
         for( S32 i=0; i<4; i++ )
         {
@@ -179,12 +190,6 @@ void LLDragHandleTop::draw()
         }
     }
     */
-
-    // Colorize the text to match the frontmost state
-    if (mTitleBox)
-    {
-        mTitleBox->setEnabled(getForeground());
-    }
 
     LLView::draw();
 }
@@ -211,7 +216,7 @@ void LLDragHandleLeft::draw()
         // no titles yet
         //LLRect title_rect = mTitleBox->getRect();
         //S32 title_right = title_rect.mLeft + mTitleWidth;
-        //BOOL show_right_side = title_right < getRect().getWidth();
+        //bool show_right_side = title_right < getRect().getWidth();
 
         S32 line = left;
         for( S32 i=0; i<4; i++ )
@@ -225,18 +230,11 @@ void LLDragHandleLeft::draw()
     }
     */
 
-    // Colorize the text to match the frontmost state
-    if (mTitleBox)
-    {
-        mTitleBox->setEnabled(getForeground());
-    }
-
     LLView::draw();
 }
 
 void LLDragHandleTop::reshapeTitleBox()
 {
-    static LLUICachedControl<S32> title_vpad("UIFloaterTitleVPad", 0);
     if( ! mTitleBox)
     {
         return;
@@ -248,7 +246,7 @@ void LLDragHandleTop::reshapeTitleBox()
     LLRect title_rect;
     title_rect.setLeftTopAndSize(
         LEFT_PAD,
-        getRect().getHeight() - title_vpad,
+        getRect().getHeight() - mLabelVPad,
         title_width,
         title_height);
 
@@ -256,22 +254,17 @@ void LLDragHandleTop::reshapeTitleBox()
     mTitleBox->setShape( title_rect );
 }
 
-void LLDragHandleTop::reshape(S32 width, S32 height, BOOL called_from_parent)
+void LLDragHandleTop::reshape(S32 width, S32 height, bool called_from_parent)
 {
     LLView::reshape(width, height, called_from_parent);
     reshapeTitleBox();
-}
-
-void LLDragHandleLeft::reshape(S32 width, S32 height, BOOL called_from_parent)
-{
-    LLView::reshape(width, height, called_from_parent);
 }
 
 //-------------------------------------------------------------
 // UI event handling
 //-------------------------------------------------------------
 
-BOOL LLDragHandle::handleMouseDown(S32 x, S32 y, MASK mask)
+bool LLDragHandle::handleMouseDown(S32 x, S32 y, MASK mask)
 {
     // Route future Mouse messages here preemptively.  (Release on mouse up.)
     // No handler needed for focus lost since this clas has no state that depends on it.
@@ -282,11 +275,11 @@ BOOL LLDragHandle::handleMouseDown(S32 x, S32 y, MASK mask)
     mLastMouseScreenY = mDragLastScreenY;
 
     // Note: don't pass on to children
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLDragHandle::handleMouseUp(S32 x, S32 y, MASK mask)
+bool LLDragHandle::handleMouseUp(S32 x, S32 y, MASK mask)
 {
     if( hasMouseCapture() )
     {
@@ -295,13 +288,13 @@ BOOL LLDragHandle::handleMouseUp(S32 x, S32 y, MASK mask)
     }
 
     // Note: don't pass on to children
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLDragHandle::handleHover(S32 x, S32 y, MASK mask)
+bool LLDragHandle::handleHover(S32 x, S32 y, MASK mask)
 {
-    BOOL    handled = FALSE;
+    bool    handled = false;
 
     // We only handle the click if the click both started and ended within us
     if( hasMouseCapture() )
@@ -315,7 +308,7 @@ BOOL LLDragHandle::handleHover(S32 x, S32 y, MASK mask)
         S32 delta_y = screen_y - mDragLastScreenY;
 
         // if dragging a docked floater we want to undock
-        LLFloater * parent = dynamic_cast<LLFloater *>(getParent());
+        LLFloater * parent = getParentAs<LLFloater>();
         if (parent && parent->isDocked())
         {
             const S32 SLOP = 12;
@@ -324,11 +317,11 @@ BOOL LLDragHandle::handleHover(S32 x, S32 y, MASK mask)
                 delta_y >= SLOP)
             {
                 parent->setDocked(false, false);
-                return TRUE;
+                return true;
             }
             else
             {
-                return FALSE;
+                return false;
             }
         }
 
@@ -365,19 +358,21 @@ BOOL LLDragHandle::handleHover(S32 x, S32 y, MASK mask)
         mDragLastScreenX += delta_x;
         mDragLastScreenY += delta_y;
 
-        getWindow()->setCursor(UI_CURSOR_ARROW);
-#ifdef SHOW_DEBUG
+        if (LLWindow* window = getWindow())
+        {
+            window->setCursor(UI_CURSOR_ARROW);
+        }
         LL_DEBUGS("UserInput") << "hover handled by " << getName() << " (active)" <<LL_ENDL;
-#endif
-        handled = TRUE;
+        handled = true;
     }
     else
     {
-        getWindow()->setCursor(UI_CURSOR_ARROW);
-#ifdef SHOW_DEBUG
+        if (LLWindow* window = getWindow())
+        {
+            window->setCursor(UI_CURSOR_ARROW);
+        }
         LL_DEBUGS("UserInput") << "hover handled by " << getName() << " (inactive)" << LL_ENDL;
-#endif
-        handled = TRUE;
+        handled = true;
     }
 
     // Note: don't pass on to children

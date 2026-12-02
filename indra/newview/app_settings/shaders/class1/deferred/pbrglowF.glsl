@@ -23,6 +23,11 @@
  * $/LicenseInfo$
  */
 
+// NOTE: base colour and emissive are NOT converted here. Their samplers ask the hardware
+// to decode (GLTF_COLOR_SAMPLER, pushGLTFBatchIndexed), which converts each texel before
+// filtering rather than after -- converting a blend taken in sRGB space is what made
+// minified albedo read too dark. Doing it here as well would convert twice.
+
 /*[EXTRA_CODE_HERE]*/
 
 // forward fullbright implementation for HUDs
@@ -42,23 +47,29 @@ in vec2 emissive_texcoord;
 
 uniform float minimum_alpha; // PBR alphaMode: MASK, See: mAlphaCutoff, setAlphaCutoff()
 
+// x: baseColorFactor's alpha, which the emissive stream displaces from vertex_color
+// y: 1 where coverage weights the glow (BLEND), 0 where it only cuts (OPAQUE, MASK)
+uniform vec2 baseColorAlpha;
+
 vec3 linear_to_srgb(vec3 c);
-vec3 srgb_to_linear(vec3 c);
 
 void main()
 {
-    vec4 basecolor = texture(diffuseMap, base_color_texcoord.xy).rgba;
+    float coverage = texture(diffuseMap, base_color_texcoord.xy).a * baseColorAlpha.x;
 
-    if (basecolor.a < minimum_alpha)
+    // A MASK cutoff as pbropaqueF compares it. BLEND's is the alpha pool's coverage floor, tested
+    // as pbralphaF tests it.
+    float bias = (baseColorAlpha.y > 0.0) ? 0.0 : 0.001953125; // 1/512, half an 8-bit quantization
+    if (coverage < minimum_alpha - bias)
     {
         discard;
     }
 
     vec3 emissive = emissiveColor;
-    emissive *= srgb_to_linear(texture(emissiveMap, emissive_texcoord.xy).rgb);
+    emissive *= texture(emissiveMap, emissive_texcoord.xy).rgb;
 
     float lum = max(max(emissive.r, emissive.g), emissive.b);
-    lum *= vertex_emissive.a;
+    lum *= vertex_emissive.a * mix(1.0, coverage, baseColorAlpha.y);
 
     // HUDs are rendered after gamma correction, output in sRGB space
     frag_color.rgb = vec3(0);

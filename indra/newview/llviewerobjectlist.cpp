@@ -29,7 +29,6 @@
 #include "llviewerobjectlist.h"
 
 #include "message.h"
-#include "llfasttimer.h"
 #include "llrender.h"
 #include "llwindow.h"       // decBusyCount()
 
@@ -52,7 +51,6 @@
 #include "llflexibleobject.h"
 #include "llviewertextureanim.h"
 #include "xform.h"
-#include "llsky.h"
 #include "llviewercamera.h"
 #include "llselectmgr.h"
 #include "llresmgr.h"
@@ -65,18 +63,17 @@
 #include "lltoolmgr.h"
 #include "lltoolpie.h"
 #include "llkeyboard.h"
+#include "lllocalmesh.h"
+#include "llmeshrepository.h"
 #include "u64.h"
 #include "llviewertexturelist.h"
+#include "llfetchedgltfmaterial.h"
 #include "lldatapacker.h"
-#include "llcallstack.h"
 // [SL:KB] - Patch: World-Derender | Checked: 2011-12-15 (Catznip-3.2.1)
-#include "llderenderlist.h"
+#include "alderenderlist.h"
 // [/SL:KB]
-#if defined(LL_USESYSTEMLIBS) || defined(LL_LINUX)
+#include "alobjectupdate.h"
 #include <zlib.h>
-#else
-#include "zlib/zlib.h"
-#endif
 #include "object_flags.h"
 
 #include "llappviewer.h"
@@ -89,7 +86,7 @@
 #include <iterator>
 
 extern F32 gMinObjectDistance;
-extern BOOL gAnimateTextures;
+extern bool gAnimateTextures;
 
 #define MAX_CONCURRENT_PHYSICS_REQUESTS 256
 
@@ -107,10 +104,9 @@ LLViewerObjectList::LLViewerObjectList()
 {
     mCurLazyUpdateIndex = 0;
     mCurBin = 0;
-    mNumDeadObjects = 0;
-    mNumOrphans = 0;
     mNumNewObjects = 0;
-    mWasPaused = FALSE;
+    mWasPaused = false;
+    mAgentPaused = false;
     mNumDeadObjectUpdates = 0;
     mNumUnknownUpdates = 0;
 }
@@ -126,7 +122,6 @@ void LLViewerObjectList::destroy()
 
     resetObjectBeacons();
     mActiveObjects.clear();
-    mDeadObjects.clear();
     mMapObjects.clear();
     mUUIDObjectMap.clear();
 }
@@ -168,46 +163,41 @@ U64 LLViewerObjectList::getIndex(const U32 local_id,
     return (((U64)index) << 32) | (U64)local_id;
 }
 
-BOOL LLViewerObjectList::removeFromLocalIDTable(const LLViewerObject* objectp)
+bool LLViewerObjectList::removeFromLocalIDTable(LLViewerObject* objectp)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK;
 
-    if(objectp && objectp->getRegion())
+    if(objectp && objectp->mRegionIndex != 0)
     {
         U32 local_id = objectp->mLocalID;
-        U32 ip = objectp->getRegion()->getHost().getAddress();
-        U32 port = objectp->getRegion()->getHost().getPort();
-        U64 ipport = (((U64)ip) << 32) | (U64)port;
-        U32 index = mIPAndPortToIndex[ipport];
-
-        // LL_INFOS() << "Removing object from table, local ID " << local_id << ", ip " << ip << ":" << port << LL_ENDL;
-
-        U64 indexid = (((U64)index) << 32) | (U64)local_id;
+        U64 indexid = (((U64)objectp->mRegionIndex) << 32) | (U64)local_id;
 
         auto iter = mIndexAndLocalIDToUUID.find(indexid);
         if (iter == mIndexAndLocalIDToUUID.end())
         {
-            return FALSE;
+            return false;
         }
 
         // Found existing entry
         if (iter->second == objectp->getID())
         {   // Full UUIDs match, so remove the entry
             mIndexAndLocalIDToUUID.erase(iter);
-            return TRUE;
+            objectp->mRegionIndex = 0;
+            return true;
         }
         // UUIDs did not match - this would zap a valid entry, so don't erase it
         //LL_INFOS() << "Tried to erase entry where id in table ("
         //      << iter->second << ") did not match object " << object.getID() << LL_ENDL;
     }
 
-    return FALSE ;
+    return false ;
 }
 
 void LLViewerObjectList::setUUIDAndLocal(const LLUUID &id,
                                           const U32 local_id,
                                           const U32 ip,
-                                          const U32 port)
+                                          const U32 port,
+                                          LLViewerObject* objectp)
 {
     U64 ipport = (((U64)ip) << 32) | (U64)port;
 
@@ -219,12 +209,45 @@ void LLViewerObjectList::setUUIDAndLocal(const LLUUID &id,
         mIPAndPortToIndex[ipport] = index;
     }
 
+    objectp->mRegionIndex = index; // should never be zero, sSimulatorMachineIndex starts from 1
     U64 indexid = (((U64)index) << 32) | (U64)local_id;
 
     mIndexAndLocalIDToUUID[indexid] = id;
 
     //LL_INFOS() << "Adding object to table, full ID " << id
     //  << ", local ID " << local_id << ", ip " << ip << ":" << port << LL_ENDL;
+}
+
+// static
+bool LLViewerObjectList::killHeldForTeleport(const LLViewerObject* objectp)
+{
+    return objectp->isAttachment() && !objectp->isTempAttachment() && LLAgent::TELEPORT_NONE != gAgent.getTeleportState()
+        && gAgentAvatarp && objectp->permYouOwner() && gSavedSettings.getBOOL("BlockAttachmentKillsOnTeleport");
+}
+
+bool LLViewerObjectList::claimLocalID(const LLUUID& id, const U32 local_id, const U32 ip, const U32 port)
+{
+    LLUUID holder_id;
+    getUUIDFromLocal(holder_id, local_id, ip, port);
+
+    LLViewerObject* holderp = findObject(holder_id);
+    const LLViewerRegion* holder_region = holderp ? holderp->getRegion() : nullptr;
+    const bool holder_here = holder_region && holder_region->getHost() == LLHost(ip, port) && !killHeldForTeleport(holderp);
+
+    switch (ALObjectUpdate::claimLocalID(holder_id, holder_here, id, gAgentID))
+    {
+    case ALObjectUpdate::ELocalIDClaim::FREE:
+        break;
+    case ALObjectUpdate::ELocalIDClaim::REMOVES_HOLDER:
+        LL_DEBUGS("ObjectUpdate") << "local ID " << local_id << " goes from " << holder_id << " to " << id << LL_ENDL;
+        killObject(holderp);
+        LLSelectMgr::getInstance()->removeObjectFromSelections(holder_id);
+        break;
+    case ALObjectUpdate::ELocalIDClaim::REFUSED:
+        LL_WARNS_ONCE("ObjectUpdate") << "Dropped an update for " << id << " under the agent's local ID" << LL_ENDL;
+        return false;
+    }
+    return true;
 }
 
 S32 gFullObjectUpdates = 0;
@@ -246,11 +269,8 @@ void LLViewerObjectList::processUpdateCore(LLViewerObject* objectp,
     }
 
     // ignore returned flags
-#ifdef SHOW_DEBUG
     LL_DEBUGS("ObjectUpdate") << "uuid " << objectp->mID << " calling processUpdateMessage "
                               << objectp << " just_created " << just_created << " from_cache " << from_cache << " msg " << msg << LL_ENDL;
-    dumpStack("ObjectUpdateStack");
-#endif
 
     objectp->processUpdateMessage(msg, user_data, i, update_type, dpp);
 
@@ -337,10 +357,18 @@ LLViewerObject* LLViewerObjectList::processObjectUpdateFromCache(LLVOCacheEntry*
         if(!objectp->isDead() && (objectp->mLocalID != entry->getLocalID() ||
             objectp->getRegion() != regionp))
         {
+            if (!claimLocalID(fullid, entry->getLocalID(), regionp->getHost().getAddress(), regionp->getHost().getPort())
+                || objectp->isDead())
+            {
+                recorder.objectUpdateFailure();
+                return NULL;
+            }
+
             removeFromLocalIDTable(objectp);
             setUUIDAndLocal(fullid, entry->getLocalID(),
                             regionp->getHost().getAddress(),
-                            regionp->getHost().getPort());
+                            regionp->getHost().getPort(),
+                            objectp);
 
             if (objectp->mLocalID != entry->getLocalID())
             {   // Update local ID in object with the one sent from the region
@@ -361,7 +389,7 @@ LLViewerObject* LLViewerObjectList::processObjectUpdateFromCache(LLVOCacheEntry*
 
 // [SL:KB] - Patch: World-Derender | Checked: 2014-08-10 (Catznip-3.7)
     // Don't recreate derendered objects (also kill the cache entry so we don't do this per-frame)
-    if (LLDerenderList::instance().processObjectUpdate(regionp->getHandle(), fullid, entry))
+    if (ALDerenderList::instance().processObjectUpdate(regionp->getHandle(), fullid, entry))
     {
         regionp->killCacheEntry(local_id);  // NOTE: this will kill all child entries from the cache as well
         return NULL;
@@ -373,10 +401,7 @@ LLViewerObject* LLViewerObjectList::processObjectUpdateFromCache(LLVOCacheEntry*
     {
         objectp = createObjectFromCache(pcode, regionp, fullid, entry->getLocalID());
 
-#ifdef SHOW_DEBUG
         LL_DEBUGS("ObjectUpdate") << "uuid " << fullid << " created objectp " << objectp << LL_ENDL;
-        dumpStack("ObjectUpdateStack");
-#endif
 
         if (!objectp)
         {
@@ -388,12 +413,22 @@ LLViewerObject* LLViewerObjectList::processObjectUpdateFromCache(LLVOCacheEntry*
         mNumNewObjects++;
     }
 
+    // Nothing is made from the entry for a dead object, nor is the entry held at WAITING for one (addNewObject): an
+    // object killed and not yet let go of is made afresh the next time the entry is listed, and an update that kills its
+    // object was refused, and waits for the region to send it again.
     if (objectp->isDead())
     {
         LL_WARNS() << "Dead object " << objectp->mID << " in UUID map 1!" << LL_ENDL;
+        return NULL;
     }
 
     processUpdateCore(objectp, NULL, 0, OUT_FULL_CACHED, cached_dpp, justCreated, true);
+    if (objectp->isDead())
+    {
+        regionp->refuseCachedUpdate(entry);
+        recorder.objectUpdateFailure();
+        return NULL;
+    }
     objectp->loadFlags(entry->getUpdateFlags()); //just in case, reload update flags from cache.
 
     if(entry->getHitCount() > 0)
@@ -403,9 +438,9 @@ LLViewerObject* LLViewerObjectList::processObjectUpdateFromCache(LLVOCacheEntry*
     else
     {
         objectp->setLastUpdateType(OUT_FULL_COMPRESSED); //newly cached
-        objectp->setLastUpdateCached(TRUE);
+        objectp->setLastUpdateCached(true);
     }
-    LLVOAvatar::cullAvatarsByPixelArea();
+    LLVOAvatar::setCullNeedsUpdate();
 
     return objectp;
 }
@@ -415,11 +450,11 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
                                              const EObjectUpdateType update_type,
                                              bool compressed)
 {
-    LL_PROFILE_ZONE_SCOPED;
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK;
 
     LLViewerObject *objectp;
     S32         num_objects;
-    U32         local_id;
+    U32         local_id = 0;
     LLPCode     pcode = 0;
     LLUUID      fullid;
     S32         i;
@@ -473,28 +508,45 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
 
     if (!regionp)
     {
-        LL_WARNS() << "Object update from unknown region! " << region_handle << LL_ENDL;
+        // Once for each region: a simulator can still send for a region removed before its circuit closed.
+        LL_WARNS_ONCE() << "Object update from unknown region! " << region_handle << LL_ENDL;
         return;
     }
 
-    U8 compressed_dpbuffer[2048];
-    LLDataPackerBinaryBuffer compressed_dp(compressed_dpbuffer, 2048);
+    // A retiring region's objects are being killed, and nothing new of it is wanted. Its simulator counts what it sends
+    // as sent all the same, so each object it names is noted, to be asked for again if the region revives.
+    const bool retiring = regionp->isRetiring();
+
+    // A variable block can be as large as the packet that carried it, and the
+    // message reader never yields a packet larger than MAX_BUFFER_SIZE.
+    U8 compressed_dpbuffer[MAX_BUFFER_SIZE];
+    LLDataPackerBinaryBuffer compressed_dp(compressed_dpbuffer, sizeof(compressed_dpbuffer));
     LLViewerStatsRecorder& recorder = LLViewerStatsRecorder::instance();
 
     for (i = 0; i < num_objects; i++)
     {
-        BOOL justCreated = FALSE;
+        bool justCreated = false;
         bool update_cache = false; //update object cache if it is a full-update or terse update
 
         if (compressed)
         {
             compressed_dp.reset();
 
+            // getSizeFast returns a negative sentinel for a missing block or
+            // variable, and getBinaryDataFast silently truncates at max_size.
+            // The packer's bounds checks trust the size it is handed, so a
+            // block we cannot hold whole must not be decoded at all.
             S32 uncompressed_length = mesgsys->getSizeFast(_PREHASH_ObjectData, i, _PREHASH_Data);
-#ifdef SHOW_DEBUG
+            if (uncompressed_length < 0 || uncompressed_length > (S32)sizeof(compressed_dpbuffer))
+            {
+                LL_WARNS() << "Object data block " << i << " declares " << uncompressed_length
+                    << " bytes against a " << sizeof(compressed_dpbuffer) << " byte buffer"
+                    << " from " << mesgsys->getSender() << ", skipping" << LL_ENDL;
+                recorder.objectUpdateFailure();
+                continue;
+            }
             LL_DEBUGS("ObjectUpdate") << "got binary data from message to compressed_dpbuffer" << LL_ENDL;
-#endif
-            mesgsys->getBinaryDataFast(_PREHASH_ObjectData, _PREHASH_Data, compressed_dpbuffer, 0, i, 2048);
+            mesgsys->getBinaryDataFast(_PREHASH_ObjectData, _PREHASH_Data, compressed_dpbuffer, 0, i, (S32)sizeof(compressed_dpbuffer));
             compressed_dp.assignBuffer(compressed_dpbuffer, uncompressed_length);
 
             if (update_type != OUT_TERSE_IMPROVED) // OUT_FULL_COMPRESSED only?
@@ -519,6 +571,11 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
                 }
                 else if ((flags & FLAGS_TEMPORARY_ON_REZ) == 0)
                 {
+                    if (retiring)
+                    {
+                        regionp->retiredObjects().lost(local_id);
+                        continue;
+                    }
                     //send to object cache
                     regionp->cacheFullUpdate(compressed_dp, flags);
                     continue;
@@ -534,9 +591,7 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
                                  gMessageSystem->getSenderPort());
                 if (fullid.isNull())
                 {
-#ifdef SHOW_DEBUG
                     LL_DEBUGS() << "update for unknown localid " << local_id << " host " << gMessageSystem->getSender() << ":" << gMessageSystem->getSenderPort() << LL_ENDL;
-#endif
                     mNumUnknownUpdates++;
                 }
             }
@@ -554,25 +609,27 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
                 // LL_WARNS() << "update for unknown localid " << local_id << " host " << gMessageSystem->getSender() << LL_ENDL;
                 mNumUnknownUpdates++;
             }
-#ifdef SHOW_DEBUG
             else
             {
                 LL_DEBUGS("ObjectUpdate") << "Non-full, non-compressed update, obj " << local_id << ", global ID " << fullid << " from " << mesgsys->getSender() << LL_ENDL;
             }
-#endif
         }
         else // OUT_FULL only?
         {
             update_cache = true;
             mesgsys->getUUIDFast(_PREHASH_ObjectData, _PREHASH_FullID, fullid, i);
             mesgsys->getU32Fast(_PREHASH_ObjectData, _PREHASH_ID, local_id, i);
-#ifdef SHOW_DEBUG
             LL_DEBUGS("ObjectUpdate") << "Full Update, obj " << local_id << ", global ID " << fullid << " from " << mesgsys->getSender() << LL_ENDL;
-#endif
         }
+
+        if (retiring)
+        {
+            regionp->retiredObjects().lost(local_id);
+            continue;
+        }
+
         objectp = findObject(fullid);
 
-#ifdef SHOW_DEBUG
         if (compressed)
         {
             LL_DEBUGS("ObjectUpdate") << "uuid " << fullid << " received compressed data from message (earlier in function)" << LL_ENDL;
@@ -580,13 +637,19 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
         LL_DEBUGS("ObjectUpdate") << "uuid " << fullid << " objectp " << objectp
                                      << " update_cache " << (S32) update_cache << " compressed " << compressed
                                      << " update_type "  << update_type << LL_ENDL;
-        dumpStack("ObjectUpdateStack");
-#endif
+
+        // The local ID may hold another object than the one the region's glTF overrides under it came for. A full
+        // update the cache takes drops them as it is cached (cacheFullUpdate); one it does not take, a temporary
+        // object's or one sent uncompressed, drops them here, before the object is made or updated from it.
+        if (updateNamesObject(update_type))
+        {
+            regionp->dropGLTFOverridesOfAnother(local_id, fullid);
+        }
 
         if(update_cache)
         {
             //update object cache if the object receives a full-update or terse update
-            objectp = regionp->updateCacheEntry(local_id, objectp);
+            objectp = regionp->updateCacheEntry(local_id, objectp, update_type == OUT_FULL ? fullid : LLUUID::null);
         }
 
         // This looks like it will break if the local_id of the object doesn't change
@@ -606,11 +669,20 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
             //          << ", regionp " << (U32) regionp << ", object region " << (U32) objectp->getRegion()
             //          << LL_ENDL;
             //}
+            // The object's linkset may go with what had the local ID.
+            if (!claimLocalID(fullid, local_id, gMessageSystem->getSenderIP(), gMessageSystem->getSenderPort())
+                || objectp->isDead())
+            {
+                recorder.objectUpdateFailure();
+                continue;
+            }
+
             removeFromLocalIDTable(objectp);
             setUUIDAndLocal(fullid,
                             local_id,
                             gMessageSystem->getSenderIP(),
-                            gMessageSystem->getSenderPort());
+                            gMessageSystem->getSenderPort(),
+                            objectp);
 
             if (objectp->mLocalID != local_id)
             {   // Update local ID in object with the one sent from the region
@@ -646,16 +718,6 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
                 mesgsys->getU8Fast(_PREHASH_ObjectData, _PREHASH_PCode, pcode, i);
 
             }
-#ifdef IGNORE_DEAD
-            if (mDeadObjects.find(fullid) != mDeadObjects.end())
-            {
-                mNumDeadObjectUpdates++;
-                //LL_INFOS() << "update for a dead object:" << fullid << LL_ENDL;
-                recorder.objectUpdateFailure();
-                continue;
-            }
-#endif
-
 // [SL:KB] - Patch: World-Derender | Checked: 2012-06-08 (Catznip-3.3)
             // Don't recreate derendered objects (update the core object information so we'll have enough information to rerequest it later if needed)
             if ( (OUT_FULL == update_type) || (OUT_FULL_COMPRESSED == update_type) )
@@ -665,11 +727,11 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
                 {
                     U32 idRootLocal = 0;
                     mesgsys->getU32Fast(_PREHASH_ObjectData, _PREHASH_ParentID, idRootLocal, i);
-                    fBlockObject = LLDerenderList::instance().processObjectUpdate(regionp->getHandle(), fullid, local_id, idRootLocal);
+                    fBlockObject = ALDerenderList::instance().processObjectUpdate(regionp->getHandle(), fullid, local_id, idRootLocal);
                 }
                 else if (OUT_FULL_COMPRESSED == update_type)
                 {
-                    fBlockObject = LLDerenderList::instance().processObjectUpdate(regionp->getHandle(), fullid, local_id, compressed_dp.getBuffer());
+                    fBlockObject = ALDerenderList::instance().processObjectUpdate(regionp->getHandle(), fullid, local_id, compressed_dp.getBuffer());
                 }
 
                 if (fBlockObject)
@@ -679,10 +741,7 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
 
             objectp = createObject(pcode, regionp, fullid, local_id, gMessageSystem->getSender());
 
-#ifdef SHOW_DEBUG
             LL_DEBUGS("ObjectUpdate") << "creating object " << fullid << " result " << objectp << LL_ENDL;
-            dumpStack("ObjectUpdateStack");
-#endif
 
             if (!objectp)
             {
@@ -691,7 +750,7 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
                 continue;
             }
 
-            justCreated = TRUE;
+            justCreated = true;
             mNumNewObjects++;
         }
 
@@ -736,7 +795,7 @@ void LLViewerObjectList::processObjectUpdate(LLMessageSystem *mesgsys,
         objectp->setLastUpdateType(update_type);
     }
 
-    LLVOAvatar::cullAvatarsByPixelArea();
+    LLVOAvatar::setCullNeedsUpdate();
 }
 
 void LLViewerObjectList::processCompressedObjectUpdate(LLMessageSystem *mesgsys,
@@ -760,9 +819,13 @@ void LLViewerObjectList::processCachedObjectUpdate(LLMessageSystem *mesgsys,
     LLViewerRegion *regionp = LLWorld::getInstance()->getRegionFromHandle(region_handle);
     if (!regionp)
     {
-        LL_WARNS() << "Object update from unknown region! " << region_handle << LL_ENDL;
+        // Once for each region: a simulator can still send for a region removed before its circuit closed.
+        LL_WARNS_ONCE() << "Object update from unknown region! " << region_handle << LL_ENDL;
         return;
     }
+
+    // what a retiring region's simulator probes is noted, as processObjectUpdate notes what it sends
+    const bool retiring = regionp->isRetiring();
 
     LLViewerStatsRecorder& recorder = LLViewerStatsRecorder::instance();
 
@@ -772,13 +835,15 @@ void LLViewerObjectList::processCachedObjectUpdate(LLMessageSystem *mesgsys,
         U32 crc;
         U32 flags;
         mesgsys->getU32Fast(_PREHASH_ObjectData, _PREHASH_ID, id, i);
+        if (retiring)
+        {
+            regionp->retiredObjects().lost(id);
+            continue;
+        }
         mesgsys->getU32Fast(_PREHASH_ObjectData, _PREHASH_CRC, crc, i);
         mesgsys->getU32Fast(_PREHASH_ObjectData, _PREHASH_UpdateFlags, flags, i);
 
-#ifdef SHOW_DEBUG
         LL_DEBUGS("ObjectUpdate") << "got probe for id " << id << " crc " << crc << LL_ENDL;
-        dumpStack("ObjectUpdateStack");
-#endif
 
         // Lookup data packer and add this id to cache miss lists if necessary.
         U8 cache_miss_type = LLViewerRegion::CACHE_MISS_TYPE_NONE;
@@ -788,9 +853,7 @@ void LLViewerObjectList::processCachedObjectUpdate(LLMessageSystem *mesgsys,
         }
         else
         {   // Cache Miss
-#ifdef SHOW_DEBUG
             LL_DEBUGS("ObjectUpdate") << "cache miss for id " << id << " crc " << crc << " miss type " << (S32) cache_miss_type << LL_ENDL;
-#endif
             recorder.cacheMissEvent(cache_miss_type);
         }
     }
@@ -800,9 +863,12 @@ void LLViewerObjectList::processCachedObjectUpdate(LLMessageSystem *mesgsys,
 
 void LLViewerObjectList::dirtyAllObjectInventory()
 {
-    for (vobj_list_t::iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
+    for (vobj_list_t::const_iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
     {
-        (*iter)->dirtyInventory();
+        if (!(*iter)->isDead())
+        {
+            (*iter)->dirtyInventory();
+        }
     }
 }
 
@@ -831,6 +897,8 @@ void LLViewerObjectList::setAllObjectDefaultTextures(U32 nChannel, bool fShowDef
 
 void LLViewerObjectList::updateApparentAngles(LLAgent &agent)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWABLE;
+
     S32 i;
     LLViewerObject *objectp;
 
@@ -913,55 +981,53 @@ void LLViewerObjectList::updateApparentAngles(LLAgent &agent)
 void LLViewerObjectList::update(LLAgent &agent)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK;
-    static LLCachedControl<bool> cc_velocity_interpolate(gSavedSettings, "VelocityInterpolate");
-    static LLCachedControl<bool> cc_ping_interpolate(gSavedSettings, "PingInterpolate");
-    static LLCachedControl<F32> cc_interpolation_time(gSavedSettings, "InterpolationTime");
-    static LLCachedControl<F32> cc_ping_region_cross_interp(gSavedSettings, "RegionCrossingInterpolationTime");
-    static LLCachedControl<F32> cc_interpolation_phase_out(gSavedSettings, "InterpolationPhaseOut");
-    static LLCachedControl<bool> cc_animate_textures(gSavedSettings, "AnimateTextures");
 
-    // Update globals
-    LLViewerObject::setVelocityInterpolate( cc_velocity_interpolate );
-    LLViewerObject::setPingInterpolate( cc_ping_interpolate );
+    // Update globals. These are read every frame for every object, so they come from cached
+    // controls rather than a string lookup per frame per key.
+    static LLCachedControl<bool> velocity_interpolate(gSavedSettings, "VelocityInterpolate", true);
+    static LLCachedControl<bool> ping_interpolate(gSavedSettings, "PingInterpolate", false);
+    static LLCachedControl<F32> interpolation_time(gSavedSettings, "InterpolationTime", 3.f);
+    static LLCachedControl<F32> interpolation_phase_out(gSavedSettings, "InterpolationPhaseOut", 1.f);
+    static LLCachedControl<F32> region_crossing_time(gSavedSettings, "RegionCrossingInterpolationTime", 1.f);
+    static LLCachedControl<bool> cadence_aware(gSavedSettings, "ALInterpolationCadenceAware", false);
+    static LLCachedControl<F32> cadence_factor(gSavedSettings, "ALInterpolationCadenceFactor", 4.f);
+    static LLCachedControl<F32> max_frame_step(gSavedSettings, "ALInterpolationMaxFrameStep", 0.5f);
 
-    F32 interp_time = cc_interpolation_time;
-    F32 phase_out_time = cc_interpolation_phase_out;
-    F32 region_interp_time = llclamp(cc_ping_region_cross_interp(), 0.5f, 5.f);
-    if (interp_time < 0.0f ||
-        phase_out_time < 0.0f ||
+    LLViewerObject::setVelocityInterpolate( velocity_interpolate );
+    LLViewerObject::setPingInterpolate( ping_interpolate );
+
+    F32 interp_time = interpolation_time;
+    F32 phase_out_time = interpolation_phase_out;
+    F32 region_interp_time = llclamp((F32)region_crossing_time, 0.5f, 5.f);
+    if (interp_time < 0.0 ||
+        phase_out_time < 0.0 ||
         phase_out_time > interp_time)
     {
-        LL_WARNS() << "Invalid values for InterpolationTime or InterpolationPhaseOut, resetting to defaults" << LL_ENDL;
+        // Warn once rather than once per frame for as long as the setting stays bad.
+        LL_WARNS_ONCE() << "Invalid values for InterpolationTime or InterpolationPhaseOut, resetting to defaults" << LL_ENDL;
         interp_time = 3.0f;
         phase_out_time = 1.0f;
     }
-    LLViewerObject::setPhaseOutUpdateInterpolationTime( interp_time );
-    LLViewerObject::setMaxUpdateInterpolationTime( phase_out_time );
+
+    LLViewerObject::setPredictionCadenceAware( cadence_aware );
+    LLViewerObject::setPredictionCadenceFactor( llmax((F32)cadence_factor, 1.f) );
+    LLViewerObject::setPredictionMaxFrameStep( llmax((F32)max_frame_step, 0.f) );
+    // InterpolationTime is the outer bound -- how long prediction may run at all -- and
+    // InterpolationPhaseOut is where the taper between the two begins. The setters had these
+    // crossed, which inverted the invariant LLViewerObject asserts on itself and left the taper
+    // unreachable: every phase-out evaluation found itself already past the (smaller) maximum and
+    // stopped the object dead in one frame.
+    LLViewerObject::setMaxUpdateInterpolationTime( interp_time );
+    LLViewerObject::setPhaseOutUpdateInterpolationTime( phase_out_time );
     LLViewerObject::setMaxRegionCrossingInterpolationTime(region_interp_time);
 
-    gAnimateTextures = cc_animate_textures;
-
-    // update global timer
-    F32 last_time = gFrameTimeSeconds;
-    U64Microseconds time = totalTime();              // this will become the new gFrameTime when the update is done
-    // Time _can_ go backwards, for example if the user changes the system clock.
-    // It doesn't cause any fatal problems (just some oddness with stats), so we shouldn't assert here.
-//  llassert(time > gFrameTime);
-    F64Seconds time_diff = time - gFrameTime;
-    gFrameTime  = time;
-    F64Seconds time_since_start = gFrameTime - gStartTime;
-    gFrameTimeSeconds = time_since_start;
-
-    gFrameIntervalSeconds = gFrameTimeSeconds - last_time;
-    if (gFrameIntervalSeconds < 0.f)
-    {
-        gFrameIntervalSeconds = 0.f;
-    }
+    static LLCachedControl<bool> animate_textures(gSavedSettings, "AnimateTextures", true);
+    gAnimateTextures = animate_textures;
 
     //clear avatar LOD change counter
     LLVOAvatar::sNumLODChangesThisFrame = 0;
 
-    const F64 frame_time = LLFrameTimer::getElapsedSeconds();
+    const F64 frame_time = LLFrameTimer::getUptimeSeconds();
 
     LLViewerObject *objectp = NULL;
 
@@ -969,8 +1035,8 @@ void LLViewerObjectList::update(LLAgent &agent)
     static std::vector<LLViewerObject*> idle_list;
 
     U32 idle_count = 0;
-
     mNumAvatars = 0;
+
     {
         for (std::vector<LLPointer<LLViewerObject> >::iterator active_iter = mActiveObjects.begin();
             active_iter != mActiveObjects.end(); active_iter++)
@@ -988,7 +1054,9 @@ void LLViewerObjectList::update(LLAgent &agent)
                 }
                 ++idle_count;
                 if (objectp->isAvatar())
+                {
                     mNumAvatars++;
+                }
             }
             else
             {   // There shouldn't be any NULL pointers in the list, but they have caused
@@ -1000,8 +1068,8 @@ void LLViewerObjectList::update(LLAgent &agent)
 
     std::vector<LLViewerObject*>::iterator idle_end = idle_list.begin()+idle_count;
 
-    static const LLCachedControl<bool> freezeTime(gSavedSettings, "FreezeTime");
-    if (freezeTime)
+    static LLCachedControl<bool> freeze_time(gSavedSettings, "FreezeTime", false);
+    if (freeze_time)
     {
 
         for (std::vector<LLViewerObject*>::iterator iter = idle_list.begin();
@@ -1016,12 +1084,34 @@ void LLViewerObjectList::update(LLAgent &agent)
     }
     else
     {
+        // Objects first, then avatars. A seated avatar pulls its seat's drawable forward from inside
+        // its own idleUpdate (LLPipeline::updateMoveDampedAsync), so that it can pose its skeleton on
+        // the seat's position for this frame -- which only works if the seat has already been
+        // interpolated. Left to list order, it depended on which of the two had rezzed first: when
+        // the rider came first it moved the seat toward last frame's position and stamped it
+        // EARLY_MOVE, the seat's own fresh move was then skipped, and vehicle and rider were drawn a
+        // frame behind -- or not, for the next vehicle over, and it could change when an unrelated
+        // object was removed from the list. No non-avatar idleUpdate reads avatar state, so nothing
+        // needs the reverse order.
         for (std::vector<LLViewerObject*>::iterator idle_iter = idle_list.begin();
             idle_iter != idle_end; idle_iter++)
         {
             objectp = *idle_iter;
             llassert(objectp->isActive());
+            if (!objectp->isAvatar())
+            {
                 objectp->idleUpdate(agent, frame_time);
+            }
+        }
+
+        for (std::vector<LLViewerObject*>::iterator idle_iter = idle_list.begin();
+            idle_iter != idle_end; idle_iter++)
+        {
+            objectp = *idle_iter;
+            if (objectp->isAvatar())
+            {
+                objectp->idleUpdate(agent, frame_time);
+            }
         }
 
         //update flexible objects
@@ -1034,6 +1124,8 @@ void LLViewerObjectList::update(LLAgent &agent)
         }
     }
 
+
+
     fetchObjectCosts();
     fetchPhysicsFlags();
 
@@ -1044,8 +1136,9 @@ void LLViewerObjectList::update(LLAgent &agent)
     // don't factor frames that were paused into the stats
     if (! mWasPaused)
     {
-        LLViewerStats::getInstance()->updateFrameStats(time_diff);
+        LLViewerStats::getInstance()->updateFrameStats(F64Seconds(gFrameIntervalSeconds.value()));
     }
+    mWasPaused = mAgentPaused;
 
     /*
     // Debugging code for viewing orphans, and orphaned parents
@@ -1096,7 +1189,8 @@ void LLViewerObjectList::update(LLAgent &agent)
     }
     */
 
-    sample(LLStatViewer::NUM_OBJECTS, mObjects.size());
+    // the dead waiting for cleanDeadObjects are no longer objects
+    sample(LLStatViewer::NUM_OBJECTS, mObjects.size() - llmin(mObjects.size(), mObjects.queued()));
     sample(LLStatViewer::NUM_ACTIVE_OBJECTS, idle_count);
 }
 
@@ -1105,43 +1199,21 @@ void LLViewerObjectList::fetchObjectCosts()
     // issue http request for stale object physics costs
     if (!mStaleObjectCost.empty())
     {
-        boost::unordered_map<LLViewerRegion*, uuid_hash_set_t> regionObjectMap{};
+        LLViewerRegion* regionp = gAgent.getRegion();
 
-        // Swap it for thread safety since we're going to iterate over it
-        uuid_hash_set_t staleObjectCostIds{};
-        staleObjectCostIds.swap(mStaleObjectCost);
-
-        for (const auto& staleObjectId : staleObjectCostIds)
+        if (regionp)
         {
-            LLViewerObject* staleObject = findObject(staleObjectId);
-            if (staleObject && staleObject->getRegion())
-            {
-                if (regionObjectMap.find(staleObject->getRegion()) == regionObjectMap.end())
-                {
-                    regionObjectMap.insert(std::make_pair(staleObject->getRegion(), uuid_hash_set_t()));
-                }
-
-                regionObjectMap[staleObject->getRegion()].insert(staleObjectId);
-            }
-        }
-
-        for (const auto& region : regionObjectMap)
-        {
-            std::string url;
-            if(region.first->capabilitiesReceived())
-                url = region.first->getCapability("GetObjectCost");
+            std::string url = regionp->getCapability("GetObjectCost");
 
             if (!url.empty())
             {
                 LLCoros::instance().launch("LLViewerObjectList::fetchObjectCostsCoro",
-                    boost::bind(&LLViewerObjectList::fetchObjectCostsCoro, this, url, region.second));
+                    boost::bind(&LLViewerObjectList::fetchObjectCostsCoro, this, url));
             }
             else
             {
-                for (const auto& objectId : region.second)
-                {
-                    mPendingObjectCost.erase(objectId);
-                }
+                mStaleObjectCost.clear();
+                mPendingObjectCost.clear();
             }
         }
     }
@@ -1158,86 +1230,117 @@ void LLViewerObjectList::reportObjectCostFailure(LLSD &objectList)
 }
 
 
-void LLViewerObjectList::fetchObjectCostsCoro(std::string url, uuid_hash_set_t staleObjects)
+void LLViewerObjectList::fetchObjectCostsCoro(std::string url)
 {
     LLCore::HttpRequest::policy_t httpPolicy(LLCore::HttpRequest::DEFAULT_POLICY_ID);
     LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t
-        httpAdapter(std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("genericPostCoro", httpPolicy));
-    LLCore::HttpRequest::ptr_t httpRequest(std::make_shared<LLCore::HttpRequest>());
+        httpAdapter = std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("fetchObjectCostsCoro", httpPolicy);
+    LLCore::HttpRequest::ptr_t httpRequest = std::make_shared<LLCore::HttpRequest>();
+
+
 
     uuid_set_t diff;
 
-    std::set_difference(staleObjects.begin(), staleObjects.end(),
+    std::set_difference(mStaleObjectCost.begin(), mStaleObjectCost.end(),
         mPendingObjectCost.begin(), mPendingObjectCost.end(),
         std::inserter(diff, diff.begin()));
 
+    mStaleObjectCost.clear();
+
     if (diff.empty())
     {
-        //LL_INFOS() << "No outstanding object IDs to request. Pending count: " << mPendingObjectCost.size() << LL_ENDL;
+        LL_DEBUGS() << "No outstanding object IDs to request. Pending count: " << mPendingObjectCost.size() << LL_ENDL;
         return;
-    }
-
-    LLSD idList(LLSD::emptyArray());
-
-    for (uuid_set_t::iterator it = diff.begin(); it != diff.end(); ++it)
-    {
-        idList.append(*it);
     }
 
     mPendingObjectCost.insert(diff.begin(), diff.end());
 
-    LLSD postData = LLSD::emptyMap();
+    // The GetObjectCost capability rejects requests that ask for too many
+    // objects at once ("Maximum number of resource cost requests allowed is
+    // 500"), so split large requests into chunks issued sequentially. Stay
+    // comfortably under the limit since it is enforced at the boundary.
+    constexpr size_t MAX_OBJECTS_PER_COST_REQUEST = 256;
 
-    postData["object_ids"] = idList;
-
-    LLSD result = httpAdapter->postAndSuspend(httpRequest, url, postData);
-
-    LLSD httpResults = result[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS];
-    LLCore::HttpStatus status = LLCoreHttpUtil::HttpCoroutineAdapter::getStatusFromLLSD(httpResults);
-
-    if (!status || result.has("error"))
+    for (uuid_set_t::iterator chunk_begin = diff.begin(); chunk_begin != diff.end(); )
     {
-        if (result.has("error"))
+        LLSD idList(LLSD::emptyArray());
+        uuid_set_t::iterator it = chunk_begin;
+        for (size_t count = 0; count < MAX_OBJECTS_PER_COST_REQUEST && it != diff.end(); ++count, ++it)
         {
-            LL_WARNS() << "Application level error when fetching object "
-                << "cost.  Message: " << result["error"]["message"].asString()
-                << ", identifier: " << result["error"]["identifier"].asString()
-                << LL_ENDL;
-
-            // TODO*: Adaptively adjust request size if the
-            // service says we've requested too many and retry
+            idList.append(*it);
         }
-        reportObjectCostFailure(idList);
+        chunk_begin = it;
 
-        return;
-    }
+        LLSD postData = LLSD::emptyMap();
+        postData["object_ids"] = idList;
 
-    // Success, grab the resource cost and linked set costs
-    // for an object if one was returned
-    for (LLSD::array_iterator it = idList.beginArray(); it != idList.endArray(); ++it)
-    {
-        LLUUID objectId = it->asUUID();
-
-        // Object could have been added to the mStaleObjectCost after request started
-        mStaleObjectCost.erase(objectId);
-        mPendingObjectCost.erase(objectId);
-
-        // Check to see if the request contains data for the object
-        if (result.has(it->asString()))
+        LLSD result;
+        try
         {
-            LLSD objectData = result[it->asString()];
-
-            F32 linkCost = objectData["linked_set_resource_cost"].asReal();
-            F32 objectCost = objectData["resource_cost"].asReal();
-            F32 physicsCost = objectData["physics_cost"].asReal();
-            F32 linkPhysicsCost = objectData["linked_set_physics_cost"].asReal();
-
-            gObjectList.updateObjectCost(objectId, objectCost, linkCost, physicsCost, linkPhysicsCost);
+            result = httpAdapter->postAndSuspend(httpRequest, url, postData);
         }
-        else
+        catch (...)
         {
-            // TODO*: Give user feedback about the missing data?
-            gObjectList.onObjectCostFetchFailure(objectId);
+            // Coroutine teardown mid-sequence (e.g. LLCoros::Stop at disconnect).
+            // Retire this run's unresolved ids so they aren't stranded in
+            // mPendingObjectCost, which would exclude them from every future
+            // fetch via the set_difference above.
+            for (LLSD::array_const_iterator cit = idList.beginArray(); cit != idList.endArray(); ++cit)
+            {
+                mPendingObjectCost.erase(cit->asUUID());
+            }
+            for (uuid_set_t::iterator rest = chunk_begin; rest != diff.end(); ++rest)
+            {
+                mPendingObjectCost.erase(*rest);
+            }
+            throw;
+        }
+
+        LLSD httpResults = result[LLCoreHttpUtil::HttpCoroutineAdapter::HTTP_RESULTS];
+        LLCore::HttpStatus status = LLCoreHttpUtil::HttpCoroutineAdapter::getStatusFromLLSD(httpResults);
+
+        if (!status || result.has("error"))
+        {
+            if (result.has("error"))
+            {
+                LL_WARNS() << "Application level error when fetching object "
+                    << "cost.  Message: " << result["error"]["message"].asString()
+                    << ", identifier: " << result["error"]["identifier"].asString()
+                    << LL_ENDL;
+            }
+            reportObjectCostFailure(idList);
+
+            // A failed chunk shouldn't abort the remaining ones.
+            continue;
+        }
+
+        // Success, grab the resource cost and linked set costs
+        // for an object if one was returned
+        for (LLSD::array_iterator result_it = idList.beginArray(); result_it != idList.endArray(); ++result_it)
+        {
+            LLUUID objectId = result_it->asUUID();
+
+            // Object could have been added to the mStaleObjectCost after request started
+            mStaleObjectCost.erase(objectId);
+            mPendingObjectCost.erase(objectId);
+
+            // Check to see if the request contains data for the object
+            if (result.has(result_it->asString()))
+            {
+                LLSD objectData = result[result_it->asString()];
+
+                F32 linkCost = (F32)objectData["linked_set_resource_cost"].asReal();
+                F32 objectCost = (F32)objectData["resource_cost"].asReal();
+                F32 physicsCost = (F32)objectData["physics_cost"].asReal();
+                F32 linkPhysicsCost = (F32)objectData["linked_set_physics_cost"].asReal();
+
+                gObjectList.updateObjectCost(objectId, objectCost, linkCost, physicsCost, linkPhysicsCost);
+            }
+            else
+            {
+                // TODO*: Give user feedback about the missing data?
+                gObjectList.onObjectCostFetchFailure(objectId);
+            }
         }
     }
 
@@ -1282,13 +1385,13 @@ void LLViewerObjectList::fetchPhisicsFlagsCoro(std::string url)
 {
     LLCore::HttpRequest::policy_t httpPolicy(LLCore::HttpRequest::DEFAULT_POLICY_ID);
     LLCoreHttpUtil::HttpCoroutineAdapter::ptr_t
-        httpAdapter(std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("genericPostCoro", httpPolicy));
-    LLCore::HttpRequest::ptr_t httpRequest(std::make_shared<LLCore::HttpRequest>());
+        httpAdapter = std::make_shared<LLCoreHttpUtil::HttpCoroutineAdapter>("fetchPhisicsFlagsCoro", httpPolicy);
+    LLCore::HttpRequest::ptr_t httpRequest = std::make_shared<LLCore::HttpRequest>();
 
     LLSD idList;
     U32 objectIndex = 0;
 
-    for (auto it = mStalePhysicsFlags.begin(); it != mStalePhysicsFlags.end();)
+    for (uuid_set_t::iterator it = mStalePhysicsFlags.begin(); it != mStalePhysicsFlags.end();)
     {
         // Check to see if a request for this object
         // has already been made.
@@ -1298,7 +1401,7 @@ void LLViewerObjectList::fetchPhisicsFlagsCoro(std::string url)
             idList[objectIndex++] = *it;
         }
 
-        it = mStalePhysicsFlags.erase(it);
+        mStalePhysicsFlags.erase(it++);
 
         if (objectIndex >= MAX_CONCURRENT_PHYSICS_REQUESTS)
         {
@@ -1308,7 +1411,7 @@ void LLViewerObjectList::fetchPhisicsFlagsCoro(std::string url)
 
     if (idList.size() < 1)
     {
-        //LL_INFOS() << "No outstanding object physics flags to request." << LL_ENDL;
+        LL_DEBUGS() << "No outstanding object physics flags to request." << LL_ENDL;
         return;
     }
 
@@ -1355,10 +1458,10 @@ void LLViewerObjectList::fetchPhisicsFlagsCoro(std::string url)
 
             if (data.has("Density"))
             {
-                F32 density = data["Density"].asReal();
-                F32 friction = data["Friction"].asReal();
-                F32 restitution = data["Restitution"].asReal();
-                F32 gravityMult = data["GravityMultiplier"].asReal();
+                F32 density = (F32)data["Density"].asReal();
+                F32 friction = (F32)data["Friction"].asReal();
+                F32 restitution = (F32)data["Restitution"].asReal();
+                F32 gravityMult = (F32)data["GravityMultiplier"].asReal();
 
                 gObjectList.updatePhysicsProperties(objectId, density,
                     friction, restitution, gravityMult);
@@ -1374,9 +1477,13 @@ void LLViewerObjectList::fetchPhisicsFlagsCoro(std::string url)
 
 void LLViewerObjectList::clearDebugText()
 {
-    for (vobj_list_t::iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
+    for (vobj_list_t::const_iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
     {
-        (*iter)->restoreHudText();
+        // a dead object would get its floating text back until it is destroyed
+        if (!(*iter)->isDead())
+        {
+            (*iter)->restoreHudText();
+        }
     }
 }
 
@@ -1384,36 +1491,21 @@ void LLViewerObjectList::clearDebugText()
 void LLViewerObjectList::cleanupReferences(LLViewerObject *objectp)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_NETWORK;
-    // <FS:Beq> FIRE-30694 DeadObject Spam - handle new_dead_object properly and closer to source
-    // bool new_dead_object = true;
-    //if (mDeadObjects.find(objectp->mID) != mDeadObjects.end())
-    //{
-    //// <FS:Beq> FIRE-30694 DeadObject Spam
-    //// LL_INFOS() << "Object " << objectp->mID << " already on dead list!" << LL_ENDL;
-    ////    new_dead_object = false;
-    //  LL_DEBUGS() << "Object " << objectp->mID << " already on dead list!" << LL_ENDL;
-    //// </FS:Beq>
-    //}
-    //// <FS:Beq> detect but still delete dupes
-    //// else
+
+    // Queued by the object itself, not by its id: an id killed, created again and killed again before the queue
+    // reaches it is two objects, each queued once.
+    if (!mObjects.queueRemoval(objectp))
     {
-    // <FS:Beq> FIRE-30694 DeadObject Spam
-    //  mDeadObjects.insert(objectp->mID);
-        mDeadObjects.insert( objectp->mID );
-        mNumDeadObjects++;
-        llassert( mNumDeadObjects == mDeadObjects.size() );
-    // </FS:Beq>
+        LL_INFOS() << "Object " << objectp->mID << " already on dead list!" << LL_ENDL;
     }
 
     // Cleanup any references we have to this object
     // Remove from object map so noone can look it up.
 
-#ifdef SHOW_DEBUG
     LL_DEBUGS("ObjectUpdate") << " dereferencing id " << objectp->mID << LL_ENDL;
-    dumpStack("ObjectUpdateStack");
-#endif
 
     mUUIDObjectMap.erase(objectp->mID);
+    mPresenceSignal(objectp->mID, false);
 
     //if (objectp->getRegion())
     //{
@@ -1427,7 +1519,7 @@ void LLViewerObjectList::cleanupReferences(LLViewerObject *objectp)
     if (objectp->onActiveList())
     {
         //LL_INFOS() << "Removing " << objectp->mID << " " << objectp->getPCodeString() << " from active list in cleanupReferences." << LL_ENDL;
-        objectp->setOnActiveList(FALSE);
+        objectp->setOnActiveList(false);
         removeFromActiveList(objectp);
     }
 
@@ -1436,10 +1528,10 @@ void LLViewerObjectList::cleanupReferences(LLViewerObject *objectp)
         removeFromMap(objectp);
     }
 
-    // Don't clean up mObject references, these will be cleaned up more efficiently later!
+    // mObjects keeps the object until cleanDeadObjects reaches it in the queue.
 }
 
-BOOL LLViewerObjectList::killObject(LLViewerObject *objectp)
+bool LLViewerObjectList::killObject(LLViewerObject *objectp)
 {
     LL_PROFILE_ZONE_SCOPED;
     // Don't ever kill gAgentAvatarp, just force it to the agent's region
@@ -1447,7 +1539,7 @@ BOOL LLViewerObjectList::killObject(LLViewerObject *objectp)
     if ((objectp == gAgentAvatarp) && gAgent.getRegion())
     {
         objectp->setRegion(gAgent.getRegion());
-        return FALSE;
+        return false;
     }
 
     // When we're killing objects, all we do is mark them as dead.
@@ -1460,165 +1552,173 @@ BOOL LLViewerObjectList::killObject(LLViewerObject *objectp)
         // so create a pointer to make sure object will stay alive untill markDead() finishes
         LLPointer<LLViewerObject> sp(objectp);
         sp->markDead(); // does the right thing if object already dead
-        return TRUE;
+        return true;
     }
 
-    return FALSE;
+    return false;
 }
 
 void LLViewerObjectList::killObjects(LLViewerRegion *regionp)
 {
     LL_PROFILE_ZONE_SCOPED;
+
+    // Release our client-only local mesh previews hosted by this region before it
+    // is torn down, so they don't dangle past it (the preview avatar too).
+    if (LLLocalMeshMgr::instanceExists())
+    {
+        LLLocalMeshMgr::getInstance()->despawnObjectsInRegion(regionp);
+    }
+
     LLViewerObject *objectp;
 
 
-    for (vobj_list_t::iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
+    for (vobj_list_t::const_iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
     {
         objectp = *iter;
 
         if (objectp->mRegionp == regionp)
         {
+            noteReleasedTextures(objectp, false);
             killObject(objectp);
         }
     }
 
-    // Have to clean right away because the region is becoming invalid.
-    cleanDeadObjects(FALSE);
+    // The region's dead objects leave now, whatever the budget: its partitions, which hold their drawables, go
+    // next, and so does the region their mRegionp points at.
+    mObjects.drainIf([regionp](LLViewerObject* objectp) { return objectp->mRegionp == regionp; });
+}
+
+void LLViewerObjectList::noteReleasedTextures(LLViewerObject* objectp, bool with_children)
+{
+    for (U8 te = 0; te < objectp->getNumTEs(); ++te)
+    {
+        for (LLViewerTexture* tex : { objectp->getTEImage(te), objectp->getTENormalMap(te), objectp->getTESpecularMap(te) })
+        {
+            if (LLViewerFetchedTexture* fetched = LLViewerTextureManager::staticCastToFetchedTexture(tex))
+            {
+                fetched->noteReleasedWithRegion();
+            }
+        }
+        const LLTextureEntry* tep = objectp->getTE(te);
+        const auto* mat = tep ? static_cast<const LLFetchedGLTFMaterial*>(tep->getGLTFRenderMaterial()) : nullptr;
+        if (mat)
+        {
+            for (const LLPointer<LLViewerFetchedTexture>& tex :
+                 { mat->mBaseColorTexture, mat->mNormalTexture, mat->mMetallicRoughnessTexture, mat->mEmissiveTexture })
+            {
+                if (tex.notNull())
+                {
+                    tex->noteReleasedWithRegion();
+                }
+            }
+        }
+    }
+    if (with_children)
+    {
+        for (LLViewerObject* childp : objectp->getChildren())
+        {
+            noteReleasedTextures(childp, true);
+        }
+    }
+}
+
+void LLViewerObjectList::getRegionObjects(const LLViewerRegion* regionp, std::vector<LLPointer<LLViewerObject>>& objects) const
+{
+    for (const LLPointer<LLViewerObject>& objectp : mObjects)
+    {
+        if (objectp->mRegionp == regionp && !objectp->isDead())
+        {
+            objects.push_back(objectp);
+        }
+    }
 }
 
 void LLViewerObjectList::killAllObjects()
 {
+    LL_PROFILE_ZONE_SCOPED;
     // Used only on global destruction.
-    LLViewerObject *objectp;
 
-    for (vobj_list_t::iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
+    // Destroy local-mesh preview objects (and their preview avatar) first, so
+    // these client-only objects are released while this list is still valid
+    // instead of dangling until the local-mesh singleton is torn down.
+    if (LLLocalMeshMgr::instanceExists())
+    {
+        LLLocalMeshMgr::getInstance()->cleanup();
+    }
+
+    // Mass cleanup to not clear lists one item at a time
+    mIndexAndLocalIDToUUID.clear();
+    mActiveObjects.clear();
+    mMapObjects.clear();
+
+    LLViewerObject *objectp;
+    for (vobj_list_t::const_iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
     {
         objectp = *iter;
+        objectp->setOnActiveList(false);
+        objectp->setListIndex(-1);
+        objectp->mRegionIndex = 0;
+        objectp->mOnMap = false;
         killObject(objectp);
         // Object must be dead, or it's the LLVOAvatarSelf which never dies.
         llassert((objectp == gAgentAvatarp) || objectp->isDead());
     }
 
-    cleanDeadObjects(FALSE);
+    gMeshRepo.unregisterAllMeshes();
+
+    // Direct clear instead of cleanDeadObjects - all objects are already dead
+    mObjects.clear();
 
     if(!mObjects.empty())
     {
         LL_WARNS() << "LLViewerObjectList::killAllObjects still has entries in mObjects: " << mObjects.size() << LL_ENDL;
         mObjects.clear();
     }
-
-    if (!mActiveObjects.empty())
-    {
-        LL_WARNS() << "Some objects still on active object list!" << LL_ENDL;
-        mActiveObjects.clear();
-    }
-
-    if (!mMapObjects.empty())
-    {
-        LL_WARNS() << "Some objects still on map object list!" << LL_ENDL;
-        mMapObjects.clear();
-    }
 }
 
-void LLViewerObjectList::cleanDeadObjects(BOOL use_timer)
+void LLViewerObjectList::cleanDeadObjects()
 {
-    if (!mNumDeadObjects)
+    if (!mObjects.queued())
     {
-        // No dead objects, don't need to scan object list.
         return;
     }
 
     LL_PROFILE_ZONE_SCOPED;
 
-    S32 num_removed = 0;
-    S32 num_divergent = 0;
-    LLViewerObject *objectp;
-
-    static const F64 max_time = 0.01; // Let's try 10ms per frame
-    LLTimer timer;
-
-    vobj_list_t::reverse_iterator target = mObjects.rbegin();
-
-    vobj_list_t::iterator iter = mObjects.begin();
-    for ( ; iter != mObjects.end(); )
-    {
-        // Scan for all of the dead objects and put them all on the end of the list with no ref count ops
-        objectp = *iter;
-        if (objectp == nullptr)
-        { //we caught up to the dead tail
-            break;
-        }
-
-        if (objectp->isDead())
-        {
-            // mDeadObjects.erase(objectp->mID); // <FS:Ansariel> Use timer for cleaning up dead objects
-            auto delete_me = mDeadObjects.find(objectp->mID);
-            if( delete_me != mDeadObjects.end() )
-            {
-                mDeadObjects.erase( delete_me );
-            }
-            else
-            {
-                LL_WARNS() << "Attempt to delete object " << objectp->mID << " but object not in dead list" << LL_ENDL;
-                num_divergent++; // this is the number we are adrift in the count
-            }
-            LLPointer<LLViewerObject>::swap(*iter, *target);
-            *target = nullptr;
-            ++target;
-            num_removed++;
-
-            //if (num_removed == mNumDeadObjects || iter->isNull())
-            if (num_removed == mNumDeadObjects || iter->isNull() || (use_timer && timer.getElapsedTimeF64() > max_time))
-            {
-                // We've cleaned up all of the dead objects or caught up to the dead tail
-                break;
-            }
-        }
-        else
-        {
-            ++iter;
-        }
-    }
-
-    // <FS:Ansariel> Use timer for cleaning up dead objects
-    //llassert(num_removed == mNumDeadObjects);
-
-    //erase as a block
-    //mObjects.erase(mObjects.begin()+(mObjects.size()-mNumDeadObjects), mObjects.end());
-
-    // We've cleaned the global object list, now let's do some paranoia testing on objects
-    // before blowing away the dead list.
-    //mDeadObjects.clear();
-    //mNumDeadObjects = 0;
-    mObjects.erase(mObjects.begin()+(mObjects.size()-num_removed), mObjects.end());
-    mNumDeadObjects -= num_removed;
-
-    // TODO(Beq) If this still happens, we ought to realign at this point. Do a full sweep and reset.
-    if ( mNumDeadObjects != mDeadObjects.size() )
-    {
-        LL_WARNS_ONCE() << "Num dead objects (" << mNumDeadObjects << ") != dead object list size (" << mDeadObjects.size() << "),  deadlist discrepancy (" << num_divergent << ")" << LL_ENDL;
-    }
-    // </FS:Ansariel>
+    // Each destructor releases the object's volume, texture references and the rest it holds, so the deaths of a
+    // crowd or a region are spread over frames. Every object is out of every lookup from the moment it died.
+    constexpr F64 DEAD_OBJECT_BUDGET = 0.0005;
+    const size_t min_count = ALObjectRoster<LLViewerObject>::drainFloor(mObjects.queued());
+    const F64 start = LLTimer::getTotalSeconds();
+    const size_t destroyed = mObjects.drain(
+        [&](size_t removed) { return removed < min_count || LLTimer::getTotalSeconds() - start < DEAD_OBJECT_BUDGET; });
+    LL_PROFILE_ZONE_NUM(destroyed);
+    LL_PROFILE_PLOT("ObjectList: dead objects queued", (int64_t)mObjects.queued());
 }
 
 void LLViewerObjectList::removeFromActiveList(LLViewerObject* objectp)
 {
     S32 idx = objectp->getListIndex();
     if (idx != -1)
-    { //remove by moving last element to this object's position
-        llassert(mActiveObjects[idx] == objectp);
-
+    {
         objectp->setListIndex(-1);
 
-        S32 last_index = mActiveObjects.size()-1;
-
-        if (idx != last_index)
+        S32 size = (S32)mActiveObjects.size();
+        if (size > 0) // mActiveObjects could have been cleaned already
         {
-            mActiveObjects[idx] = mActiveObjects[last_index];
-            mActiveObjects[idx]->setListIndex(idx);
-        }
+            // Remove by moving last element to this object's position
 
-        mActiveObjects.pop_back();
+            llassert(idx < size); // idx should be always within mActiveObjects, unless killAllObjects was called
+            llassert(mActiveObjects[idx] == objectp); // object should be there
+
+            S32 last_index = size - 1;
+            if (idx < last_index)
+            {
+                mActiveObjects[idx] = mActiveObjects[last_index];
+                mActiveObjects[idx]->setListIndex(idx);
+            } // else assume it's the last element, no need to swap
+            mActiveObjects.pop_back();
+        }
     }
 }
 
@@ -1631,7 +1731,7 @@ void LLViewerObjectList::updateActive(LLViewerObject *objectp)
         return; // We don't update dead objects!
     }
 
-    BOOL active = objectp->isActive();
+    bool active = objectp->isActive();
     if (active != objectp->onActiveList())
     {
         if (active)
@@ -1641,11 +1741,11 @@ void LLViewerObjectList::updateActive(LLViewerObject *objectp)
             if (idx <= -1)
             {
                 mActiveObjects.push_back(objectp);
-                objectp->setListIndex(mActiveObjects.size()-1);
-            objectp->setOnActiveList(TRUE);
-        }
-        else
-        {
+                objectp->setListIndex(static_cast<S32>(mActiveObjects.size()) - 1);
+            objectp->setOnActiveList(true);
+            }
+            else
+            {
                 llassert(idx < mActiveObjects.size());
                 llassert(mActiveObjects[idx] == objectp);
 
@@ -1660,7 +1760,7 @@ void LLViewerObjectList::updateActive(LLViewerObject *objectp)
         {
             //LL_INFOS() << "Removing " << objectp->mID << " " << objectp->getPCodeString() << " from active list." << LL_ENDL;
             removeFromActiveList(objectp);
-            objectp->setOnActiveList(FALSE);
+            objectp->setOnActiveList(false);
         }
     }
 
@@ -1673,6 +1773,15 @@ void LLViewerObjectList::updateActive(LLViewerObject *objectp)
 
 void LLViewerObjectList::updateObjectCost(LLViewerObject* object)
 {
+    // Client-only (local preview) objects have no sim counterpart, so their fake
+    // UUIDs can't be costed by the GetObjectCost capability: a request would never
+    // resolve and would re-fire every time the cost is read. Skip them -- their
+    // cached cost stays at the 0 default, which is the correct land impact for
+    // something that isn't actually rezzed on the region.
+    if (!object || object->isLocalOnly())
+    {
+        return;
+    }
     if (!object->isRoot())
     { //always fetch cost for the parent when fetching cost for children
         mStaleObjectCost.insert(((LLViewerObject*)object->getParent())->getID());
@@ -1700,6 +1809,13 @@ void LLViewerObjectList::onObjectCostFetchFailure(const LLUUID& object_id)
 
 void LLViewerObjectList::updatePhysicsFlags(const LLViewerObject* object)
 {
+    // Client-only (local preview) objects have no sim counterpart, so the
+    // GetObjectPhysicsData cap can't resolve their fake UUIDs -- skip them, mirroring
+    // updateObjectCost() above.
+    if (!object || object->isLocalOnly())
+    {
+        return;
+    }
     mStalePhysicsFlags.insert(object->getID());
 }
 
@@ -1751,7 +1867,7 @@ void LLViewerObjectList::shiftObjects(const LLVector3 &offset)
 
 
     LLViewerObject *objectp;
-    for (vobj_list_t::iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
+    for (vobj_list_t::const_iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
     {
         objectp = *iter;
         // There could be dead objects on the object list, so don't update stuff if the object is dead.
@@ -1773,7 +1889,7 @@ void LLViewerObjectList::shiftObjects(const LLVector3 &offset)
 
 void LLViewerObjectList::repartitionObjects()
 {
-    for (vobj_list_t::iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
+    for (vobj_list_t::const_iterator iter = mObjects.begin(); iter != mObjects.end(); ++iter)
     {
         LLViewerObject* objectp = *iter;
         if (!objectp->isDead())
@@ -1810,8 +1926,10 @@ void LLViewerObjectList::clearAllMapObjectsInRegion(LLViewerRegion* regionp)
 {
     std::set<LLViewerObject*> dead_object_list ;
     std::set<LLViewerObject*> region_object_list ;
-    for (LLViewerObject* objectp : mMapObjects)
+    for (vobj_list_t::iterator iter = mMapObjects.begin(); iter != mMapObjects.end(); ++iter)
     {
+        LLViewerObject* objectp = *iter;
+
         if(objectp->isDead())
         {
             dead_object_list.insert(objectp) ;
@@ -1845,37 +1963,35 @@ void LLViewerObjectList::clearAllMapObjectsInRegion(LLViewerRegion* regionp)
 
 void LLViewerObjectList::renderObjectsForMap(LLNetMap &netmap)
 {
-    static const LLUIColor above_water_color =
-        LLUIColorTable::instance().getColor( "NetMapOtherOwnAboveWater" );
-    static const LLUIColor below_water_color =
-        LLUIColorTable::instance().getColor( "NetMapOtherOwnBelowWater" );
+    static const LLUIColor above_water_color = LLUIColorTable::instance().getColor( "NetMapOtherOwnAboveWater" );
+    static const LLUIColor below_water_color = LLUIColorTable::instance().getColor( "NetMapOtherOwnBelowWater" );
     static const LLUIColor you_own_above_water_color =
-        LLUIColorTable::instance().getColor( "NetMapYouOwnAboveWater" );
+                        LLUIColorTable::instance().getColor( "NetMapYouOwnAboveWater" );
     static const LLUIColor you_own_below_water_color =
-        LLUIColorTable::instance().getColor( "NetMapYouOwnBelowWater" );
+                        LLUIColorTable::instance().getColor( "NetMapYouOwnBelowWater" );
     static const LLUIColor group_own_above_water_color =
-        LLUIColorTable::instance().getColor( "NetMapGroupOwnAboveWater" );
+                        LLUIColorTable::instance().getColor( "NetMapGroupOwnAboveWater" );
     static const LLUIColor group_own_below_water_color =
-        LLUIColorTable::instance().getColor( "NetMapGroupOwnBelowWater" );
+                        LLUIColorTable::instance().getColor( "NetMapGroupOwnBelowWater" );
     static const LLUIColor you_own_physical_color =
-        LLUIColorTable::instance().getColor("NetMapYouPhysical", LLColor4::red);
+                        LLUIColorTable::instance().getColor("NetMapYouPhysical", LLColor4::red);
     static const LLUIColor group_own_physical_color =
-        LLUIColorTable::instance().getColor("NetMapGroupPhysical", LLColor4::green);
+                        LLUIColorTable::instance().getColor("NetMapGroupPhysical", LLColor4::green);
     static const LLUIColor other_own_physical_color =
-        LLUIColorTable::instance().getColor("NetMapOtherPhysical", LLColor4::green);
+                        LLUIColorTable::instance().getColor("NetMapOtherPhysical", LLColor4::green);
     static const LLUIColor scripted_object_color =
-        LLUIColorTable::instance().getColor("NetMapScripted", LLColor4::orange);
+                        LLUIColorTable::instance().getColor("NetMapScripted", LLColor4::orange);
     static const LLUIColor temp_on_rez_object_color =
-        LLUIColorTable::instance().getColor("NetMapTempOnRez", LLColor4::orange);
+                        LLUIColorTable::instance().getColor("NetMapTempOnRez", LLColor4::orange);
 
     const F32 MIN_RADIUS_FOR_ACCENTED_OBJECTS = 2.f;
 
-    static const LLCachedControl max_radius(gSavedSettings, "MiniMapPrimMaxRadius", 16.f);
-    static const LLCachedControl max_zdistance_from_avatar(gSavedSettings, "MiniMapPrimMaxVertDistance", 256.f);
-    static const LLCachedControl netmap_scripted(gSavedSettings, "MiniMapPrimScripted", false);
-    static const LLCachedControl netmap_physical(gSavedSettings, "MiniMapPrimPhysical", true);
-    static const LLCachedControl netmap_temp_on_rez(gSavedSettings, "MiniMapPrimTempOnRez", false);
-    static const LLCachedControl netmap_phantom_opacity(gSavedSettings, "MiniMapPrimPhantomOpacity", 100U);
+    static LLCachedControl max_radius(gSavedSettings, "MiniMapPrimMaxRadius", 16.f);
+    static LLCachedControl max_zdistance_from_avatar(gSavedSettings, "MiniMapPrimMaxVertDistance", 256.f);
+    static LLCachedControl netmap_scripted(gSavedSettings, "MiniMapPrimScripted", false);
+    static LLCachedControl netmap_physical(gSavedSettings, "MiniMapPrimPhysical", true);
+    static LLCachedControl netmap_temp_on_rez(gSavedSettings, "MiniMapPrimTempOnRez", false);
+    static LLCachedControl netmap_phantom_opacity(gSavedSettings, "MiniMapPrimPhantomOpacity", 100U);
 
     for (LLViewerObject* objectp : mMapObjects)
     {
@@ -1907,48 +2023,48 @@ void LLViewerObjectList::renderObjectsForMap(LLNetMap &netmap)
         // Limit the size of megaprims so they don't blot out everything on the minimap.
         // Attempting to draw very large megaprims also causes client lag.
         // See DEV-17370 and DEV-29869/SNOW-79 for details.
-        approx_radius = llmin<F32>(approx_radius, max_radius);
+        approx_radius = llmin(approx_radius, (F32)max_radius());
 
-        LLColor4 color = above_water_color;
-        if (objectp->permYouOwner())
+        LLColor4U color = above_water_color.get();
+        if( objectp->permYouOwner() )
         {
             const F32 MIN_RADIUS_FOR_OWNED_OBJECTS = 2.f;
-            if (approx_radius < MIN_RADIUS_FOR_OWNED_OBJECTS)
+            if( approx_radius < MIN_RADIUS_FOR_OWNED_OBJECTS )
             {
                 approx_radius = MIN_RADIUS_FOR_OWNED_OBJECTS;
             }
 
-            if (pos.mdV[VZ] >= water_height)
+            if( pos.mdV[VZ] >= water_height )
             {
-                if (objectp->permGroupOwner())
+                if ( objectp->permGroupOwner() )
                 {
-                    color = group_own_above_water_color;
+                    color = group_own_above_water_color.get();
                 }
                 else
                 {
-                    color = you_own_above_water_color;
+                    color = you_own_above_water_color.get();
                 }
             }
             else
             {
-                if (objectp->permGroupOwner())
+                if ( objectp->permGroupOwner() )
                 {
-                    color = group_own_below_water_color;
+                    color = group_own_below_water_color.get();
                 }
                 else
                 {
-                    color = you_own_below_water_color;
+                    color = you_own_below_water_color.get();
                 }
             }
         }
-        else if (pos.mdV[VZ] < water_height)
+        else if( pos.mdV[VZ] < water_height )
         {
-            color = below_water_color;
+            color = below_water_color.get();
         }
 
         if (netmap_scripted && objectp->flagScripted())
         {
-            color = scripted_object_color;
+            color = scripted_object_color.get();
             if( approx_radius < MIN_RADIUS_FOR_ACCENTED_OBJECTS )
             {
                 approx_radius = MIN_RADIUS_FOR_ACCENTED_OBJECTS;
@@ -1959,15 +2075,15 @@ void LLViewerObjectList::renderObjectsForMap(LLNetMap &netmap)
         {
             if (objectp->permYouOwner())
             {
-                color = you_own_physical_color;
+                color = you_own_physical_color.get();
             }
             else if (objectp->permGroupOwner())
             {
-                color = group_own_physical_color;
+                color = group_own_physical_color.get();
             }
             else
             {
-                color = other_own_physical_color;
+                color = other_own_physical_color.get();
             }
             if( approx_radius < MIN_RADIUS_FOR_ACCENTED_OBJECTS )
             {
@@ -1977,7 +2093,7 @@ void LLViewerObjectList::renderObjectsForMap(LLNetMap &netmap)
 
         if (netmap_temp_on_rez && objectp->flagTemporaryOnRez())
         {
-            color = temp_on_rez_object_color;
+            color = temp_on_rez_object_color.get();
             if( approx_radius < MIN_RADIUS_FOR_ACCENTED_OBJECTS )
             {
                 approx_radius = MIN_RADIUS_FOR_ACCENTED_OBJECTS;
@@ -2000,7 +2116,7 @@ void LLViewerObjectList::renderObjectBounds(const LLVector3 &center)
 {
 }
 
-extern BOOL gCubeSnapshot;
+extern bool gCubeSnapshot;
 
 void LLViewerObjectList::addDebugBeacon(const LLVector3 &pos_agent,
                                         const std::string &string,
@@ -2037,8 +2153,9 @@ LLViewerObject *LLViewerObjectList::createObjectViewer(const LLPCode pcode, LLVi
     }
 
     mUUIDObjectMap[fullid] = objectp;
+    mPresenceSignal(fullid, true);
 
-    mObjects.push_back(objectp);
+    mObjects.add(objectp);
 
     updateActive(objectp);
 
@@ -2049,10 +2166,18 @@ LLViewerObject *LLViewerObjectList::createObjectFromCache(const LLPCode pcode, L
 {
     llassert_always(uuid.notNull());
 
-#ifdef SHOW_DEBUG
     LL_DEBUGS("ObjectUpdate") << "creating " << uuid << " local_id " << local_id << LL_ENDL;
-    dumpStack("ObjectUpdateStack");
-#endif
+
+    if (!ALObjectUpdate::makesObject(pcode))
+    {
+        LL_WARNS() << "No object for an update of pcode " << (S32)pcode << LL_ENDL;
+        return NULL;
+    }
+
+    if (!claimLocalID(uuid, local_id, regionp->getHost().getAddress(), regionp->getHost().getPort()))
+    {
+        return NULL;
+    }
 
     LLViewerObject *objectp = LLViewerObject::createObject(uuid, pcode, regionp);
     if (!objectp)
@@ -2062,12 +2187,15 @@ LLViewerObject *LLViewerObjectList::createObjectFromCache(const LLPCode pcode, L
     }
 
     objectp->mLocalID = local_id;
+    regionp->addToCreatedList(local_id);
     mUUIDObjectMap[uuid] = objectp;
+    mPresenceSignal(uuid, true);
     setUUIDAndLocal(uuid,
                     local_id,
                     regionp->getHost().getAddress(),
-                    regionp->getHost().getPort());
-    mObjects.push_back(objectp);
+                    regionp->getHost().getPort(),
+                    objectp);
+    mObjects.add(objectp);
 
     updateActive(objectp);
 
@@ -2078,7 +2206,7 @@ LLViewerObject *LLViewerObjectList::createObject(const LLPCode pcode, LLViewerRe
                                                  const LLUUID &uuid, const U32 local_id, const LLHost &sender)
 {
     LLUUID fullid;
-    if (uuid.isNull())
+    if (uuid == LLUUID::null)
     {
         fullid.generate();
     }
@@ -2087,10 +2215,18 @@ LLViewerObject *LLViewerObjectList::createObject(const LLPCode pcode, LLViewerRe
         fullid = uuid;
     }
 
-#ifdef SHOW_DEBUG
     LL_DEBUGS("ObjectUpdate") << "createObject creating " << fullid << LL_ENDL;
-    dumpStack("ObjectUpdateStack");
-#endif
+
+    if (!ALObjectUpdate::makesObject(pcode))
+    {
+        LL_WARNS() << "No object for an update of pcode " << (S32)pcode << LL_ENDL;
+        return NULL;
+    }
+
+    if (!claimLocalID(fullid, local_id, gMessageSystem->getSenderIP(), gMessageSystem->getSenderPort()))
+    {
+        return NULL;
+    }
 
     LLViewerObject *objectp = LLViewerObject::createObject(fullid, pcode, regionp);
     if (!objectp)
@@ -2104,12 +2240,14 @@ LLViewerObject *LLViewerObjectList::createObject(const LLPCode pcode, LLViewerRe
     }
 
     mUUIDObjectMap[fullid] = objectp;
+    mPresenceSignal(fullid, true);
     setUUIDAndLocal(fullid,
                     local_id,
                     gMessageSystem->getSenderIP(),
-                    gMessageSystem->getSenderPort());
+                    gMessageSystem->getSenderPort(),
+                    objectp);
 
-    mObjects.push_back(objectp);
+    mObjects.add(objectp);
 
     updateActive(objectp);
 
@@ -2150,12 +2288,10 @@ S32 LLViewerObjectList::findReferences(LLDrawable *drawablep) const
 
 void LLViewerObjectList::orphanize(LLViewerObject *childp, U32 parent_id, U32 ip, U32 port)
 {
-#ifdef SHOW_DEBUG
     LL_DEBUGS("ORPHANS") << "Orphaning object " << childp->getID() << " with parent " << parent_id << LL_ENDL;
-#endif
 
     // We're an orphan, flag things appropriately.
-    childp->mOrphaned = TRUE;
+    childp->mOrphaned = true;
     if (childp->mDrawable.notNull())
     {
         bool make_invisible = true;
@@ -2180,19 +2316,22 @@ void LLViewerObjectList::orphanize(LLViewerObject *childp, U32 parent_id, U32 ip
     }
 
     // Unknown parent, add to orpaned child list
-    U64 parent_info = getIndex(parent_id, ip, port);
+    mOrphans.wait(childp->mID, getIndex(parent_id, ip, port));
+}
 
-    if (std::find(mOrphanParents.begin(), mOrphanParents.end(), parent_info) == mOrphanParents.end())
+void LLViewerObjectList::unorphanize(LLViewerObject* childp)
+{
+    mOrphans.release(childp->mID);
+
+    childp->mOrphaned = false;
+    if (childp->mDrawable.notNull() && childp->mDrawable->isState(LLDrawable::FORCE_INVISIBLE))
     {
-        mOrphanParents.push_back(parent_info);
+        childp->mDrawable->clearState(LLDrawable::FORCE_INVISIBLE);
+        gPipeline.markRebuild(childp->mDrawable, LLDrawable::REBUILD_ALL);
     }
 
-    LLViewerObjectList::OrphanInfo oi(parent_info, childp->mID);
-    if (std::find(mOrphanChildren.begin(), mOrphanChildren.end(), oi) == mOrphanChildren.end())
-    {
-        mOrphanChildren.push_back(oi);
-        mNumOrphans++;
-    }
+    // Make certain particles, icon and HUD aren't hidden
+    childp->hideExtraDisplayItems(false);
 }
 
 
@@ -2214,97 +2353,58 @@ void LLViewerObjectList::findOrphans(LLViewerObject* objectp, U32 ip, U32 port)
     }
 
     // See if we are a parent of an orphan.
-    // Note:  This code is fairly inefficient but it should happen very rarely.
-    // It can be sped up if this is somehow a performance issue...
-    if (mOrphanParents.empty())
+    if (mOrphans.empty())
     {
         // no known orphan parents
         return;
     }
-    if (std::find(mOrphanParents.begin(), mOrphanParents.end(), getIndex(objectp->mLocalID, ip, port)) == mOrphanParents.end())
+
+    bool orphans_found = false;
+    // Iterate through the orphans waiting for this parent, and set their parent.
+
+    for (const LLUUID& child_id : mOrphans.take(getIndex(objectp->mLocalID, ip, port)))
     {
-        // did not find objectp in OrphanParent list
-        return;
-    }
-
-    U64 parent_info = getIndex(objectp->mLocalID, ip, port);
-    BOOL orphans_found = FALSE;
-    // Iterate through the orphan list, and set parents of matching children.
-
-    for (std::vector<OrphanInfo>::iterator iter = mOrphanChildren.begin(); iter != mOrphanChildren.end(); )
-    {
-        if (iter->mParentInfo != parent_info)
-        {
-            ++iter;
-            continue;
-        }
-        LLViewerObject *childp = findObject(iter->mChildInfo);
-        if (childp)
-        {
-            if (childp == objectp)
-            {
-                LL_WARNS() << objectp->mID << " has self as parent, skipping!"
-                    << LL_ENDL;
-                ++iter;
-                continue;
-            }
-
-#ifdef SHOW_DEBUG
-            LL_DEBUGS("ORPHANS") << "Reunited parent " << objectp->mID
-                << " with child " << childp->mID << LL_ENDL;
-            LL_DEBUGS("ORPHANS") << "Glob: " << objectp->getPositionGlobal() << LL_ENDL;
-            LL_DEBUGS("ORPHANS") << "Agent: " << objectp->getPositionAgent() << LL_ENDL;
-#endif
-#ifdef ORPHAN_SPAM
-            addDebugBeacon(objectp->getPositionAgent(),"");
-#endif
-            gPipeline.markMoved(objectp->mDrawable);
-            objectp->setChanged(LLXform::MOVED | LLXform::SILHOUETTE);
-
-            // Flag the object as no longer orphaned
-            childp->mOrphaned = FALSE;
-            if (childp->mDrawable.notNull())
-            {
-                // Make the drawable visible again and set the drawable parent
-                childp->mDrawable->clearState(LLDrawable::FORCE_INVISIBLE);
-                childp->setDrawableParent(objectp->mDrawable); // LLViewerObjectList::findOrphans()
-                gPipeline.markRebuild( childp->mDrawable, LLDrawable::REBUILD_ALL);
-            }
-
-            // Make certain particles, icon and HUD aren't hidden
-            childp->hideExtraDisplayItems( FALSE );
-
-            objectp->addChild(childp);
-            orphans_found = TRUE;
-            ++iter;
-        }
-        else
+        LLViewerObject *childp = findObject(child_id);
+        if (!childp)
         {
             LL_INFOS() << "Missing orphan child, removing from list" << LL_ENDL;
-
-            iter = mOrphanChildren.erase(iter);
+            continue;
         }
-    }
 
-    // Remove orphan parent and children from lists now that they've been found
-    {
-        std::vector<U64>::iterator iter = std::find(mOrphanParents.begin(), mOrphanParents.end(), parent_info);
-        if (iter != mOrphanParents.end())
+        LL_DEBUGS("ORPHANS") << "Reunited parent " << objectp->mID
+            << " with child " << childp->mID << LL_ENDL;
+        LL_DEBUGS("ORPHANS") << "Glob: " << objectp->getPositionGlobal() << LL_ENDL;
+        LL_DEBUGS("ORPHANS") << "Agent: " << objectp->getPositionAgent() << LL_ENDL;
+#ifdef ORPHAN_SPAM
+        addDebugBeacon(objectp->getPositionAgent(),"");
+#endif
+        gPipeline.markMoved(objectp->mDrawable);
+        objectp->setChanged(LLXform::MOVED);
+
+        // One this object is itself under stands alone, rather than close a loop.
+        bool link = !ALObjectUpdate::closesLoop(childp, objectp);
+
+        // Flag the object as no longer orphaned
+        childp->mOrphaned = false;
+        if (childp->mDrawable.notNull())
         {
-            mOrphanParents.erase(iter);
+            // Make the drawable visible again and set the drawable parent
+            childp->mDrawable->clearState(LLDrawable::FORCE_INVISIBLE);
+            link = link && childp->setDrawableParent(objectp->mDrawable); // LLViewerObjectList::findOrphans()
+            gPipeline.markRebuild( childp->mDrawable, LLDrawable::REBUILD_ALL);
         }
-    }
 
-    for (std::vector<OrphanInfo>::iterator iter = mOrphanChildren.begin(); iter != mOrphanChildren.end(); )
-    {
-        if (iter->mParentInfo == parent_info)
+        // Make certain particles, icon and HUD aren't hidden
+        childp->hideExtraDisplayItems( false );
+
+        if (link)
         {
-            iter = mOrphanChildren.erase(iter);
-            mNumOrphans--;
+            objectp->addChild(childp);
+            orphans_found = true;
         }
         else
         {
-            ++iter;
+            LL_WARNS() << childp->mID << " would close a parenting loop under " << objectp->mID << ", standing alone" << LL_ENDL;
         }
     }
 
@@ -2321,27 +2421,6 @@ void LLViewerObjectList::findOrphans(LLViewerObject* objectp, U32 ip, U32 port)
 }
 
 ////////////////////////////////////////////////////////////////////////////
-
-LLViewerObjectList::OrphanInfo::OrphanInfo()
-    : mParentInfo(0)
-{
-}
-
-LLViewerObjectList::OrphanInfo::OrphanInfo(const U64 parent_info, const LLUUID child_info)
-    : mParentInfo(parent_info), mChildInfo(child_info)
-{
-}
-
-bool LLViewerObjectList::OrphanInfo::operator==(const OrphanInfo &rhs) const
-{
-    return (mParentInfo == rhs.mParentInfo) && (mChildInfo == rhs.mChildInfo);
-}
-
-bool LLViewerObjectList::OrphanInfo::operator!=(const OrphanInfo &rhs) const
-{
-    return !operator==(rhs);
-}
-
 
 LLDebugBeacon::~LLDebugBeacon()
 {

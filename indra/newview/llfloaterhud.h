@@ -35,8 +35,9 @@ class LLFloaterHUD final : public LLFloater
 {
     friend class LLFloaterReg;
 public:
+    AL_VIEW_TYPE(LLFloaterHUD, LLFloater);
 
-    BOOL postBuild();
+    bool postBuild() override;
 
 private:
     // Handles its own construction and destruction, so private.

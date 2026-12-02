@@ -61,20 +61,6 @@ public:
         /// Pipelined:       no
         AP_DEFAULT,
 
-        /// Asset fetching policy class.  Used to
-        /// download assets via capability.
-        /// Deep queueing of requests.
-        /// Do not share.  GET requests only.
-        ///
-        /// Destination:     cdn:80
-        /// Protocol:        http:
-        /// Transfer size:   KB-MB
-        /// Long poll:       no
-        /// Concurrency:     high
-        /// Request rate:    high
-        /// Pipelined:       yes
-        AP_ASSET,
-
         /// Texture fetching policy class.  Used to
         /// download textures via capability or SSA
         /// baking service.  Deep queueing of requests.
@@ -88,6 +74,22 @@ public:
         /// Request rate:    high
         /// Pipelined:       yes
         AP_TEXTURE,
+
+        /// Whole-asset fetching policy class.  Used to
+        /// download every asset but textures and meshes
+        /// (sounds, animations, gestures, ...) via the
+        /// 'ViewerAsset' capability.  Kept apart from
+        /// AP_TEXTURE so that neither stalls behind the
+        /// other.  GET requests only.
+        ///
+        /// Destination:     cdn:80
+        /// Protocol:        http:
+        /// Transfer size:   KB-MB
+        /// Long poll:       no
+        /// Concurrency:     high
+        /// Request rate:    high
+        /// Pipelined:       yes
+        AP_ASSET,
 
         /// Legacy mesh fetching policy class.  Used to
         /// download textures via 'GetMesh' capability.

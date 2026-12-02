@@ -28,14 +28,12 @@
 
 // Linden library includes
 #include "v2math.h"
-#include "m3math.h"
 #include "v4color.h"
 #include "llfontgl.h"
 #include "llrender.h"
 #include "llrect.h"
 #include "llgl.h"
 #include "lltexture.h"
-#include "llfasttimer.h"
 
 // Project includes
 #include "llrender2dutils.h"
@@ -50,14 +48,6 @@ const LLColor4 UI_VERTEX_COLOR(1.f, 1.f, 1.f, 1.f);
 //
 // Functions
 //
-
-BOOL ui_point_in_rect(S32 x, S32 y, S32 left, S32 top, S32 right, S32 bottom)
-{
-    if (x < left || right < x) return FALSE;
-    if (y < bottom || top < y) return FALSE;
-    return TRUE;
-}
-
 
 // Puts GL into 2D drawing mode by turning off lighting, setting to an
 // orthographic projection, etc.
@@ -78,7 +68,7 @@ void gl_state_for_2d(S32 width, S32 height)
 
 void gl_draw_x(const LLRect& rect, const LLColor4& color)
 {
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    gGL.getTextureSlot(0)->unbind();
 
     gGL.color4fv( color.mV );
 
@@ -91,33 +81,33 @@ void gl_draw_x(const LLRect& rect, const LLColor4& color)
 }
 
 
-void gl_rect_2d_offset_local( S32 left, S32 top, S32 right, S32 bottom, const LLColor4 &color, S32 pixel_offset, BOOL filled)
+void gl_rect_2d_offset_local( S32 left, S32 top, S32 right, S32 bottom, const LLColor4 &color, S32 pixel_offset, bool filled)
 {
     gGL.color4fv(color.mV);
     gl_rect_2d_offset_local(left, top, right, bottom, pixel_offset, filled);
 }
 
-void gl_rect_2d_offset_local( S32 left, S32 top, S32 right, S32 bottom, S32 pixel_offset, BOOL filled)
+void gl_rect_2d_offset_local( S32 left, S32 top, S32 right, S32 bottom, S32 pixel_offset, bool filled)
 {
     gGL.pushUIMatrix();
-    left += LLFontGL::sCurOrigin.mX;
-    right += LLFontGL::sCurOrigin.mX;
-    bottom += LLFontGL::sCurOrigin.mY;
-    top += LLFontGL::sCurOrigin.mY;
+    // This draws in screen coordinates, so it asks where its own corners land.
+    F32 sx, sy, ex, ey;
+    LLRender2D::toScreen((F32)left, (F32)bottom, sx, sy);
+    LLRender2D::toScreen((F32)right, (F32)top, ex, ey);
 
     gGL.loadUIIdentity();
-    gl_rect_2d(llfloor((F32)left * LLRender::sUIGLScaleFactor.mV[VX]) - pixel_offset,
-                llfloor((F32)top * LLRender::sUIGLScaleFactor.mV[VY]) + pixel_offset,
-                llfloor((F32)right * LLRender::sUIGLScaleFactor.mV[VX]) + pixel_offset,
-                llfloor((F32)bottom * LLRender::sUIGLScaleFactor.mV[VY]) - pixel_offset,
+    gl_rect_2d(llfloor(sx * LLRender::sUIGLScaleFactor.mV[VX]) - pixel_offset,
+                llfloor(ey * LLRender::sUIGLScaleFactor.mV[VY]) + pixel_offset,
+                llfloor(ex * LLRender::sUIGLScaleFactor.mV[VX]) + pixel_offset,
+                llfloor(sy * LLRender::sUIGLScaleFactor.mV[VY]) - pixel_offset,
                 filled);
     gGL.popUIMatrix();
 }
 
 
-void gl_rect_2d(S32 left, S32 top, S32 right, S32 bottom, BOOL filled )
+void gl_rect_2d(S32 left, S32 top, S32 right, S32 bottom, bool filled )
 {
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    gGL.getTextureSlot(0)->unbind();
 
     // Counterclockwise quad will face the viewer
     if( filled )
@@ -125,34 +115,59 @@ void gl_rect_2d(S32 left, S32 top, S32 right, S32 bottom, BOOL filled )
         gGL.begin( LLRender::TRIANGLES );
             gGL.vertex2i(left, top);
             gGL.vertex2i(left, bottom);
-            gGL.vertex2i(right, top);
-            gGL.vertex2i(right, top);
-            gGL.vertex2i(left, bottom);
             gGL.vertex2i(right, bottom);
+
+            gGL.vertex2i(left, top);
+            gGL.vertex2i(right, bottom);
+            gGL.vertex2i(right, top);
         gGL.end();
     }
     else
     {
-        top--;
-        right--;
+        // Through the middle of the first screen pixel inside each edge.
+        // A line along the edge of a pixel lands on whichever side of it
+        // the driver picks -- on a Mac the left and right a column left,
+        // so that a rect's left line fell outside it -- where one through
+        // a pixel's middle lands on that pixel. Half a screen pixel is less
+        // than half a unit where the UI is scaled up, and the line stays a
+        // screen pixel thick.
+        const LLVector3 scale = gGL.getUIScale();
+        const F32       in_x  = 0.5f / llmax(scale.mV[VX], 0.01f);
+        const F32       in_y  = 0.5f / llmax(scale.mV[VY], 0.01f);
+        const F32       l     = static_cast<F32>(left) + in_x;
+        const F32       r     = static_cast<F32>(right) - in_x;
+        const F32       b     = static_cast<F32>(bottom) + in_y;
+        const F32       t     = static_cast<F32>(top) - in_y;
         gGL.begin( LLRender::LINE_STRIP );
-            gGL.vertex2i(left, top);
-            gGL.vertex2i(left, bottom);
-            gGL.vertex2i(right, bottom);
-            gGL.vertex2i(right, top);
-            gGL.vertex2i(left, top);
+            gGL.vertex2f(l, t);
+            gGL.vertex2f(l, b);
+            gGL.vertex2f(r, b);
+            gGL.vertex2f(r, t);
+            gGL.vertex2f(l, t);
         gGL.end();
     }
 }
 
-void gl_rect_2d(S32 left, S32 top, S32 right, S32 bottom, const LLColor4 &color, BOOL filled )
+void gl_rect_2d(S32 left, S32 top, S32 right, S32 bottom, const LLColor4 &color, bool filled )
 {
     gGL.color4fv( color.mV );
     gl_rect_2d( left, top, right, bottom, filled );
 }
 
 
-void gl_rect_2d( const LLRect& rect, const LLColor4& color, BOOL filled )
+void gl_rect_2d_in_batch(S32 left, S32 top, S32 right, S32 bottom, const LLColor4& color)
+{
+    gGL.color4fv(color.mV);
+    gGL.vertex2i(left, top);
+    gGL.vertex2i(left, bottom);
+    gGL.vertex2i(right, bottom);
+
+    gGL.vertex2i(left, top);
+    gGL.vertex2i(right, bottom);
+    gGL.vertex2i(right, top);
+}
+
+void gl_rect_2d( const LLRect& rect, const LLColor4& color, bool filled )
 {
     gGL.color4fv( color.mV );
     gl_rect_2d( rect.mLeft, rect.mTop, rect.mRight, rect.mBottom, filled );
@@ -164,7 +179,7 @@ void gl_rect_2d( const LLRect& rect, const LLColor4& color, BOOL filled )
 void gl_drop_shadow(S32 left, S32 top, S32 right, S32 bottom, const LLColor4 &start_color, S32 lines)
 {
     stop_glerror();
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    gGL.getTextureSlot(0)->unbind();
 
     // HACK: Overlap with the rectangle by a single pixel.
     right--;
@@ -178,57 +193,66 @@ void gl_drop_shadow(S32 left, S32 top, S32 right, S32 bottom, const LLColor4 &st
 
     // Right edge, CCW faces screen
     gGL.color4fv(start_color.mV);
-    gGL.vertex2i(right,         top - lines);
-    gGL.vertex2i(right,         bottom);
+    gGL.vertex2i(right, top - lines);
+    gGL.vertex2i(right, bottom);
     gGL.color4fv(end_color.mV);
     gGL.vertex2i(right + lines, bottom);
+    gGL.color4fv(start_color.mV);
+    gGL.vertex2i(right, top - lines);
+    gGL.color4fv(end_color.mV);
     gGL.vertex2i(right + lines, bottom);
     gGL.vertex2i(right + lines, top - lines);
-    gGL.color4fv(start_color.mV);
-    gGL.vertex2i(right,         top - lines);
 
     // Bottom edge, CCW faces screen
-    gGL.vertex2i(left + lines,  bottom);
-    gGL.color4fv(end_color.mV);
-    gGL.vertex2i(left + lines,  bottom - lines);
-    gGL.vertex2i(right,         bottom - lines);
-    gGL.vertex2i(right,         bottom - lines);
     gGL.color4fv(start_color.mV);
-    gGL.vertex2i(right,         bottom);
-    gGL.vertex2i(left + lines,  bottom);
+    gGL.vertex2i(right, bottom);
+    gGL.vertex2i(left + lines, bottom);
+    gGL.color4fv(end_color.mV);
+    gGL.vertex2i(left + lines, bottom - lines);
+    gGL.color4fv(start_color.mV);
+    gGL.vertex2i(right, bottom);
+    gGL.color4fv(end_color.mV);
+    gGL.vertex2i(left + lines, bottom - lines);
+    gGL.vertex2i(right, bottom - lines);
 
     // bottom left Corner
     gGL.color4fv(start_color.mV);
-    gGL.vertex2i(left + lines,  bottom);
+    gGL.vertex2i(left + lines, bottom);
     gGL.color4fv(end_color.mV);
-    gGL.vertex2i(left,          bottom);
-    gGL.vertex2i(left + lines,  bottom - lines);
-    gGL.vertex2i(left + lines,  bottom - lines);
-    gGL.vertex2i(left,          bottom);
+    gGL.vertex2i(left, bottom);
     // make the bottom left corner not sharp
-    gGL.vertex2i(left + 1,      bottom - lines + 1);
+    gGL.vertex2i(left + 1, bottom - lines + 1);
+    gGL.color4fv(start_color.mV);
+    gGL.vertex2i(left + lines, bottom);
+    gGL.color4fv(end_color.mV);
+    gGL.vertex2i(left + 1, bottom - lines + 1);
+    gGL.vertex2i(left + lines, bottom - lines);
 
     // bottom right corner
     gGL.color4fv(start_color.mV);
-    gGL.vertex2i(right,             bottom);
+    gGL.vertex2i(right, bottom);
     gGL.color4fv(end_color.mV);
-    gGL.vertex2i(right,             bottom - lines);
-    gGL.vertex2i(right + lines,     bottom);
-    gGL.vertex2i(right + lines,     bottom);
-    gGL.vertex2i(right,             bottom - lines);
+    gGL.vertex2i(right, bottom - lines);
     // make the rightmost corner not sharp
     gGL.vertex2i(right + lines - 1, bottom - lines + 1);
+    gGL.color4fv(start_color.mV);
+    gGL.vertex2i(right, bottom);
+    gGL.color4fv(end_color.mV);
+    gGL.vertex2i(right + lines - 1, bottom - lines + 1);
+    gGL.vertex2i(right + lines, bottom);
 
     // top right corner
     gGL.color4fv(start_color.mV);
-    gGL.vertex2i(right,             top - lines);
+    gGL.vertex2i(right, top - lines);
     gGL.color4fv(end_color.mV);
-    gGL.vertex2i(right + lines,     top - lines);
-    gGL.vertex2i(right,             top);
-    gGL.vertex2i(right,             top);
-    gGL.vertex2i(right + lines,     top - lines);
+    gGL.vertex2i(right + lines, top - lines);
     // make the corner not sharp
-    gGL.vertex2i(right + lines - 1, top - 1 );
+    gGL.vertex2i(right + lines - 1, top - 1);
+    gGL.color4fv(start_color.mV);
+    gGL.vertex2i(right, top - lines);
+    gGL.color4fv(end_color.mV);
+    gGL.vertex2i(right + lines - 1, top - 1);
+    gGL.vertex2i(right, top);
 
     gGL.end();
     stop_glerror();
@@ -236,7 +260,7 @@ void gl_drop_shadow(S32 left, S32 top, S32 right, S32 bottom, const LLColor4 &st
 
 void gl_line_2d(S32 x1, S32 y1, S32 x2, S32 y2 )
 {
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    gGL.getTextureSlot(0)->unbind();
 
     gGL.begin(LLRender::LINES);
         gGL.vertex2i(x1, y1);
@@ -246,7 +270,7 @@ void gl_line_2d(S32 x1, S32 y1, S32 x2, S32 y2 )
 
 void gl_line_2d(S32 x1, S32 y1, S32 x2, S32 y2, const LLColor4 &color )
 {
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    gGL.getTextureSlot(0)->unbind();
 
     gGL.color4fv( color.mV );
 
@@ -256,9 +280,170 @@ void gl_line_2d(S32 x1, S32 y1, S32 x2, S32 y2, const LLColor4 &color )
     gGL.end();
 }
 
-void gl_triangle_2d(S32 x1, S32 y1, S32 x2, S32 y2, S32 x3, S32 y3, const LLColor4& color, BOOL filled)
+void gl_polyline_2d(const std::vector<LLVector2>& points, const LLColor4& color, F32 width, bool closed)
 {
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    if (points.size() < 2)
+    {
+        return;
+    }
+    gGL.getTextureSlot(0)->unbind();
+
+    // TRIANGLES rather than a strip: LLRender auto-flushes this mode on a
+    // multiple of three, so a long polyline cannot overrun the immediate-mode
+    // vertex buffer and lose its tail the way an unsplittable strip would.
+    gGL.begin(LLRender::TRIANGLES);
+    gl_polyline_2d_in_batch(points.data(), points.size(), color, width, closed);
+    gGL.end();
+    gGL.flush();
+}
+
+void gl_polyline_2d_in_batch(const LLVector2* points, size_t count, const LLColor4& color, F32 width, bool closed)
+{
+    if (count < 2)
+    {
+        return;
+    }
+
+    const F32 half = llmax(width, 0.1f) * 0.5f;
+    // One pixel of falloff either side. Wider reads as a blurred line rather
+    // than a smooth one; narrower leaves the stair steps visible.
+    constexpr F32 FEATHER = 1.0f;
+    // A mitre grows as 1/cos(theta/2), so a hairpin would send the corner off
+    // the widget. Past this the join is simply blunted; on a curve sampled
+    // densely enough to be smooth the clamp never engages.
+    constexpr F32 MITRE_LIMIT = 4.0f;
+
+    const size_t segments = closed ? count : count - 1;
+
+    // A vertex's mitre normal, so consecutive segments share their corner
+    // vertices exactly and the ribbon has no notches at the joins: worked
+    // out for each segment it ends, which keeps nothing to allocate.
+    const auto normal_at = [&](size_t i) {
+        const bool has_prev = closed || i > 0;
+        const bool has_next = closed || i + 1 < count;
+
+        LLVector2 n_prev(0.f, 0.f);
+        LLVector2 n_next(0.f, 0.f);
+
+        if (has_prev)
+        {
+            const LLVector2& p = points[(i + count - 1) % count];
+            LLVector2 d = points[i] - p;
+            if (d.lengthSquared() > 0.f)
+            {
+                d.normalize();
+                n_prev.set(-d.mV[VY], d.mV[VX]);
+            }
+        }
+        if (has_next)
+        {
+            LLVector2 d = points[(i + 1) % count] - points[i];
+            if (d.lengthSquared() > 0.f)
+            {
+                d.normalize();
+                n_next.set(-d.mV[VY], d.mV[VX]);
+            }
+        }
+
+        LLVector2 n = n_prev + n_next;
+        if (n.lengthSquared() <= 0.f)
+        {
+            // An end point (one neighbour) or a doubled-back segment; fall
+            // back to whichever side actually has a direction.
+            n = has_next ? n_next : n_prev;
+        }
+        if (n.lengthSquared() <= 0.f)
+        {
+            return LLVector2(0.f, 0.f);
+        }
+        n.normalize();
+
+        // Lengthen the mitre so the ribbon keeps a constant apparent width
+        // through the turn rather than pinching.
+        const LLVector2& reference = (n_next.lengthSquared() > 0.f) ? n_next : n_prev;
+        const F32 cos_half = n * reference;
+        const F32 scale = (cos_half > 1.f / MITRE_LIMIT) ? (1.f / cos_half) : MITRE_LIMIT;
+        return n * scale;
+    };
+
+    const LLColor4 edge(color.mV[VRED], color.mV[VGREEN], color.mV[VBLUE], 0.f);
+
+    for (size_t s = 0; s < segments; ++s)
+    {
+        const size_t i0 = s;
+        const size_t i1 = (s + 1) % count;
+        const LLVector2& p0 = points[i0];
+        const LLVector2& p1 = points[i1];
+        if ((p1 - p0).lengthSquared() <= 0.f)
+        {
+            continue;
+        }
+        const LLVector2 n0 = normal_at(i0);
+        const LLVector2 n1 = normal_at(i1);
+
+        // Three bands per segment: the opaque core, and a fading skirt on
+        // each side. The skirts are what actually anti-alias the edge.
+        const F32 offsets[4] = { -(half + FEATHER), -half, half, half + FEATHER };
+        const LLColor4* colors[4] = { &edge, &color, &color, &edge };
+
+        for (S32 band = 0; band < 3; ++band)
+        {
+            const LLVector2 a0 = p0 + n0 * offsets[band];
+            const LLVector2 a1 = p1 + n1 * offsets[band];
+            const LLVector2 b0 = p0 + n0 * offsets[band + 1];
+            const LLVector2 b1 = p1 + n1 * offsets[band + 1];
+            const LLColor4& ca = *colors[band];
+            const LLColor4& cb = *colors[band + 1];
+
+            gGL.color4fv(ca.mV); gGL.vertex2f(a0.mV[VX], a0.mV[VY]);
+            gGL.color4fv(ca.mV); gGL.vertex2f(a1.mV[VX], a1.mV[VY]);
+            gGL.color4fv(cb.mV); gGL.vertex2f(b1.mV[VX], b1.mV[VY]);
+
+            gGL.color4fv(ca.mV); gGL.vertex2f(a0.mV[VX], a0.mV[VY]);
+            gGL.color4fv(cb.mV); gGL.vertex2f(b1.mV[VX], b1.mV[VY]);
+            gGL.color4fv(cb.mV); gGL.vertex2f(b0.mV[VX], b0.mV[VY]);
+        }
+    }
+}
+
+void gl_polyfill_2d(const std::vector<LLVector2>& points, F32 baseline_y, const LLColor4& color)
+{
+    const size_t count = points.size();
+    if (count < 2)
+    {
+        return;
+    }
+
+    gGL.getTextureSlot(0)->unbind();
+
+    // TRIANGLES, not a strip, for the reason gl_polyline_2d gives: LLRender
+    // auto-flushes this mode on a multiple of three, so a densely sampled curve
+    // cannot overrun the immediate-mode buffer and lose its tail.
+    gGL.begin(LLRender::TRIANGLES);
+    gGL.color4fv(color.mV);
+    for (size_t i = 0; i + 1 < count; ++i)
+    {
+        const LLVector2& p0 = points[i];
+        const LLVector2& p1 = points[i + 1];
+
+        // Degenerate where the curve touches the baseline, which is the common
+        // case for a weight band outside its range. Harmless, and cheaper to
+        // emit than to test for.
+        gGL.vertex2f(p0.mV[VX], baseline_y);
+        gGL.vertex2f(p1.mV[VX], baseline_y);
+        gGL.vertex2f(p1.mV[VX], p1.mV[VY]);
+
+        gGL.vertex2f(p0.mV[VX], baseline_y);
+        gGL.vertex2f(p1.mV[VX], p1.mV[VY]);
+        gGL.vertex2f(p0.mV[VX], p0.mV[VY]);
+    }
+    gGL.end();
+    gGL.flush();
+}
+
+void gl_triangle_2d(S32 x1, S32 y1, S32 x2, S32 y2, S32 x3, S32 y3, const LLColor4& color, bool filled)
+{
+    gGL.getTextureSlot(0)->unbind();
 
     gGL.color4fv(color.mV);
 
@@ -275,40 +460,6 @@ void gl_triangle_2d(S32 x1, S32 y1, S32 x2, S32 y2, S32 x3, S32 y3, const LLColo
     gGL.vertex2i(x3, y3);
     gGL.end();
 }
-
-void gl_corners_2d(S32 left, S32 top, S32 right, S32 bottom, S32 length, F32 max_frac)
-{
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-
-    length = llmin((S32)(max_frac*(right - left)), length);
-    length = llmin((S32)(max_frac*(top - bottom)), length);
-    gGL.begin(LLRender::LINES);
-    gGL.vertex2i(left, top);
-    gGL.vertex2i(left + length, top);
-
-    gGL.vertex2i(left, top);
-    gGL.vertex2i(left, top - length);
-
-    gGL.vertex2i(left, bottom);
-    gGL.vertex2i(left + length, bottom);
-
-    gGL.vertex2i(left, bottom);
-    gGL.vertex2i(left, bottom + length);
-
-    gGL.vertex2i(right, top);
-    gGL.vertex2i(right - length, top);
-
-    gGL.vertex2i(right, top);
-    gGL.vertex2i(right, top - length);
-
-    gGL.vertex2i(right, bottom);
-    gGL.vertex2i(right - length, bottom);
-
-    gGL.vertex2i(right, bottom);
-    gGL.vertex2i(right, bottom + length);
-    gGL.end();
-}
-
 
 void gl_draw_image( S32 x, S32 y, LLTexture* image, const LLColor4& color, const LLRectf& uv_rect )
 {
@@ -335,7 +486,7 @@ void gl_draw_scaled_image(S32 x, S32 y, S32 width, S32 height, LLTexture* image,
     gl_draw_scaled_rotated_image( x, y, width, height, 0.f, image, color, uv_rect );
 }
 
-void gl_draw_scaled_image_with_border(S32 x, S32 y, S32 border_width, S32 border_height, S32 width, S32 height, LLTexture* image, const LLColor4& color, BOOL solid_color, const LLRectf& uv_rect, bool scale_inner)
+void gl_draw_scaled_image_with_border(S32 x, S32 y, S32 border_width, S32 border_height, S32 width, S32 height, LLTexture* image, const LLColor4& color, bool solid_color, const LLRectf& uv_rect, bool scale_inner)
 {
     if (NULL == image)
     {
@@ -351,7 +502,7 @@ void gl_draw_scaled_image_with_border(S32 x, S32 y, S32 border_width, S32 border
     gl_draw_scaled_image_with_border(x, y, width, height, image, color, solid_color, uv_rect, scale_rect, scale_inner);
 }
 
-void gl_draw_scaled_image_with_border(S32 x, S32 y, S32 width, S32 height, LLTexture* image, const LLColor4& color, BOOL solid_color, const LLRectf& uv_outer_rect, const LLRectf& center_rect, bool scale_inner)
+void gl_draw_scaled_image_with_border(S32 x, S32 y, S32 width, S32 height, LLTexture* image, const LLColor4& color, bool solid_color, const LLRectf& uv_outer_rect, const LLRectf& center_rect, bool scale_inner)
 {
     stop_glerror();
 
@@ -377,7 +528,7 @@ void gl_draw_scaled_image_with_border(S32 x, S32 y, S32 width, S32 height, LLTex
     {
         // add in offset of current image to current UI translation
         const LLVector3 ui_scale = gGL.getUIScale();
-        const LLVector3 ui_translation = (gGL.getUITranslation() + LLVector3(x, y, 0.f)).scaledVec(ui_scale);
+        const LLVector3 ui_translation = (gGL.getUITranslation() + LLVector3((F32)x, (F32)y, 0.f)).scaledVec(ui_scale);
 
         F32 uv_width = uv_outer_rect.getWidth();
         F32 uv_height = uv_outer_rect.getHeight();
@@ -388,8 +539,8 @@ void gl_draw_scaled_image_with_border(S32 x, S32 y, S32 width, S32 height, LLTex
                                 uv_outer_rect.mLeft + (center_rect.mRight * uv_width),
                                 uv_outer_rect.mBottom + (center_rect.mBottom * uv_height));
 
-        F32 image_width = image->getWidth(0);
-        F32 image_height = image->getHeight(0);
+        F32 image_width = (F32)image->getWidth(0);
+        F32 image_height = (F32)image->getHeight(0);
 
         S32 image_natural_width = ll_round(image_width * uv_width);
         S32 image_natural_height = ll_round(image_height * uv_height);
@@ -413,8 +564,8 @@ void gl_draw_scaled_image_with_border(S32 x, S32 y, S32 width, S32 height, LLTex
 
             const F32 border_shrink_scale = 1.f - llmax(shrink_width_ratio, shrink_height_ratio);
             draw_center_rect.mLeft *= border_shrink_scale;
-            draw_center_rect.mTop = ll_lerp((F32)height, (F32)draw_center_rect.mTop, border_shrink_scale);
-            draw_center_rect.mRight = ll_lerp((F32)width, (F32)draw_center_rect.mRight, border_shrink_scale);
+            draw_center_rect.mTop = lerp((F32)height, (F32)draw_center_rect.mTop, border_shrink_scale);
+            draw_center_rect.mRight = lerp((F32)width, (F32)draw_center_rect.mRight, border_shrink_scale);
             draw_center_rect.mBottom *= border_shrink_scale;
         }
         else
@@ -426,151 +577,265 @@ void gl_draw_scaled_image_with_border(S32 x, S32 y, S32 width, S32 height, LLTex
             draw_center_rect.setCenterAndSize(uv_center_rect.getCenterX() * width, uv_center_rect.getCenterY() * height, scaled_width, scaled_height);
         }
 
-        draw_center_rect.mLeft   = ll_round(ui_translation.mV[VX] + (F32)draw_center_rect.mLeft * ui_scale.mV[VX]);
-        draw_center_rect.mTop    = ll_round(ui_translation.mV[VY] + (F32)draw_center_rect.mTop * ui_scale.mV[VY]);
-        draw_center_rect.mRight  = ll_round(ui_translation.mV[VX] + (F32)draw_center_rect.mRight * ui_scale.mV[VX]);
-        draw_center_rect.mBottom = ll_round(ui_translation.mV[VY] + (F32)draw_center_rect.mBottom * ui_scale.mV[VY]);
+        draw_center_rect.mLeft   = (F32)ll_round(ui_translation.mV[VX] + (F32)draw_center_rect.mLeft * ui_scale.mV[VX]);
+        draw_center_rect.mTop    = (F32)ll_round(ui_translation.mV[VY] + (F32)draw_center_rect.mTop * ui_scale.mV[VY]);
+        draw_center_rect.mRight  = (F32)ll_round(ui_translation.mV[VX] + (F32)draw_center_rect.mRight * ui_scale.mV[VX]);
+        draw_center_rect.mBottom = (F32)ll_round(ui_translation.mV[VY] + (F32)draw_center_rect.mBottom * ui_scale.mV[VY]);
 
         LLRectf draw_outer_rect(ui_translation.mV[VX],
                                 ui_translation.mV[VY] + height * ui_scale.mV[VY],
                                 ui_translation.mV[VX] + width * ui_scale.mV[VX],
                                 ui_translation.mV[VY]);
 
-        LLGLSUIDefault gls_ui;
-
-        gGL.getTexUnit(0)->bind(image, true);
+        // Clamp, not the repeat these inherited from LLImageGL's defaults. UI art is atlased
+        // and drawn as 2D quads: a fetch past the edge belongs to a neighbouring sprite, so
+        // repeat bleeds it in. Skin images are MIPMAP_NO, so bilinear and anisotropic resolve
+        // to the same GL_LINEAR here -- the anisotropy was doing nothing on an unmipmapped quad.
+        gGL.getTextureSlot(0)->bindSampled(image, ALSamplers::BilinearClamp);
 
         gGL.color4fv(color.mV);
 
-        const S32 NUM_VERTICES = (2 + 2 * 3) * 3 + 4;
-        LLVector2 uv[NUM_VERTICES];
-        LLVector4a pos[NUM_VERTICES];
+        constexpr S32 NUM_VERTICES = 9 * 2 * 3; // 9 quads, 2 triangles per quad, 3 vertices per triangle
+        static thread_local LLVector2 uv[NUM_VERTICES];
+        static thread_local LLVector4a pos[NUM_VERTICES];
 
         S32 index = 0;
 
-        gGL.begin(LLRender::TRIANGLE_STRIP);
+        gGL.begin(LLRender::TRIANGLES);
         {
-            // draw top left
-            uv[index] = LLVector2(uv_outer_rect.mLeft, uv_outer_rect.mTop);
-            pos[index].set(draw_outer_rect.mLeft, draw_outer_rect.mTop, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_outer_rect.mLeft, uv_center_rect.mTop);
-            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mTop, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_center_rect.mLeft, uv_outer_rect.mTop);
-            pos[index].set(draw_center_rect.mLeft, draw_outer_rect.mTop, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_center_rect.mLeft, uv_center_rect.mTop);
-            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mTop, 0.f);
-            index++;
-
-            // draw top middle
-            uv[index] = LLVector2(uv_center_rect.mRight, uv_outer_rect.mTop);
-            pos[index].set(draw_center_rect.mRight, draw_outer_rect.mTop, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_center_rect.mRight, uv_center_rect.mTop);
-            pos[index].set(draw_center_rect.mRight, draw_center_rect.mTop, 0.f);
-            index++;
-
-            // draw top right
-            uv[index] = LLVector2(uv_outer_rect.mRight, uv_outer_rect.mTop);
-            pos[index].set(draw_outer_rect.mRight, draw_outer_rect.mTop, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_outer_rect.mRight, uv_center_rect.mTop);
-            pos[index].set(draw_outer_rect.mRight, draw_center_rect.mTop, 0.f);
-            index++;
-
-            // draw degenerate
-            uv[index] = LLVector2(uv_outer_rect.mRight, uv_center_rect.mTop);
-            pos[index].set(draw_outer_rect.mRight, draw_center_rect.mTop, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_outer_rect.mLeft, uv_center_rect.mTop);
-            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mTop, 0.f);
-            index++;
-
-            // draw left
-            uv[index] = LLVector2(uv_outer_rect.mLeft, uv_center_rect.mTop);
-            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mTop, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_outer_rect.mLeft, uv_center_rect.mBottom);
-            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mBottom, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_center_rect.mLeft, uv_center_rect.mTop);
-            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mTop, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_center_rect.mLeft, uv_center_rect.mBottom);
-            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mBottom, 0.f);
-            index++;
-
-            // draw middle
-            uv[index] = LLVector2(uv_center_rect.mRight, uv_center_rect.mTop);
-            pos[index].set(draw_center_rect.mRight, draw_center_rect.mTop, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_center_rect.mRight, uv_center_rect.mBottom);
-            pos[index].set(draw_center_rect.mRight, draw_center_rect.mBottom, 0.f);
-            index++;
-
-            // draw right
-            uv[index] = LLVector2(uv_outer_rect.mRight, uv_center_rect.mTop);
-            pos[index].set(draw_outer_rect.mRight, draw_center_rect.mTop, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_outer_rect.mRight, uv_center_rect.mBottom);
-            pos[index].set(draw_outer_rect.mRight, draw_center_rect.mBottom, 0.f);
-            index++;
-
-            // draw degenerate
-            uv[index] = LLVector2(uv_outer_rect.mRight, uv_center_rect.mBottom);
-            pos[index].set(draw_outer_rect.mRight, draw_center_rect.mBottom, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_outer_rect.mLeft, uv_center_rect.mBottom);
-            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mBottom, 0.f);
-            index++;
-
-            // draw bottom left
-            uv[index] = LLVector2(uv_outer_rect.mLeft, uv_center_rect.mBottom);
-            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mBottom, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_outer_rect.mLeft, uv_outer_rect.mBottom);
+            // draw bottom left triangles
+            // 1
+            uv[index].set(uv_outer_rect.mLeft, uv_outer_rect.mBottom);
             pos[index].set(draw_outer_rect.mLeft, draw_outer_rect.mBottom, 0.f);
             index++;
 
-            uv[index] = LLVector2(uv_center_rect.mLeft, uv_center_rect.mBottom);
-            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mBottom, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_center_rect.mLeft, uv_outer_rect.mBottom);
+            uv[index].set(uv_center_rect.mLeft, uv_outer_rect.mBottom);
             pos[index].set(draw_center_rect.mLeft, draw_outer_rect.mBottom, 0.f);
             index++;
 
-            // draw bottom middle
-            uv[index] = LLVector2(uv_center_rect.mRight, uv_center_rect.mBottom);
-            pos[index].set(draw_center_rect.mRight, draw_center_rect.mBottom, 0.f);
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mBottom, 0.f);
             index++;
 
-            uv[index] = LLVector2(uv_center_rect.mRight, uv_outer_rect.mBottom);
+            // 2
+            uv[index].set(uv_outer_rect.mLeft, uv_outer_rect.mBottom);
+            pos[index].set(draw_outer_rect.mLeft, draw_outer_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mLeft, uv_center_rect.mBottom);
+            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            // draw bottom middle triangles
+            uv[index].set(uv_center_rect.mLeft, uv_outer_rect.mBottom);
+            pos[index].set(draw_center_rect.mLeft, draw_outer_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mRight, uv_outer_rect.mBottom);
             pos[index].set(draw_center_rect.mRight, draw_outer_rect.mBottom, 0.f);
             index++;
 
-            // draw bottom right
-            uv[index] = LLVector2(uv_outer_rect.mRight, uv_center_rect.mBottom);
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            // 2
+            uv[index].set(uv_center_rect.mLeft, uv_outer_rect.mBottom);
+            pos[index].set(draw_center_rect.mLeft, draw_outer_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            // draw bottom right triangles
+            uv[index].set(uv_center_rect.mRight, uv_outer_rect.mBottom);
+            pos[index].set(draw_center_rect.mRight, draw_outer_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mRight, uv_outer_rect.mBottom);
+            pos[index].set(draw_outer_rect.mRight, draw_outer_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mRight, uv_center_rect.mBottom);
             pos[index].set(draw_outer_rect.mRight, draw_center_rect.mBottom, 0.f);
             index++;
 
-            uv[index] = LLVector2(uv_outer_rect.mRight, uv_outer_rect.mBottom);
-            pos[index].set(draw_outer_rect.mRight, draw_outer_rect.mBottom, 0.f);
+            // 2
+            uv[index].set(uv_center_rect.mRight, uv_outer_rect.mBottom);
+            pos[index].set(draw_center_rect.mRight, draw_outer_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mRight, uv_center_rect.mBottom);
+            pos[index].set(draw_outer_rect.mRight, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            // draw left triangles
+            uv[index].set(uv_outer_rect.mLeft, uv_center_rect.mBottom);
+            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mTop, 0.f);
+            index++;
+
+            // 2
+            uv[index].set(uv_outer_rect.mLeft, uv_center_rect.mBottom);
+            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mLeft, uv_center_rect.mTop);
+            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mTop, 0.f);
+            index++;
+
+            // draw middle triangles
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mTop, 0.f);
+            index++;
+
+            // 2
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mTop, 0.f);
+            index++;
+
+            // draw right triangles
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mRight, uv_center_rect.mBottom);
+            pos[index].set(draw_outer_rect.mRight, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mRight, uv_center_rect.mTop);
+            pos[index].set(draw_outer_rect.mRight, draw_center_rect.mTop, 0.f);
+            index++;
+
+            // 2
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mBottom);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mBottom, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mRight, uv_center_rect.mTop);
+            pos[index].set(draw_outer_rect.mRight, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mTop, 0.f);
+            index++;
+
+            // draw top left triangles
+            uv[index].set(uv_outer_rect.mLeft, uv_center_rect.mTop);
+            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mLeft, uv_outer_rect.mTop);
+            pos[index].set(draw_center_rect.mLeft, draw_outer_rect.mTop, 0.f);
+            index++;
+
+            // 2
+            uv[index].set(uv_outer_rect.mLeft, uv_center_rect.mTop);
+            pos[index].set(draw_outer_rect.mLeft, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mLeft, uv_outer_rect.mTop);
+            pos[index].set(draw_center_rect.mLeft, draw_outer_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mLeft, uv_outer_rect.mTop);
+            pos[index].set(draw_outer_rect.mLeft, draw_outer_rect.mTop, 0.f);
+            index++;
+
+            // draw top middle triangles
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mRight, uv_outer_rect.mTop);
+            pos[index].set(draw_center_rect.mRight, draw_outer_rect.mTop, 0.f);
+            index++;
+
+            // 2
+            uv[index].set(uv_center_rect.mLeft, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mLeft, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mRight, uv_outer_rect.mTop);
+            pos[index].set(draw_center_rect.mRight, draw_outer_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mLeft, uv_outer_rect.mTop);
+            pos[index].set(draw_center_rect.mLeft, draw_outer_rect.mTop, 0.f);
+            index++;
+
+            // draw top right triangles
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mRight, uv_center_rect.mTop);
+            pos[index].set(draw_outer_rect.mRight, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mRight, uv_outer_rect.mTop);
+            pos[index].set(draw_outer_rect.mRight, draw_outer_rect.mTop, 0.f);
+            index++;
+
+            // 2
+            uv[index].set(uv_center_rect.mRight, uv_center_rect.mTop);
+            pos[index].set(draw_center_rect.mRight, draw_center_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_outer_rect.mRight, uv_outer_rect.mTop);
+            pos[index].set(draw_outer_rect.mRight, draw_outer_rect.mTop, 0.f);
+            index++;
+
+            uv[index].set(uv_center_rect.mRight, uv_outer_rect.mTop);
+            pos[index].set(draw_center_rect.mRight, draw_outer_rect.mTop, 0.f);
             index++;
 
             gGL.vertexBatchPreTransformed(pos, uv, NUM_VERTICES);
@@ -584,11 +849,6 @@ void gl_draw_scaled_image_with_border(S32 x, S32 y, S32 width, S32 height, LLTex
     }
 }
 
-void gl_draw_rotated_image(S32 x, S32 y, F32 degrees, LLTexture* image, const LLColor4& color, const LLRectf& uv_rect)
-{
-    gl_draw_scaled_rotated_image( x, y, image->getWidth(0), image->getHeight(0), degrees, image, color, uv_rect );
-}
-
 void gl_draw_scaled_rotated_image(S32 x, S32 y, S32 width, S32 height, F32 degrees, LLTexture* image, const LLColor4& color, const LLRectf& uv_rect, LLRenderTarget* target)
 {
     if (!image && !target)
@@ -597,26 +857,24 @@ void gl_draw_scaled_rotated_image(S32 x, S32 y, S32 width, S32 height, F32 degre
         return;
     }
 
-    LLGLSUIDefault gls_ui;
-
     if(image != NULL)
     {
-        gGL.getTexUnit(0)->bind(image, true);
+        gGL.getTextureSlot(0)->bindSampled(image, ALSamplers::BilinearClamp);
     }
     else
     {
-        gGL.getTexUnit(0)->bind(target);
+        gGL.getTextureSlot(0)->bind(target);
     }
 
     gGL.color4fv(color.mV);
 
     if (degrees == 0.f)
     {
-        const S32 NUM_VERTICES = 4; // 9 quads
-        LLVector2 uv[NUM_VERTICES];
-        LLVector4a pos[NUM_VERTICES];
+        constexpr S32 NUM_VERTICES = 2 * 3;
+        static thread_local LLVector2 uv[NUM_VERTICES +1];
+        static thread_local LLVector4a pos[NUM_VERTICES +1];
 
-        gGL.begin(LLRender::TRIANGLE_STRIP);
+        gGL.begin(LLRender::TRIANGLES);
         {
             LLVector3 ui_scale = gGL.getUIScale();
             LLVector3 ui_translation = gGL.getUITranslation();
@@ -627,19 +885,27 @@ void gl_draw_scaled_rotated_image(S32 x, S32 y, S32 width, S32 height, F32 degre
             S32 scaled_width = ll_round(width * ui_scale.mV[VX]);
             S32 scaled_height = ll_round(height * ui_scale.mV[VY]);
 
-            uv[index] = LLVector2(uv_rect.mLeft, uv_rect.mTop);
-            pos[index].set(ui_translation.mV[VX], ui_translation.mV[VY] + scaled_height, 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_rect.mLeft, uv_rect.mBottom);
-            pos[index].set(ui_translation.mV[VX], ui_translation.mV[VY], 0.f);
-            index++;
-
-            uv[index] = LLVector2(uv_rect.mRight, uv_rect.mTop);
+            uv[index].set(uv_rect.mRight, uv_rect.mTop);
             pos[index].set(ui_translation.mV[VX] + scaled_width, ui_translation.mV[VY] + scaled_height, 0.f);
             index++;
 
-            uv[index] = LLVector2(uv_rect.mRight, uv_rect.mBottom);
+            uv[index].set(uv_rect.mLeft, uv_rect.mTop);
+            pos[index].set(ui_translation.mV[VX], ui_translation.mV[VY] + scaled_height, 0.f);
+            index++;
+
+            uv[index].set(uv_rect.mLeft, uv_rect.mBottom);
+            pos[index].set(ui_translation.mV[VX], ui_translation.mV[VY], 0.f);
+            index++;
+
+            uv[index].set(uv_rect.mRight, uv_rect.mTop);
+            pos[index].set(ui_translation.mV[VX] + scaled_width, ui_translation.mV[VY] + scaled_height, 0.f);
+            index++;
+
+            uv[index].set(uv_rect.mLeft, uv_rect.mBottom);
+            pos[index].set(ui_translation.mV[VX], ui_translation.mV[VY], 0.f);
+            index++;
+
+            uv[index].set(uv_rect.mRight, uv_rect.mBottom);
             pos[index].set(ui_translation.mV[VX] + scaled_width, ui_translation.mV[VY], 0.f);
             index++;
 
@@ -649,46 +915,29 @@ void gl_draw_scaled_rotated_image(S32 x, S32 y, S32 width, S32 height, F32 degre
     }
     else
     {
+        // Turned about the quad's centre. Halved in float, so an odd-sized
+        // image keeps its size and its centre through the turn.
+        const F32 half_w = (F32)width * 0.5f;
+        const F32 half_h = (F32)height * 0.5f;
+        const F32 rad = degrees * DEG_TO_RAD;
+        const F32 c = cosf(rad);
+        const F32 s = sinf(rad);
+        const LLVector2 rt( half_w * c - half_h * s,  half_w * s + half_h * c);
+        const LLVector2 lt(-half_w * c - half_h * s, -half_w * s + half_h * c);
+        const LLVector2 lb(-half_w * c + half_h * s, -half_w * s - half_h * c);
+        const LLVector2 rb( half_w * c + half_h * s,  half_w * s - half_h * c);
+
         gGL.pushUIMatrix();
-        gGL.translateUI((F32)x, (F32)y, 0.f);
-
-        F32 offset_x = F32(width/2);
-        F32 offset_y = F32(height/2);
-
-        gGL.translateUI(offset_x, offset_y, 0.f);
-
-        LLMatrix3 quat(0.f, 0.f, degrees*DEG_TO_RAD);
-
-        if(image != NULL)
+        gGL.translateUI((F32)x + half_w, (F32)y + half_h, 0.f);
+        gGL.begin(LLRender::TRIANGLES);
         {
-            gGL.getTexUnit(0)->bind(image, true);
-        }
-        else
-        {
-            gGL.getTexUnit(0)->bind(target);
-        }
+            gGL.texCoord2f(uv_rect.mRight, uv_rect.mTop);    gGL.vertex2fv(rt.mV);
+            gGL.texCoord2f(uv_rect.mLeft, uv_rect.mTop);     gGL.vertex2fv(lt.mV);
+            gGL.texCoord2f(uv_rect.mLeft, uv_rect.mBottom);  gGL.vertex2fv(lb.mV);
 
-        gGL.color4fv(color.mV);
-
-        gGL.begin(LLRender::TRIANGLE_STRIP);
-        {
-            LLVector3 v;
-
-            v = LLVector3(-offset_x, offset_y, 0.f) * quat;
-            gGL.texCoord2f(uv_rect.mLeft, uv_rect.mTop);
-            gGL.vertex2f(v.mV[0], v.mV[1] );
-
-            v = LLVector3(-offset_x, -offset_y, 0.f) * quat;
-            gGL.texCoord2f(uv_rect.mLeft, uv_rect.mBottom);
-            gGL.vertex2f(v.mV[0], v.mV[1] );
-
-            v = LLVector3(offset_x, offset_y, 0.f) * quat;
-            gGL.texCoord2f(uv_rect.mRight, uv_rect.mTop);
-            gGL.vertex2f(v.mV[0], v.mV[1]);
-
-            v = LLVector3(offset_x, -offset_y, 0.f) * quat;
-            gGL.texCoord2f(uv_rect.mRight, uv_rect.mBottom);
-            gGL.vertex2f(v.mV[0], v.mV[1] );
+            gGL.texCoord2f(uv_rect.mRight, uv_rect.mTop);    gGL.vertex2fv(rt.mV);
+            gGL.texCoord2f(uv_rect.mLeft, uv_rect.mBottom);  gGL.vertex2fv(lb.mV);
+            gGL.texCoord2f(uv_rect.mRight, uv_rect.mBottom); gGL.vertex2fv(rb.mV);
         }
         gGL.end();
         gGL.popUIMatrix();
@@ -699,7 +948,6 @@ void gl_line_3d( const LLVector3& start, const LLVector3& end, const LLColor4& c
 {
     gGL.color4f(color.mV[VRED], color.mV[VGREEN], color.mV[VBLUE], color.mV[VALPHA]);
 
-    gGL.flush();
     gGL.setLineWidth(2.5f);
 
     gGL.begin(LLRender::LINES);
@@ -709,10 +957,10 @@ void gl_line_3d( const LLVector3& start, const LLVector3& end, const LLColor4& c
     }
     gGL.end();
 
-    LLRender2D::setLineWidth(1.f);
+    gGL.setLineWidth(1.f);
 }
 
-void gl_arc_2d(F32 center_x, F32 center_y, F32 radius, S32 steps, BOOL filled, F32 start_angle, F32 end_angle)
+void gl_arc_2d(F32 center_x, F32 center_y, F32 radius, S32 steps, bool filled, F32 start_angle, F32 end_angle)
 {
     if (end_angle < start_angle)
     {
@@ -755,11 +1003,11 @@ void gl_arc_2d(F32 center_x, F32 center_y, F32 radius, S32 steps, BOOL filled, F
     gGL.popUIMatrix();
 }
 
-void gl_circle_2d(F32 center_x, F32 center_y, F32 radius, S32 steps, BOOL filled)
+void gl_circle_2d(F32 center_x, F32 center_y, F32 radius, S32 steps, bool filled)
 {
     gGL.pushUIMatrix();
     {
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+        gGL.getTextureSlot(0)->unbind();
         gGL.translateUI(center_x, center_y, 0.f);
 
         // Inexact, but reasonably fast.
@@ -795,11 +1043,13 @@ void gl_circle_2d(F32 center_x, F32 center_y, F32 radius, S32 steps, BOOL filled
 }
 
 // Renders a ring with sides (tube shape)
-void gl_deep_circle( F32 radius, F32 depth, S32 steps )
+static void gl_deep_circle( F32 radius, F32 depth, S32 steps )
 {
     F32 x = radius;
     F32 y = 0.f;
-    F32 angle_delta = F_TWO_PI / (F32)steps;
+    const F32 angle_delta = F_TWO_PI / (F32)steps;
+    const F32 sin_delta = sinf(angle_delta);
+    const F32 cos_delta = cosf(angle_delta);
     gGL.begin( LLRender::TRIANGLE_STRIP  );
     {
         S32 step = steps + 1; // An extra step to close the circle.
@@ -808,15 +1058,15 @@ void gl_deep_circle( F32 radius, F32 depth, S32 steps )
             gGL.vertex3f( x, y, depth );
             gGL.vertex3f( x, y, 0.f );
 
-            F32 x_new = x * cosf(angle_delta) - y * sinf(angle_delta);
-            y = x * sinf(angle_delta) +  y * cosf(angle_delta);
+            F32 x_new = x * cos_delta - y * sin_delta;
+            y = x * sin_delta +  y * cos_delta;
             x = x_new;
         }
     }
     gGL.end();
 }
 
-void gl_ring( F32 radius, F32 width, const LLColor4& center_color, const LLColor4& side_color, S32 steps, BOOL render_center )
+void gl_ring( F32 radius, F32 width, const LLColor4& center_color, const LLColor4& side_color, S32 steps, bool render_center )
 {
     gGL.pushUIMatrix();
     {
@@ -843,14 +1093,27 @@ void gl_rect_2d_checkerboard(const LLRect& rect, GLfloat alpha)
 {
     //polygon stipple is deprecated, use "Checker" texture
     LLPointer<LLUIImage> img = LLRender2D::getInstance()->getUIImage("Checker");
-    gGL.getTexUnit(0)->bind(img->getImage());
-    gGL.getTexUnit(0)->setTextureAddressMode(LLTexUnit::TAM_WRAP);
-    gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_POINT);
+    // Per-binding: the Checker image is a shared UI texture, so wrap+point must not follow
+    // it to other users. The quad is emitted here rather than through
+    // gl_draw_scaled_image, which binds the texture again with a clamped
+    // bilinear sampler and turns the tiled checks into one smeared cell.
+    gGL.getTextureSlot(0)->bindSampled(img->getImage(), ALSamplers::PointWrap);
 
-    LLColor4 color(1.f, 1.f, 1.f, alpha);
-    LLRectf uv_rect(0, 0, rect.getWidth()/32.f, rect.getHeight()/32.f);
+    const F32 u = rect.getWidth() / 32.f;
+    const F32 v = rect.getHeight() / 32.f;
 
-    gl_draw_scaled_image(rect.mLeft, rect.mBottom, rect.getWidth(), rect.getHeight(), img->getImage(), color, uv_rect);
+    gGL.color4f(1.f, 1.f, 1.f, alpha);
+    gGL.begin(LLRender::TRIANGLES);
+    {
+        gGL.texCoord2f(u, v);   gGL.vertex2i(rect.mRight, rect.mTop);
+        gGL.texCoord2f(0.f, v); gGL.vertex2i(rect.mLeft, rect.mTop);
+        gGL.texCoord2f(0.f, 0.f); gGL.vertex2i(rect.mLeft, rect.mBottom);
+
+        gGL.texCoord2f(u, v);   gGL.vertex2i(rect.mRight, rect.mTop);
+        gGL.texCoord2f(0.f, 0.f); gGL.vertex2i(rect.mLeft, rect.mBottom);
+        gGL.texCoord2f(u, 0.f); gGL.vertex2i(rect.mRight, rect.mBottom);
+    }
+    gGL.end();
 
     gGL.flush();
 }
@@ -869,17 +1132,17 @@ void gl_washer_2d(F32 outer_radius, F32 inner_radius, S32 steps, const LLColor4&
     F32 x2 = inner_radius;
     F32 y2 = 0.f;
 
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    gGL.getTextureSlot(0)->unbind();
 
-    gGL.begin( LLRender::TRIANGLE_STRIP );
+    gGL.begin( LLRender::TRIANGLE_STRIP  );
     {
         steps += 1; // An extra step to close the circle.
         while( steps-- )
         {
-            gGL.color4fv(inner_color.mV);
-            gGL.vertex2f( x2, y2 );
             gGL.color4fv(outer_color.mV);
             gGL.vertex2f( x1, y1 );
+            gGL.color4fv(inner_color.mV);
+            gGL.vertex2f( x2, y2 );
 
             F32 x1_new = x1 * COS_DELTA - y1 * SIN_DELTA;
             y1 = x1 * SIN_DELTA +  y1 * COS_DELTA;
@@ -906,16 +1169,16 @@ void gl_washer_segment_2d(F32 outer_radius, F32 inner_radius, F32 start_radians,
     F32 x2 = inner_radius * cos( start_radians );
     F32 y2 = inner_radius * sin( start_radians );
 
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    gGL.getTextureSlot(0)->unbind();
     gGL.begin( LLRender::TRIANGLE_STRIP  );
     {
         steps += 1; // An extra step to close the circle.
         while( steps-- )
         {
-            gGL.color4fv(inner_color.mV);
-            gGL.vertex2f( x2, y2 );
             gGL.color4fv(outer_color.mV);
             gGL.vertex2f( x1, y1 );
+            gGL.color4fv(inner_color.mV);
+            gGL.vertex2f( x2, y2 );
 
             F32 x1_new = x1 * COS_DELTA - y1 * SIN_DELTA;
             y1 = x1 * SIN_DELTA +  y1 * COS_DELTA;
@@ -929,10 +1192,56 @@ void gl_washer_segment_2d(F32 outer_radius, F32 inner_radius, F32 start_radians,
     gGL.end();
 }
 
+void gl_washer_angular_2d(F32 outer_radius, F32 inner_radius,
+                          const std::vector<LLColor4>& colors, F32 inner_fade)
+{
+    const size_t steps = colors.size();
+    if (steps < 3)
+    {
+        return;
+    }
+
+    gGL.getTextureSlot(0)->unbind();
+
+    // TRIANGLES rather than a strip, for the same reason gl_polyline_2d does:
+    // LLRender auto-flushes this mode on a multiple of three, so a finely
+    // stepped ring cannot overrun the immediate-mode buffer and lose its tail.
+    gGL.begin(LLRender::TRIANGLES);
+    // Step i's leading edge is step i-1's trailing edge, so each edge is
+    // computed once and carried across.
+    F32 c0 = 1.f, s0 = 0.f;
+    LLColor4 in0(colors[0]);  in0.mV[VALPHA] *= inner_fade;
+    for (size_t i = 0; i < steps; ++i)
+    {
+        const size_t j = (i + 1) % steps;
+        const F32 a1 = F_TWO_PI * (F32)j / (F32)steps;
+        const F32 c1 = cosf(a1), s1 = sinf(a1);
+        LLColor4 in1(colors[j]);  in1.mV[VALPHA] *= inner_fade;
+
+        // Outer i -> outer j -> inner j, then outer i -> inner j -> inner i.
+        gGL.color4fv(colors[i].mV); gGL.vertex2f(outer_radius * c0, outer_radius * s0);
+        gGL.color4fv(colors[j].mV); gGL.vertex2f(outer_radius * c1, outer_radius * s1);
+        gGL.color4fv(in1.mV);       gGL.vertex2f(inner_radius * c1, inner_radius * s1);
+
+        gGL.color4fv(colors[i].mV); gGL.vertex2f(outer_radius * c0, outer_radius * s0);
+        gGL.color4fv(in1.mV);       gGL.vertex2f(inner_radius * c1, inner_radius * s1);
+        gGL.color4fv(in0.mV);       gGL.vertex2f(inner_radius * c0, inner_radius * s0);
+
+        c0 = c1;
+        s0 = s1;
+        in0 = in1;
+    }
+    gGL.end();
+    gGL.flush();
+}
+
 void gl_rect_2d_simple_tex( S32 width, S32 height )
 {
-    gGL.begin( LLRender::TRIANGLE_STRIP );
-    {
+    gGL.begin( LLRender::TRIANGLES );
+
+        gGL.texCoord2f(1.f, 1.f);
+        gGL.vertex2i(width, height);
+
         gGL.texCoord2f(0.f, 1.f);
         gGL.vertex2i(0, height);
 
@@ -942,317 +1251,26 @@ void gl_rect_2d_simple_tex( S32 width, S32 height )
         gGL.texCoord2f(1.f, 1.f);
         gGL.vertex2i(width, height);
 
+        gGL.texCoord2f(0.f, 0.f);
+        gGL.vertex2i(0, 0);
+
         gGL.texCoord2f(1.f, 0.f);
         gGL.vertex2i(width, 0);
-    }
+
     gGL.end();
 }
 
 void gl_rect_2d_simple( S32 width, S32 height )
 {
-    gGL.begin(LLRender::TRIANGLES);
-    {
+    gGL.begin( LLRender::TRIANGLES );
+        gGL.vertex2i(width, height);
         gGL.vertex2i(0, height);
         gGL.vertex2i(0, 0);
-        gGL.vertex2i(width, height);
+
         gGL.vertex2i(width, height);
         gGL.vertex2i(0, 0);
         gGL.vertex2i(width, 0);
-    }
     gGL.end();
-}
-
-void gl_segmented_rect_2d_tex(const S32 left,
-                              const S32 top,
-                              const S32 right,
-                              const S32 bottom,
-                              const S32 texture_width,
-                              const S32 texture_height,
-                              const S32 border_size,
-                              const U32 edges)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
-
-    S32 width = llabs(right - left);
-    S32 height = llabs(top - bottom);
-
-    gGL.pushUIMatrix();
-
-    gGL.translateUI((F32)left, (F32)bottom, 0.f);
-    LLVector2 border_uv_scale((F32)border_size / (F32)texture_width, (F32)border_size / (F32)texture_height);
-
-    if (border_uv_scale.mV[VX] > 0.5f)
-    {
-        border_uv_scale *= 0.5f / border_uv_scale.mV[VX];
-    }
-    if (border_uv_scale.mV[VY] > 0.5f)
-    {
-        border_uv_scale *= 0.5f / border_uv_scale.mV[VY];
-    }
-
-    F32 border_scale = llmin((F32)border_size, (F32)width * 0.5f, (F32)height * 0.5f);
-    LLVector2 border_width_left = ((edges & (~(U32)ROUNDED_RECT_RIGHT)) != 0) ? LLVector2(border_scale, 0.f) : LLVector2::zero;
-    LLVector2 border_width_right = ((edges & (~(U32)ROUNDED_RECT_LEFT)) != 0) ? LLVector2(border_scale, 0.f) : LLVector2::zero;
-    LLVector2 border_height_bottom = ((edges & (~(U32)ROUNDED_RECT_TOP)) != 0) ? LLVector2(0.f, border_scale) : LLVector2::zero;
-    LLVector2 border_height_top = ((edges & (~(U32)ROUNDED_RECT_BOTTOM)) != 0) ? LLVector2(0.f, border_scale) : LLVector2::zero;
-    LLVector2 width_vec((F32)width, 0.f);
-    LLVector2 height_vec(0.f, (F32)height);
-
-    gGL.begin(LLRender::TRIANGLE_STRIP);
-    {
-        // draw top left
-        gGL.texCoord2f(0.f, 1.f);
-        gGL.vertex2fv((height_vec).mV);
-
-        gGL.texCoord2f(0.f, 1.f - border_uv_scale.mV[VY]);
-        gGL.vertex2fv((height_vec - border_height_top).mV);
-
-        gGL.texCoord2f(border_uv_scale.mV[VX], 1.f);
-        gGL.vertex2fv((border_width_left + height_vec).mV);
-
-        gGL.texCoord2f(border_uv_scale.mV[VX], 1.f - border_uv_scale.mV[VY]);
-        gGL.vertex2fv((border_width_left + height_vec - border_height_top).mV);
-
-        // draw top middle
-        gGL.texCoord2f(1.f - border_uv_scale.mV[VX], 1.f);
-        gGL.vertex2fv((width_vec - border_width_right + height_vec).mV);
-
-        gGL.texCoord2f(1.f - border_uv_scale.mV[VX], 1.f - border_uv_scale.mV[VY]);
-        gGL.vertex2fv((width_vec - border_width_right + height_vec - border_height_top).mV);
-
-        // draw top right
-        gGL.texCoord2f(1.f, 1.f);
-        gGL.vertex2fv((width_vec + height_vec).mV);
-
-        gGL.texCoord2f(1.f, 1.f - border_uv_scale.mV[VY]);
-        gGL.vertex2fv((width_vec + height_vec - border_height_top).mV);
-    }
-    gGL.end();
-    gGL.begin(LLRender::TRIANGLE_STRIP);
-    {
-        // draw left
-        gGL.texCoord2f(0.f, 1.f - border_uv_scale.mV[VY]);
-        gGL.vertex2fv((height_vec - border_height_top).mV);
-
-        gGL.texCoord2f(0.f, border_uv_scale.mV[VY]);
-        gGL.vertex2fv(border_height_bottom.mV);
-
-        gGL.texCoord2f(border_uv_scale.mV[VX], 1.f - border_uv_scale.mV[VY]);
-        gGL.vertex2fv((border_width_left + height_vec - border_height_top).mV);
-
-        gGL.texCoord2f(border_uv_scale.mV[VX], border_uv_scale.mV[VY]);
-        gGL.vertex2fv((border_width_left + border_height_bottom).mV);
-
-        // draw middle
-        gGL.texCoord2f(1.f - border_uv_scale.mV[VX], 1.f - border_uv_scale.mV[VY]);
-        gGL.vertex2fv((width_vec - border_width_right + height_vec - border_height_top).mV);
-
-        gGL.texCoord2f(1.f - border_uv_scale.mV[VX], border_uv_scale.mV[VY]);
-        gGL.vertex2fv((width_vec - border_width_right + border_height_bottom).mV);
-
-        // draw right
-        gGL.texCoord2f(1.f, 1.f - border_uv_scale.mV[VY]);
-        gGL.vertex2fv((width_vec + height_vec - border_height_top).mV);
-
-        gGL.texCoord2f(1.f, border_uv_scale.mV[VY]);
-        gGL.vertex2fv((width_vec + border_height_bottom).mV);
-
-    }
-    gGL.end();
-    gGL.begin(LLRender::TRIANGLE_STRIP);
-    {
-        // draw bottom left
-        gGL.texCoord2f(0.f, border_uv_scale.mV[VY]);
-        gGL.vertex2fv(border_height_bottom.mV);
-
-        gGL.texCoord2f(0.f, 0.f);
-        gGL.vertex2f(0.f, 0.f);
-
-        gGL.texCoord2f(border_uv_scale.mV[VX], border_uv_scale.mV[VY]);
-        gGL.vertex2fv((border_width_left + border_height_bottom).mV);
-
-        gGL.texCoord2f(border_uv_scale.mV[VX], 0.f);
-        gGL.vertex2fv(border_width_left.mV);
-
-        // draw bottom middle
-        gGL.texCoord2f(1.f - border_uv_scale.mV[VX], border_uv_scale.mV[VY]);
-        gGL.vertex2fv((width_vec - border_width_right + border_height_bottom).mV);
-
-        gGL.texCoord2f(1.f - border_uv_scale.mV[VX], 0.f);
-        gGL.vertex2fv((width_vec - border_width_right).mV);
-
-        // draw bottom right
-        gGL.texCoord2f(1.f, border_uv_scale.mV[VY]);
-        gGL.vertex2fv((width_vec + border_height_bottom).mV);
-
-        gGL.texCoord2f(1.f , 0.f);
-        gGL.vertex2fv(width_vec.mV);
-    }
-    gGL.end();
-
-    gGL.popUIMatrix();
-}
-
-void gl_segmented_rect_2d_fragment_tex(const LLRect& rect,
-    const S32 texture_width,
-    const S32 texture_height,
-    const S32 border_size,
-    const F32 start_fragment,
-    const F32 end_fragment,
-    const U32 edges)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
-    const S32 left = rect.mLeft;
-    const S32 right = rect.mRight;
-    const S32 top = rect.mTop;
-    const S32 bottom = rect.mBottom;
-    S32 width = llabs(right - left);
-    S32 height = llabs(top - bottom);
-
-    gGL.pushUIMatrix();
-
-    gGL.translateUI((F32)left, (F32)bottom, 0.f);
-    LLVector2 border_uv_scale((F32)border_size / (F32)texture_width, (F32)border_size / (F32)texture_height);
-
-    if (border_uv_scale.mV[VX] > 0.5f)
-    {
-        border_uv_scale *= 0.5f / border_uv_scale.mV[VX];
-    }
-    if (border_uv_scale.mV[VY] > 0.5f)
-    {
-        border_uv_scale *= 0.5f / border_uv_scale.mV[VY];
-    }
-
-    F32 border_scale = llmin((F32)border_size, (F32)width * 0.5f, (F32)height * 0.5f);
-    LLVector2 border_width_left = ((edges & (~(U32)ROUNDED_RECT_RIGHT)) != 0) ? LLVector2(border_scale, 0.f) : LLVector2::zero;
-    LLVector2 border_width_right = ((edges & (~(U32)ROUNDED_RECT_LEFT)) != 0) ? LLVector2(border_scale, 0.f) : LLVector2::zero;
-    LLVector2 border_height_bottom = ((edges & (~(U32)ROUNDED_RECT_TOP)) != 0) ? LLVector2(0.f, border_scale) : LLVector2::zero;
-    LLVector2 border_height_top = ((edges & (~(U32)ROUNDED_RECT_BOTTOM)) != 0) ? LLVector2(0.f, border_scale) : LLVector2::zero;
-    LLVector2 width_vec((F32)width, 0.f);
-    LLVector2 height_vec(0.f, (F32)height);
-
-    F32 middle_start = border_scale / (F32)width;
-    F32 middle_end = 1.f - middle_start;
-
-    F32 u_min;
-    F32 u_max;
-    LLVector2 x_min;
-    LLVector2 x_max;
-
-    {
-        if (start_fragment < middle_start)
-        {
-            gGL.begin(LLRender::TRIANGLE_STRIP);
-            u_min = (start_fragment / middle_start)         * border_uv_scale.mV[VX];
-            u_max = llmin(end_fragment / middle_start, 1.f) * border_uv_scale.mV[VX];
-            x_min = (start_fragment / middle_start)         * border_width_left;
-            x_max = llmin(end_fragment / middle_start, 1.f) * border_width_left;
-
-            // draw bottom left
-            gGL.texCoord2f(u_min, 0.f);
-            gGL.vertex2fv(x_min.mV);
-
-            gGL.texCoord2f(border_uv_scale.mV[VX], 0.f);
-            gGL.vertex2fv(x_max.mV);
-
-            gGL.texCoord2f(u_min, border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_min + border_height_bottom).mV);
-
-            gGL.texCoord2f(u_max, border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_max + border_height_bottom).mV);
-
-            // draw left
-            gGL.texCoord2f(u_min, 1.f - border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_min + height_vec - border_height_top).mV);
-
-            gGL.texCoord2f(u_max, 1.f - border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_max + height_vec - border_height_top).mV);
-
-            // draw top left
-            gGL.texCoord2f(u_min, 1.f);
-            gGL.vertex2fv((x_min + height_vec).mV);
-
-            gGL.texCoord2f(u_max, 1.f);
-            gGL.vertex2fv((x_max + height_vec).mV);
-            gGL.end();
-        }
-
-        if (end_fragment > middle_start || start_fragment < middle_end)
-        {
-            gGL.begin(LLRender::TRIANGLE_STRIP);
-            x_min = border_width_left + ((llclamp(start_fragment, middle_start, middle_end) - middle_start)) * width_vec;
-            x_max = border_width_left + ((llclamp(end_fragment, middle_start, middle_end) - middle_start)) * width_vec;
-
-            // draw bottom middle
-            gGL.texCoord2f(border_uv_scale.mV[VX], 0.f);
-            gGL.vertex2fv(x_min.mV);
-
-            gGL.texCoord2f(1.f - border_uv_scale.mV[VX], 0.f);
-            gGL.vertex2fv(x_max.mV);
-
-            gGL.texCoord2f(border_uv_scale.mV[VX], border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_min + border_height_bottom).mV);
-
-            gGL.texCoord2f(1.f - border_uv_scale.mV[VX], border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_max + border_height_bottom).mV);
-
-            // draw middle
-            gGL.texCoord2f(border_uv_scale.mV[VX], 1.f - border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_min + height_vec - border_height_top).mV);
-
-            gGL.texCoord2f(1.f - border_uv_scale.mV[VX], 1.f - border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_max + height_vec - border_height_top).mV);
-
-            // draw top middle
-            gGL.texCoord2f(border_uv_scale.mV[VX], 1.f);
-            gGL.vertex2fv((x_min + height_vec).mV);
-
-            gGL.texCoord2f(1.f - border_uv_scale.mV[VX], 1.f);
-            gGL.vertex2fv((x_max + height_vec).mV);
-
-            gGL.end();
-
-        }
-
-        if (end_fragment > middle_end)
-        {
-            gGL.begin(LLRender::TRIANGLE_STRIP);
-            u_min = 1.f         - ((1.f - llmax(0.f, (start_fragment - middle_end) / middle_start)) * border_uv_scale.mV[VX]);
-            u_max = 1.f         - ((1.f - ((end_fragment - middle_end) / middle_start)) * border_uv_scale.mV[VX]);
-            x_min = width_vec   - ((1.f - llmax(0.f, (start_fragment - middle_end) / middle_start)) * border_width_right);
-            x_max = width_vec   - ((1.f - ((end_fragment - middle_end) / middle_start)) * border_width_right);
-
-            // draw bottom right
-            gGL.texCoord2f(u_min, 0.f);
-            gGL.vertex2fv((x_min).mV);
-
-            gGL.texCoord2f(u_max, 0.f);
-            gGL.vertex2fv(x_max.mV);
-
-            gGL.texCoord2f(u_min, border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_min + border_height_bottom).mV);
-
-            gGL.texCoord2f(u_max, border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_max + border_height_bottom).mV);
-
-            // draw right
-            gGL.texCoord2f(u_min, 1.f - border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_min + height_vec - border_height_top).mV);
-
-            gGL.texCoord2f(u_max, 1.f - border_uv_scale.mV[VY]);
-            gGL.vertex2fv((x_max + height_vec - border_height_top).mV);
-
-            // draw top right
-            gGL.texCoord2f(u_min, 1.f);
-            gGL.vertex2fv((x_min + height_vec).mV);
-
-            gGL.texCoord2f(u_max, 1.f);
-            gGL.vertex2fv((x_max + height_vec).mV);
-            gGL.end();
-        }
-    }
-
-    gGL.popUIMatrix();
 }
 
 void gl_segmented_rect_3d_tex(const LLRectf& clip_rect, const LLRectf& center_uv_rect, const LLRectf& center_draw_rect,
@@ -1260,72 +1278,17 @@ void gl_segmented_rect_3d_tex(const LLRectf& clip_rect, const LLRectf& center_uv
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
-    gGL.begin(LLRender::TRIANGLE_STRIP);
+    gGL.begin(LLRender::TRIANGLES);
     {
-        // draw top left
-        gGL.texCoord2f(clip_rect.mLeft, clip_rect.mTop);
-        gGL.vertex3fv((height_vec).mV);
+        // draw bottom left
+        gGL.texCoord2f(clip_rect.mLeft, clip_rect.mBottom);
+        gGL.vertex3f(0.f, 0.f, 0.f);
 
-        gGL.texCoord2f(clip_rect.mLeft, center_uv_rect.mTop);
-        gGL.vertex3fv((center_draw_rect.mTop * height_vec).mV);
-
-        gGL.texCoord2f(center_uv_rect.mLeft, clip_rect.mTop);
-        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + height_vec).mV);
-
-        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mTop);
-        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mTop * height_vec).mV);
-
-        // draw top middle
-        gGL.texCoord2f(center_uv_rect.mRight, clip_rect.mTop);
-        gGL.vertex3fv((center_draw_rect.mRight * width_vec + height_vec).mV);
-
-        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mTop);
-        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mTop * height_vec).mV);
-
-        // draw top right
-        gGL.texCoord2f(clip_rect.mRight, clip_rect.mTop);
-        gGL.vertex3fv((width_vec + height_vec).mV);
-
-        gGL.texCoord2f(clip_rect.mRight, center_uv_rect.mTop);
-        gGL.vertex3fv((width_vec + center_draw_rect.mTop * height_vec).mV);
-    }
-    gGL.end();
-    gGL.begin(LLRender::TRIANGLE_STRIP);
-    {
-        // draw left
-        gGL.texCoord2f(clip_rect.mLeft, center_uv_rect.mTop);
-        gGL.vertex3fv((center_draw_rect.mTop * height_vec).mV);
-
-        gGL.texCoord2f(clip_rect.mLeft, center_uv_rect.mBottom);
-        gGL.vertex3fv((center_draw_rect.mBottom * height_vec).mV);
-
-        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mTop);
-        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mTop * height_vec).mV);
+        gGL.texCoord2f(center_uv_rect.mLeft, clip_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec).mV);
 
         gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mBottom);
         gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mBottom * height_vec).mV);
-
-        // draw middle
-        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mTop);
-        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mTop * height_vec).mV);
-
-        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mBottom);
-        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mBottom * height_vec).mV);
-
-        // draw right
-        gGL.texCoord2f(clip_rect.mRight, center_uv_rect.mTop);
-        gGL.vertex3fv((width_vec + center_draw_rect.mTop * height_vec).mV);
-
-        gGL.texCoord2f(clip_rect.mRight, center_uv_rect.mBottom);
-        gGL.vertex3fv((width_vec + center_draw_rect.mBottom * height_vec).mV);
-
-    }
-    gGL.end();
-    gGL.begin(LLRender::TRIANGLE_STRIP);
-    {
-        // draw bottom left
-        gGL.texCoord2f(clip_rect.mLeft, center_uv_rect.mBottom);
-        gGL.vertex3fv((center_draw_rect.mBottom * height_vec).mV);
 
         gGL.texCoord2f(clip_rect.mLeft, clip_rect.mBottom);
         gGL.vertex3f(0.f, 0.f, 0.f);
@@ -1333,22 +1296,160 @@ void gl_segmented_rect_3d_tex(const LLRectf& clip_rect, const LLRectf& center_uv
         gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mBottom);
         gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mBottom * height_vec).mV);
 
-        gGL.texCoord2f(center_uv_rect.mLeft, clip_rect.mBottom);
-        gGL.vertex3fv((center_draw_rect.mLeft * width_vec).mV);
+        gGL.texCoord2f(clip_rect.mLeft, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mBottom * height_vec).mV);
 
         // draw bottom middle
-        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mBottom);
-        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mBottom * height_vec).mV);
+        gGL.texCoord2f(center_uv_rect.mLeft, clip_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec).mV);
 
         gGL.texCoord2f(center_uv_rect.mRight, clip_rect.mBottom);
         gGL.vertex3fv((center_draw_rect.mRight * width_vec).mV);
 
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, clip_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mBottom * height_vec).mV);
+
         // draw bottom right
-        gGL.texCoord2f(clip_rect.mRight, center_uv_rect.mBottom);
-        gGL.vertex3fv((width_vec + center_draw_rect.mBottom * height_vec).mV);
+        gGL.texCoord2f(center_uv_rect.mRight, clip_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec).mV);
 
         gGL.texCoord2f(clip_rect.mRight, clip_rect.mBottom);
         gGL.vertex3fv(width_vec.mV);
+
+        gGL.texCoord2f(clip_rect.mRight, center_uv_rect.mBottom);
+        gGL.vertex3fv((width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, clip_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec).mV);
+
+        gGL.texCoord2f(clip_rect.mRight, center_uv_rect.mBottom);
+        gGL.vertex3fv((width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        // draw left
+        gGL.texCoord2f(clip_rect.mLeft, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(clip_rect.mLeft, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(clip_rect.mLeft, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mTop * height_vec).mV);
+
+        // draw middle
+        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        // draw right
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(clip_rect.mRight, center_uv_rect.mBottom);
+        gGL.vertex3fv((width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(clip_rect.mRight, center_uv_rect.mTop);
+        gGL.vertex3fv((width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mBottom);
+        gGL.vertex3fv((center_draw_rect.mRight* width_vec + center_draw_rect.mBottom * height_vec).mV);
+
+        gGL.texCoord2f(clip_rect.mRight, center_uv_rect.mTop);
+        gGL.vertex3fv((width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        // draw top left
+        gGL.texCoord2f(clip_rect.mLeft, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, clip_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + height_vec).mV);
+
+        gGL.texCoord2f(clip_rect.mLeft, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, clip_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + height_vec).mV);
+
+        gGL.texCoord2f(clip_rect.mLeft, clip_rect.mTop);
+        gGL.vertex3fv((height_vec).mV);
+
+        // draw top middle
+        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, clip_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, clip_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mRight* width_vec + height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mLeft, clip_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mLeft * width_vec + height_vec).mV);
+
+        // draw top right
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(clip_rect.mRight, center_uv_rect.mTop);
+        gGL.vertex3fv((width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(clip_rect.mRight, clip_rect.mTop);
+        gGL.vertex3fv((width_vec + height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, center_uv_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mRight* width_vec + center_draw_rect.mTop * height_vec).mV);
+
+        gGL.texCoord2f(clip_rect.mRight, clip_rect.mTop);
+        gGL.vertex3fv((width_vec + height_vec).mV);
+
+        gGL.texCoord2f(center_uv_rect.mRight, clip_rect.mTop);
+        gGL.vertex3fv((center_draw_rect.mRight * width_vec + height_vec).mV);
     }
     gGL.end();
 
@@ -1376,24 +1477,70 @@ LLRender2D::~LLRender2D()
 void LLRender2D::translate(F32 x, F32 y, F32 z)
 {
     gGL.translateUI(x,y,z);
-    LLFontGL::sCurOrigin.mX += (S32) x;
-    LLFontGL::sCurOrigin.mY += (S32) y;
+    LLFontGL::sCurOrigin.mX += x;
+    LLFontGL::sCurOrigin.mY += y;
     LLFontGL::sCurDepth += z;
+}
+
+// static
+// The offset is in unscaled units, because a UI vertex is
+// (local + offset) * scale: a translation under a scale is not scaled here,
+// it is scaled where the transform is used.
+//
+// A nested transform scales about its own origin, the way a matrix stack
+// does: what is under it is drawn larger where it already is. There is one
+// offset for the whole stack and the scale is applied after it, so keeping
+// that origin means dividing the offset that led here by what is being
+// pushed. Without it the scale reaches all the way back to the window's
+// corner and carries the drawing off with it.
+void LLRender2D::scale(F32 x, F32 y)
+{
+    if (x <= 0.f || y <= 0.f)
+    {
+        return;
+    }
+    const F32 was_x = LLFontGL::sCurOrigin.mX;
+    const F32 was_y = LLFontGL::sCurOrigin.mY;
+    gGL.scaleUI(x, y, 1.f);
+    gGL.translateUI(was_x / x - was_x, was_y / y - was_y, 0.f);
+    LLFontGL::sCurOrigin.set(was_x / x, was_y / y);
+    LLFontGL::sCurScaleX *= x;
+    LLFontGL::sCurScaleY *= y;
+}
+
+// static
+void LLRender2D::toScreen(F32 local_x, F32 local_y, F32& x, F32& y)
+{
+    x = (local_x + (F32)LLFontGL::sCurOrigin.mX) * LLFontGL::sCurScaleX;
+    y = (local_y + (F32)LLFontGL::sCurOrigin.mY) * LLFontGL::sCurScaleY;
+}
+
+// static
+LLRect LLRender2D::toScreen(const LLRect& local)
+{
+    F32 left, bottom, right, top;
+    toScreen((F32)local.mLeft, (F32)local.mBottom, left, bottom);
+    toScreen((F32)local.mRight, (F32)local.mTop, right, top);
+    return LLRect(ll_round(left), ll_round(top), ll_round(right), ll_round(bottom));
 }
 
 // static
 void LLRender2D::pushMatrix()
 {
     gGL.pushUIMatrix();
-    LLFontGL::sOriginStack.push_back(std::make_pair(LLFontGL::sCurOrigin, LLFontGL::sCurDepth));
+    LLFontGL::sOriginStack.push_back({ LLFontGL::sCurOrigin, LLFontGL::sCurDepth,
+                                       LLFontGL::sCurScaleX, LLFontGL::sCurScaleY });
 }
 
 // static
 void LLRender2D::popMatrix()
 {
     gGL.popUIMatrix();
-    LLFontGL::sCurOrigin = LLFontGL::sOriginStack.back().first;
-    LLFontGL::sCurDepth = LLFontGL::sOriginStack.back().second;
+    const LLFontGL::UITransform& was = LLFontGL::sOriginStack.back();
+    LLFontGL::sCurOrigin = was.origin;
+    LLFontGL::sCurDepth = was.depth;
+    LLFontGL::sCurScaleX = was.scaleX;
+    LLFontGL::sCurScaleY = was.scaleY;
     LLFontGL::sOriginStack.pop_back();
 }
 
@@ -1404,12 +1551,15 @@ void LLRender2D::loadIdentity()
     LLFontGL::sCurOrigin.mX = 0;
     LLFontGL::sCurOrigin.mY = 0;
     LLFontGL::sCurDepth = 0.f;
+    LLFontGL::sCurScaleX = 1.f;
+    LLFontGL::sCurScaleY = 1.f;
 }
 
 // static
 void LLRender2D::setLineWidth(F32 width)
 {
-    gGL.setLineWidth(width * ll_lerp(LLRender::sUIGLScaleFactor.mV[VX], LLRender::sUIGLScaleFactor.mV[VY], 0.5f));
+    width *= lerp(LLRender::sUIGLScaleFactor.mV[VX], LLRender::sUIGLScaleFactor.mV[VY], 0.5f);
+    gGL.setLineWidth(width);
 }
 
 LLPointer<LLUIImage> LLRender2D::getUIImageByID(const LLUUID& image_id, S32 priority)
@@ -1424,7 +1574,12 @@ LLPointer<LLUIImage> LLRender2D::getUIImageByID(const LLUUID& image_id, S32 prio
     }
 }
 
-LLPointer<LLUIImage> LLRender2D::getUIImage(const std::string& name, S32 priority)
+bool LLRender2D::hasUIImage(std::string_view name) const
+{
+    return !mImageProvider || mImageProvider->hasUIImage(name);
+}
+
+LLPointer<LLUIImage> LLRender2D::getUIImage(std::string_view name, S32 priority)
 {
     if (!name.empty() && mImageProvider)
         return mImageProvider->getUIImage(name, priority);

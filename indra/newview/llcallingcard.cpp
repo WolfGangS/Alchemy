@@ -31,7 +31,6 @@
 #include <algorithm>
 
 #include "indra_constants.h"
-//#include "llcachename.h"
 #include "llstl.h"
 #include "lltimer.h"
 #include "lluuid.h"
@@ -43,6 +42,7 @@
 #include "llinventorymodel.h"
 #include "llnotifications.h"
 #include "llslurl.h"
+#include "llstartup.h"
 #include "llimview.h"
 #include "lltrans.h"
 #include "llviewercontrol.h"
@@ -60,8 +60,7 @@ public:
     LLTrackingData(const LLUUID& avatar_id, const std::string& name);
     bool haveTrackingInfo();
     void setTrackedCoarseLocation(const LLVector3d& global_pos);
-    void agentFound(const LLUUID& prey,
-                    const LLVector3d& estimated_global_pos);
+    void agentFound(const LLVector3d& estimated_global_pos);
 
 public:
     LLUUID mAvatarID;
@@ -94,7 +93,7 @@ LLAvatarTracker::LLAvatarTracker() :
     mTrackingData(NULL),
     mTrackedAgentValid(false),
     mModifyMask(0x0),
-    mIsNotifyObservers(FALSE)
+    mIsNotifyObservers(false)
 {
 }
 
@@ -234,50 +233,111 @@ const LLUUID& LLAvatarTracker::getAvatarID()
     }
 }
 
-S32 LLAvatarTracker::addBuddyList(const LLAvatarTracker::buddy_map_t buds)
+S32 LLAvatarTracker::addBuddyList(const LLAvatarTracker::buddy_map_t& buds)
 {
     using namespace std;
 
     U32 new_buddy_count = 0;
     LLUUID agent_id;
-    for(const auto& itr : buds)
+    for(buddy_map_t::const_iterator itr = buds.begin(); itr != buds.end(); ++itr)
     {
-        agent_id = (itr).first;
+        agent_id = (*itr).first;
         buddy_map_t::const_iterator existing_buddy = mBuddyInfo.find(agent_id);
         if(existing_buddy == mBuddyInfo.end())
         {
             ++new_buddy_count;
-            mBuddyInfo[agent_id] = (itr).second;
+            mBuddyInfo[agent_id] = (*itr).second;
 
             // pre-request name for notifications?
             LLAvatarName av_name;
             LLAvatarNameCache::get(agent_id, &av_name);
 
             addChangedMask(LLFriendObserver::ADD, agent_id);
-#ifdef SHOW_DEBUG
             LL_DEBUGS() << "Added buddy " << agent_id
                     << ", " << (mBuddyInfo[agent_id]->isOnline() ? "Online" : "Offline")
                     << ", TO: " << mBuddyInfo[agent_id]->getRightsGrantedTo()
                     << ", FROM: " << mBuddyInfo[agent_id]->getRightsGrantedFrom()
                     << LL_ENDL;
-#endif
         }
         else
         {
             LLRelationship* e_r = (*existing_buddy).second;
-            LLRelationship* n_r = (itr).second;
+            LLRelationship* n_r = (*itr).second;
             LL_WARNS() << "!! Add buddy for existing buddy: " << agent_id
                     << " [" << (e_r->isOnline() ? "Online" : "Offline") << "->" << (n_r->isOnline() ? "Online" : "Offline")
                     << ", " <<  e_r->getRightsGrantedTo() << "->" << n_r->getRightsGrantedTo()
-                    << ", " <<  e_r->getRightsGrantedTo() << "->" << n_r->getRightsGrantedTo()
+                    << ", " <<  e_r->getRightsGrantedFrom() << "->" << n_r->getRightsGrantedFrom()
                     << "]" << LL_ENDL;
         }
     }
+
+    // The circuit is listened to before the login's list is applied, so notices about friends may have come
+    // first; they apply now to those the list names. From here on a notice about anyone else is about someone who
+    // is not a friend.
+    for (const ALFriendBacklog::Notice& notice : mBacklog.applyList())
+    {
+        applyHeldNotice(notice);
+    }
+
     // do not notify observers here - list can be large so let it be done on idle.
 
     return new_buddy_count;
 }
 
+
+bool LLAvatarTracker::befriend(const LLUUID& id)
+{
+    if (get_ptr_in_map(mBuddyInfo, id))
+    {
+        return false;
+    }
+    //The default for relationship establishment is to have both parties
+    //visible online to each other.
+    mBuddyInfo[id] = new LLRelationship(LLRelationship::GRANT_ONLINE_STATUS, LLRelationship::GRANT_ONLINE_STATUS, false);
+    addChangedMask(LLFriendObserver::ADD, id);
+    return true;
+}
+
+void LLAvatarTracker::applyHeldNotice(const ALFriendBacklog::Notice& notice)
+{
+    if (notice.mKind == ALFriendBacklog::Kind::FORMED)
+    {
+        befriend(notice.mID);
+        return;
+    }
+
+    LLRelationship* buddy = get_ptr_in_map(mBuddyInfo, notice.mID);
+    if (!buddy)
+    {
+        // not a friend after all
+        return;
+    }
+
+    switch (notice.mKind)
+    {
+    case ALFriendBacklog::Kind::ONLINE:
+    case ALFriendBacklog::Kind::OFFLINE:
+        setBuddyOnline(notice.mID, notice.mKind == ALFriendBacklog::Kind::ONLINE);
+        break;
+    case ALFriendBacklog::Kind::TERMINATED:
+        mBuddyInfo.erase(notice.mID);
+        addChangedMask(LLFriendObserver::REMOVE, notice.mID);
+        delete buddy;
+        break;
+    case ALFriendBacklog::Kind::RIGHTS_TO:
+        buddy->setRightsTo(notice.mRights);
+        addChangedMask(LLFriendObserver::POWERS, notice.mID);
+        break;
+    case ALFriendBacklog::Kind::RIGHTS_FROM:
+        buddy->setRightsFrom(notice.mRights);
+        LLViewerObject::markObjectsForUpdate(notice.mID);
+        addChangedMask(LLFriendObserver::POWERS, notice.mID);
+        break;
+    case ALFriendBacklog::Kind::FORMED:
+        // applied above
+        break;
+    }
+}
 
 void LLAvatarTracker::copyBuddyList(buddy_map_t& buddies) const
 {
@@ -332,7 +392,7 @@ void LLAvatarTracker::setBuddyOnline(const LLUUID& id, bool is_online)
         addChangedMask(LLFriendObserver::ONLINE, id);
         LL_DEBUGS() << "Set buddy " << id << (is_online ? " Online" : " Offline") << LL_ENDL;
     }
-    else
+    else if (!mBacklog.hold({ id, is_online ? ALFriendBacklog::Kind::ONLINE : ALFriendBacklog::Kind::OFFLINE }))
     {
         LL_WARNS() << "!! No buddy info found for " << id
                 << ", setting to " << (is_online ? "Online" : "Offline") << LL_ENDL;
@@ -486,14 +546,14 @@ void LLAvatarTracker::idleNotifyObservers()
 
 void LLAvatarTracker::notifyObservers()
 {
-    if (mIsNotifyObservers)
+    if (mIsNotifyObservers || (LLStartUp::getStartupState() <= STATE_INVENTORY_CALLBACKS))
     {
         // Don't allow multiple calls.
         // new masks and ids will be processed later from idle.
         return;
     }
-    LL_PROFILE_ZONE_SCOPED
-    mIsNotifyObservers = TRUE;
+    LL_PROFILE_ZONE_SCOPED;
+    mIsNotifyObservers = true;
 
     observer_list_t observers(mObservers);
     observer_list_t::iterator it = observers.begin();
@@ -510,7 +570,7 @@ void LLAvatarTracker::notifyObservers()
 
     mModifyMask = LLFriendObserver::NONE;
     mChangedBuddyIDs.clear();
-    mIsNotifyObservers = FALSE;
+    mIsNotifyObservers = false;
 }
 
 void LLAvatarTracker::addParticularFriendObserver(const LLUUID& buddy_id, LLFriendObserver* observer)
@@ -591,7 +651,6 @@ void LLAvatarTracker::processAgentFound(LLMessageSystem* msg, void**)
 
     msg->getUUIDFast(_PREHASH_AgentBlock, _PREHASH_Hunter, id);
     msg->getUUIDFast(_PREHASH_AgentBlock, _PREHASH_Prey, id);
-    // *FIX: should make sure prey id matches.
     LLVector3d estimated_global_pos;
     msg->getF64Fast(_PREHASH_LocationBlock, _PREHASH_GlobalX,
                  estimated_global_pos.mdV[VX]);
@@ -604,10 +663,17 @@ void LLAvatarTracker::agentFound(const LLUUID& prey,
                                  const LLVector3d& estimated_global_pos)
 {
     if(!mTrackingData) return;
+    // A reply for anyone else, such as one to a find sent before the tracked
+    // friend changed, says nothing of where the tracked friend is.
+    if (prey != mTrackingData->mAvatarID)
+    {
+        LL_WARNS() << "Found " << prey << " but tracking " << mTrackingData->mAvatarID << LL_ENDL;
+        return;
+    }
     //if we get a valid reply from the server, that means the agent
     //is our friend and mappable, so enable interest list based updates
     LLAvatarTracker::instance().setTrackedAgentValid(true);
-    mTrackingData->agentFound(prey, estimated_global_pos);
+    mTrackingData->agentFound(estimated_global_pos);
 }
 
 //  static
@@ -639,14 +705,22 @@ void LLAvatarTracker::processChange(LLMessageSystem* msg)
             auto buddy_it = mBuddyInfo.find(agent_related);
             if(buddy_it != mBuddyInfo.end())
             {
-
                 buddy_it->second->setRightsTo(new_rights);
+                mChangedBuddyIDs.insert(agent_related);
+            }
+            else
+            {
+                mBacklog.hold({ agent_related, ALFriendBacklog::Kind::RIGHTS_TO, new_rights });
             }
         }
         else
         {
             auto buddy_it = mBuddyInfo.find(agent_id);
-            if(mBuddyInfo.find(agent_id) != mBuddyInfo.end())
+            if (buddy_it == mBuddyInfo.end())
+            {
+                mBacklog.hold({ agent_id, ALFriendBacklog::Kind::RIGHTS_FROM, new_rights });
+            }
+            else
             {
                 S32 change = buddy_it->second->getRightsGrantedFrom() ^ new_rights;
                 if (change && !gAgent.isDoNotDisturb())
@@ -664,6 +738,8 @@ void LLAvatarTracker::processChange(LLMessageSystem* msg)
                             ? "GrantedMapRights" : "RevokedMapRights", args, payload);
                     }
                 }
+                // update modify permissions flags for affected objects
+                LLViewerObject::markObjectsForUpdate(agent_id);
                 buddy_it->second->setRightsFrom(new_rights);
             }
         }
@@ -681,9 +757,9 @@ void LLAvatarTracker::processChangeUserRights(LLMessageSystem* msg, void**)
 
 void LLAvatarTracker::processNotify(LLMessageSystem* msg, bool online)
 {
-    LL_PROFILE_ZONE_SCOPED
+    LL_PROFILE_ZONE_SCOPED;
     S32 count = msg->getNumberOfBlocksFast(_PREHASH_AgentBlock);
-    BOOL chat_notify = gSavedSettings.getBOOL("ChatOnlineNotification");
+    bool chat_notify = gSavedSettings.getBOOL("ChatOnlineNotification");
 
     LL_DEBUGS() << "Received " << count << " online notifications **** " << LL_ENDL;
     if(count > 0)
@@ -705,13 +781,17 @@ void LLAvatarTracker::processNotify(LLMessageSystem* msg, bool online)
             {
                 setBuddyOnline(agent_id,online);
             }
+            else if (mBacklog.hold({ agent_id, online ? ALFriendBacklog::Kind::ONLINE : ALFriendBacklog::Kind::OFFLINE }))
+            {
+                LL_DEBUGS() << "Holding an online notification for " << agent_id << ", who is "
+                    << (online ? "ONLINE" : "OFFLINE") << ", until the friends list is applied" << LL_ENDL;
+            }
             else
             {
-                LL_WARNS() << "Received online notification for unknown buddy: "
-                    << agent_id << " is " << (online ? "ONLINE" : "OFFLINE") << LL_ENDL;
+                LL_DEBUGS() << "Received online notification for " << agent_id << ", who is not a friend" << LL_ENDL;
             }
 
-            if(tracking_id == agent_id)
+            if(!online && tracking_id == agent_id)
             {
                 // we were tracking someone who went offline
                 deleteTrackingData();
@@ -726,7 +806,11 @@ void LLAvatarTracker::processNotify(LLMessageSystem* msg, bool online)
 
         mModifyMask |= LLFriendObserver::ONLINE;
         instance().notifyObservers();
-        gInventory.notifyObservers();
+        // Skip if we had received the friends list before the inventory callbacks were properly initialized
+        if (LLStartUp::getStartupState() > STATE_INVENTORY_CALLBACKS)
+        {
+            gInventory.notifyObservers();
+        }
     }
 }
 
@@ -749,7 +833,7 @@ static void on_avatar_name_cache_notify(const LLUUID& agent_id,
     notify_params.substitutions = args;
     if (online)
     {
-        notify_params.payload = payload.with("respond_on_mousedown", TRUE);
+        notify_params.payload = payload.with("respond_on_mousedown", true);
 
         LLNotification::Params::Functor functor_p;
         functor_p.function = boost::bind(&LLAvatarActions::startIM, agent_id);
@@ -773,18 +857,38 @@ void LLAvatarTracker::formFriendship(const LLUUID& id)
 {
     if(id.notNull())
     {
-        LLRelationship* buddy_info = get_ptr_in_map(instance().mBuddyInfo, id);
-        if(!buddy_info)
+        LLAvatarTracker& at = LLAvatarTracker::instance();
+        // The login's list, yet to be applied, may name them already, with their rights: the friendship is applied
+        // over it with the rest of what was held.
+        if (at.mBacklog.formed(id))
         {
-            LLAvatarTracker& at = LLAvatarTracker::instance();
-            //The default for relationship establishment is to have both parties
-            //visible online to each other.
-            buddy_info = new LLRelationship(LLRelationship::GRANT_ONLINE_STATUS,LLRelationship::GRANT_ONLINE_STATUS, false);
-            at.mBuddyInfo[id] = buddy_info;
-            at.addChangedMask(LLFriendObserver::ADD, id);
+            return;
+        }
+        bool changed = at.befriend(id);
+        // What the circuit said of them while the acceptance was unanswered applies now.
+        for (const ALFriendBacklog::Notice& notice : at.mBacklog.answered(id))
+        {
+            at.applyHeldNotice(notice);
+            changed = true;
+        }
+        if (changed)
+        {
             at.notifyObservers();
         }
     }
+}
+
+void LLAvatarTracker::expectFriendship(const LLUUID& id)
+{
+    if (id.notNull())
+    {
+        mBacklog.expect(id);
+    }
+}
+
+void LLAvatarTracker::friendshipRefused(const LLUUID& id)
+{
+    mBacklog.answered(id);
 }
 
 void LLAvatarTracker::processTerminateFriendship(LLMessageSystem* msg, void**)
@@ -795,7 +899,11 @@ void LLAvatarTracker::processTerminateFriendship(LLMessageSystem* msg, void**)
     {
         LLAvatarTracker& at = LLAvatarTracker::instance();
         LLRelationship* buddy = get_ptr_in_map(at.mBuddyInfo, id);
-        if(!buddy) return;
+        if(!buddy)
+        {
+            at.mBacklog.hold({ id, ALFriendBacklog::Kind::TERMINATED });
+            return;
+        }
         at.mBuddyInfo.erase(id);
         at.addChangedMask(LLFriendObserver::REMOVE, id);
         delete buddy;
@@ -821,14 +929,8 @@ LLTrackingData::LLTrackingData(const LLUUID& avatar_id, const std::string& name)
     }
 }
 
-void LLTrackingData::agentFound(const LLUUID& prey,
-                                const LLVector3d& estimated_global_pos)
+void LLTrackingData::agentFound(const LLVector3d& estimated_global_pos)
 {
-    if(prey != mAvatarID)
-    {
-        LL_WARNS() << "LLTrackingData::agentFound() - found " << prey
-                << " but looking for " << mAvatarID << LL_ENDL;
-    }
     mHaveInfo = true;
     mAgentGone.setTimerExpirySec(OFFLINE_SECONDS);
     mGlobalPositionEstimate = estimated_global_pos;

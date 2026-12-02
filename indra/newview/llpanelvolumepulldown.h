@@ -35,8 +35,10 @@
 class LLPanelVolumePulldown final : public LLPanelPulldown
 {
  public:
+    AL_VIEW_TYPE(LLPanelVolumePulldown, LLPanelPulldown);
+
     LLPanelVolumePulldown();
-    /*virtual*/ BOOL postBuild();
+    bool postBuild() override;
 
  private:
     void setControlFalse(const LLSD& user_data);

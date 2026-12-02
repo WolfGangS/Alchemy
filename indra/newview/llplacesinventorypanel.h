@@ -32,9 +32,11 @@
 class LLLandmarksPanel;
 class LLFolderView;
 
-class LLPlacesInventoryPanel : public LLAssetFilteredInventoryPanel
+class LLPlacesInventoryPanel final : public LLAssetFilteredInventoryPanel
 {
 public:
+    AL_VIEW_TYPE(LLPlacesInventoryPanel, LLAssetFilteredInventoryPanel);
+
     struct Params
         :   public LLInitParam::Block<Params, LLAssetFilteredInventoryPanel::Params>
     {
@@ -53,7 +55,7 @@ public:
 
     virtual S32 notify(const LLSD& info) override;
 
-    BOOL handleDragAndDrop(S32 x, S32 y, MASK mask, BOOL drop, EDragAndDropType cargo_type, void *cargo_data,
+    bool handleDragAndDrop(S32 x, S32 y, MASK mask, bool drop, EDragAndDropType cargo_type, void *cargo_data,
                             EAcceptance *accept, std::string &tooltip_msg) override;
 
 private:

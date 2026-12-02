@@ -293,7 +293,7 @@ void LLFollowCam::update()
 
     LLVector3 simulated_pos_agent = gAgent.getPosAgentFromGlobal(mSimulatedPositionGlobal);
     LLVector3 vectorFromCameraToSubject = offsetSubjectPosition - simulated_pos_agent;
-    F32 distanceFromCameraToSubject = vectorFromCameraToSubject.magVec();
+    // F32 distanceFromCameraToSubject = vectorFromCameraToSubject.magVec();
 
     LLVector3 whereFocusWantsToBe = mFocus;
     LLVector3 focus_pt_agent = gAgent.getPosAgentFromGlobal(mSimulatedFocusGlobal);
@@ -412,13 +412,24 @@ void LLFollowCam::update()
             simulated_pos_agent = lerp( simulated_pos_agent, whereCameraPositionWantsToBe, positionPullLerp );
         }
 
-        //--------------------------------------------------------------------
-        // don't let the camera get farther than its official max distance
-        //--------------------------------------------------------------------
-        if ( distanceFromCameraToSubject > mMaxCameraDistantFromSubject )
+        // Keep the simulated camera within the viewer's maximum distance:
+        // - Position lag is expected to let the camera drag beyond the requested
+        // distance while the camera subject moves, so the requested distance is not a limit.
+        // - Zooming in shrinks the limit by the same ratio, so a long lag that holds the
+        // camera at the maximum still lets the user zoom in.
+        // - Rebuild its position from the subject-relative offset so a moving
+        // avatar follows the intended camera geometry rather than the prior
+        // camera position.
+        // - Applied after position lag, which can move the simulated camera beyond
+        //  its distance limit.
+        const F32 zoom_scale = llmin(mSimulatedDistance / mDistance, 1.f);
+        const F32 camera_distance_limit = mMaxCameraDistantFromSubject * zoom_scale;
+        const F32 distance_after_position_lag = (offsetSubjectPosition - simulated_pos_agent).magVec();
+        if ( distance_after_position_lag > camera_distance_limit )
         {
-            LLVector3 directionFromCameraToSubject = vectorFromCameraToSubject / distanceFromCameraToSubject;
-            simulated_pos_agent = offsetSubjectPosition - directionFromCameraToSubject * mMaxCameraDistantFromSubject;
+            const F32 camera_distance_scale = camera_distance_limit / mSimulatedDistance;
+            simulated_pos_agent = offsetSubjectPosition -
+                (positionOffsetFromSubject * camera_distance_scale);
         }
 
         ////-------------------------------------------------------------------------------------------------
@@ -443,9 +454,9 @@ void LLFollowCam::update()
 
 
 //-------------------------------------------------------------------------------------
-BOOL LLFollowCam::updateBehindnessConstraint(LLVector3 focus, LLVector3& cam_position)
+bool LLFollowCam::updateBehindnessConstraint(LLVector3 focus, LLVector3& cam_position)
 {
-    BOOL constraint_active = FALSE;
+    bool constraint_active = false;
     // only apply this stuff if the behindness angle is something other than opened up all the way
     if ( mBehindnessMaxAngle < FOLLOW_CAM_MAX_BEHINDNESS_ANGLE - FOLLOW_CAM_BEHINDNESS_EPSILON )
     {
@@ -486,7 +497,7 @@ BOOL LLFollowCam::updateBehindnessConstraint(LLVector3 focus, LLVector3& cam_pos
             F32 fraction = ((cameraOffsetAngle - mBehindnessMaxAngle) / cameraOffsetAngle) * LLSmoothInterpolation::getInterpolant(mBehindnessLag);
             cam_position = focus + horizontalSubjectBack * (slerp(fraction, camera_offset_rotation, LLQuaternion::DEFAULT));
             cam_position.mV[VZ] = cameraZ; // clamp z value back to what it was before we started messing with it
-            constraint_active = TRUE;
+            constraint_active = true;
         }
     }
     return constraint_active;
@@ -510,20 +521,26 @@ void LLFollowCam::setSubjectPositionAndRotation( const LLVector3 p, const LLQuat
 
 
 //---------------------------------------------------------
-void LLFollowCam::zoom( S32 z )
+void LLFollowCam::zoom( F32 z )
 {
     F32 zoomAmount = z * mSimulatedDistance * FOLLOW_CAM_ZOOM_FACTOR;
 
-    if (( zoomAmount <  FOLLOW_CAM_MIN_ZOOM_AMOUNT )
-    &&  ( zoomAmount > -FOLLOW_CAM_MIN_ZOOM_AMOUNT ))
+    // Guarantee a full wheel notch always zooms a perceptible amount, but
+    // scale that floor by |z| so sub-notch precise scrolling (high-res wheels
+    // / touchpads) zooms smoothly instead of snapping every fractional event
+    // up to the whole-notch minimum. A whole notch (|z| >= 1) keeps the
+    // original FOLLOW_CAM_MIN_ZOOM_AMOUNT.
+    F32 minZoomAmount = FOLLOW_CAM_MIN_ZOOM_AMOUNT * llmin(1.f, fabsf(z));
+    if (( zoomAmount <  minZoomAmount )
+    &&  ( zoomAmount > -minZoomAmount ))
     {
         if ( zoomAmount < 0.0f )
         {
-            zoomAmount = -FOLLOW_CAM_MIN_ZOOM_AMOUNT;
+            zoomAmount = -minZoomAmount;
         }
         else
         {
-            zoomAmount = FOLLOW_CAM_MIN_ZOOM_AMOUNT;
+            zoomAmount = minZoomAmount;
         }
     }
 
@@ -839,10 +856,15 @@ void LLFollowCamMgr::setCameraActive( const LLUUID& source, bool active )
 
 void LLFollowCamMgr::removeFollowCamParams(const LLUUID& source)
 {
-    setCameraActive(source, FALSE);
+    setCameraActive(source, false);
     LLFollowCamParams* params = getParamsForID(source);
     mParamMap.erase(source);
     delete params;
+}
+
+void LLFollowCamMgr::clearActiveFollowCamParams()
+{
+    mParamStack.clear();
 }
 
 bool LLFollowCamMgr::isScriptedCameraSource(const LLUUID& source)
@@ -875,4 +897,3 @@ void LLFollowCamMgr::dump()
             " pos_thresh: " << (*param_it)->getPositionThreshold() << LL_ENDL;
     }
 }
-

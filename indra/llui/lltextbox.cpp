@@ -39,19 +39,22 @@ static LLDefaultChildRegistry::Register<LLTextBox> r("text");
 
 // Compiler optimization, generate extern template
 template class LLTextBox* LLView::getChild<class LLTextBox>(
-    std::string_view name, BOOL recurse) const;
+    std::string_view name, bool recurse) const;
 
 LLTextBox::LLTextBox(const LLTextBox::Params& p)
 :   LLTextBase(p),
-    mClickedCallback(NULL),
+    mClickedCallback(nullptr),
     mShowCursorHand(true)
 {
     mSkipTripleClick = true;
 }
 
-BOOL LLTextBox::handleMouseDown(S32 x, S32 y, MASK mask)
+LLTextBox::~LLTextBox()
+{}
+
+bool LLTextBox::handleMouseDown(S32 x, S32 y, MASK mask)
 {
-    BOOL    handled = LLTextBase::handleMouseDown(x, y, mask);
+    bool    handled = LLTextBase::handleMouseDown(x, y, mask);
 
     if (getSoundFlags() & MOUSE_DOWN)
     {
@@ -60,7 +63,7 @@ BOOL LLTextBox::handleMouseDown(S32 x, S32 y, MASK mask)
 
     if (!handled && mClickedCallback)
     {
-        handled = TRUE;
+        handled = true;
     }
 
     if (handled)
@@ -72,9 +75,9 @@ BOOL LLTextBox::handleMouseDown(S32 x, S32 y, MASK mask)
     return handled;
 }
 
-BOOL LLTextBox::handleMouseUp(S32 x, S32 y, MASK mask)
+bool LLTextBox::handleMouseUp(S32 x, S32 y, MASK mask)
 {
-    BOOL    handled = LLTextBase::handleMouseUp(x, y, mask);
+    bool    handled = LLTextBase::handleMouseUp(x, y, mask);
 
     if (getSoundFlags() & MOUSE_UP)
     {
@@ -93,26 +96,29 @@ BOOL LLTextBox::handleMouseUp(S32 x, S32 y, MASK mask)
         if (mClickedCallback && !handled)
         {
             mClickedCallback();
-            handled = TRUE;
+            handled = true;
         }
     }
 
     return handled;
 }
 
-BOOL LLTextBox::handleHover(S32 x, S32 y, MASK mask)
+bool LLTextBox::handleHover(S32 x, S32 y, MASK mask)
 {
-    BOOL handled = LLTextBase::handleHover(x, y, mask);
+    bool handled = LLTextBase::handleHover(x, y, mask);
     if (!handled && mClickedCallback && mShowCursorHand)
     {
         // Clickable text boxes change the cursor to a hand
-        LLUI::getWindow()->setCursor(UI_CURSOR_HAND);
-        return TRUE;
+        if (LLWindow* window = getWindow())
+        {
+            window->setCursor(UI_CURSOR_HAND);
+        }
+        return true;
     }
     return handled;
 }
 
-void LLTextBox::setEnabled(BOOL enabled)
+void LLTextBox::setEnabled(bool enabled)
 {
     // just treat enabled as read-only flag
     bool read_only = !enabled;
@@ -124,22 +130,43 @@ void LLTextBox::setEnabled(BOOL enabled)
     LLTextBase::setEnabled(enabled);
 }
 
-void LLTextBox::setText(const LLStringExplicit& text , const LLStyle::Params& input_params )
+void LLTextBox::setText(ALStringViewExplicit text , const LLStyle::Params& input_params )
 {
     // does string argument insertion
     mText.assign(text);
 
+    // LLTextBase::setText below clears the document, re-parses it into
+    // segments and reflows, so a panel that writes its label the value it
+    // already holds pays for a rebuild producing the same thing. The guard
+    // inside LLUIString::assign cannot prevent that on its own, because this
+    // call is made whether or not the value moved.
+    //
+    // Asked of the document rather than of a remembered version, so it stays
+    // right whatever else wrote it. The style half is asked by identity: a
+    // caller supplying no style resolves its default argument to
+    // LLStyle::defaultParams(), and one that supplies a style always rebuilds
+    // -- LLInitParam blocks cannot be compared, so a style that happens to
+    // hold defaults is indistinguishable from one that means something.
+    const bool styled = (&input_params != &LLStyle::defaultParams());
+    if (!styled && !mLastSetTextStyled && getText() == mText.getString())
+    {
+        return;
+    }
+    // Remembered so an unstyled write of text a styled write already put there
+    // still rebuilds: it has a style to take back off.
+    mLastSetTextStyled = styled;
+
     LLTextBase::setText(mText.getString(), input_params );
 }
 
-void LLTextBox::setClickedCallback( boost::function<void (void*)> cb, void* userdata /*= NULL */ )
+void LLTextBox::setClickedCallback(std::function<void (void*)> cb, void* userdata /*= nullptr */)
 {
     mClickedCallback = boost::bind(cb, userdata);
 }
 
 void LLTextBox::clearClickedCallback()
 {
-    mClickedCallback.clear();
+    mClickedCallback = nullptr;
 }
 
 S32 LLTextBox::getTextPixelWidth()
@@ -158,16 +185,16 @@ LLSD LLTextBox::getValue() const
     return getViewModel()->getValue();
 }
 
-BOOL LLTextBox::setTextArg( const std::string& key, const LLStringExplicit& text )
+bool LLTextBox::setTextArg( const std::string& key, const LLStringExplicit& text )
 {
     mText.setArg(key, text);
     LLTextBase::setText(mText.getString());
 
-    return TRUE;
+    return true;
 }
 
 
-void LLTextBox::reshapeToFitText(BOOL called_from_parent)
+void LLTextBox::reshapeToFitText(bool called_from_parent)
 {
     reflow();
 

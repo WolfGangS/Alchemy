@@ -309,7 +309,7 @@
                    label=""
                    layout="topleft"
                    left_pad="2"
-                   name="snooze_groupt_btn"
+                   name="snooze_group_btn"
                    tool_tip="Snooze group chat"
                    top="1"
                    width="44">
@@ -335,20 +335,20 @@
                      label="Next relog"
                      value="-1" />
                     <flyout_button.action_button
+                     image_bottom_pad="1"
                      image_hover_unselected="Toolbar_Middle_Over"
                      image_overlay="Conv_toolbar_snooze"
                      image_overlay_alignment="left"
-                     image_bottom_pad="1"
-                     imgoverlay_label_space="0"
                      image_selected="Toolbar_Middle_Selected"
-                     image_unselected="transparent.j2c" />
+                     image_unselected="transparent.j2c"
+                     imgoverlay_label_space="0" />
                     <flyout_button.drop_down_button
                      image_hover_unselected="Toolbar_Middle_Over"
                      image_overlay="Arrow_Small_Down"
                      image_overlay_alignment="right"
+                     image_pressed="none"
                      image_selected="Toolbar_Middle_Selected"
                      image_unselected="Toolbar_Middle_Off"
-                     image_pressed="none"
                      pad_right="-2" />
                   </flyout_button>
                 </panel>           
@@ -442,6 +442,30 @@
                                  left="0"
                                  top="0"
                                  bottom="-1" />
+                                <panel
+                                 background_visible="true"
+                                 bg_alpha_color="DkGray2"
+                                 name="chat_service_loading"
+                                 follows="top|right"
+                                 height="24"
+                                 right="-8"
+                                 top="8"
+                                 visible="false"
+                                 width="105">
+                                    <loading_indicator
+                                     height="20"
+                                     left="0"
+                                     name="chat_service_loading_wheel"
+                                     top="2"
+                                     width="20" />
+                                    <text
+                                     height="20"
+                                     left_pad="4"
+                                     name="chat_service_loading_text"
+                                     top="2"
+                                     value="Loading..."
+                                     width="80" />
+                                </panel>
                             </layout_panel>
                         </layout_stack>
                     </layout_panel>
@@ -502,7 +526,7 @@
                          is_expandable="true"
                          text_tentative_color="TextFgTentativeColor"
                          name="chat_editor"
-                         max_length="5000"
+                         max_length="5115"
                          spellcheck="true"
                          tab_group="3"
                          bottom="-3"
@@ -550,7 +574,6 @@
                  name="emoji_recent_empty_text"
                  follows="top|left|right"
                  layout="topleft"
-                 auto_resize="false"
                  h_pad="20"
                  v_pad="10"
                  top="0"

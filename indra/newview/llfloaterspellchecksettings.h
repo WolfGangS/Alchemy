@@ -32,12 +32,14 @@
 class LLFloaterSpellCheckerSettings final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterSpellCheckerSettings, LLFloater);
+
     LLFloaterSpellCheckerSettings(const LLSD& key);
 
-    /*virtual*/ void draw();
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& key);
-    /*virtual*/ void onClose(bool app_quitting);
+    void draw() override;
+    bool postBuild() override;
+    void onOpen(const LLSD& key) override;
+    void onClose(bool app_quitting) override;
 
 protected:
     void onBtnImport();
@@ -46,16 +48,17 @@ protected:
     void onSpellCheckSettingsChange();
     void refreshDictionaries(bool from_settings);
 
-private:
-    boost::signals2::connection mSpellcheckCtrlConnection;
+    bool mMainSelectionChanged{ false };
 };
 
 class LLFloaterSpellCheckerImport final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterSpellCheckerImport, LLFloater);
+
     LLFloaterSpellCheckerImport(const LLSD& key);
 
-    /*virtual*/ BOOL postBuild();
+    bool postBuild() override;
 
 protected:
     void onBtnBrowse();

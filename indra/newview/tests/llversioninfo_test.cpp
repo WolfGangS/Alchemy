@@ -25,13 +25,20 @@
 
 #include "linden_common.h"
 
-#include "../test/lltut.h"
+#include <catch2/catch_test_macros.hpp>
 
 #include "../llversioninfo.h"
 
+#include "llversioninfovars.h"
+
  #include <iostream>
 
-namespace tut
+// LL_VIEWER_CHANNEL is a macro defined on the compiler command line. The
+// macro expands to the string name of the channel, but without quotes. We
+// need to turn it into a quoted string. LL_TO_STRING() does that.
+#define ll_viewer_channel LL_TO_STRING(LL_VIEWER_CHANNEL)
+
+namespace
 {
     struct versioninfo
     {
@@ -52,7 +59,7 @@ namespace tut
             mShortVersion = stream.str();
             stream.str("");
 
-            stream << LL_VIEWER_CHANNEL
+            stream << ll_viewer_channel
                    << " "
                    << mVersion;
             mVersionAndChannel = stream.str();
@@ -62,66 +69,36 @@ namespace tut
                    << " "
                    << mVersion;
             mResetVersionAndChannel = stream.str();
-            stream.str("");
-
-            stream << LL_VIEWER_CHANNEL_CODENAME;
-            mCodename = stream.str();
-            stream.str("");
         }
         std::string mResetChannel;
         std::string mVersion;
         std::string mShortVersion;
         std::string mVersionAndChannel;
         std::string mResetVersionAndChannel;
-        std::string mCodename;
-        std::string mShortSHA;
-        std::string mLongSHA;
     };
 
-    typedef test_group<versioninfo> versioninfo_t;
-    typedef versioninfo_t::object versioninfo_object_t;
-    tut::versioninfo_t tut_versioninfo("LLVersionInfo");
-
-    template<> template<>
-    void versioninfo_object_t::test<1>()
+    TEST_CASE_METHOD(versioninfo, "LLVersionInfo: the version and channel are the build's until resetChannel", "[LLVersionInfo]")
     {
-        std::cout << "What we parsed from CMake: " << LL_VIEWER_VERSION_PATCH << std::endl;
+        std::cout << "What we parsed from CMake: " << LL_VIEWER_VERSION_BUILD << std::endl;
         std::cout << "What we get from llversioninfo: " << LLVersionInfo::instance().getBuild() << std::endl;
-        ensure_equals("Major version",
-                      LLVersionInfo::instance().getMajor(),
-                      LL_VIEWER_VERSION_MAJOR);
-        ensure_equals("Minor version",
-                      LLVersionInfo::instance().getMinor(),
-                      LL_VIEWER_VERSION_MINOR);
-        ensure_equals("Patch version",
-                      LLVersionInfo::instance().getPatch(),
-                      LL_VIEWER_VERSION_PATCH);
-        ensure_equals("Build version",
-                      LLVersionInfo::instance().getBuild(),
-                      LL_VIEWER_VERSION_BUILD);
-        ensure_equals("Channel version",
-                      LLVersionInfo::instance().getChannel(),
-                      LL_VIEWER_CHANNEL);
-        ensure_equals("Version String",
-                      LLVersionInfo::instance().getVersion(),
-                      mVersion);
-        ensure_equals("Short Version String",
-                      LLVersionInfo::instance().getShortVersion(),
-                      mShortVersion);
-        ensure_equals("Version and channel String",
-                      LLVersionInfo::instance().getChannelAndVersion(),
-                      mVersionAndChannel);
-        ensure_equals("Channel codename",
-                      LLVersionInfo::instance().getCodename(),
-                      mCodename);
+        CHECK(LLVersionInfo::instance().getMajor() == LL_VIEWER_VERSION_MAJOR);
+        CHECK(LLVersionInfo::instance().getMinor() == LL_VIEWER_VERSION_MINOR);
+        CHECK(LLVersionInfo::instance().getPatch() == LL_VIEWER_VERSION_PATCH);
+        CHECK(LLVersionInfo::instance().getBuild() == LL_VIEWER_VERSION_BUILD);
+        CHECK(LLVersionInfo::instance().getChannel() == ll_viewer_channel);
+        CHECK(LLVersionInfo::instance().getVersion() == mVersion);
+        CHECK(LLVersionInfo::instance().getShortVersion() == mShortVersion);
+        CHECK(LLVersionInfo::instance().getChannelAndVersion() == mVersionAndChannel);
 
+        // The channel is the process's: put back however this ends.
+        struct ChannelBack
+        {
+            const std::string was = LLVersionInfo::instance().getChannel();
+            ~ChannelBack() { LLVersionInfo::instance().resetChannel(was); }
+        } channel_back;
         LLVersionInfo::instance().resetChannel(mResetChannel);
-        ensure_equals("Reset channel version",
-                      LLVersionInfo::instance().getChannel(),
-                      mResetChannel);
+        CHECK(LLVersionInfo::instance().getChannel() == mResetChannel);
 
-        ensure_equals("Reset Version and channel String",
-                      LLVersionInfo::instance().getChannelAndVersion(),
-                      mResetVersionAndChannel);
+        CHECK(LLVersionInfo::instance().getChannelAndVersion() == mResetVersionAndChannel);
     }
 }

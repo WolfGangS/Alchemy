@@ -27,11 +27,12 @@
 #include "linden_common.h"
 
 #include "llmath.h"
-//#include "vmath.h"
 #include "v3math.h"
 #include "patch_dct.h"
 #include "patch_code.h"
 #include "llbitpack.h"
+
+#include <cstdlib>
 
 U32 gPatchSize, gWordBits;
 
@@ -55,7 +56,7 @@ void    code_patch_group_header(LLBitPack &bitpack, LLGroupHeader *gopp)
     gPatchSize = gopp->patch_size;
 }
 
-void    code_patch_header(LLBitPack &bitpack, LLPatchHeader *ph, S32 *patch)
+bool    code_patch_header(LLBitPack &bitpack, LLPatchHeader *ph, S32 *patch)
 {
     S32     i, j, temp, patch_size = gPatchSize, wbits = (ph->quant_wbits & 0xf) + 2;
     U32     max_wbits = wbits + 5, min_wbits = wbits>>1;
@@ -93,6 +94,11 @@ void    code_patch_header(LLBitPack &bitpack, LLPatchHeader *ph, S32 *patch)
 
     ph->quant_wbits |= (wbits - 2);
 
+    if (END_OF_PATCHES == ph->quant_wbits)
+    {
+        return false;
+    }
+
     bitpack.bitPack((U8 *)&ph->quant_wbits, 8);
 #ifdef LL_BIG_ENDIAN
     U8 *offset = (U8 *)&ph->dc_offset;
@@ -119,6 +125,7 @@ void    code_patch_header(LLBitPack &bitpack, LLPatchHeader *ph, S32 *patch)
 #endif
 
     gWordBits = wbits;
+    return true;
 }
 
 void    code_end_of_data(LLBitPack &bitpack)
@@ -126,11 +133,11 @@ void    code_end_of_data(LLBitPack &bitpack)
     bitpack.bitPack((U8 *)&END_OF_PATCHES, 8);
 }
 
-void code_patch(LLBitPack &bitpack, S32 *patch, S32 postquant)
+bool code_patch(LLBitPack &bitpack, S32 *patch, S32 postquant)
 {
     S32     i, j, patch_size = gPatchSize, wbits = gWordBits;
     S32     temp;
-    BOOL    b_eob;
+    bool    b_eob;
 
     if (  (postquant > patch_size*patch_size)
         ||(postquant < 0))
@@ -141,25 +148,34 @@ void code_patch(LLBitPack &bitpack, S32 *patch, S32 postquant)
     if (postquant)
         patch[patch_size*patch_size - postquant] = 0;
 
+    // Word bits hold magnitudes up to 2^wbits - 1, and 2^wbits writes as 0.
+    for (i = 0; i < patch_size*patch_size - postquant; i++)
+    {
+        if (std::abs((S64)patch[i]) >= ((S64)1 << wbits))
+        {
+            return false;
+        }
+    }
+
     for (i = 0; i < patch_size*patch_size; i++)
     {
-        b_eob = FALSE;
+        b_eob = false;
         temp = patch[i];
         if (!temp)
         {
-            b_eob = TRUE;
+            b_eob = true;
             for (j = i; j < patch_size*patch_size - postquant; j++)
             {
                 if (patch[j])
                 {
-                    b_eob = FALSE;
+                    b_eob = false;
                     break;
                 }
             }
             if (b_eob)
             {
                 bitpack.bitPack((U8 *)&ZERO_EOB, 2);
-                return;
+                return true;
             }
             else
             {
@@ -171,26 +187,17 @@ void code_patch(LLBitPack &bitpack, S32 *patch, S32 postquant)
             if (temp < 0)
             {
                 temp *= -1;
-                if (temp > (1<<wbits))
-                {
-                    temp = (1<<wbits);
-//                  printf("patch quatization exceeding allowable bits!");
-                }
                 bitpack.bitPack((U8 *)&NEGATIVE_VALUE, 3);
                 bitpack.bitPack((U8 *)&temp, wbits);
             }
             else
             {
-                if (temp > (1<<wbits))
-                {
-                    temp = (1<<wbits);
-//                  printf("patch quatization exceeding allowable bits!");
-                }
                 bitpack.bitPack((U8 *)&POSITIVE_VALUE, 3);
                 bitpack.bitPack((U8 *)&temp, wbits);
             }
         }
     }
+    return true;
 }
 
 
@@ -229,7 +236,13 @@ void    decode_patch_group_header(LLBitPack &bitpack, LLGroupHeader *gopp)
     gPatchSize = gopp->patch_size;
 }
 
-void    decode_patch_header(LLBitPack &bitpack, LLPatchHeader *ph, bool b_large_patch)
+bool    decode_layer_group_header(LLBitPack &bitpack, LLGroupHeader *gopp)
+{
+    decode_patch_group_header(bitpack, gopp);
+    return !bitpack.readPastEnd() && gopp->patch_size == NORMAL_PATCH_SIZE;
+}
+
+void    decode_patch_header(LLBitPack &bitpack, LLPatchHeader *ph)
 {
     U8 retvalu8;
 
@@ -256,7 +269,10 @@ void    decode_patch_header(LLBitPack &bitpack, LLPatchHeader *ph, bool b_large_
 #else
     bitpack.bitUnpack((U8 *)&retvalu32, 32);
 #endif
-    memcpy(&ph->dc_offset, &retvalu32, sizeof(ph->dc_offset));
+    // The wire format packs the F32 dc_offset as 32 raw bits. Casting
+    // &retvalu32 to F32* and dereferencing it is a strict-aliasing
+    // violation; memcpy is the standard fix and compiles to the same load.
+    std::memcpy(&ph->dc_offset, &retvalu32, sizeof(F32));
 
     U16 retvalu16 = 0;
 #ifdef LL_BIG_ENDIAN
@@ -268,25 +284,26 @@ void    decode_patch_header(LLBitPack &bitpack, LLPatchHeader *ph, bool b_large_
 #endif
     ph->range = retvalu16;
 
-    retvalu32 = 0;
+    retvalu16 = 0;
 #ifdef LL_BIG_ENDIAN
-    ret = (U8*)&retvalu32;
-    if (b_large_patch)
-    {
-        bitpack.bitUnpack(&(ret[3]), 8);
-        bitpack.bitUnpack(&(ret[2]), 8);
-        bitpack.bitUnpack(&(ret[1]), 8);
-        bitpack.bitUnpack(&(ret[0]), 8);
-    }
-    else
-    {
-        bitpack.bitUnpack(&(ret[1]), 8);
-        bitpack.bitUnpack(&(ret[0]), 2);
-    }
+    ret = (U8 *)&retvalu16;
+    bitpack.bitUnpack(&(ret[1]), 8);
+    bitpack.bitUnpack(&(ret[0]), 2);
 #else
-    bitpack.bitUnpack((U8*)&retvalu32, b_large_patch ? 32 : 10);
+    bitpack.bitUnpack((U8 *)&retvalu16, 10);
 #endif
-    ph->patchids = retvalu32;
+    ph->patchids = retvalu16;
+
+    if (bitpack.readPastEnd())
+    {
+        // The data ended inside the header, which ends the patches as the end
+        // code does: a reader of zeros would otherwise never meet one.
+        ph->quant_wbits = END_OF_PATCHES;
+        ph->dc_offset = 0;
+        ph->range = 0;
+        ph->patchids = 0;
+        return;
+    }
 
     gWordBits = (ph->quant_wbits & 0xf) + 2;
 }
@@ -416,3 +433,13 @@ void    decode_patch(LLBitPack &bitpack, S32 *patches)
 #endif
 }
 
+bool    decode_expected_patch(LLBitPack &bitpack, LLPatchHeader *ph, S32 *patches)
+{
+    decode_patch_header(bitpack, ph);
+    if (END_OF_PATCHES == ph->quant_wbits)
+    {
+        return false;
+    }
+    decode_patch(bitpack, patches);
+    return !bitpack.readPastEnd();
+}

@@ -33,20 +33,12 @@
 #include "llmeshrepository.h"
 #include "llmodelloader.h" //NUM_LOD
 #include "llmodel.h"
+#include "almeshsimplifier.h"
 
 class LLJoint;
 class LLVOAvatar;
 class LLTextBox;
 class LLVertexBuffer;
-class DAE;
-class daeElement;
-class domProfile_COMMON;
-class domInstance_geometry;
-class domNode;
-class domTranslate;
-class domController;
-class domSkin;
-class domMesh;
 
 // const strings needed by classes that use model preivew
 static const std::string lod_name[NUM_LOD + 1] =
@@ -111,7 +103,7 @@ static const std::string lod_label_name[NUM_LOD + 1] =
     "I went off the end of the lod_label_name array.  Me so smart."
 };
 
-class LLModelPreview final : public LLViewerDynamicTexture, public LLMutex
+class LLModelPreview : public LLViewerDynamicTexture, public LLMutex, public LLHandleProvider<LLModelPreview>
 {
     LOG_CLASS(LLModelPreview);
 
@@ -124,8 +116,8 @@ public:
     typedef enum
     {
         LOD_FROM_FILE = 0,
-        MESH_OPTIMIZER_AUTO, // automatically selects method based on model or face
-        MESH_OPTIMIZER_PRECISE, // combines faces into a single model, simplifies, then splits back into faces
+        MESH_OPTIMIZER_AUTO, // simplifies a model's faces together, crossing more seams until it reaches the target
+        MESH_OPTIMIZER_PRECISE, // simplifies each face on its own, keeping every seam
         MESH_OPTIMIZER_SLOPPY, // uses sloppy method, works per face
         USE_LOD_ABOVE,
     } eLoDMode;
@@ -147,7 +139,7 @@ public:
     void setTexture(U32 name) { mTextureName = name; }
 
     void setPhysicsFromLOD(S32 lod);
-    BOOL render();
+    bool render();
     void update();
     void genBuffers(S32 lod, bool skinned);
     void clearBuffers();
@@ -155,7 +147,7 @@ public:
     void rotate(F32 yaw_radians, F32 pitch_radians);
     void zoom(F32 zoom_amt);
     void pan(F32 right, F32 up);
-    virtual BOOL needsRender() { return mNeedsUpdate; }
+    virtual bool needsRender() { return mNeedsUpdate; }
     void setPreviewLOD(S32 lod);
     void clearModel(S32 lod);
     void getJointAliases(JointMap& joint_map);
@@ -180,6 +172,27 @@ public:
     void setHasPivot(bool val) { mHasPivot = val; }
     void setModelPivot(const LLVector3& pivot) { mModelPivot = pivot; }
 
+    // <SK:Nexii> Mesh uploader pivot: each model's origin within its bounding box, -1 to 1 per axis
+    enum EPivotMode { PIVOT_FILE, PIVOT_CENTRE, PIVOT_CUSTOM };
+    // Custom starts from the pivot the last mode gave a single model.
+    void setPivotMode(EPivotMode mode);
+    EPivotMode getPivotMode() const { return mPivotMode; }
+    void setCustomPivot(const LLVector3& pivot) { mCustomPivot = pivot; }
+    // The origin the file gave the model, where its vertices' origin sits in its box.
+    static LLVector3 getFileOriginPivot(const LLModel* model);
+    // The pivot the mode asks for, and the one in effect: centred while the physics or rigging rules it out.
+    LLVector3 getWantedPivot(const LLModel* model) const;
+    LLVector3 getUploadPivot(const LLModel* model) const { return mPivotHeld.count(model) ? LLVector3::zero : getWantedPivot(model); }
+    // What each model's stored domains are shifted by so that its origin lands on its pivot.
+    LLMeshUploadThread::position_offsets_t getUploadPositionOffsets() const;
+    // One model to upload, counting a root and its submodels once: what Custom and metres are for.
+    bool isSingleModel() const;
+    // Whether this instance uploads skinned, from its base or its High model: such mesh takes no pivot.
+    bool uploadsRigged(const LLModelInstance& instance) const;
+    // Which parts are held at the centre, settled from the upload data rather than by a UI refresh.
+    void updatePivotHold();
+    // </SK:Nexii>
+
     //Is a rig valid so that it can be used as a criteria for allowing for uploading of joint positions
     //Accessors for joint position upload friendly rigs
     const bool isRigValidForJointPositionUpload(void) const { return mRigValidJointUpload; }
@@ -190,7 +203,7 @@ public:
     U32 getLegacyRigFlags() const { return mLegacyRigFlags; }
     void setLegacyRigFlags(U32 rigFlags) { mLegacyRigFlags = rigFlags; }
 
-    static void textureLoadedCallback(BOOL success, LLViewerFetchedTexture *src_vi, LLImageRaw* src, LLImageRaw* src_aux, S32 discard_level, BOOL final, void* userdata);
+    static void textureLoadedCallback(bool success, LLViewerFetchedTexture *src_vi, LLImageRaw* src, LLImageRaw* src_aux, S32 discard_level, bool final, void* userdata);
     static bool lodQueryCallback();
 
     boost::signals2::connection setDetailsCallback(const details_signal_t::slot_type& cb){ return mDetailsSignal.connect(cb); }
@@ -200,10 +213,15 @@ public:
     void setLoadState(U32 state) { mLoadState = state; }
     U32 getLoadState() { return mLoadState; }
 
+    // Whether levels of detail are still being made on idle: until they are,
+    // the models are not the ones a fee or an upload should be written from.
+    bool isGeneratingLODs() const { return !mLodsQuery.empty(); }
+
     static bool         sIgnoreLoadedCallback;
     std::vector<S32> mLodsQuery;
     std::vector<S32> mLodsWithParsingError;
     bool mHasDegenerate;
+    bool areTexturesReady() { return !mNumOfFetchingTextures; }
 
 protected:
 
@@ -211,9 +229,13 @@ protected:
     static void         stateChangedCallback(U32 state, void* opaque);
 
     static LLJoint* lookupJointByName(const std::string&, void* opaque);
-    static U32          loadTextures(LLImportMaterial& material, void* opaque);
+    static U32          loadTextures(LLImportMaterial& material, LLHandle<LLModelPreview> handle);
 
+    void warnTextureScaling();
     void lookupLODModelFiles(S32 lod);
+    // Drops the face copies of models no LOD and not the base holds any
+    // longer, which nothing restores into and the copies alone keep.
+    void dropFacesCopiesOfLostModels();
 
 private:
     //Utility function for controller vertex compare
@@ -224,6 +246,8 @@ private:
     LLVOAvatar* getPreviewAvatar(void) { return mPreviewAvatar; }
     // Count amount of original models, excluding sub-models
     static U32 countRootModels(LLModelLoader::model_list models);
+    // The simplifier of mBaseModel[mdl_idx], kept in mSimplifiers.
+    const ALMeshSimplifier& simplifierFor(U32 mdl_idx);
     LLVector3   mGroundPlane[4];
     void        renderGroundPlane(float z_offset = 0.0f);
     /// Indicates whether we should warn of high-lod meshes that do not have a corresponding physics mesh.
@@ -242,21 +266,8 @@ private:
     /// Not read unless mWarnOfUnmatchedPhyicsMeshes is true.
     LLPointer<LLModel> mDefaultPhysicsShapeP;
 
-    typedef enum
-    {
-        MESH_OPTIMIZER_FULL,
-        MESH_OPTIMIZER_NO_NORMALS,
-        MESH_OPTIMIZER_NO_UVS,
-        MESH_OPTIMIZER_NO_TOPOLOGY,
-    } eSimplificationMode;
-
-    // Merges faces into single mesh, simplifies using mesh optimizer,
-    // then splits back into faces.
-    // Returns reached simplification ratio. -1 in case of a failure.
-    F32 genMeshOptimizerPerModel(LLModel *base_model, LLModel *target_model, F32 indices_ratio, F32 error_threshold, eSimplificationMode simplification_mode);
-    // Simplifies specified face using mesh optimizer.
-    // Returns reached simplification ratio. -1 in case of a failure.
-    F32 genMeshOptimizerPerFace(LLModel *base_model, LLModel *target_model, U32 face_idx, F32 indices_ratio, F32 error_threshold, eSimplificationMode simplification_mode);
+    S32 mNumOfFetchingTextures;
+    bool mTexturesNeedScaling;
 
 protected:
     friend class LLModelLoader;
@@ -266,7 +277,7 @@ protected:
 
     LLFloater*  mFMP;
 
-    BOOL        mNeedsUpdate;
+    bool        mNeedsUpdate;
     bool        mDirty;
     bool        mGenLOD;
     U32         mTextureName;
@@ -285,6 +296,16 @@ protected:
     bool        mResetJoints;
     bool        mModelNoErrors;
     bool        mLookUpLodFiles;
+    // <SK:Nexii> Mesh uploader pivot
+    EPivotMode  mPivotMode{PIVOT_CENTRE};
+    LLVector3   mCustomPivot;
+    bool        mUploadPivotAllowed{true};   // some part may take a pivot
+    std::set<const LLModel*> mPivotHeld; // parts held at the centre: rigged, or with physics not yet analyzed
+    bool        mPivotAnyRigged{false};
+    bool        mPivotAnyUnanalyzed{false};
+    bool        mPivotWithoutPhysics{false}; // a pivoted part that collides with a default hull centred on itself
+    F32         mPivotScale{1.f};        // the import scale the upload data was last built with
+    // </SK:Nexii>
 
     std::map<std::string, bool> mViewOption;
 
@@ -304,18 +325,35 @@ protected:
     LLModelLoader::model_list mBaseModel;
 
     typedef std::vector<LLVolumeFace>       v_LLVolumeFace_t;
-    typedef std::vector<v_LLVolumeFace_t>   vv_LLVolumeFace_t;
+    // Each model's faces as they were before generateNormals first rewrote
+    // them, for restoreNormals to put back into that model: a model the
+    // base and a LOD share is copied once, before either is rewritten, and
+    // a model loaded or made since takes nothing of another's.
+    typedef std::vector<std::pair<LLPointer<LLModel>, v_LLVolumeFace_t>> faces_copy_t;
 
-    vv_LLVolumeFace_t mModelFacesCopy[LLModel::NUM_LODS];
-    vv_LLVolumeFace_t mBaseModelFacesCopy;
+    faces_copy_t mModelFacesCopy[LLModel::NUM_LODS];
+    faces_copy_t mBaseModelFacesCopy;
+
+    // A simplifier of each of mBaseModel's models, made the first time a
+    // level of detail is generated from the model and kept for the levels
+    // after, while it is the same model with the faces it had. They are
+    // dropped where the base models are replaced or their faces rewritten.
+    struct BaseSimplifier
+    {
+        LLPointer<LLModel> mModel;
+        LLModel::material_list mMaterialList; // the model's when it was made
+        std::unique_ptr<const ALMeshSimplifier> mSimplifier;
+    };
+    std::vector<BaseSimplifier> mSimplifiers;
 
     U32 mGroup;
 
     // Amount of triangles in original(base) model
     U32 mMaxTriangleLimit;
 
-    LLMeshUploadThread::instance_list mUploadData;
+    LLMeshUploadThread::instance_list_t mUploadData;
     std::set<LLViewerFetchedTexture * > mTextureSet;
+    LLLoadedCallbackEntry::source_callback_list_t mCallbackTextureList;
 
     //map of vertex buffers to models (one vertex buffer in vector per face in model
     std::map<LLModel*, std::vector<LLPointer<LLVertexBuffer> > > mVertexBuffer[LLModel::NUM_LODS + 1];

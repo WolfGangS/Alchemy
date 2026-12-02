@@ -33,12 +33,11 @@
 #include <iostream>
 #include <fstream>
 #include <algorithm>
-#include <boost/filesystem.hpp>
-#include <boost/lambda/core.hpp>
-#include <boost/regex.hpp>
+#include <deque>
 
 #include "llagent.h"
 #include "llagentcamera.h"
+#include "llcallbacklist.h"
 #include "llcommandhandler.h"
 #include "llcommunicationchannel.h"
 #include "llfloaterreg.h"
@@ -54,6 +53,7 @@
 #include "llxmltree.h"
 #include "llslurl.h"
 #include "llrender.h"
+#include "aluniformbuffer.h"
 
 #include "stringize.h"
 
@@ -66,11 +66,11 @@
 #include "llchatentry.h"
 #include "indra_constants.h"
 #include "llassetstorage.h"
+#include "lldate.h"
 #include "llerrorcontrol.h"
 #include "llfontgl.h"
 #include "llmousehandler.h"
 #include "llrect.h"
-#include "llsky.h"
 #include "llstring.h"
 #include "llui.h"
 #include "lluuid.h"
@@ -79,19 +79,20 @@
 #include "message.h"
 #include "object_flags.h"
 #include "lltimer.h"
-#include "llviewermenu.h"
 #include "lltooltip.h"
 #include "llmediaentry.h"
 #include "llurldispatcher.h"
 #include "raytrace.h"
 
 // newview includes
-#include "llagent.h"
+#include "alchatbar.h"
+#include "alfloaterprogressview.h"
+#include "alkeychord.h"
+#include "llaccordionctrl.h"
 // [SL:KB] - Patch: Build-DragNDrop | Checked: 2013-07-22 (Catznip-3.6)
 #include "llagentbenefits.h"
 // [/SL:KB]
 #include "llbox.h"
-#include "llchatbar.h"
 #include "llchicletbar.h"
 #include "llconsole.h"
 #include "llviewercontrol.h"
@@ -115,15 +116,14 @@
 #include "llfloatermap.h"
 #include "llfloaternamedesc.h"
 #include "llfloaterpreference.h"
-#include "llfloaterprogressview.h"
 #include "llfloatersnapshot.h"
 #include "llfloatertools.h"
 #include "llfloaterworldmap.h"
 #include "llfocusmgr.h"
 #include "llfontfreetype.h"
+#include "llgamecontrol.h"
 #include "llgesturemgr.h"
 #include "llglheaders.h"
-#include "lltooltip.h"
 #include "llhudmanager.h"
 #include "llhudobject.h"
 #include "llhudview.h"
@@ -133,6 +133,7 @@
 #include "llkeyboard.h"
 #include "lllineeditor.h"
 #include "lllocalbitmaps.h"
+#include "llfloaterlocalassets.h"
 #include "lllocalgltfmaterials.h"
 #include "llmenugl.h"
 #include "llmenuoptionpathfindingrebakenavmesh.h"
@@ -140,7 +141,6 @@
 #include "llmorphview.h"
 #include "llmoveview.h"
 #include "llnavigationbar.h"
-#include "llnotificationhandler.h"
 #include "llpaneltopinfobar.h"
 #include "llpopupview.h"
 #include "llpreviewtexture.h"
@@ -173,17 +173,13 @@
 #include "lltoolselectland.h"
 #include "lltrans.h"
 #include "lluictrlfactory.h"
-#include "llurldispatcher.h"        // SLURL from other app instance
 #include "llversioninfo.h"
 #include "llvieweraudio.h"
-#include "llviewercamera.h"
 #include "llviewergesture.h"
 #include "llviewertexturelist.h"
 #include "llviewerinventory.h"
-#include "llviewerinput.h"
 #include "llviewermedia.h"
 #include "llviewermediafocus.h"
-#include "llviewermenu.h"
 // [SL:KB] - Patch: Build-DragNDrop | Checked: 2013-07-22 (Catznip-3.6)
 #include "llviewermenufile.h"
 // [/SL:KB]
@@ -209,17 +205,19 @@
 #include "llagentui.h"
 #include "llwearablelist.h"
 
-#include "llviewereventrecorder.h"
 
 #include "llnotifications.h"
 #include "llnotificationsutil.h"
 #include "llnotificationmanager.h"
 
-#include "llfloaternotificationsconsole.h"
 
 #include "llwindowlistener.h"
 #include "llviewerwindowlistener.h"
-#include "llpaneltopinfobar.h"
+#include "alcutoutimage.h"
+#include "alrenderisolation.h"
+#include "alrendersizeoverride.h"
+#include "alsnapshotcutout.h"
+#include "llstatslistener.h"
 #include "llcleanup.h"
 
 // [RLVa:KB] - Checked: 2010-03-31 (RLVa-1.2.0c)
@@ -233,28 +231,24 @@
 #include "llwindowwin32.h" // For AltGr handling
 #endif
 
-const void upload_single_file(const std::vector<std::string>& filenames, LLFilePicker::ELoadFilter type);
-const void upload_bulk(const std::vector<std::string>& filenames, LLFilePicker::ELoadFilter type);
-
 //
 // Globals
 //
 void render_ui(F32 zoom_factor = 1.f, int subfield = 0);
 void swap();
 
-extern BOOL gDebugClicks;
-extern BOOL gDisplaySwapBuffers;
-extern BOOL gDepthDirty;
-extern BOOL gResizeScreenTexture;
-extern BOOL gCubeSnapshot;
-extern BOOL gSnapshotNoPost;
+extern bool gDebugClicks;
+extern bool gDisplaySwapBuffers;
+extern bool gDepthDirty;
+extern bool gCubeSnapshot;
+extern bool gSnapshotNoPost;
 
 LLViewerWindow  *gViewerWindow = NULL;
 
 LLFrameTimer    gAwayTimer;
 LLFrameTimer    gAwayTriggerTimer;
 
-BOOL            gShowOverlayTitle = FALSE;
+bool            gShowOverlayTitle = false;
 
 LLViewerObject*  gDebugRaycastObject = NULL;
 LLVOPartGroup* gDebugRaycastParticle = NULL;
@@ -264,29 +258,26 @@ LLVector2        gDebugRaycastTexCoord;
 LLVector4a       gDebugRaycastNormal;
 LLVector4a       gDebugRaycastTangent;
 S32             gDebugRaycastFaceHit;
-S32             gDebugRaycastGLTFNodeHit;
-S32             gDebugRaycastGLTFPrimitiveHit;
 LLVector4a       gDebugRaycastStart;
 LLVector4a       gDebugRaycastEnd;
 
 // HUD display lines in lower right
-BOOL                gDisplayWindInfo = FALSE;
-BOOL                gDisplayCameraPos = FALSE;
-BOOL                gDisplayFOV = FALSE;
-BOOL                gDisplayBadge = FALSE;
+bool                gDisplayWindInfo = false;
+bool                gDisplayCameraPos = false;
+bool                gDisplayFOV = false;
+bool                gDisplayBadge = false;
 
 static const U8 NO_FACE = 255;
-BOOL gQuietSnapshot = FALSE;
+bool gQuietSnapshot = false;
 
 // Minimum value for UIScaleFactor, also defined in preferences, ui_scale_slider
-static const F32 MIN_UI_SCALE = 0.75f;
+static const F32 MIN_UI_SCALE = 0.5f;
 // 4.0 in preferences, but win10 supports larger scaling and value is used more as
 // sanity check, so leaving space for larger values from DPI updates.
 static const F32 MAX_UI_SCALE = 7.0f;
-static const F32 MIN_DISPLAY_SCALE = 0.75f;
+static const F32 MIN_DISPLAY_SCALE = 0.5f;
 
-// <FS:Ansariel> FIRE-31852: Now it aggressively executes gestures within focussed floaters...
-//static const char KEY_MOUSELOOK = 'M';
+static const char KEY_MOUSELOOK = 'M';
 
 LLTrace::SampleStatHandle<> LLViewerWindow::sMouseVelocityStat("Mouse Velocity");
 
@@ -309,13 +300,13 @@ public:
             //  chat.mText = message;
             //  chat.mSourceType = CHAT_SOURCE_SYSTEM;
 
-            //  chat_floater->addChat(chat, FALSE, FALSE);
+            //  chat_floater->addChat(chat, false, false);
             //}
         //}
     }
 };
 
-class RecordToChatConsole final : public LLSingleton<RecordToChatConsole>
+class RecordToChatConsole : public LLSingleton<RecordToChatConsole>
 {
     LLSINGLETON(RecordToChatConsole);
 public:
@@ -432,10 +423,6 @@ void normalized_float_to_string(const float x, char *out_str)
 // LLDebugText
 //
 
-//extern std::map<LLGLuint, std::list<std::pair<std::string,std::string> > > sTextureMaskMap;
-
-static LLTrace::BlockTimerStatHandle FTM_DISPLAY_DEBUG_TEXT("Display Debug Text");
-
 class LLDebugText
 {
 private:
@@ -455,6 +442,13 @@ private:
     LLColor4 mBackColor;
     LLRect mBackRectCamera1;
     LLRect mBackRectCamera2;
+
+    // DebugShowColor's reads of the pixel under the mouse, collected a frame or two after they are made, so the
+    // overlay waits on neither the GPU nor a threaded driver's own thread: where each read in flight was made, and
+    // the line for the newest that has landed.
+    ALGPUReadback mColorReads;
+    std::deque<std::pair<S32, S32>> mColorReadAt;
+    std::string mColorText;
 
     void addText(S32 x, S32 y, const std::string &text)
     {
@@ -511,65 +505,22 @@ public:
         mBackRectCamera1.mBottom = -1;
         mBackRectCamera2 = mBackRectCamera1;
 
-        static LLUIColor debug_background_color = LLUIColorTable::instance().getColor("MenuDefaultBgColor");
-
-        mBackColor = debug_background_color;
+        mBackColor = LLUIColorTable::instance().getColor( "MenuDefaultBgColor" );
 
         clearText();
 
-        static LLCachedControl<bool> debugShowTime(gSavedSettings, "DebugShowTime");
-        if (debugShowTime)
+        static LLCachedControl<bool> debug_show_time(gSavedSettings, "DebugShowTime", false);
+        if (debug_show_time())
         {
-            F32 time = gFrameTimeSeconds;
+            F64 time = gFrameTimeSeconds;
             S32 hours = (S32)(time / (60*60));
             S32 mins = (S32)((time - hours*(60*60)) / 60);
             S32 secs = (S32)((time - hours*(60*60) - mins*60));
             addText(xpos, ypos, llformat("Time: %d:%02d:%02d", hours,mins,secs)); ypos += y_inc;
         }
 
-        static LLCachedControl<bool> analyze_target_texture(gSavedSettings, "AnalyzeTargetTexture", false);
-        if (analyze_target_texture)
-        {
-            LLSelectNode* nodep = LLSelectMgr::instance().getPrimaryHoverNode();
-            LLObjectSelectionHandle handle = LLSelectMgr::instance().getHoverObjects();
-            if (nodep || handle.notNull())
-            {
-
-                LLViewerObject* obj1 = nodep ? nodep->getObject() : NULL;
-                LLViewerObject* obj2 = handle ? handle->getPrimaryObject() : NULL;
-                LLViewerObject* obj = obj1 ? obj1 : obj2;
-                //LL_INFOS() << std::hex << obj1 << " " << obj2 << std::dec << LL_ENDL;
-                if (obj)
-                {
-                    S32 te = nodep ? nodep->getLastSelectedTE() : -1;
-                    if (te >= 0)
-                    {
-                        LLViewerTexture* imagep = obj->getTEImage(te);
-                        if (imagep && imagep != (LLViewerTexture*) LLViewerFetchedTexture::sDefaultImagep.get())
-                        {
-                            //LLGLuint tex = imagep->getTexName();
-                            //std::map<LLGLuint, std::list<std::pair<std::string, std::string> > >::iterator it = sTextureMaskMap.find(tex);
-                            //if (it != sTextureMaskMap.end())
-                            //{
-                            //  std::list<std::pair<std::string, std::string> >::reverse_iterator it2 = it->second.rbegin();
-                            //  for (; it2 != it->second.rend(); ++it2)
-                            //  {
-                            //      addText(xpos, ypos, llformat(" %s: %s", it2->first.c_str(), it2->second.c_str())); ypos += y_inc;
-                            //  }
-                            //}
-                            static const LLCachedControl<bool> use_rmse_auto_mask(gSavedSettings, "RenderAutoMaskAlphaUseRMSE", false);
-                            static const LLCachedControl<F32> auto_mask_max_rmse(gSavedSettings, "RenderAutoMaskAlphaMaxRMSE", .09f);
-                            static const LLCachedControl<F32> auto_mask_max_mid(gSavedSettings, "RenderAutoMaskAlphaMaxMid", .25f);
-                            addText(xpos, ypos, llformat("Mask: %s", imagep->getIsAlphaMask(use_rmse_auto_mask ? auto_mask_max_rmse : -1.f, auto_mask_max_mid) ? "TRUE" : "FALSE")); ypos += y_inc;
-                            //addText(xpos, ypos, llformat("ID: %s", imagep->getID().asString().c_str())); ypos += y_inc;
-                        }
-                    }
-                }
-            }
-        }
-
-        static LLCachedControl<bool> debugShowMemory(gSavedSettings, "DebugShowMemory");
-        if (debugShowMemory)
+        static LLCachedControl<bool> debug_show_memory(gSavedSettings, "DebugShowMemory", false);
+        if (debug_show_memory())
         {
             addText(xpos, ypos,
                     STRINGIZE("Memory: " << (LLMemory::getCurrentRSS() / 1024) << " (KB)"));
@@ -671,11 +622,9 @@ public:
             ypos += y_inc;
         }*/
 
-        static LLCachedControl<bool> debugShowRenderInfo(gSavedSettings, "DebugShowRenderInfo");
-        if (debugShowRenderInfo)
+        static LLCachedControl<bool> debug_show_render_info(gSavedSettings, "DebugShowRenderInfo", false);
+        if (debug_show_render_info())
         {
-            LLTrace::Recording& last_frame_recording = LLTrace::get_frame_recording().getLastRecording();
-
             //show streaming cost/triangle count of known prims in current region OR selection
             {
                 F32 cost = 0.f;
@@ -691,7 +640,7 @@ public:
                     LLViewerRegion* region = gAgent.getRegion();
                     if (region)
                     {
-                        for (U32 i = 0; i < gObjectList.getNumObjects(); ++i)
+                        for (S32 i = 0; i < gObjectList.getNumObjects(); ++i)
                         {
                             LLViewerObject* object = gObjectList.getObject(i);
                             if (object &&
@@ -741,7 +690,22 @@ public:
             addText(xpos, ypos, llformat("%d Unique Textures", LLImageGL::sUniqueCount));
             ypos += y_inc;
 
-            addText(xpos, ypos, llformat("%d Render Calls", (U32)last_frame_recording.getSampleCount(LLPipeline::sStatBatchSize)));
+            // Sampler traffic. The ratio is the point: sampler objects cost a glBindSampler
+            // that baked texture state did not, but only when the sampler actually changes.
+            {
+                const U32 sampler_binds = ALTextureSlot::sSamplerBinds;
+                const U32 tex_binds     = ALTextureSlot::sTextureBinds;
+                addText(xpos, ypos, llformat("%d Sampler Binds (%d flushed, %d SPLIT BATCH, %d shadow-cycle, %d skipped, %.2f per tex bind)",
+                                             sampler_binds, ALTextureSlot::sSamplerBindsFlushed,
+                                             ALTextureSlot::sSamplerBindsSplitBatch,
+                                             ALTextureSlot::sSamplerBindsShadowCycle,
+                                             ALTextureSlot::sSamplerSkips,
+                                             tex_binds ? (F32)sampler_binds / (F32)tex_binds : 0.f));
+                ypos += y_inc;
+            }
+
+            addText(xpos, ypos, llformat("%d Render Calls (%.0f elements each)", LLRender::sDrawCalls,
+                                         LLRender::sDrawCalls ? (F64)LLRender::sDrawElements / LLRender::sDrawCalls : 0.0));
             ypos += y_inc;
 
             addText(xpos, ypos, llformat("%d/%d Objects Active", gObjectList.getNumActiveObjects(), gObjectList.getNumObjects()));
@@ -750,17 +714,16 @@ public:
             addText(xpos, ypos, llformat("%d Matrix Ops", gPipeline.mMatrixOpCount));
             ypos += y_inc;
 
-            addText(xpos, ypos, llformat("%d Texture Matrix Ops", gPipeline.mTextureMatrixOps));
+            addText(xpos, ypos, llformat("%d Texture Matrix Ops (%d shadow, %d probe, %d identity)",
+                gPipeline.mTextureMatrixOps, gPipeline.mTextureMatrixOpsShadow,
+                gPipeline.mTextureMatrixOpsProbe, gPipeline.mTextureMatrixOpsIdentity));
             ypos += y_inc;
 
             gPipeline.mTextureMatrixOps = 0;
+            gPipeline.mTextureMatrixOpsShadow = 0;
+            gPipeline.mTextureMatrixOpsProbe = 0;
+            gPipeline.mTextureMatrixOpsIdentity = 0;
             gPipeline.mMatrixOpCount = 0;
-
-            if (last_frame_recording.getSampleCount(LLPipeline::sStatBatchSize) > 0)
-            {
-                addText(xpos, ypos, llformat("Batch min/max/mean: %d/%d/%d", (U32)last_frame_recording.getMin(LLPipeline::sStatBatchSize), (U32)last_frame_recording.getMax(LLPipeline::sStatBatchSize), (U32)last_frame_recording.getMean(LLPipeline::sStatBatchSize)));
-            }
-            ypos += y_inc;
 
             addText(xpos, ypos, llformat("UI Verts/Calls: %d/%d", LLRender::sUIVerts, LLRender::sUICalls));
             LLRender::sUICalls = LLRender::sUIVerts = 0;
@@ -769,12 +732,6 @@ public:
             addText(xpos,ypos, llformat("%d/%d Nodes visible", gPipeline.mNumVisibleNodes, LLSpatialGroup::sNodeCount));
 
             ypos += y_inc;
-
-            if (!LLOcclusionCullingGroup::sPendingQueries.empty())
-            {
-                addText(xpos,ypos, llformat("%d Queries pending", LLOcclusionCullingGroup::sPendingQueries.size()));
-                ypos += y_inc;
-            }
 
 
             addText(xpos,ypos, llformat("%d Avatars visible", LLVOAvatar::sNumVisibleAvatars));
@@ -791,11 +748,11 @@ public:
 
                 ypos += y_inc;
 
-                addText(xpos, ypos, llformat("%d/%d Mesh HTTP Requests/Retries", LLMeshRepository::sHTTPRequestCount,
-                    LLMeshRepository::sHTTPRetryCount));
+                addText(xpos, ypos, llformat("%d/%d Mesh HTTP Requests/Retries", LLMeshRepository::sHTTPRequestCount.load(),
+                    LLMeshRepository::sHTTPRetryCount.load()));
                 ypos += y_inc;
 
-                addText(xpos, ypos, llformat("%d/%d Mesh LOD Pending/Processing", LLMeshRepository::sLODPending, LLMeshRepository::sLODProcessing));
+                addText(xpos, ypos, llformat("%d/%d Mesh LOD Pending/Processing", LLMeshRepository::sLODPending, LLMeshRepository::sLODProcessing.load()));
                 ypos += y_inc;
 
                 addText(xpos, ypos, llformat("%.3f/%.3f MB Mesh Cache Read/Write ", LLMeshRepository::sCacheBytesRead/(1024.f*1024.f), LLMeshRepository::sCacheBytesWritten/(1024.f*1024.f)));
@@ -811,22 +768,20 @@ public:
 
             gPipeline.mNumVisibleNodes = LLPipeline::sVisibleLightCount = 0;
         }
-        static LLCachedControl<bool> debugShowAvatarRenderInfo(gSavedSettings, "DebugShowAvatarRenderInfo");
-        if (debugShowAvatarRenderInfo)
+        static LLCachedControl<bool> debug_show_avatar_render_info(gSavedSettings, "DebugShowAvatarRenderInfo", false);
+        if (debug_show_avatar_render_info())
         {
             std::map<std::string, LLVOAvatar*> sorted_avs;
-
-            std::vector<LLCharacter*>::iterator sort_iter = LLCharacter::sInstances.begin();
-            while (sort_iter != LLCharacter::sInstances.end())
             {
-                LLVOAvatar* avatar = static_cast<LLVOAvatar*>(*sort_iter);
-                if (avatar &&
-                    !avatar->isDead())                      // Not dead yet
+                for (LLCharacter* character : LLCharacter::sInstances)
                 {
-                    // Stuff into a sorted map so the display is ordered
-                    sorted_avs[avatar->getFullname()] = avatar;
+                    LLVOAvatar* avatar = (LLVOAvatar*)character;
+                    if (!avatar->isDead()) // Not dead yet
+                    {
+                        // Stuff into a sorted map so the display is ordered
+                        sorted_avs[avatar->getFullname()] = avatar;
+                    }
                 }
-                sort_iter++;
             }
 
             std::string trunc_name;
@@ -847,46 +802,122 @@ public:
                 av_iter++;
             }
         }
-
-        static LLCachedControl<bool> debugShowRenderMatrices(gSavedSettings, "DebugShowRenderMatrices");
-        if (debugShowRenderMatrices)
+        static LLCachedControl<bool> debug_show_game_controller_state(gSavedSettings, "DebugShowControllerState", false);
+        if (debug_show_game_controller_state())
+        {
+            static const char* axis_names[LLGameControl::NUM_MOVE_DIRS] = {
+                "LEFT","RIGHT","FORWARD","BACKWARD", "TURN LEFT", "TURN RIGHT",
+                "LOOK UP","LOOK DOWN", "UP", "DOWN", "ROLL LEFT", "ROLL RIGHT"
+            };
+            static const char* button_names[LLGameControl::NUM_BUTTONS] = {
+                "A", "B", "X", "Y", "BACK", "SELECT", "START", "LSTICK", "RSTICK",
+                "LSHOULDER", "RSHOULDER", "UP", "DOWN", "LEFT", "RIGHT",
+                "MISC1", "PADDLE1", "PADDLE2", "PADDLE3", "PADDLE4", "TOUCHPAD",
+                "B21", "B22", "B23", "B24", "B25", "B26", "B27", "B28", "B29", "B30", "B31",
+            };
+            const LLGameControl::State& gc_state = LLGameControl::getState();
+            for (size_t i = 0; i < gc_state.mAxes.size(); i+=2)
+            {
+                addText(xpos, ypos, llformat(
+                    "  %-10s %6d   %-10s %6d",
+                    (i < LLGameControl::NUM_MOVE_DIRS) ? axis_names[i] : "AXIS",
+                    (S32)gc_state.mAxes[i],
+                    ((i+1) < LLGameControl::NUM_MOVE_DIRS) ? axis_names[i+1] : "AXIS",
+                    i < gc_state.mAxes.size() ? (S32)gc_state.mAxes[i+1] : 0
+                ));
+                ypos += y_inc;
+            }
+            addText(xpos, ypos, "Game Controller Final State Axes");
+            ypos += y_inc;
+            static const char* pressed = "░░░░░░░░░░";
+            static const char* released = "          ";
+            for (U8 i = 0; i < LLGameControl::NUM_BUTTONS; i += 4)
+            {
+                addText(xpos, ypos, llformat(
+                    "  %-10s %-10s %-10s %-10s",
+                    gc_state.mButtons & (1 << (i+0)) ? pressed : released,
+                    gc_state.mButtons & (1 << (i+1)) ? pressed : released,
+                    gc_state.mButtons & (1 << (i+2)) ? pressed : released,
+                    gc_state.mButtons & (1 << (i+3)) ? pressed : released
+                ));
+                addText(xpos, ypos, llformat("  %-10s %-10s %-10s %-10s", button_names[i],button_names[i+1],button_names[i+2],button_names[i+3]));
+                ypos += y_inc;
+            }
+            addText(xpos, ypos, "Game Controller Final State Buttons");
+            ypos += y_inc;
+        }
+        static LLCachedControl<bool> debug_show_render_matrices(gSavedSettings, "DebugShowRenderMatrices", false);
+        if (debug_show_render_matrices())
         {
             char camera_lines[8][32];
             memset(camera_lines, ' ', sizeof(camera_lines));
+            const F32* projection = LLViewerCamera::getCurrent().getProjection().getF32ptr();
+            const F32* modelview = LLViewerCamera::getCurrent().getModelview().getF32ptr();
 
             // Projection last column is always <0,0,-1.0001,0>
             // Projection last row is always <0,0,-0.2>
             mBackRectCamera1.mBottom = ypos - y_inc + 2;
-            MATRIX_ROW_N32_TO_STR(gGLProjection.getF32ptr(), 12, camera_lines[7]); addText(xpos, ypos, std::string(camera_lines[7])); ypos += y_inc;
-            MATRIX_ROW_N32_TO_STR(gGLProjection.getF32ptr(),  8,camera_lines[6]); addText(xpos, ypos, std::string(camera_lines[6])); ypos += y_inc;
-            MATRIX_ROW_N32_TO_STR(gGLProjection.getF32ptr(),  4,camera_lines[5]); addText(xpos, ypos, std::string(camera_lines[5])); ypos += y_inc; mBackRectCamera1.mTop    = ypos + 2;
-            MATRIX_ROW_N32_TO_STR(gGLProjection.getF32ptr(),  0,camera_lines[4]); addText(xpos, ypos, std::string(camera_lines[4])); ypos += y_inc; mBackRectCamera2.mBottom = ypos + 2;
+            MATRIX_ROW_N32_TO_STR(projection, 12,camera_lines[7]); addText(xpos, ypos, std::string(camera_lines[7])); ypos += y_inc;
+            MATRIX_ROW_N32_TO_STR(projection,  8,camera_lines[6]); addText(xpos, ypos, std::string(camera_lines[6])); ypos += y_inc;
+            MATRIX_ROW_N32_TO_STR(projection,  4,camera_lines[5]); addText(xpos, ypos, std::string(camera_lines[5])); ypos += y_inc; mBackRectCamera1.mTop    = ypos + 2;
+            MATRIX_ROW_N32_TO_STR(projection,  0,camera_lines[4]); addText(xpos, ypos, std::string(camera_lines[4])); ypos += y_inc; mBackRectCamera2.mBottom = ypos + 2;
 
             addText(xpos, ypos, "Projection Matrix");
             ypos += y_inc;
 
+#if LL_CLANG
+// For sprintf deprecation
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
             // View last column is always <0,0,0,1>
-            MATRIX_ROW_F32_TO_STR(gGLModelView.getF32ptr(), 12,camera_lines[3]); addText(xpos, ypos, std::string(camera_lines[3])); ypos += y_inc;
-            MATRIX_ROW_N32_TO_STR(gGLModelView.getF32ptr(),  8,camera_lines[2]); addText(xpos, ypos, std::string(camera_lines[2])); ypos += y_inc;
-            MATRIX_ROW_N32_TO_STR(gGLModelView.getF32ptr(),  4,camera_lines[1]); addText(xpos, ypos, std::string(camera_lines[1])); ypos += y_inc; mBackRectCamera2.mTop = ypos + 2;
-            MATRIX_ROW_N32_TO_STR(gGLModelView.getF32ptr(),  0,camera_lines[0]); addText(xpos, ypos, std::string(camera_lines[0])); ypos += y_inc;
+            MATRIX_ROW_F32_TO_STR(modelview, 12,camera_lines[3]); addText(xpos, ypos, std::string(camera_lines[3])); ypos += y_inc;
+#if LL_CLANG
+#pragma clang diagnostic pop
+#endif
+            MATRIX_ROW_N32_TO_STR(modelview,  8,camera_lines[2]); addText(xpos, ypos, std::string(camera_lines[2])); ypos += y_inc;
+            MATRIX_ROW_N32_TO_STR(modelview,  4,camera_lines[1]); addText(xpos, ypos, std::string(camera_lines[1])); ypos += y_inc; mBackRectCamera2.mTop = ypos + 2;
+            MATRIX_ROW_N32_TO_STR(modelview,  0,camera_lines[0]); addText(xpos, ypos, std::string(camera_lines[0])); ypos += y_inc;
 
             addText(xpos, ypos, "View Matrix");
             ypos += y_inc;
         }
-        static LLCachedControl<bool> debugShowColor(gSavedSettings, "DebugShowColor");
-        if (debugShowColor && !LLRender::sNsightDebugSupport)
+        // disable use of glReadPixels which messes up nVidia nSight graphics debugging
+        static LLCachedControl<bool> debug_show_color(gSavedSettings, "DebugShowColor", false);
+        if (debug_show_color() && !LLRender::sNsightDebugSupport)
         {
-            U8 color[4];
             LLCoordGL coord = gViewerWindow->getCurrentMouse();
 
             // Convert x,y to raw pixel coords
-            S32 x_raw = ll_round(coord.mX * gViewerWindow->getWindowWidthRaw() / (F32) gViewerWindow->getWindowWidthScaled());
-            S32 y_raw = ll_round(coord.mY * gViewerWindow->getWindowHeightRaw() / (F32) gViewerWindow->getWindowHeightScaled());
+            S32 x_raw = (S32)ll_round(coord.mX * gViewerWindow->getWindowWidthRaw() / (F32)gViewerWindow->getWindowWidthScaled());
+            S32 y_raw = (S32)ll_round(coord.mY * gViewerWindow->getWindowHeightRaw() / (F32)gViewerWindow->getWindowHeightScaled());
 
-            glReadPixels(x_raw, y_raw, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color);
-            addText(xpos, ypos, llformat("Pixel <%1d, %1d> R:%1d G:%1d B:%1d A:%1d", x_raw, y_raw, color[0], color[1], color[2], color[3]));
-            ypos += y_inc;
+            U8 color[4];
+            if (mColorReads.isAllocated() || mColorReads.allocate(sizeof(color), 3, "DebugShowColor"))
+            {
+                // Every read that has landed, the newest last; one still in flight is collected on a later frame.
+                while (!mColorReadAt.empty() && mColorReads.collect(color, sizeof(color)))
+                {
+                    mColorText = llformat("Pixel <%1d, %1d> R:%1d G:%1d B:%1d A:%1d", mColorReadAt.front().first,
+                                          mColorReadAt.front().second, color[0], color[1], color[2], color[3]);
+                    mColorReadAt.pop_front();
+                }
+                if (mColorReads.requestPixels(x_raw, y_raw, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, sizeof(color)))
+                {
+                    mColorReadAt.emplace_back(x_raw, y_raw);
+                }
+            }
+            if (!mColorText.empty())
+            {
+                addText(xpos, ypos, mColorText);
+                ypos += y_inc;
+            }
+        }
+        else if (mColorReads.isAllocated())
+        {
+            mColorReads.release();
+            mColorReadAt.clear();
+            mColorText.clear();
         }
 
         // only display these messages if we are actually rendering beacons at this moment
@@ -954,7 +985,7 @@ public:
             U32 old_y = ypos ;
             for(S32 i = LLViewerTexture::BOOST_NONE; i < LLViewerTexture::MAX_GL_IMAGE_CATEGORY; i++)
             {
-                if(gTotalTextureBytesPerBoostLevel[i] > U64Bytes(0))
+                if(gTotalTextureBytesPerBoostLevel[i] > (S32Bytes)0)
                 {
                     addText(xpos, ypos, llformat("Boost_Level %d:  %.3f MB", i, F32Megabytes(gTotalTextureBytesPerBoostLevel[i]).value()));
                     ypos += y_inc;
@@ -967,8 +998,8 @@ public:
             }
         }
 
-        static LLCachedControl<bool> debugShowTextureInfo(gSavedSettings, "DebugShowTextureInfo");
-        if (debugShowTextureInfo)
+        static LLCachedControl<bool> debug_show_texture_info(gSavedSettings, "DebugShowTextureInfo", false);
+        if (debug_show_texture_info())
         {
             LLViewerObject* objectp = NULL ;
 
@@ -1016,7 +1047,7 @@ public:
 
     void draw()
     {
-        LL_RECORD_BLOCK_TIME(FTM_DISPLAY_DEBUG_TEXT);
+        LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
         // Camera matrix text is hard to see again a white background
         // Add a dark background underneath the matrices for readability (contrast)
@@ -1075,7 +1106,7 @@ void LLViewerWindow::handlePieMenu(S32 x, S32 y, MASK mask)
     }
 }
 
-BOOL LLViewerWindow::handleAnyMouseClick(LLWindow *window, LLCoordGL pos, MASK mask, EMouseClickType clicktype, BOOL down, bool& is_toolmgr_action)
+bool LLViewerWindow::handleAnyMouseClick(LLWindow *window, LLCoordGL pos, MASK mask, EMouseClickType clicktype, bool down, bool& is_toolmgr_action)
 {
     const char* buttonname = "";
     const char* buttonstatestr = "";
@@ -1118,6 +1149,14 @@ BOOL LLViewerWindow::handleAnyMouseClick(LLWindow *window, LLCoordGL pos, MASK m
             mLeftMouseDown = down;
             buttonname = "Left Double Click";
             break;
+        case CLICK_DOUBLERIGHT:
+            mRightMouseDown = down;
+            buttonname = "Right Double Click";
+            break;
+        case CLICK_DOUBLEMIDDLE:
+            mMiddleMouseDown = down;
+            buttonname = "Middle Double Click";
+            break;
         case CLICK_BUTTON4:
             buttonname = "Button 4";
             break;
@@ -1148,7 +1187,7 @@ BOOL LLViewerWindow::handleAnyMouseClick(LLWindow *window, LLCoordGL pos, MASK m
             mWindow->releaseMouse();
 
         // Indicate mouse was active
-        LLUI::resetMouseIdleTimer();
+        LLUI::getInstance()->resetMouseIdleTimer();
 
         // Don't let the user move the mouse out of the window until mouse up.
         if( LLToolMgr::getInstance()->getCurrentTool()->clipMouseWhenDown() )
@@ -1167,22 +1206,20 @@ BOOL LLViewerWindow::handleAnyMouseClick(LLWindow *window, LLCoordGL pos, MASK m
                 LL_INFOS() << buttonname << " Mouse " << buttonstatestr << " handled by captor " << mouse_captor->getName() << LL_ENDL;
             }
 
-            BOOL r = mouse_captor->handleAnyMouseClick(local_x, local_y, mask, clicktype, down);
+            bool r = mouse_captor->handleAnyMouseClick(local_x, local_y, mask, clicktype, down);
             if (r) {
 
-                LL_DEBUGS() << "LLViewerWindow::handleAnyMouseClick viewer with mousecaptor calling updatemouseeventinfo - local_x|global x  "<< local_x << " " << x  << "local/global y " << local_y << " " << y << LL_ENDL;
-#if AL_VIEWER_EVENT_RECORDER
-                if (LLViewerEventRecorder::getLoggingStatus())
-                {
-                    LLViewerEventRecorder::instance().setMouseGlobalCoords(x,y);
-                    LLViewerEventRecorder::instance().logMouseEvent(std::string(buttonstatestr),std::string(buttonname));
-                }
-#endif
             }
             else if (down && clicktype == CLICK_RIGHT)
             {
                 handlePieMenu(x, y, mask);
-                r = TRUE;
+                r = true;
+            }
+            else if (down && clicktype == CLICK_DOUBLERIGHT && gMenuHolder)
+            {
+                // UI doesn't support double right click at the moment, but world does
+                // Just close menus.
+                gMenuHolder->hideMenus();
             }
             return r;
         }
@@ -1190,38 +1227,19 @@ BOOL LLViewerWindow::handleAnyMouseClick(LLWindow *window, LLCoordGL pos, MASK m
         // Mark the click as handled and return if we aren't within the root view to avoid spurious bugs
         if( !mRootView->pointInView(x, y) )
         {
-            return TRUE;
+            return true;
         }
         // Give the UI views a chance to process the click
 
-        BOOL r= mRootView->handleAnyMouseClick(x, y, mask, clicktype, down) ;
+        bool r= mRootView->handleAnyMouseClick(x, y, mask, clicktype, down) ;
         if (r)
         {
 
-            LL_DEBUGS() << "LLViewerWindow::handleAnyMouseClick calling updatemouseeventinfo - global x  "<< " " << x   << "global y " << y  << "buttonstate: " << buttonstatestr << " buttonname " << buttonname << LL_ENDL;
-
-#if AL_VIEWER_EVENT_RECORDER
-            if (LLViewerEventRecorder::getLoggingStatus())
-            {
-                LLViewerEventRecorder::instance().setMouseGlobalCoords(x,y);
-
-                // Clear local coords - this was a click on root window so these are not needed
-                // By not including them, this allows the test skeleton generation tool to be smarter when generating code
-                // the code generator can be smarter because when local coords are present it can try the xui path with local coords
-                // and fallback to global coordinates only if needed.
-                // The drawback to this approach is sometimes a valid xui path will appear to work fine, but NOT interact with the UI element
-                // (VITA support not implemented yet or not visible to VITA due to widget further up xui path not being visible to VITA)
-                // For this reason it's best to provide hints where possible here by leaving out local coordinates
-                LLViewerEventRecorder::instance().setMouseLocalCoords(-1,-1);
-                LLViewerEventRecorder::instance().logMouseEvent(buttonstatestr,buttonname);
-            }
-
             if (LLView::sDebugMouseHandling)
             {
-                LL_INFOS() << buttonname << " Mouse " << buttonstatestr << " " << LLViewerEventRecorder::instance().get_xui()   << LL_ENDL;
+                LL_INFOS() << buttonname << " Mouse " << buttonstatestr << LLView::sMouseHandlerMessage << LL_ENDL;
             }
-#endif
-            return TRUE;
+            return true;
         } else if (LLView::sDebugMouseHandling)
             {
                 LL_INFOS() << buttonname << " Mouse " << buttonstatestr << " not handled by view" << LL_ENDL;
@@ -1231,71 +1249,118 @@ BOOL LLViewerWindow::handleAnyMouseClick(LLWindow *window, LLCoordGL pos, MASK m
     // Do not allow tool manager to handle mouseclicks if we have disconnected
     if(!gDisconnected && LLToolMgr::getInstance()->getCurrentTool()->handleAnyMouseClick( x, y, mask, clicktype, down ) )
     {
-#if AL_VIEWER_EVENT_RECORDER
-        if (LLViewerEventRecorder::getLoggingStatus())
-        {
-            LLViewerEventRecorder::instance().clear_xui();
-        }
-#endif
         is_toolmgr_action = true;
-        return TRUE;
+        return true;
     }
 
     if (down && clicktype == CLICK_RIGHT)
     {
         handlePieMenu(x, y, mask);
-        return TRUE;
+        return true;
+    }
+    if (down && clicktype == CLICK_DOUBLERIGHT && gMenuHolder)
+    {
+        // UI doesn't support double right click at the moment, but world does
+        // Just close menus.
+        gMenuHolder->hideMenus();
     }
 
     // If we got this far on a down-click, it wasn't handled.
     // Up-clicks, though, are always handled as far as the OS is concerned.
-    BOOL default_rtn = !down;
+    bool default_rtn = !down;
     return default_rtn;
 }
 
-BOOL LLViewerWindow::handleMouseDown(LLWindow *window,  LLCoordGL pos, MASK mask)
+bool LLViewerWindow::handleMouseDown(LLWindow *window,  LLCoordGL pos, MASK mask)
 {
-    BOOL down = TRUE;
+    mAllowMouseDragging = false;
+    if (!mMouseDownTimer.getStarted())
+    {
+        mMouseDownTimer.start();
+    }
+    else
+    {
+        mMouseDownTimer.reset();
+    }
+    bool down = true;
     //handleMouse() loops back to LLViewerWindow::handleAnyMouseClick
     return gViewerInput.handleMouse(window, pos, mask, CLICK_LEFT, down);
 }
 
-BOOL LLViewerWindow::handleDoubleClick(LLWindow *window,  LLCoordGL pos, MASK mask)
+bool LLViewerWindow::handleLeftMouseDoubleClick(LLWindow *window,  LLCoordGL pos, MASK mask)
 {
     // try handling as a double-click first, then a single-click if that
     // wasn't handled.
-    BOOL down = TRUE;
+    bool down = true;
     if (gViewerInput.handleMouse(window, pos, mask, CLICK_DOUBLELEFT, down))
     {
-        return TRUE;
+        return true;
     }
     return handleMouseDown(window, pos, mask);
 }
 
-BOOL LLViewerWindow::handleMouseUp(LLWindow *window,  LLCoordGL pos, MASK mask)
+bool LLViewerWindow::handleRightMouseDoubleClick(LLWindow* window, LLCoordGL pos, MASK mask)
 {
-    BOOL down = FALSE;
+    // try handling as a double-click first, then a single-click if that
+    // wasn't handled.
+    bool down = true;
+    if (gViewerInput.handleMouse(window, pos, mask, CLICK_DOUBLERIGHT, down))
+    {
+        return true;
+    }
+
+    // If right-double is bound, don't fall back to single-right menu behavior.
+    // Note that by default CLICK_RIGHT can't be bound.
+    const S32 mode = gViewerInput.getMode();
+    const bool has_double_right = gViewerInput.isMouseBindUsed(CLICK_DOUBLERIGHT, mask, mode);
+    if (has_double_right)
+    {
+        return true;
+    }
+
+    return handleRightMouseDown(window, pos, mask);
+}
+
+bool LLViewerWindow::handleMiddleMouseDoubleClick(LLWindow* window, LLCoordGL pos, MASK mask)
+{
+    // try handling as a double-click first, then a single-click if that
+    // wasn't handled.
+    bool down = true;
+    if (gViewerInput.handleMouse(window, pos, mask, CLICK_DOUBLEMIDDLE, down))
+    {
+        return true;
+    }
+    return handleMiddleMouseDown(window, pos, mask);
+}
+
+bool LLViewerWindow::handleMouseUp(LLWindow *window,  LLCoordGL pos, MASK mask)
+{
+    if (mMouseDownTimer.getStarted())
+    {
+        mMouseDownTimer.stop();
+    }
+    bool down = false;
     return gViewerInput.handleMouse(window, pos, mask, CLICK_LEFT, down);
 }
-BOOL LLViewerWindow::handleRightMouseDown(LLWindow *window,  LLCoordGL pos, MASK mask)
+bool LLViewerWindow::handleRightMouseDown(LLWindow *window,  LLCoordGL pos, MASK mask)
 {
-    BOOL down = TRUE;
+    bool down = true;
     return gViewerInput.handleMouse(window, pos, mask, CLICK_RIGHT, down);
 }
 
-BOOL LLViewerWindow::handleRightMouseUp(LLWindow *window,  LLCoordGL pos, MASK mask)
+bool LLViewerWindow::handleRightMouseUp(LLWindow *window,  LLCoordGL pos, MASK mask)
 {
-    BOOL down = FALSE;
+    bool down = false;
     return gViewerInput.handleMouse(window, pos, mask, CLICK_RIGHT, down);
 }
 
-BOOL LLViewerWindow::handleMiddleMouseDown(LLWindow *window,  LLCoordGL pos, MASK mask)
+bool LLViewerWindow::handleMiddleMouseDown(LLWindow *window,  LLCoordGL pos, MASK mask)
 {
-    BOOL down = TRUE;
+    bool down = true;
     gViewerInput.handleMouse(window, pos, mask, CLICK_MIDDLE, down);
 
     // Always handled as far as the OS is concerned.
-    return TRUE;
+    return true;
 }
 
 // [SL:KB] - Patch: Build-DragNDrop | Checked: 2013-07-22 (Catznip-3.6)
@@ -1355,16 +1420,15 @@ LLWindowCallbacks::DragNDropResult LLViewerWindow::handleDragNDropDefault(LLWind
                 if (prim_media_dnd_enabled)
                 {
                     LLPickInfo pick_info = pickImmediate( pos.mX, pos.mY,
-                                                          TRUE /* pick_transparent */,
-                                                          FALSE /* pick_rigged */);
+                                                          true /* pick_transparent */,
+                                                          false /* pick_rigged */);
 
                     S32 object_face = pick_info.mObjectFace;
                     std::string url = data;
 
                     LL_DEBUGS() << "Object: picked at " << pos.mX << ", " << pos.mY << " - face = " << object_face << " - URL = " << url << LL_ENDL;
 
-                    LLViewerObject* vobjp = static_cast<LLViewerObject*>(pick_info.getObject());
-                    LLVOVolume *obj = vobjp ? vobjp->asVolume() : nullptr;
+                    LLVOVolume *obj = dynamic_cast<LLVOVolume*>(static_cast<LLViewerObject*>(pick_info.getObject()));
 
                     if (obj && !obj->getRegion()->getCapability("ObjectMedia").empty())
                     {
@@ -1433,7 +1497,7 @@ LLWindowCallbacks::DragNDropResult LLViewerWindow::handleDragNDropDefault(LLWind
                                 // Check the whitelist, if there's media (otherwise just show it)
                                 if (te->getMediaData() == NULL || te->getMediaData()->checkCandidateUrl(url))
                                 {
-                                    if ( obj != mDragHoveredObject.get())
+                                    if (obj != mDragHoveredObject)
                                     {
                                         // Highlight the dragged object
                                         LLSelectMgr::getInstance()->unhighlightObjectOnly(mDragHoveredObject);
@@ -1476,6 +1540,7 @@ static dragdrop_type_lookup_t s_DragDropTypesLookup[] = {
     std::make_tuple("png", LLAssetType::AT_TEXTURE, LLFilePicker::FFLOAD_IMAGE),
     std::make_tuple("tga", LLAssetType::AT_TEXTURE, LLFilePicker::FFLOAD_IMAGE),
     std::make_tuple("webp", LLAssetType::AT_TEXTURE, LLFilePicker::FFLOAD_IMAGE),
+    std::make_tuple("avif", LLAssetType::AT_TEXTURE, LLFilePicker::FFLOAD_IMAGE),
     std::make_tuple("bvh", LLAssetType::AT_ANIMATION, LLFilePicker::FFLOAD_ANIM),
     std::make_tuple("anim", LLAssetType::AT_ANIMATION, LLFilePicker::FFLOAD_ANIM),
     std::make_tuple("wav", LLAssetType::AT_SOUND_WAV, LLFilePicker::FFLOAD_WAV),
@@ -1509,7 +1574,6 @@ static LLFilePicker::ELoadFilter getLoadFilterFromFilename(const std::string str
 LLWindowCallbacks::DragNDropResult LLViewerWindow::handleDragNDropFile(LLWindow *window, LLCoordGL pos, MASK mask, LLWindowCallbacks::DragNDropAction action,
                                                                        LLWindowCallbacks::DragNDropType type, const std::vector<std::string>& data)
 {
-    LL_INFOS() << "BARK" << LL_ENDL;
     bool fDrop = (LLWindowCallbacks::DNDA_DROPPED == action);
 
     LLWindowCallbacks::DragNDropResult result = LLWindowCallbacks::DND_NONE;
@@ -1543,6 +1607,34 @@ LLWindowCallbacks::DragNDropResult LLViewerWindow::handleDragNDropFile(LLWindow 
         case LLWindowCallbacks::DNDA_TRACK:
         case LLWindowCallbacks::DNDA_DROPPED:
             {
+                // Route a file drop landing on the Local Assets floater into its tabs,
+                // ahead of the world/upload paths (works in or out of build mode). `pos`
+                // is in raw GL device pixels but UI rects are in scaled UI coords, so
+                // convert before the hit-test (mirrors the mouse path, see ~line 1032).
+                if (!mDragItems.empty())
+                {
+                    LLFloater* la = LLFloaterReg::findInstance("local_assets");
+                    const S32 ui_x = ll_round((F32)pos.mX / mDisplayScale.mV[VX]);
+                    const S32 ui_y = ll_round((F32)pos.mY / mDisplayScale.mV[VY]);
+                    if (la && la->isInVisibleChain() && la->calcScreenRect().pointInRect(ui_x, ui_y))
+                    {
+                        result = LLWindowCallbacks::DND_COPY;
+                        if (fDrop)
+                        {
+                            std::vector<std::string> files;
+                            for (const drag_item_t& dragItem : mDragItems)
+                            {
+                                files.push_back(dragItem.second);
+                            }
+                            if (LLFloaterLocalAssets* laf = la->as<LLFloaterLocalAssets>())
+                            {
+                                laf->dropFiles(files);
+                            }
+                        }
+                        break; // handled by the floater
+                    }
+                }
+
                 if (!LLToolMgr::getInstance()->inBuildMode())
                 {
                     if (!mDragItems.empty())
@@ -1568,7 +1660,7 @@ LLWindowCallbacks::DragNDropResult LLViewerWindow::handleDragNDropFile(LLWindow 
                                 {
                                     std::vector<std::string> tmpvec;
                                     tmpvec.push_back(dragItem.second);
-                                    upload_single_file(tmpvec, getLoadFilterFromFilename(dragItem.second));
+                                    upload_single_file(tmpvec, getLoadFilterFromFilename(dragItem.second), LLUUID::null);
                                 }
                             }
                             else
@@ -1577,7 +1669,7 @@ LLWindowCallbacks::DragNDropResult LLViewerWindow::handleDragNDropFile(LLWindow 
                                 for (const drag_item_t& dragItem : mDragItems)
                                     files.push_back(dragItem.second);
 
-                                upload_bulk(files, LLFilePicker::FFLOAD_ALL);
+                                upload_bulk(files, LLFilePicker::FFLOAD_ALL, true, LLUUID::null);
                             }
                         }
                         result = DND_COPY;
@@ -1587,7 +1679,7 @@ LLWindowCallbacks::DragNDropResult LLViewerWindow::handleDragNDropFile(LLWindow 
                 {
                     if ( (1 == mDragItems.size()) && (LLAssetType::AT_TEXTURE == mDragItems.front().first->getType() || LLAssetType::AT_MATERIAL == mDragItems.front().first->getType()) )
                     {
-                        LLPickInfo pick = pickImmediate(pos.mX, pos.mY, TRUE);
+                        LLPickInfo pick = pickImmediate(pos.mX, pos.mY, true);
 
                         LLViewerObject* pObj = pick.getObject();
                         if ( (pObj) && (pObj->permModify()) )
@@ -1611,7 +1703,7 @@ LLWindowCallbacks::DragNDropResult LLViewerWindow::handleDragNDropFile(LLWindow 
 
                                 if (LLAssetType::AT_TEXTURE == mDragItems.front().first->getType())
                                 {
-                                    LLUUID idLocalBitmap = LLLocalBitmapMgr::instance().getUnitID(strFilename);
+                                    LLUUID idLocalBitmap = LLLocalBitmapMgr::instance().getUnitID(strFilename, false);
                                     if (idLocalBitmap.isNull())
                                     {
                                         idLocalBitmap = LLLocalBitmapMgr::instance().addUnit(strFilename);
@@ -1625,7 +1717,7 @@ LLWindowCallbacks::DragNDropResult LLViewerWindow::handleDragNDropFile(LLWindow 
                                 }
                                 else if (LLAssetType::AT_MATERIAL == mDragItems.front().first->getType())
                                 {
-                                    LLUUID isLocalMat = LLLocalGLTFMaterialMgr::instance().getUnitID(strFilename, 0);
+                                    LLUUID isLocalMat = LLLocalGLTFMaterialMgr::instance().getUnitID(strFilename, 0, false);
                                     if (isLocalMat.isNull())
                                     {
                                         LLLocalGLTFMaterialMgr::instance().addUnit(strFilename, isLocalMat);
@@ -1658,16 +1750,16 @@ LLWindowCallbacks::DragNDropResult LLViewerWindow::handleDragNDropFile(LLWindow 
 }
 // [/SL:KB]
 
-BOOL LLViewerWindow::handleMiddleMouseUp(LLWindow *window,  LLCoordGL pos, MASK mask)
+bool LLViewerWindow::handleMiddleMouseUp(LLWindow *window,  LLCoordGL pos, MASK mask)
 {
-    BOOL down = FALSE;
+    bool down = false;
     gViewerInput.handleMouse(window, pos, mask, CLICK_MIDDLE, down);
 
     // Always handled as far as the OS is concerned.
-    return TRUE;
+    return true;
 }
 
-BOOL LLViewerWindow::handleOtherMouse(LLWindow *window, LLCoordGL pos, MASK mask, S32 button, bool down)
+bool LLViewerWindow::handleOtherMouse(LLWindow *window, LLCoordGL pos, MASK mask, S32 button, bool down)
 {
     switch (button)
     {
@@ -1682,17 +1774,17 @@ BOOL LLViewerWindow::handleOtherMouse(LLWindow *window, LLCoordGL pos, MASK mask
     }
 
     // Always handled as far as the OS is concerned.
-    return TRUE;
+    return true;
 }
 
-BOOL LLViewerWindow::handleOtherMouseDown(LLWindow *window, LLCoordGL pos, MASK mask, S32 button)
+bool LLViewerWindow::handleOtherMouseDown(LLWindow *window, LLCoordGL pos, MASK mask, S32 button)
 {
-    return handleOtherMouse(window, pos, mask, button, TRUE);
+    return handleOtherMouse(window, pos, mask, button, true);
 }
 
-BOOL LLViewerWindow::handleOtherMouseUp(LLWindow *window, LLCoordGL pos, MASK mask, S32 button)
+bool LLViewerWindow::handleOtherMouseUp(LLWindow *window, LLCoordGL pos, MASK mask, S32 button)
 {
-    return handleOtherMouse(window, pos, mask, button, FALSE);
+    return handleOtherMouse(window, pos, mask, button, false);
 }
 
 // WARNING: this is potentially called multiple times per frame
@@ -1704,7 +1796,7 @@ void LLViewerWindow::handleMouseMove(LLWindow *window,  LLCoordGL pos, MASK mask
     x = ll_round((F32)x / mDisplayScale.mV[VX]);
     y = ll_round((F32)y / mDisplayScale.mV[VY]);
 
-    mMouseInWindow = TRUE;
+    mMouseInWindow = true;
 
     // Save mouse point for access during idle() and display()
 
@@ -1712,35 +1804,132 @@ void LLViewerWindow::handleMouseMove(LLWindow *window,  LLCoordGL pos, MASK mask
 
     if (mouse_point != mCurrentMousePoint)
     {
-        LLUI::resetMouseIdleTimer();
+        LLUI::getInstance()->resetMouseIdleTimer();
     }
 
     saveLastMouse(mouse_point);
 
     mWindow->showCursorFromMouseMove();
 
-    if (gAwayTimer.getElapsedTimeF32() > LLAgent::MIN_AFK_TIME
-        && !gDisconnected)
+    if (!gDisconnected)
+    {
+        if (gAwayTimer.getElapsedTimeF32() > LLAgent::MIN_AFK_TIME)
     {
         gAgent.clearAFK();
+    }
+        else
+        {
+            gAwayTriggerTimer.reset();
+        }
+    }
+}
+
+void LLViewerWindow::handleMouseDragged(LLWindow *window,  LLCoordGL pos, MASK mask)
+{
+    if (mMouseDownTimer.getStarted())
+    {
+        if (mMouseDownTimer.getElapsedTimeF32() > 0.1)
+        {
+            mAllowMouseDragging = true;
+            mMouseDownTimer.stop();
+        }
+    }
+    if(mAllowMouseDragging || !LLToolCamera::getInstance()->hasMouseCapture())
+    {
+        handleMouseMove(window, pos, mask);
     }
 }
 
 void LLViewerWindow::handleMouseLeave(LLWindow *window)
 {
-    // Note: we won't get this if we have captured the mouse.
-    llassert( gFocusMgr.getMouseCapture() == NULL );
-    mMouseInWindow = FALSE;
+    // SDL3 delivers SDL_EVENT_WINDOW_MOUSE_LEAVE whenever the cursor crosses
+    // the window edge, including while we have capture (e.g. mid-drag). In
+    // that case the mouse is still logically ours, so don't drop the
+    // in-window state or block tooltips.
+    if (gFocusMgr.getMouseCapture() != NULL)
+    {
+        return;
+    }
+    mMouseInWindow = false;
     LLToolTipMgr::instance().blockToolTips();
 }
 
-BOOL LLViewerWindow::handleCloseRequest(LLWindow *window)
+void LLViewerWindow::handlePreCloseRequest()
 {
-    // User has indicated they want to close, but we may need to ask
-    // about modified documents.
-    LLAppViewer::instance()->userQuit();
-    // Don't quit immediately
-    return FALSE;
+    // WINDOW THREAD! since we need this to act fast.
+    if (!LLApp::isExiting() && !LLApp::isStopped())
+    {
+        LLAppViewer::instance()->createCloseRequestMarker();
+    }
+}
+
+void LLViewerWindow::handleCloseRequestCanceled()
+{
+    // WINDOW THREAD! since we need this to act fast.
+    if (!LLApp::isExiting() && !LLApp::isStopped())
+    {
+        LLAppViewer::instance()->removeCloseRequestMarker();
+    }
+}
+
+void LLViewerWindow::handleSuspendRequest()
+{
+    LLAppViewer::instance()->sendViewerStatistics(false);
+    // Todo: this should send a disconnect request as viewer
+    // can't keep heartbeat up while suspended and will get
+    // disconnected within a minute.
+    // Add a disconnect here once 'prevent OS from sleeping'
+    // feature is ready.
+}
+
+bool LLViewerWindow::handleCloseRequest(LLWindow *window, bool from_user)
+{
+    if (!LLApp::isExiting() && !LLApp::isStopped())
+    {
+        if (from_user)
+        {
+            // Task naamger kills viewer after 1 second, 3 seconds
+            // is overkill, but decided to be on a safe side.
+            doAfterInterval([]()
+            {
+                // if user quits, marker will be cleaned by cleanup,
+                // if user cancels quit, marker will be cleaned here,
+                // but if task manager kills us, marker stays.
+                LLAppViewer::instance()->removeCloseRequestMarker();
+            }, 3.0f);
+
+            // User has indicated they want to close, but we may need to ask
+            // about modified documents.
+            LLAppViewer::instance()->userQuit();
+            // Don't quit immediately
+        }
+        else
+        {
+            // OS is asking us to quit, assume we have time and start cleanup
+            LLAppViewer::instance()->requestQuit();
+        }
+    }
+    return false;
+}
+
+bool LLViewerWindow::handleSessionExit(LLWindow* window)
+{
+    if (!LLApp::isExiting() && !LLApp::isStopped())
+    {
+        // Viewer received WM_ENDSESSION and app will be killed soon if it doesn't respond
+        LLAppViewer* app = LLAppViewer::instance();
+        // Normally we'd include preferences, but serializing them can be expensive.
+        // There is also a chance this won't be processed if the logout request arrives first.
+        app->sendViewerStatistics(false /*no preferences*/);
+        app->sendSimpleLogoutRequest();
+        app->earlyExitNoNotify();
+
+        // Not viewer's fault, remove marker files so
+        // that statistics won't consider this to be a crash
+        app->removeMarkerFiles();
+        return false;
+    }
+    return true;
 }
 
 void LLViewerWindow::handleQuit(LLWindow *window)
@@ -1760,12 +1949,19 @@ void LLViewerWindow::handleResize(LLWindow *window,  S32 width,  S32 height)
 {
     reshape(width, height);
     mResDirty = true;
+    LL_DEBUGS("Window") << "handleResize, new width: " << width << " height: " << height << LL_ENDL;
+}
+
+void LLViewerWindow::handleRequestResolutionUpdate(LLWindow* window)
+{
+    requestResolutionUpdate();
+    LL_DEBUGS("Window") << "handleRequestResolutionUpdate: mResDirty set" << LL_ENDL;
 }
 
 // The top-level window has gained focus (e.g. via ALT-TAB)
 void LLViewerWindow::handleFocus(LLWindow *window)
 {
-    gFocusMgr.setAppHasFocus(TRUE);
+    gFocusMgr.setAppHasFocus(true);
     LLModalDialog::onAppFocusGained();
 
     gAgent.onAppFocusGained();
@@ -1785,7 +1981,7 @@ void LLViewerWindow::handleFocus(LLWindow *window)
 // The top-level window has lost focus (e.g. via ALT-TAB)
 void LLViewerWindow::handleFocusLost(LLWindow *window)
 {
-    gFocusMgr.setAppHasFocus(FALSE);
+    gFocusMgr.setAppHasFocus(false);
     //LLModalDialog::onAppFocusLost();
     LLToolMgr::getInstance()->onAppFocusLost();
     gFocusMgr.setMouseCapture( NULL );
@@ -1798,7 +1994,7 @@ void LLViewerWindow::handleFocusLost(LLWindow *window)
 
     // restore mouse cursor
     showCursor();
-    getWindow()->setMouseClipping(FALSE);
+    getWindow()->setMouseClipping(false);
 
     // If losing focus while keys are down, handle them as
     // an 'up' to correctly release states, then reset states
@@ -1813,7 +2009,7 @@ void LLViewerWindow::handleFocusLost(LLWindow *window)
 }
 
 
-BOOL LLViewerWindow::handleTranslatedKeyDown(KEY key,  MASK mask, BOOL repeated)
+bool LLViewerWindow::handleTranslatedKeyDown(KEY key,  MASK mask, bool repeated)
 {
     // Handle non-consuming global keybindings, like voice
     // Never affects event processing.
@@ -1822,6 +2018,10 @@ BOOL LLViewerWindow::handleTranslatedKeyDown(KEY key,  MASK mask, BOOL repeated)
     if (gAwayTimer.getElapsedTimeF32() > LLAgent::MIN_AFK_TIME)
     {
         gAgent.clearAFK();
+    }
+    else
+    {
+        gAwayTriggerTimer.reset();
     }
 
     // *NOTE: We want to interpret KEY_RETURN later when it arrives as
@@ -1834,14 +2034,14 @@ BOOL LLViewerWindow::handleTranslatedKeyDown(KEY key,  MASK mask, BOOL repeated)
         // would like to know about the KEYDOWN for an enter key... so ask and pass it along.
         LLFocusableElement* keyboard_focus = gFocusMgr.getKeyboardFocus();
         if (keyboard_focus && !keyboard_focus->wantsReturnKey())
-            return FALSE;
+            return false;
     }
 
     // remaps, handles ignored cases and returns back to viewer window.
     return gViewerInput.handleKey(key, mask, repeated);
 }
 
-BOOL LLViewerWindow::handleTranslatedKeyUp(KEY key,  MASK mask)
+bool LLViewerWindow::handleTranslatedKeyUp(KEY key,  MASK mask)
 {
     // Handle non-consuming global keybindings, like voice
     // Never affects event processing.
@@ -1857,7 +2057,7 @@ BOOL LLViewerWindow::handleTranslatedKeyUp(KEY key,  MASK mask)
     return gViewerInput.handleKeyUp(key, mask);
 }
 
-void LLViewerWindow::handleScanKey(KEY key, BOOL key_down, BOOL key_up, BOOL key_level)
+void LLViewerWindow::handleScanKey(KEY key, bool key_down, bool key_up, bool key_level)
 {
     LLViewerJoystick::getInstance()->setCameraNeedsUpdate(true);
     gViewerInput.scanKey(key, key_down, key_up, key_level);
@@ -1867,7 +2067,7 @@ void LLViewerWindow::handleScanKey(KEY key, BOOL key_down, BOOL key_up, BOOL key
 
 
 
-BOOL LLViewerWindow::handleActivate(LLWindow *window, BOOL activated)
+bool LLViewerWindow::handleActivate(LLWindow *window, bool activated)
 {
     if (activated)
     {
@@ -1883,7 +2083,8 @@ BOOL LLViewerWindow::handleActivate(LLWindow *window, BOOL activated)
         mActive = false;
 
         // if the user has chosen to go Away automatically after some time, then go Away when minimizing
-        if (gSavedSettings.getS32("AFKTimeout"))
+        static LLCachedControl<S32> afk_time(gSavedSettings, "AFKTimeout", 300);
+        if (afk_time())
         {
             gAgent.setAFK();
         }
@@ -1899,15 +2100,15 @@ BOOL LLViewerWindow::handleActivate(LLWindow *window, BOOL activated)
         // Mute audio
         audio_update_volume();
     }
-    return TRUE;
+    return true;
 }
 
-BOOL LLViewerWindow::handleActivateApp(LLWindow *window, BOOL activating)
+bool LLViewerWindow::handleActivateApp(LLWindow *window, bool activating)
 {
     //if (!activating) gAgentCamera.changeCameraToDefault();
 
     LLViewerJoystick::getInstance()->setNeedsReset(true);
-    return FALSE;
+    return false;
 }
 
 
@@ -1916,58 +2117,14 @@ void LLViewerWindow::handleMenuSelect(LLWindow *window,  S32 menu_item)
 }
 
 
-BOOL LLViewerWindow::handlePaint(LLWindow *window,  S32 x,  S32 y, S32 width,  S32 height)
+void LLViewerWindow::handleScrollWheel(LLWindow *window,  LLScrollDelta delta)
 {
-    // *TODO: Enable similar information output for other platforms?  DK 2011-02-18
-#if LL_WINDOWS
-    if (gHeadlessClient)
-    {
-        HWND window_handle = (HWND)window->getPlatformWindow();
-        PAINTSTRUCT ps;
-        HDC hdc;
-
-        RECT wnd_rect;
-        wnd_rect.left = 0;
-        wnd_rect.top = 0;
-        wnd_rect.bottom = 200;
-        wnd_rect.right = 500;
-
-        hdc = BeginPaint(window_handle, &ps);
-        //SetBKColor(hdc, RGB(255, 255, 255));
-        FillRect(hdc, &wnd_rect, CreateSolidBrush(RGB(255, 255, 255)));
-
-        std::string temp_str;
-        LLTrace::Recording& recording = LLViewerStats::instance().getRecording();
-        temp_str = llformat( "FPS %3.1f Phy FPS %2.1f Time Dil %1.3f",      /* Flawfinder: ignore */
-                recording.getPerSec(LLStatViewer::FPS), //mFPSStat.getMeanPerSec(),
-                recording.getLastValue(LLStatViewer::SIM_PHYSICS_FPS),
-                recording.getLastValue(LLStatViewer::SIM_TIME_DILATION));
-        S32 len = temp_str.length();
-        TextOutA(hdc, 0, 0, temp_str.c_str(), len);
-
-
-        LLVector3d pos_global = gAgent.getPositionGlobal();
-        temp_str = llformat( "Avatar pos %6.1lf %6.1lf %6.1lf", pos_global.mdV[0], pos_global.mdV[1], pos_global.mdV[2]);
-        len = temp_str.length();
-        TextOutA(hdc, 0, 25, temp_str.c_str(), len);
-
-        TextOutA(hdc, 0, 50, "Set \"HeadlessClient FALSE\" in settings.ini file to reenable", 61);
-        EndPaint(window_handle, &ps);
-        return TRUE;
-    }
-#endif
-    return FALSE;
+    handleScrollWheel( delta );
 }
 
-
-void LLViewerWindow::handleScrollWheel(LLWindow *window,  S32 clicks)
+void LLViewerWindow::handleScrollHWheel(LLWindow *window,  LLScrollDelta delta)
 {
-    handleScrollWheel( clicks );
-}
-
-void LLViewerWindow::handleScrollHWheel(LLWindow *window,  S32 clicks)
-{
-    handleScrollHWheel(clicks);
+    handleScrollHWheel(delta);
 }
 
 void LLViewerWindow::handleWindowBlock(LLWindow *window)
@@ -2000,43 +2157,66 @@ void LLViewerWindow::handleDataCopy(LLWindow *window, S32 data_type, void *data)
     }
 }
 
-BOOL LLViewerWindow::handleTimerEvent(LLWindow *window)
+bool LLViewerWindow::handleTimerEvent(LLWindow *window)
 {
     //TODO: just call this every frame from gatherInput instead of using a convoluted 30fps timer callback
     if (LLViewerJoystick::getInstance()->getOverrideCamera())
     {
         LLViewerJoystick::getInstance()->updateStatus();
-        return TRUE;
+        return true;
     }
-    return FALSE;
+    return false;
 }
 
-BOOL LLViewerWindow::handleDeviceChange(LLWindow *window)
+bool LLViewerWindow::handleDeviceChange(LLWindow *window, const std::string& change_type)
 {
     // give a chance to use a joystick after startup (hot-plugging)
     if (!LLViewerJoystick::getInstance()->isJoystickInitialized() )
     {
         LLViewerJoystick::getInstance()->init(true);
-        return TRUE;
+        return true;
     }
-    return FALSE;
+    else
+    {
+        LL_INFOS("Window") << "Device change event: " << change_type << LL_ENDL;
+    }
+    return false;
 }
 
-BOOL LLViewerWindow::handleDPIChanged(LLWindow *window, F32 ui_scale_factor, S32 window_width, S32 window_height)
+bool LLViewerWindow::handleDPIChanged(LLWindow *window, F32 ui_scale_factor, S32 window_width, S32 window_height)
 {
+    LLFontGL::sResolutionGeneration++;
     if (ui_scale_factor >= MIN_UI_SCALE && ui_scale_factor <= MAX_UI_SCALE)
     {
         LLViewerWindow::reshape(window_width, window_height);
         mResDirty = true;
-        return TRUE;
+        return true;
     }
     else
     {
         LL_WARNS() << "DPI change caused UI scale to go out of bounds: " << ui_scale_factor << LL_ENDL;
-        return FALSE;
+        return false;
     }
 }
 
+bool LLViewerWindow::handleDisplayChanged()
+{
+    LL_INFOS("Window") << "Display change event" << LL_ENDL;
+    LLFontGL::sResolutionGeneration++;
+    return false;
+}
+
+bool LLViewerWindow::handleWindowDidChangeScreen(LLWindow *window)
+{
+    LLCoordScreen window_rect;
+    mWindow->getSize(&window_rect);
+    reshape(window_rect.mX, window_rect.mY);
+    // The window may still be transitioning between states,
+    // schedule an update at checkSettings()
+    mResDirty = true;
+    LL_DEBUGS("Window") << "Window did change screen, new size: " << window_rect.mX << "x" << window_rect.mY << LL_ENDL;
+    return true;
+}
 
 void LLViewerWindow::handlePingWatchdog(LLWindow *window, const char * msg)
 {
@@ -2086,26 +2266,27 @@ LLViewerWindow::LLViewerWindow(const Params& p)
     mWindowRectRaw(0, p.height, p.width, 0),
     mWindowRectScaled(0, p.height, p.width, 0),
     mWorldViewRectRaw(0, p.height, p.width, 0),
-    mLeftMouseDown(FALSE),
-    mMiddleMouseDown(FALSE),
-    mRightMouseDown(FALSE),
-    mMouseInWindow( FALSE ),
+    mLeftMouseDown(false),
+    mMiddleMouseDown(false),
+    mRightMouseDown(false),
+    mMouseInWindow( false ),
+    mAllowMouseDragging(true),
+    mMouseDownTimer(),
     mLastMask( MASK_NONE ),
     mToolStored( NULL ),
-    mHideCursorPermanent( FALSE ),
-    mCursorHidden(FALSE),
-    mIgnoreActivate( FALSE ),
+    mHideCursorPermanent( false ),
+    mCursorHidden(false),
     mResDirty(false),
-    mStatesDirty(false),
-    mCurrResolutionIndex(0),
     mProgressView(NULL)
 {
     // gKeyboard is still NULL, so it doesn't do LLWindowListener any good to
     // pass its value right now. Instead, pass it a nullary function that
     // will, when we later need it, return the value of gKeyboard.
     // boost::lambda::var() constructs such a functor on the fly.
-    mWindowListener.reset(new LLWindowListener(this, boost::lambda::var(gKeyboard)));
-    mViewerWindowListener.reset(new LLViewerWindowListener(this));
+    LLWindowListener::KeyboardGetter getter = [](){ return gKeyboard; };
+    mWindowListener = std::make_unique<LLWindowListener>(this, getter);
+    mViewerWindowListener = std::make_unique<LLViewerWindowListener>(this);
+    mStatsListener = std::make_unique<LLStatsListener>();
 
     mSystemChannel.reset(new LLNotificationChannel("System", "Visible", LLNotificationFilters::includeEverything));
     mCommunicationChannel.reset(new LLCommunicationChannel("Communication", "Visible"));
@@ -2116,23 +2297,22 @@ LLViewerWindow::LLViewerWindow(const Params& p)
     LLNotifications::instance().setIgnoreAllNotifications(ignore);
     if (ignore)
     {
-    LL_INFOS() << "NOTE: ALL NOTIFICATIONS THAT OCCUR WILL GET ADDED TO IGNORE LIST FOR LATER RUNS." << LL_ENDL;
+        LL_INFOS("Window") << "NOTE: ALL NOTIFICATIONS THAT OCCUR WILL GET ADDED TO IGNORE LIST FOR LATER RUNS." << LL_ENDL;
     }
 
 
     /*
     LLWindowCallbacks* callbacks,
     const std::string& title, const std::string& name, S32 x, S32 y, S32 width, S32 height, U32 flags,
-    BOOL fullscreen,
-    BOOL clearBg,
-    BOOL disable_vsync,
-    BOOL ignore_pixel_depth,
+    bool fullscreen,
+    bool clearBg,
+    bool disable_vsync,
+    bool ignore_pixel_depth,
     U32 fsaa_samples)
     */
     // create window
 
     U32 max_core_count = gSavedSettings.getU32("EmulateCoreCount");
-    U32 max_vram = gSavedSettings.getU32("RenderMaxVRAMBudget");
     F32 max_gl_version = gSavedSettings.getF32("RenderMaxOpenGLVersion");
 
     mWindow = LLWindowManager::createWindow(this,
@@ -2140,12 +2320,11 @@ LLViewerWindow::LLViewerWindow(const Params& p)
         p.fullscreen,
         gHeadlessClient,
         gSavedSettings.getBOOL("RenderVSyncEnable"),
-        !gHeadlessClient,
+        gHeadlessClient ? ALWindowBackend::Hidden : ALWindowBackend::Native,
         p.ignore_pixel_depth,
         0,
         max_core_count,
-        max_vram,
-        max_gl_version); //don't use window level anti-aliasing
+        max_gl_version); //don't use window level anti-aliasing, windows only
 
     if (NULL == mWindow)
     {
@@ -2156,20 +2335,14 @@ LLViewerWindow::LLViewerWindow(const Params& p)
         ms_sleep(5000) ; //wait for 5 seconds.
 
         LLSplashScreen::update(LLTrans::getString("ShuttingDown"));
-#if LL_LINUX
-        LL_WARNS() << "Unable to create window, be sure screen is set at 32-bit color and your graphics driver is configured correctly.  See README-linux.txt for further information."
-                << LL_ENDL;
-#else
         LL_WARNS("Window") << "Unable to create window, be sure screen is set at 32-bit color in Control Panels->Display->Settings"
                 << LL_ENDL;
-#endif
         LLAppViewer::instance()->fastQuit(1);
     }
     else if (!LLViewerShaderMgr::sInitialized)
     {
-        //immediately initialize shaders
-        LLViewerShaderMgr::sInitialized = TRUE;
-        LLViewerShaderMgr::instance()->setShaders();
+        // The programs are built by the pipeline's first load (LLPipeline::init), once it has a window to build them in.
+        LLViewerShaderMgr::sInitialized = true;
     }
 
     if (!LLAppViewer::instance()->restoreErrorTrap())
@@ -2190,7 +2363,24 @@ LLViewerWindow::LLViewerWindow(const Params& p)
         {
             gSavedSettings.setF32("UIScaleFactor", 1.f);
         }
-        gSavedSettings.setBOOL("ResetUIScaleOnFirstRun", FALSE);
+        gSavedSettings.setBOOL("ResetUIScaleOnFirstRun", false);
+        LL_DEBUGS("Window") << "ResetUIScaleOnFirstRun fired:"
+            << " system_ui_size=" << mWindow->getSystemUISize()
+            << " UIScaleFactor_after_reset=" << gSavedSettings.getF32("UIScaleFactor")
+            << " screen_size=" << scr.mX << "x" << scr.mY
+            << " pixel_aspect_ratio=" << mWindow->getPixelAspectRatio()
+            << " ResetUIScaleOnFirstRun=" << gSavedSettings.getBOOL("ResetUIScaleOnFirstRun")
+            << LL_ENDL;
+    }
+    else
+    {
+        LL_DEBUGS("Window") << "Display init:"
+            << " screen_size=" << scr.mX << "x" << scr.mY
+            << " system_ui_size=" << mWindow->getSystemUISize()
+            << " pixel_aspect_ratio=" << mWindow->getPixelAspectRatio()
+            << " saved_UIScaleFactor=" << gSavedSettings.getF32("UIScaleFactor")
+            << " ResetUIScaleOnFirstRun=" << gSavedSettings.getBOOL("ResetUIScaleOnFirstRun")
+            << LL_ENDL;
     }
 
     // Get the real window rect the window was created with (since there are various OS-dependent reasons why
@@ -2199,7 +2389,14 @@ LLViewerWindow::LLViewerWindow(const Params& p)
 
     mDisplayScale.setVec(llmax(1.f / mWindow->getPixelAspectRatio(), 1.f), llmax(mWindow->getPixelAspectRatio(), 1.f));
     mDisplayScale *= ui_scale_factor;
+    LL_DEBUGS("Window") << "Display scale computed:"
+        << " ui_scale_factor=" << ui_scale_factor
+        << " mDisplayScale=" << mDisplayScale
+        << " (clamped_to=[" << MIN_UI_SCALE << ", " << MAX_UI_SCALE << "])"
+        << LL_ENDL;
+
     LLUI::setScaleFactor(mDisplayScale);
+    LLFontGL::sResolutionGeneration++;
 
     {
         LLCoordWindow size;
@@ -2208,21 +2405,7 @@ LLViewerWindow::LLViewerWindow(const Params& p)
         mWindowRectScaled.set(0, ll_round((F32)size.mY / mDisplayScale.mV[VY]), ll_round((F32)size.mX / mDisplayScale.mV[VX]), 0);
     }
 
-    LLFontManager::initClass();
-    // Init font system, load default fonts and generate basic glyphs
-    // currently it takes aprox. 0.5 sec and we would load these fonts anyway
-    // before login screen.
-    std::vector<std::string> font_files(1, "fonts.xml");
-    std::string strFontOverride = gSavedSettings.getString("FontOverrideMain");
-    if (!strFontOverride.empty())
-        font_files.push_back(strFontOverride);
-    strFontOverride = gSavedSettings.getString("FontOverrideMonospace");
-    if (!strFontOverride.empty())
-        font_files.push_back(strFontOverride);
-    LLFontGL::initClass(font_files, gSavedSettings.getF32("FontScreenDPI"),
-        mDisplayScale.mV[VX],
-        mDisplayScale.mV[VY],
-        gDirUtilp->getAppRODataDir());
+    initFonts();
 
     //
     // We want to set this stuff up BEFORE we initialize the pipeline, so we can turn off
@@ -2245,7 +2428,7 @@ LLViewerWindow::LLViewerWindow(const Params& p)
         || (gSavedSettings.getBOOL("ProbeHardwareOnStartup")))
     {
         LLFeatureManager::getInstance()->applyRecommendedSettings();
-        gSavedSettings.setBOOL("ProbeHardwareOnStartup", FALSE);
+        gSavedSettings.setBOOL("ProbeHardwareOnStartup", false);
     }
 
     // If we crashed while initializng GL stuff last time, disable certain features
@@ -2270,7 +2453,7 @@ LLViewerWindow::LLViewerWindow(const Params& p)
     rvp.mouse_opaque(false);
     rvp.follows.flags(FOLLOWS_NONE);
     mRootView = LLUICtrlFactory::create<LLRootView>(rvp);
-    LLUI::setRootView(mRootView);
+    LLUI::getInstance()->setRootView(mRootView);
 
     // Make avatar head look forward at start
     mCurrentMousePoint.mX = getWindowWidthScaled() / 2;
@@ -2281,6 +2464,17 @@ LLViewerWindow::LLViewerWindow(const Params& p)
     // Can't have spaces in settings.ini strings, so use underscores instead and convert them.
     LLStringUtil::replaceChar(mOverlayTitle, '_', ' ');
 
+    // Sync the keyboard's numpad mode with the saved NumpadControl setting now
+    // that gKeyboard exists. settings_setup_listeners() only connects the change
+    // signal (and ran before the window/keyboard were created), so push the
+    // persisted value into LLKeyboard once here; handleNumpadControlChanged
+    // keeps it in sync on subsequent changes.
+    if (gKeyboard)
+    {
+        S32 numpad_mode = llclamp(gSavedSettings.getS32("NumpadControl"), (S32)LLKeyboard::ND_NEVER, (S32)LLKeyboard::ND_NUMLOCK_ON);
+        gKeyboard->setNumpadDistinct(static_cast<LLKeyboard::e_numpad_distinct>(numpad_mode));
+    }
+
     mDebugText = new LLDebugText(this);
 
     mWorldViewRectScaled = calcScaledRect(mWorldViewRectRaw, mDisplayScale);
@@ -2288,7 +2482,7 @@ LLViewerWindow::LLViewerWindow(const Params& p)
 
 std::string LLViewerWindow::getLastSnapshotDir()
 {
-    static LLCachedControl<std::string> sSnapshotDir(gSavedPerAccountSettings, "SnapshotBaseDir", "");
+    static LLCachedControl<std::string> sSnapshotDir(LLCachedControl<std::string>(gSavedPerAccountSettings, "SnapshotBaseDir", ""));
     return sSnapshotDir;
 }
 
@@ -2297,10 +2491,6 @@ void LLViewerWindow::initGLDefaults()
     // RN: Need this for translation and stretch manip.
     gBox.prerender();
 }
-
-struct MainPanel final : public LLPanel
-{
-};
 
 void LLViewerWindow::initBase()
 {
@@ -2340,11 +2530,16 @@ void LLViewerWindow::initBase()
     main_view->setShape(full_window);
     getRootView()->addChild(main_view);
 
+    mMainView = main_view;
+
     // placeholder widget that controls where "world" is rendered
     mWorldViewPlaceholder = main_view->getChildView("world_view_rect")->getHandle();
     mPopupView = main_view->getChild<LLPopupView>("popup_holder");
     mHintHolder = main_view->getChild<LLView>("hint_holder")->getHandle();
     mLoginPanelHolder = main_view->getChild<LLView>("login_panel_holder")->getHandle();
+    mStatusBarContainer = main_view->getChild<LLPanel>("status_bar_container");
+    mNavBarContainer = mStatusBarContainer->getChild<LLView>("nav_bar_container");
+    mTopInfoContainer = main_view->getChild<LLPanel>("topinfo_bar_container");
 
     // Create the toolbar view
     // Get a pointer to the toolbar view holder
@@ -2358,7 +2553,7 @@ void LLViewerWindow::initBase()
     }
     gToolBarView->setShape(panel_holder->getLocalRect());
     // Hide the toolbars for the moment: we'll make them visible after logging in world (see LLViewerWindow::initWorldUI())
-    gToolBarView->setVisible(FALSE);
+    gToolBarView->setVisible(false);
 
     mFloaterSnapRegion = gToolBarView->getChild<LLView>("floater_snap_region");
     mChicletContainer = gToolBarView->getChild<LLPanel>("chiclet_container");
@@ -2405,12 +2600,17 @@ void LLViewerWindow::initBase()
     gToolTipView = getRootView()->getChild<LLToolTipView>("tooltip view");
 
     // Initialize do not disturb response message when logged in
-    LLAppViewer::instance()->setOnLoginCompletedCallback(boost::bind(&LLFloaterPreference::initDoNotDisturbResponse));
+    // LLAppViewer::instance()->setOnLoginCompletedCallback(boost::bind(&LLFloaterPreference::initDoNotDisturbResponse));
+    //
+    // This method was created, as we'll be adding more auto-responses in the future
+    // rather than putting multiple callbacks, single callback and address them there.
+    // -- Fallen
+    LLAppViewer::instance()->setOnLoginCompletedCallback(boost::bind(&LLFloaterPreference::initAutoResponses));
 
     // Add the progress bar view (startup view), which overrides everything
     mProgressView = getRootView()->findChild<LLProgressView>("progress_view");
-    setShowProgress(FALSE);
-    setProgressCancelButtonVisible(FALSE);
+    setShowProgress(false);
+    setProgressCancelButtonVisible(false);
 
     gMenuHolder = getRootView()->getChild<LLViewerMenuHolderGL>("Menu Holder");
     LLMenuGL::sMenuContainer = gMenuHolder;
@@ -2422,7 +2622,7 @@ void LLViewerWindow::initWorldUI()
     {
         gIMMgr = LLIMMgr::getInstance();
         LLNavigationBar::getInstance();
-        gFloaterView->pushVisibleAll(FALSE);
+        gFloaterView->pushVisibleAll(false);
         return;
     }
 
@@ -2442,7 +2642,7 @@ void LLViewerWindow::initWorldUI()
         chiclet_bar->setShape(mChicletContainer->getLocalRect());
         chiclet_bar->setFollowsAll();
         mChicletContainer->addChild(chiclet_bar);
-        mChicletContainer->setVisible(TRUE);
+        mChicletContainer->setVisible(true);
     }
 
     LLRect morph_view_rect = full_window;
@@ -2467,52 +2667,48 @@ void LLViewerWindow::initWorldUI()
     if (!gStatusBar)
     {
         // Status bar
-        mStatusBarContainer = getRootView()->getChild<LLPanel>("status_bar_container");
         gStatusBar = new LLStatusBar(mStatusBarContainer->getLocalRect());
         gStatusBar->setFollows(FOLLOWS_LEFT | FOLLOWS_TOP | FOLLOWS_RIGHT);
         gStatusBar->setShape(mStatusBarContainer->getLocalRect());
         // sync bg color with menu bar
-        gStatusBar->setBackgroundColor( gMenuBarView->getBackgroundColor().get() );
+        gStatusBar->setBackgroundColor(gMenuBarView->getBackgroundColor());
         // add InBack so that gStatusBar won't be drawn over menu
         mStatusBarContainer->addChildInBack(gStatusBar, 2/*tab order, after menu*/);
-        mStatusBarContainer->setVisible(TRUE);
+        mStatusBarContainer->setVisible(true);
 
         // Navigation bar
-        mNavBarBarContainer = getRootView()->getChild<LLView>("nav_bar_container");
-
-        navbar->setShape(mNavBarBarContainer->getLocalRect());
-        navbar->setBackgroundColor(gMenuBarView->getBackgroundColor().get());
-        mNavBarBarContainer->addChild(navbar);
-        mNavBarBarContainer->setVisible(TRUE);
+        navbar->setShape(mNavBarContainer->getLocalRect());
+        navbar->setBackgroundColor(gMenuBarView->getBackgroundColor());
+        mNavBarContainer->addChild(navbar);
+        mNavBarContainer->setVisible(true);
     }
     else
     {
         mStatusBarContainer->setVisible(true);
-        mNavBarBarContainer->setVisible(true);
+        mNavBarContainer->setVisible(true);
     }
 
     const U32 location_bar = gSavedSettings.getU32("NavigationBarStyle");
     if (location_bar != 2)
     {
-        navbar->setVisible(FALSE);
+        navbar->setVisible(false);
     }
     else
     {
         reshapeStatusBarContainer();
     }
 
+
     // Top Info bar
-    LLPanel* topinfo_bar_container = getRootView()->getChild<LLPanel>("topinfo_bar_container");
     LLPanelTopInfoBar* topinfo_bar = LLPanelTopInfoBar::getInstance();
+    topinfo_bar->setShape(mTopInfoContainer->getLocalRect());
 
-    topinfo_bar->setShape(topinfo_bar_container->getLocalRect());
-
-    topinfo_bar_container->addChild(topinfo_bar);
-    topinfo_bar_container->setVisible(TRUE);
+    mTopInfoContainer->addChild(topinfo_bar);
+    mTopInfoContainer->setVisible(true);
 
     if (gSavedSettings.getU32("NavigationBarStyle") != 1)
     {
-        topinfo_bar->setVisible(FALSE);
+        topinfo_bar->setVisible(false);
     }
 
     if ( gHUDView == NULL )
@@ -2528,7 +2724,7 @@ void LLViewerWindow::initWorldUI()
         getRootView()->sendChildToBack(gHUDView);
     }
 
-    LLPanel* panel_ssf_container = getRootView()->getChild<LLPanel>("state_management_buttons_container");
+    LLPanel* panel_ssf_container = gToolBarView->getChild<LLPanel>("state_management_buttons_container");
 
     LLPanelStandStopFlying* panel_stand_stop_flying = LLPanelStandStopFlying::getInstance();
     panel_ssf_container->addChild(panel_stand_stop_flying);
@@ -2536,7 +2732,7 @@ void LLViewerWindow::initWorldUI()
     LLPanelHideBeacon* panel_hide_beacon = LLPanelHideBeacon::getInstance();
     panel_ssf_container->addChild(panel_hide_beacon);
 
-    panel_ssf_container->setVisible(TRUE);
+    panel_ssf_container->setVisible(true);
 
     LLMenuOptionPathfindingRebakeNavmesh::getInstance()->initialize();
 
@@ -2545,7 +2741,34 @@ void LLViewerWindow::initWorldUI()
     if (gToolBarView)
     {
         gToolBarView->loadToolbars();
-        gToolBarView->setVisible(TRUE);
+        gToolBarView->setVisible(true);
+    }
+
+    // Don't preload cef instances on low end hardware
+    const F32Gigabytes MIN_PHYSICAL_MEMORY(8);
+    F32Gigabytes physical_mem = LLMemory::getMaxMemKB();
+    if (physical_mem <= 0)
+    {
+        LLMemory::updateMemoryInfo();
+        physical_mem = LLMemory::getMaxMemKB();
+    }
+
+    if (!gNonInteractive)
+    {
+        if (physical_mem > MIN_PHYSICAL_MEMORY)
+        {
+            LL_INFOS() << "Preloading cef instances" << LL_ENDL;
+
+            LLFloaterReg::getInstance("destinations");
+            LLFloaterReg::getInstance("avatar_welcome_pack");
+            LLFloaterReg::getInstance("search");
+            LLFloaterReg::getInstance("marketplace");
+        }
+        else if (gSavedSettings.getBOOL("FirstLoginThisInstall"))
+        {
+            // Preload the welcome pack for first-time login even on low end hardware
+            LLFloaterReg::getInstance("avatar_welcome_pack");
+        }
     }
 }
 
@@ -2562,7 +2785,7 @@ void LLViewerWindow::shutdownViews()
     gFocusMgr.setTopCtrl(NULL);
     if (mWindow)
     {
-        mWindow->allowLanguageTextInput(NULL, FALSE);
+        mWindow->allowLanguageTextInput(NULL, false);
     }
 
     delete mDebugText;
@@ -2573,7 +2796,7 @@ void LLViewerWindow::shutdownViews()
     // Cleanup global views
     if (gMorphView)
     {
-        gMorphView->setVisible(FALSE);
+        gMorphView->setVisible(false);
     }
     LL_INFOS() << "Global views cleaned." << LL_ENDL ;
 
@@ -2630,9 +2853,6 @@ void LLViewerWindow::shutdownGL()
     SUBSYSTEM_CLEANUP(LLFontManager);
     stop_glerror();
 
-    gSky.cleanup();
-    stop_glerror();
-
     LL_INFOS() << "Cleaning up pipeline" << LL_ENDL;
     gPipeline.cleanup();
     stop_glerror();
@@ -2652,18 +2872,23 @@ void LLViewerWindow::shutdownGL()
     LLViewerTextureManager::cleanup() ;
     SUBSYSTEM_CLEANUP(LLImageGL) ;
 
+    // The UI images' recorded draws hold vertex buffers, which go back to the pool while
+    // there is still one, and a context to delete their names in. LLUIImageList's own
+    // cleanUp comes after the window is gone. The sphere is a global, so its buffer would
+    // otherwise go at exit, after the pool.
+    LLUIImage::cleanupClass();
+    gSphere.cleanupGL();
+
     LL_INFOS() << "All textures and llimagegl images are destroyed!" << LL_ENDL ;
 
-    LL_INFOS() << "Cleaning up select manager" << LL_ENDL;
-    LLSelectMgr::getInstance()->cleanup();
-
     LL_INFOS() << "Stopping GL during shutdown" << LL_ENDL;
-    stopGL(FALSE);
+    stopGL();
     stop_glerror();
 
     gGL.shutdown();
 
     SUBSYSTEM_CLEANUP(LLVertexBuffer);
+    ALUniformBuffer::cleanupClass();
 
     LL_INFOS() << "LLVertexBuffer cleaned." << LL_ENDL ;
 }
@@ -2680,7 +2905,7 @@ LLViewerWindow::~LLViewerWindow()
     if (LLViewerShaderMgr::sInitialized)
     {
         LLViewerShaderMgr::releaseInstance();
-        LLViewerShaderMgr::sInitialized = FALSE;
+        LLViewerShaderMgr::sInitialized = false;
     }
 }
 
@@ -2694,7 +2919,7 @@ void LLViewerWindow::showCursor()
 {
     mWindow->showCursor();
 
-    mCursorHidden = FALSE;
+    mCursorHidden = false;
 }
 
 void LLViewerWindow::hideCursor()
@@ -2702,7 +2927,7 @@ void LLViewerWindow::hideCursor()
     // And hide the cursor
     mWindow->hideCursor();
 
-    mCursorHidden = TRUE;
+    mCursorHidden = true;
 }
 
 void LLViewerWindow::sendShapeToSim()
@@ -2725,7 +2950,7 @@ void LLViewerWindow::sendShapeToSim()
 
 // Must be called after window is created to set up agent
 // camera variables and UI variables.
-void LLViewerWindow::reshape(S32 width, S32 height)
+void LLViewerWindow::reshape(S32 width, S32 height, bool force_reshape)
 {
     // Destroying the window at quit time generates spurious
     // reshape messages.  We don't care about these, and we
@@ -2733,11 +2958,20 @@ void LLViewerWindow::reshape(S32 width, S32 height)
     // may have been destructed.
     if (!LLApp::isExiting())
     {
-        gWindowResized = TRUE;
+        gPipeline.markRenderInputsDirty(ALRenderInputRequests::Change::Window);
 
         // update our window rectangle
         mWindowRectRaw.mRight = mWindowRectRaw.mLeft + width;
         mWindowRectRaw.mTop = mWindowRectRaw.mBottom + height;
+
+        LL_DEBUGS("Window") << "reshape called:";
+        LLCoordWindow live_size;
+        mWindow->getSize(&live_size);
+        LL_CONT << " args=" << width << "x" << height
+            << " live_getSize=" << live_size.mX << "x" << live_size.mY
+            << " current_mDisplayScale=" << mDisplayScale
+            << " systemUISize=" << mWindow->getSystemUISize()
+            << LL_ENDL;
 
         //glViewport(0, 0, width, height );
 
@@ -2750,8 +2984,9 @@ void LLViewerWindow::reshape(S32 width, S32 height)
 
         calcDisplayScale();
 
-        BOOL display_scale_changed = mDisplayScale != LLUI::getScaleFactor();
+        bool display_scale_changed = force_reshape || mDisplayScale != LLUI::getScaleFactor();
         LLUI::setScaleFactor(mDisplayScale);
+        LLFontGL::sResolutionGeneration++;
 
         // update our window rectangle
         mWindowRectScaled.mRight = mWindowRectScaled.mLeft + ll_round((F32)width / mDisplayScale.mV[VX]);
@@ -2768,7 +3003,7 @@ void LLViewerWindow::reshape(S32 width, S32 height)
             // Needs only a 'scale change' update, everything else gets handled by LLLayoutStack::updateClass()
             LLPanelLogin::reshapePanel();
         }
-        LLView::sForceReshape = FALSE;
+        LLView::sForceReshape = false;
 
         // clear font width caches
         if (display_scale_changed)
@@ -2779,7 +3014,7 @@ void LLViewerWindow::reshape(S32 width, S32 height)
         sendShapeToSim();
 
         // store new settings for the mode we are in, regardless
-        BOOL maximized = mWindow->getMaximized();
+        bool maximized = mWindow->getMaximized();
         gSavedSettings.setBOOL("WindowMaximized", maximized);
 
         if (!maximized)
@@ -2807,7 +3042,7 @@ void LLViewerWindow::reshape(S32 width, S32 height)
 
 
 // Hide normal UI when a logon fails
-void LLViewerWindow::setNormalControlsVisible( BOOL visible )
+void LLViewerWindow::setNormalControlsVisible( bool visible )
 {
     if(LLChicletBar::instanceExists())
     {
@@ -2822,7 +3057,7 @@ void LLViewerWindow::setNormalControlsVisible( BOOL visible )
 
         // ...and set the menu color appropriately.
         setMenuBackgroundColor(gAgent.getGodLevel() > GOD_NOT,
-            LLGridManager::getInstance()->isInSLBeta());
+            LLGridManager::getInstance()->isInProductionGrid());
     }
 
     if ( gStatusBar )
@@ -2831,26 +3066,41 @@ void LLViewerWindow::setNormalControlsVisible( BOOL visible )
         gStatusBar->setEnabled( visible );
     }
 
-    if (mNavBarBarContainer)
+    if (mNavBarContainer)
     {
         // when it's time to show navigation bar we need to ensure that the user wants to see it
         // i.e. ShowNavbarNavigationPanel option is true
-        mNavBarBarContainer->setVisible( visible && (gSavedSettings.getU32("NavigationBarStyle") == 2));
+        mNavBarContainer->setVisible( visible && (gSavedSettings.getU32("NavigationBarStyle") == 2));
     }
 }
 
 void LLViewerWindow::setMenuBackgroundColor(bool god_mode, bool dev_grid)
 {
-    LLColor4 new_bg_color;
+    LLSD args;
+    LLUIColor new_bg_color;
 
     // god more important than project, proj more important than grid
     if ( god_mode )
     {
-        new_bg_color = LLUIColorTable::instance().getColor("MenuBarGodBgColor");
+        if ( LLGridManager::getInstance()->isInProductionGrid() )
+        {
+            new_bg_color = LLUIColorTable::instance().getColor( "MenuBarGodBgColor" );
+        }
+        else
+        {
+            new_bg_color = LLUIColorTable::instance().getColor( "MenuNonProductionGodBgColor" );
+        }
     }
     else
     {
-        new_bg_color = LLUIColorTable::instance().getColor("MenuBarBgColor");
+        if (!LLGridManager::getInstance()->isInProductionGrid())
+        {
+            new_bg_color = LLUIColorTable::instance().getColor("MenuNonProductionBgColor");
+        }
+        else
+        {
+            new_bg_color = LLUIColorTable::instance().getColor("MenuBarBgColor");
+        }
     }
 
     if(gMenuBarView)
@@ -2886,7 +3136,7 @@ void LLViewerWindow::draw()
 {
 
 //#if LL_DEBUG
-    LLView::sIsDrawing = TRUE;
+    LLView::sIsDrawing = true;
 //#endif
     stop_glerror();
 
@@ -2900,21 +3150,25 @@ void LLViewerWindow::draw()
 
     //S32 screen_x, screen_y;
 
-    if (!LLPipeline::RenderUIBuffer)
-    {
-        LLView::sDirtyRect = getWindowRectScaled();
-    }
+    LLView::sDirtyRect = getWindowRectScaled();
+
+    // Draw all nested UI views.
+    // No translation needed, this view is glued to 0,0
+
+    gUIProgram.bind();
+    gGL.color4f(1, 1, 1, 1);
 
     // HACK for timecode debugging
-    static const LLCachedControl<bool> display_timecode(gSavedSettings, "DisplayTimecode");
-    if (display_timecode)
+    if (gSavedSettings.getBOOL("DisplayTimecode"))
     {
         // draw timecode block
         std::string text;
 
         gGL.loadIdentity();
 
-        microsecondsToTimecodeString(gFrameTime,text);
+        // From the session's start: from the epoch's, the hours run past
+        // the three digits the timecode has for them.
+        microsecondsToTimecodeString(U64Microseconds(gFrameTimeSeconds), text);
         const LLFontGL* font = LLFontGL::getFontSansSerif();
         font->renderUTF8(text, 0,
                         ll_round((getWindowWidthScaled()/2)-100.f),
@@ -2922,12 +3176,6 @@ void LLViewerWindow::draw()
             LLColor4( 1.f, 1.f, 1.f, 1.f ),
             LLFontGL::LEFT, LLFontGL::TOP);
     }
-
-    // Draw all nested UI views.
-    // No translation needed, this view is glued to 0,0
-
-    gUIProgram.bind();
-    gGL.color4f(1, 1, 1, 1);
 
     gGL.pushMatrix();
     LLUI::pushMatrix();
@@ -2956,7 +3204,18 @@ void LLViewerWindow::draw()
         // Draw tool specific overlay on world
         LLToolMgr::getInstance()->getCurrentTool()->draw();
 
-        if( gAgentCamera.cameraMouselook() )
+        if (gAgentCamera.isUsingFlycam() && LLGameControl::isFlycamCrosshairEnabled())
+        {
+            // Same crosshair image/centering LLToolGun::draw() uses for
+            // mouselook's "ShowCrosshairs" -- flycam has no LLTool of its own
+            // to hang this off of, so it's drawn here instead.
+            LLUIImagePtr crosshair = LLUI::getUIImage("crosshairs.tga");
+            crosshair->draw(
+                ( getWorldViewRectScaled().getWidth() - crosshair->getWidth() ) / 2,
+                ( getWorldViewRectScaled().getHeight() - crosshair->getHeight() ) / 2);
+        }
+
+        if (gAgentCamera.cameraMouselook())
         {
             drawMouselookInstructions();
             stop_glerror();
@@ -3005,19 +3264,16 @@ void LLViewerWindow::draw()
 
     gUIProgram.unbind();
 
-    LLView::sIsDrawing = FALSE;
+    LLView::sIsDrawing = false;
 }
 
 // Takes a single keyup event, usually when UI is visible
-BOOL LLViewerWindow::handleKeyUp(KEY key, MASK mask)
+bool LLViewerWindow::handleKeyUp(KEY key, MASK mask)
 {
-    if (LLSetKeyBindDialog::recordKey(key, mask, FALSE))
+    if (LLSetKeyBindDialog::recordKey(key, mask, false))
     {
         LL_DEBUGS() << "KeyUp handled by LLSetKeyBindDialog" << LL_ENDL;
-#if AL_VIEWER_EVENT_RECORDER
-        LLViewerEventRecorder::instance().logKeyEvent(key, mask);
-#endif
-        return TRUE;
+        return true;
     }
 
     LLFocusableElement* keyboard_focus = gFocusMgr.getKeyboardFocus();
@@ -3029,7 +3285,7 @@ BOOL LLViewerWindow::handleKeyUp(KEY key, MASK mask)
         // We have keyboard focus, and it's not an accelerator
         if (keyboard_focus && keyboard_focus->wantsKeyUpKeyDown())
         {
-            return keyboard_focus->handleKeyUp(key, mask, FALSE);
+            return keyboard_focus->handleKeyUp(key, mask, false);
         }
         else if (key < 0x80)
         {
@@ -3040,16 +3296,14 @@ BOOL LLViewerWindow::handleKeyUp(KEY key, MASK mask)
 
     if (keyboard_focus)
     {
-        if (keyboard_focus->handleKeyUp(key, mask, FALSE))
+        if (keyboard_focus->handleKeyUp(key, mask, false))
         {
-            LL_DEBUGS() << "LLviewerWindow::handleKeyUp - in 'traverse up' - no loops seen... just called keyboard_focus->handleKeyUp an it returned true" << LL_ENDL;
-#if AL_VIEWER_EVENT_RECORDER
-            LLViewerEventRecorder::instance().logKeyEvent(key, mask);
-#endif
-            return TRUE;
+            LL_DEBUGS() << "LLviewerWindow::handleKeyUp - in 'traverse up' - no loops seen... just called keyboard_focus->handleKeyUp and it returned true" << LL_ENDL;
+            return true;
         }
-        else {
-            LL_DEBUGS() << "LLviewerWindow::handleKeyUp - in 'traverse up' - no loops seen... just called keyboard_focus->handleKeyUp an it returned FALSE" << LL_ENDL;
+        else
+        {
+            LL_DEBUGS() << "LLviewerWindow::handleKeyUp - in 'traverse up' - no loops seen... just called keyboard_focus->handleKeyUp and it returned false" << LL_ENDL;
         }
     }
 
@@ -3057,8 +3311,7 @@ BOOL LLViewerWindow::handleKeyUp(KEY key, MASK mask)
     if (LLGestureMgr::instance().triggerGestureRelease(key, mask))
     {
         LL_DEBUGS() << "LLviewerWindow::handleKey new gesture release feature" << LL_ENDL;
-        LLViewerEventRecorder::instance().logKeyEvent(key,mask);
-        return TRUE;
+        return true;
     }
     //Old format gestures do not support this, so no need to implement it.
 
@@ -3069,20 +3322,37 @@ BOOL LLViewerWindow::handleKeyUp(KEY key, MASK mask)
 }
 
 // Takes a single keydown event, usually when UI is visible
-BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
+bool LLViewerWindow::handleKey(KEY key, MASK mask)
 {
     // hide tooltips on keypress
     LLToolTipMgr::instance().blockToolTips();
 
     // Menus get handled on key down instead of key up
     // so keybindings have to be recorded before that
-    if (LLSetKeyBindDialog::recordKey(key, mask, TRUE))
+    if (LLSetKeyBindDialog::recordKey(key, mask, true))
     {
-#if AL_VIEWER_EVENT_RECORDER
         LL_DEBUGS() << "Key handled by LLSetKeyBindDialog" << LL_ENDL;
-        LLViewerEventRecorder::instance().logKeyEvent(key,mask);
-#endif
-        return TRUE;
+        return true;
+    }
+
+    // The second of two keys, to the window waiting for it, before
+    // whatever has the keyboard would take it or type it.
+    if (ALKeyChords::takeKey(key, mask))
+    {
+        return true;
+    }
+
+    // Escape to a tool that holds the mouse -- an eyedropper waiting for its
+    // click, a drag under way -- before whatever has the keyboard: the window
+    // the tool was started from has it, and would take Escape only to drop
+    // its own focus, leaving the tool running.
+    if (key == KEY_ESCAPE && mask == MASK_NONE)
+    {
+        LLTool* tool = LLToolMgr::getInstance()->getCurrentTool();
+        if (tool && tool->hasMouseCapture() && tool->handleKey(key, mask))
+        {
+            return true;
+        }
     }
 
     LLFocusableElement* keyboard_focus = gFocusMgr.getKeyboardFocus();
@@ -3090,19 +3360,37 @@ BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
     if (keyboard_focus
         && !gFocusMgr.getKeystrokesOnly())
     {
+#if 0 // THIS BREAKS SO MUCH - RYE
         //Most things should fall through, but mouselook is an exception,
         //don't switch to mouselook if any floater has focus
-        // <FS:Ansariel> FIRE-31852: Now it aggressively executes gestures within focussed floaters...
-        //if ((key == KEY_MOUSELOOK) && !(mask & (MASK_CONTROL | MASK_ALT)))
-        //{
-        //    return TRUE;
-        //}
-
-        //LLUICtrl* cur_focus = dynamic_cast<LLUICtrl*>(keyboard_focus);
-        //if (cur_focus && cur_focus->acceptsTextInput())
-        // </FS:Ansariel>
+        if ((key == KEY_MOUSELOOK) && !(mask & (MASK_CONTROL | MASK_ALT)))
         {
-#ifdef LL_WINDOWS
+            return true;
+        }
+
+        LLUICtrl* cur_focus = dynamic_cast<LLUICtrl*>(keyboard_focus);
+        if (cur_focus && cur_focus->acceptsTextInput())
+#endif
+        {
+#if LL_SDL_WINDOW
+            // SDL3: where AltGr arrives as an Alt (Right-Alt with no Ctrl,
+            // unlike Win32 where the AltGr generates a synthetic Ctrl too),
+            // LLKeyboardSDL folds it into MASK_ALT, so the menu/binding
+            // dispatch below would otherwise route an AltGr-modified
+            // printable key (AltGr+E for €, AltGr+S for ß, AltGr+W for the
+            // ł on Polish, etc.) to the in-world "Alt+letter" binding
+            // alongside SDL3's TEXT_INPUT delivering the composed character.
+            // Suppress the binding dispatch when AltGr is active and the
+            // key is a printable ASCII letter / digit / symbol. On Linux
+            // AltGr is xkb's level-three shift, which is never an Alt, so
+            // it doesn't reach the Alt bindings to begin with.
+            if (mWindow->isAltGrPressed() && (mask & MASK_ALT) && key >= 0x20 && key < 0x80)
+            {
+                return true;
+            }
+#endif
+
+#if LL_WINDOWS && !LL_SDL_WINDOW
             // On windows Alt Gr key generates additional Ctrl event, as result handling situations
             // like 'AltGr + D' will result in 'Alt+Ctrl+D'. If it results in WM_CHAR, don't let it
             // pass into menu or it will trigger 'develop' menu assigned to this combination on top
@@ -3139,54 +3427,49 @@ BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
                     if (res == 1 && chars[0] >= 0x20)
                     {
                         // Let it fall through to character handler and get a WM_CHAR.
-                        return TRUE;
+                        return true;
                     }
                 }
             }
 #endif
 
-            if (!(mask & (MASK_CONTROL | MASK_ALT)))
+            if (!(mask & (MASK_CONTROL | MASK_ALT | MASK_MAC_CONTROL)))
             {
                 // We have keyboard focus, and it's not an accelerator
                 if (keyboard_focus && keyboard_focus->wantsKeyUpKeyDown())
                 {
-                    return keyboard_focus->handleKey(key, mask, FALSE);
+                    return keyboard_focus->handleKey(key, mask, false);
                 }
                 else if (key < 0x80)
                 {
                     // Not a special key, so likely (we hope) to generate a character.  Let it fall through to character handler first.
-                    return TRUE;
+                    return true;
                 }
             }
         }
     }
 
     // let menus handle navigation keys for navigation
-    if ((gMenuBarView && gMenuBarView->handleKey(key, mask, TRUE))
-        ||(gLoginMenuBarView && gLoginMenuBarView->handleKey(key, mask, TRUE))
-        ||(gMenuHolder && gMenuHolder->handleKey(key, mask, TRUE)))
+    if ((gMenuBarView && gMenuBarView->handleKey(key, mask, true))
+        ||(gLoginMenuBarView && gLoginMenuBarView->handleKey(key, mask, true))
+        ||(gMenuHolder && gMenuHolder->handleKey(key, mask, true)))
     {
         LL_DEBUGS() << "LLviewerWindow::handleKey handle nav keys for nav" << LL_ENDL;
-#if AL_VIEWER_EVENT_RECORDER
-        LLViewerEventRecorder::instance().logKeyEvent(key,mask);
-#endif
-        return TRUE;
+        return true;
     }
 
 
     // give menus a chance to handle modified (Ctrl, Alt) shortcut keys before current focus
     // as long as focus isn't locked
-    if (mask & (MASK_CONTROL | MASK_ALT) && !gFocusMgr.focusLocked())
+    // The Mac's own Control key too, which a menu item may ask for by name.
+    if (mask & (MASK_CONTROL | MASK_ALT | MASK_MAC_CONTROL) && !gFocusMgr.focusLocked())
     {
         // Check the current floater's menu first, if it has one.
         if (gFocusMgr.keyboardFocusHasAccelerators()
             && keyboard_focus
-            && keyboard_focus->handleKey(key,mask,FALSE))
+            && keyboard_focus->handleKey(key,mask,false))
         {
-#if AL_VIEWER_EVENT_RECORDER
-            LLViewerEventRecorder::instance().logKeyEvent(key,mask);
-#endif
-            return TRUE;
+            return true;
         }
 
         if (gAgent.isInitialized()
@@ -3194,31 +3477,28 @@ BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
             && gMenuBarView
             && gMenuBarView->handleAcceleratorKey(key, mask))
         {
-#if AL_VIEWER_EVENT_RECORDER
-            LLViewerEventRecorder::instance().logKeyEvent(key, mask);
-#endif
-            return TRUE;
+            return true;
         }
 
         if (gLoginMenuBarView && gLoginMenuBarView->handleAcceleratorKey(key, mask))
         {
-#if AL_VIEWER_EVENT_RECORDER
-            LLViewerEventRecorder::instance().logKeyEvent(key,mask);
-#endif
-            return TRUE;
+            return true;
         }
     }
 
     // give floaters first chance to handle TAB key
     // so frontmost floater gets focus
     // if nothing has focus, go to first or last UI element as appropriate
-    if (key == KEY_TAB && (mask & MASK_CONTROL || keyboard_focus == NULL))
+    // Control-Tab is Control-Tab on the Mac too, where Command-Tab is the
+    // system's.
+    const bool control_tab = key == KEY_TAB && (mask & (MASK_CONTROL | MASK_MAC_CONTROL)) != 0;
+    if (key == KEY_TAB && (control_tab || keyboard_focus == NULL))
     {
         LL_WARNS() << "LLviewerWindow::handleKey give floaters first chance at tab key " << LL_ENDL;
         if (gMenuHolder) gMenuHolder->hideMenus();
 
         // if CTRL-tabbing (and not just TAB with no focus), go into window cycle mode
-        gFloaterView->setCycleMode((mask & MASK_CONTROL) != 0);
+        gFloaterView->setCycleMode(control_tab);
 
         // do CTRL-TAB and CTRL-SHIFT-TAB logic
         if (mask & MASK_SHIFT)
@@ -3229,28 +3509,23 @@ BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
         {
             mRootView->focusNextRoot();
         }
-#if AL_VIEWER_EVENT_RECORDER
-        LLViewerEventRecorder::instance().logKeyEvent(key,mask);
-#endif
-        return TRUE;
+        return true;
     }
     // hidden edit menu for cut/copy/paste
     if (gEditMenu && gEditMenu->handleAcceleratorKey(key, mask))
     {
-#if AL_VIEWER_EVENT_RECORDER
-        LLViewerEventRecorder::instance().logKeyEvent(key,mask);
-#endif
-        return TRUE;
+        return true;
     }
 
     LLFloater* focused_floaterp = gFloaterView->getFocusedFloater();
-    const std::string& focusedFloaterName = (focused_floaterp ? focused_floaterp->getInstanceName() : LLStringUtil::null);
+    std::string focusedFloaterName = (focused_floaterp ? focused_floaterp->getInstanceName() : "");
 
     if( keyboard_focus )
     {
         if ((focusedFloaterName == "chatbar") || (focusedFloaterName == "nearby_chat") || (focusedFloaterName == "im_container") || (focusedFloaterName == "impanel"))
         {
-            if (gSavedSettings.getBOOL("ArrowKeysAlwaysMove"))
+            static LLCachedControl<bool> key_move(gSavedSettings, "ArrowKeysAlwaysMove");
+            if (key_move())
             {
                 // let Control-Up and Control-Down through for chat line history,
                 if (!(key == KEY_UP && mask == MASK_CONTROL)
@@ -3264,13 +3539,12 @@ BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
                     case KEY_RIGHT:
                     case KEY_UP:
                     case KEY_DOWN:
-                    case KEY_PAGE_UP:
-                    case KEY_PAGE_DOWN:
-                    case KEY_HOME:
-                    case KEY_END:
+                    case KEY_PAGE_UP: //jump
+                    case KEY_PAGE_DOWN: // down
+                    case KEY_HOME: // toggle fly
                         // when chatbar is empty or ArrowKeysAlwaysMove set,
                         // pass arrow keys on to avatar...
-                        return FALSE;
+                        return false;
                     default:
                         break;
                     }
@@ -3278,36 +3552,29 @@ BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
         }
         }
 
-        if (keyboard_focus->handleKey(key, mask, FALSE))
+        if (keyboard_focus->handleKey(key, mask, false))
         {
 
-            LL_DEBUGS() << "LLviewerWindow::handleKey - in 'traverse up' - no loops seen... just called keyboard_focus->handleKey an it returned true" << LL_ENDL;
-#if AL_VIEWER_EVENT_RECORDER
-            LLViewerEventRecorder::instance().logKeyEvent(key,mask);
-#endif
-            return TRUE;
-        } else {
-            LL_DEBUGS() << "LLviewerWindow::handleKey - in 'traverse up' - no loops seen... just called keyboard_focus->handleKey an it returned FALSE" << LL_ENDL;
+            LL_DEBUGS("Window") << "LLViewerWindow::handleKey - in 'traverse up' - no loops seen... just called keyboard_focus->handleKey and it returned true" << LL_ENDL;
+            return true;
+        }
+        else
+        {
+            LL_DEBUGS("Window") << "LLViewerWindow::handleKey - in 'traverse up' - no loops seen... just called keyboard_focus->handleKey and it returned false" << LL_ENDL;
         }
     }
 
     if( LLToolMgr::getInstance()->getCurrentTool()->handleKey(key, mask) )
     {
-        LL_DEBUGS() << "LLviewerWindow::handleKey toolbar handling?" << LL_ENDL;
-#if AL_VIEWER_EVENT_RECORDER
-        LLViewerEventRecorder::instance().logKeyEvent(key,mask);
-#endif
-        return TRUE;
+        LL_DEBUGS("Window") << "LLViewerWindow::handleKey toolbar handling?" << LL_ENDL;
+        return true;
     }
 
     // Try for a new-format gesture
     if (LLGestureMgr::instance().triggerGesture(key, mask))
     {
-        LL_DEBUGS() << "LLviewerWindow::handleKey new gesture feature" << LL_ENDL;
-#if AL_VIEWER_EVENT_RECORDER
-        LLViewerEventRecorder::instance().logKeyEvent(key,mask);
-#endif
-        return TRUE;
+        LL_DEBUGS("Window") << "LLViewerWindow::handleKey new gesture feature" << LL_ENDL;
+        return true;
     }
 
     // See if this is a gesture trigger.  If so, eat the key and
@@ -3315,10 +3582,7 @@ BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
     if (gGestureList.trigger(key, mask))
     {
         LL_DEBUGS() << "LLviewerWindow::handleKey check gesture trigger" << LL_ENDL;
-#if AL_VIEWER_EVENT_RECORDER
-        LLViewerEventRecorder::instance().logKeyEvent(key,mask);
-#endif
-        return TRUE;
+        return true;
     }
 
     // If "Pressing letter keys starts local chat" option is selected, we are not in mouselook,
@@ -3329,8 +3593,7 @@ BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
         letter_keys_Focus_chat_bar && !gAgentCamera.cameraMouselook() &&
         !keyboard_focus && key < 0x80 && (mask == MASK_NONE || mask == MASK_SHIFT) )
     {
-        static LLCachedControl<bool> sChatInWindow(gSavedSettings, "AlchemyNearbyChatInput", true);
-        if (!sChatInWindow)
+        if (!ALChatBar::shouldUseChatBar())
         {
             // Initialize nearby chat if it's missing
             LLFloaterIMNearbyChat* nearby_chat = LLFloaterReg::findTypedInstance<LLFloaterIMNearbyChat>("nearby_chat");
@@ -3338,23 +3601,25 @@ BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
             {
                 LLSD name("im_container");
                 LLFloaterReg::toggleInstanceOrBringToFront(name);
+                // Now try to find it again since container parent should be spawned
+                nearby_chat = LLFloaterReg::findTypedInstance<LLFloaterIMNearbyChat>("nearby_chat");
             }
 
             LLChatEntry* chat_editor = nearby_chat ? nearby_chat->getChatBox() : nullptr;
             if (chat_editor)
             {
-                // passing NULL here, character will be added later when it is handled by character handler.
+                // passing nullptr here, character will be added later when it is handled by character handler.
                 nearby_chat->startChat(nullptr);
-                return TRUE;
+                return true;
             }
         }
         else
         {
-            LLChatBar* chat_bar = LLFloaterReg::findTypedInstance<LLChatBar>("chatbar");
+            ALChatBar* chat_bar = LLFloaterReg::findTypedInstance<ALChatBar>("chatbar");
             if (!chat_bar)
                 LLFloaterReg::toggleInstanceOrBringToFront("chatbar");
 
-            LLChatBar::startChat(nullptr);
+            ALChatBar::startChat(nullptr);
             return TRUE;
         }
     }
@@ -3365,15 +3630,12 @@ BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
         && gMenuBarView
         && gMenuBarView->handleAcceleratorKey(key, mask))
     {
-#if AL_VIEWER_EVENT_RECORDER
-        LLViewerEventRecorder::instance().logKeyEvent(key, mask);
-#endif
-        return TRUE;
+        return true;
     }
 
     if (gLoginMenuBarView && gLoginMenuBarView->handleAcceleratorKey(key, mask))
     {
-        return TRUE;
+        return true;
     }
 
     // don't pass keys on to world when something in ui has focus
@@ -3383,8 +3645,14 @@ BOOL LLViewerWindow::handleKey(KEY key, MASK mask)
 }
 
 
-BOOL LLViewerWindow::handleUnicodeChar(llwchar uni_char, MASK mask)
+bool LLViewerWindow::handleUnicodeChar(llwchar uni_char, MASK mask)
 {
+    // The character of a key taken as the second of two.
+    if (ALKeyChords::takeChar(uni_char))
+    {
+        return true;
+    }
+
     // HACK:  We delay processing of return keys until they arrive as a Unicode char,
     // so that if you're typing chat text at low frame rate, we don't send the chat
     // until all keystrokes have been entered. JC
@@ -3401,30 +3669,35 @@ BOOL LLViewerWindow::handleUnicodeChar(llwchar uni_char, MASK mask)
     }
 
     // let menus handle navigation (jump) keys
-    if (gMenuBarView && gMenuBarView->handleUnicodeChar(uni_char, TRUE))
+    if (gMenuBarView && gMenuBarView->handleUnicodeChar(uni_char, true))
     {
-        return TRUE;
+        return true;
     }
 
     // Traverses up the hierarchy
     LLFocusableElement* keyboard_focus = gFocusMgr.getKeyboardFocus();
     if( keyboard_focus )
     {
-        if (keyboard_focus->handleUnicodeChar(uni_char, FALSE))
+        if (keyboard_focus->handleUnicodeChar(uni_char, false))
         {
-            return TRUE;
+            return true;
         }
 
-        return TRUE;
+        return true;
     }
 
-    return FALSE;
+    return false;
 }
 
 
-void LLViewerWindow::handleScrollWheel(S32 clicks)
+void LLViewerWindow::handleScrollWheel(LLScrollDelta delta)
 {
-    LLUI::resetMouseIdleTimer();
+    LLUI::getInstance()->resetMouseIdleTimer();
+
+    // Scale the precise (smooth) component by the user's sensitivity multiplier.
+    // Discrete consumers read delta.mClicks and are intentionally left untouched.
+    static LLCachedControl<F32> scroll_sensitivity(gSavedSettings, "MouseWheelScrollSensitivity", 1.f);
+    delta.mPrecise *= scroll_sensitivity;
 
     LLMouseHandler* mouse_captor = gFocusMgr.getMouseCapture();
     if( mouse_captor )
@@ -3432,10 +3705,10 @@ void LLViewerWindow::handleScrollWheel(S32 clicks)
         S32 local_x;
         S32 local_y;
         mouse_captor->screenPointToLocal( mCurrentMousePoint.mX, mCurrentMousePoint.mY, &local_x, &local_y );
-        mouse_captor->handleScrollWheel(local_x, local_y, clicks);
+        mouse_captor->handleScrollWheel(local_x, local_y, delta);
         if (LLView::sDebugMouseHandling)
         {
-            LL_INFOS() << "Scroll Wheel handled by captor " << mouse_captor->getName() << LL_ENDL;
+            LL_INFOS("Window") << "Scroll Wheel handled by captor " << mouse_captor->getName() << LL_ENDL;
         }
         return;
     }
@@ -3446,10 +3719,10 @@ void LLViewerWindow::handleScrollWheel(S32 clicks)
         S32 local_x;
         S32 local_y;
         top_ctrl->screenPointToLocal( mCurrentMousePoint.mX, mCurrentMousePoint.mY, &local_x, &local_y );
-        if (top_ctrl->handleScrollWheel(local_x, local_y, clicks)) return;
+        if (top_ctrl->handleScrollWheel(local_x, local_y, delta)) return;
     }
 
-    if (mRootView->handleScrollWheel(mCurrentMousePoint.mX, mCurrentMousePoint.mY, clicks) )
+    if (mRootView->handleScrollWheel(mCurrentMousePoint.mX, mCurrentMousePoint.mY, delta) )
     {
         if (LLView::sDebugMouseHandling)
         {
@@ -3459,7 +3732,7 @@ void LLViewerWindow::handleScrollWheel(S32 clicks)
     }
     else if (LLView::sDebugMouseHandling)
     {
-        LL_INFOS() << "Scroll Wheel not handled by view" << LL_ENDL;
+        LL_INFOS("Window") << "Scroll Wheel not handled by view" << LL_ENDL;
     }
 
     // Zoom the camera in and out behavior
@@ -3467,19 +3740,22 @@ void LLViewerWindow::handleScrollWheel(S32 clicks)
     if(top_ctrl == 0
         && getWorldViewRectScaled().pointInRect(mCurrentMousePoint.mX, mCurrentMousePoint.mY)
         && gAgentCamera.isInitialized())
-        gAgentCamera.handleScrollWheel(clicks);
+        gAgentCamera.handleScrollWheel(delta.mPrecise);
 
     return;
 }
 
-void LLViewerWindow::handleScrollHWheel(S32 clicks)
+void LLViewerWindow::handleScrollHWheel(LLScrollDelta delta)
 {
     if (LLAppViewer::instance()->quitRequested())
     {
         return;
     }
 
-    LLUI::resetMouseIdleTimer();
+    LLUI::getInstance()->resetMouseIdleTimer();
+
+    static LLCachedControl<F32> scroll_sensitivity(gSavedSettings, "MouseWheelScrollSensitivity", 1.f);
+    delta.mPrecise *= scroll_sensitivity;
 
     LLMouseHandler* mouse_captor = gFocusMgr.getMouseCapture();
     if (mouse_captor)
@@ -3487,10 +3763,10 @@ void LLViewerWindow::handleScrollHWheel(S32 clicks)
         S32 local_x;
         S32 local_y;
         mouse_captor->screenPointToLocal(mCurrentMousePoint.mX, mCurrentMousePoint.mY, &local_x, &local_y);
-        mouse_captor->handleScrollHWheel(local_x, local_y, clicks);
+        mouse_captor->handleScrollHWheel(local_x, local_y, delta);
         if (LLView::sDebugMouseHandling)
         {
-            LL_INFOS() << "Scroll Horizontal Wheel handled by captor " << mouse_captor->getName() << LL_ENDL;
+            LL_INFOS("Window") << "Scroll Horizontal Wheel handled by captor " << mouse_captor->getName() << LL_ENDL;
         }
         return;
     }
@@ -3501,10 +3777,10 @@ void LLViewerWindow::handleScrollHWheel(S32 clicks)
         S32 local_x;
         S32 local_y;
         top_ctrl->screenPointToLocal(mCurrentMousePoint.mX, mCurrentMousePoint.mY, &local_x, &local_y);
-        if (top_ctrl->handleScrollHWheel(local_x, local_y, clicks)) return;
+        if (top_ctrl->handleScrollHWheel(local_x, local_y, delta)) return;
     }
 
-    if (mRootView->handleScrollHWheel(mCurrentMousePoint.mX, mCurrentMousePoint.mY, clicks))
+    if (mRootView->handleScrollHWheel(mCurrentMousePoint.mX, mCurrentMousePoint.mY, delta))
     {
         if (LLView::sDebugMouseHandling)
         {
@@ -3514,7 +3790,7 @@ void LLViewerWindow::handleScrollHWheel(S32 clicks)
     }
     else if (LLView::sDebugMouseHandling)
     {
-        LL_INFOS() << "Scroll Horizontal Wheel not handled by view" << LL_ENDL;
+        LL_INFOS("Window") << "Scroll Horizontal Wheel not handled by view" << LL_ENDL;
     }
 
     return;
@@ -3546,19 +3822,58 @@ void LLViewerWindow::clearPopups()
 
 void LLViewerWindow::moveCursorToCenter()
 {
-    static LLCachedControl<bool> disable_mouse_warp(gSavedSettings, "DisableMouseWarp");
-    if (!disable_mouse_warp)
+    bool mouse_warp = false;
+    static LLCachedControl<S32> mouse_warp_mode(gSavedSettings, "MouseWarpMode", 1);
+
+    switch (mouse_warp_mode())
+    {
+    case 0:
+        // For Windows:
+        // Mouse usually uses 'delta' position since it isn't aware of own location, keep it centered.
+        // Touch screen reports absolute or virtual absolute position and warping a physical
+        // touch is pointless, so don't move it.
+        //
+        // MacOS
+        // If 'decoupled', CGAssociateMouseAndMouseCursorPosition can make mouse stay in
+        // one place and not move, do not move it (needs testing).
+        mouse_warp = mWindow->isWrapMouse();
+        break;
+    case 1:
+        mouse_warp = true;
+        break;
+    default:
+        mouse_warp = false;
+        break;
+    }
+
+    if (mouse_warp)
     {
         S32 x = getWorldViewWidthScaled() / 2;
         S32 y = getWorldViewHeightScaled() / 2;
 
-        LLUI::setMousePositionScreen(x, y);
+        LLUI::getInstance()->setMousePositionScreen(x, y);
 
         //on a forced move, all deltas get zeroed out to prevent jumping
         mCurrentMousePoint.set(x,y);
         mLastMousePoint.set(x,y);
         mCurrentMouseDelta.set(0,0);
     }
+}
+
+void LLViewerWindow::moveCursorTo(S32 x, S32 y)
+{
+    // Clamp to the whole window (not just the world view) so a gamepad-driven
+    // cursor (see LLAgent::applyExternalActions()'s CONTROL_MODE_CURSOR
+    // handling) can reach the menu bar and toolbars, but not escape the window.
+    x = llclamp(x, 0, getWindowWidthScaled());
+    y = llclamp(y, 0, getWindowHeightScaled());
+
+    LLUI::getInstance()->setMousePositionScreen(x, y);
+
+    // on a forced move, all deltas get zeroed out to prevent jumping
+    mCurrentMousePoint.set(x, y);
+    mLastMousePoint.set(x, y);
+    mCurrentMouseDelta.set(0, 0);
 }
 
 
@@ -3585,7 +3900,7 @@ void append_xui_tooltip(LLView* viewp, LLToolTip::Params& params)
 
             params.styled_message.add().text(viewp->getName());
 
-            LLPanel* panelp = dynamic_cast<LLPanel*>(viewp);
+            LLPanel* panelp = viewp->as<LLPanel>();
             if (panelp && !panelp->getXMLFilename().empty())
             {
                 params.styled_message.add()
@@ -3597,13 +3912,11 @@ void append_xui_tooltip(LLView* viewp, LLToolTip::Params& params)
     }
 }
 
-static LLTrace::BlockTimerStatHandle FTM_UPDATE_UI("Update UI");
-
 // Update UI based on stored mouse position from mouse-move
 // event processing.
 void LLViewerWindow::updateUI()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI; //LL_RECORD_BLOCK_TIME(ftm);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
     static std::string last_handle_msg;
 
@@ -3621,10 +3934,15 @@ void LLViewerWindow::updateUI()
         }
     }
 
-    LLConsole::updateClass();
+    {
+        LL_PROFILE_ZONE_NAMED("UI updateClass");
+        LLConsole::updateClass();
 
-    // animate layout stacks so we have up to date rect for world view
-    LLLayoutStack::updateClass();
+        // execute postponed arrange calls
+        LLAccordionCtrl::updateClass();
+        // animate layout stacks so we have up to date rect for world view
+        LLLayoutStack::updateClass();
+    }
 
     // use full window for world view when not rendering UI
     bool world_view_uses_full_window = gAgentCamera.cameraMouselook() || !gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI);
@@ -3635,15 +3953,16 @@ void LLViewerWindow::updateUI()
     S32 x = mCurrentMousePoint.mX;
     S32 y = mCurrentMousePoint.mY;
 
-    MASK    mask = gKeyboard->currentMask(TRUE);
+    MASK    mask = gKeyboard->currentMask(true);
+
+    static LLCachedControl<bool> focus_point_follows_pointer(gSavedSettings, "RenderFocusPointFollowsPointer", false);
+    static LLCachedControl<bool> focus_point_locked(gSavedSettings, "RenderFocusPointLocked", false);
 
     if (gPipeline.hasRenderDebugMask(LLPipeline::RENDER_DEBUG_RAYCAST))
     {
-        gDebugRaycastFaceHit = gDebugRaycastGLTFNodeHit = gDebugRaycastGLTFPrimitiveHit = -1;
-        gDebugRaycastObject = cursorIntersect(-1, -1, 512.f, NULL, -1, FALSE, FALSE, TRUE, FALSE,
+        gDebugRaycastFaceHit = -1;
+        gDebugRaycastObject = cursorIntersect(-1, -1, 512.f, NULL, -1, false, false, true, false,
                                               &gDebugRaycastFaceHit,
-                                              &gDebugRaycastGLTFNodeHit,
-                                              &gDebugRaycastGLTFPrimitiveHit,
                                               &gDebugRaycastIntersection,
                                               &gDebugRaycastTexCoord,
                                               &gDebugRaycastNormal,
@@ -3653,15 +3972,27 @@ void LLViewerWindow::updateUI()
 
         gDebugRaycastParticle = gPipeline.lineSegmentIntersectParticle(gDebugRaycastStart, gDebugRaycastEnd, &gDebugRaycastParticleIntersection, NULL);
     }
+    else if (focus_point_follows_pointer && !focus_point_locked && LLPipeline::RenderDepthOfField)
+    { //keep the depth of field focus point under the pointer up to date. Picking is
+      //tool dependent and stops entirely while the pointer is over the UI, so the focus
+      //point needs its own raycast. cursorIntersect only writes gDebugRaycastIntersection
+      //when the ray hits something, so a miss holds the last focus point instead of
+      //throwing focus out to the far end of the ray. Rigged geometry is picked here
+      //because mesh avatars are the usual subject.
+        LLVector4a intersection;
+        intersection.clear();
+
+        cursorIntersect(-1, -1, 512.f, NULL, -1, false, true, true, false, NULL, &intersection);
+    }
 
     updateMouseDelta();
     updateKeyboardFocus();
 
-    BOOL handled = FALSE;
+    bool handled = false;
 
     LLUICtrl* top_ctrl = gFocusMgr.getTopCtrl();
     LLMouseHandler* mouse_captor = gFocusMgr.getMouseCapture();
-    LLView* captor_view = dynamic_cast<LLView*>(mouse_captor);
+    LLView* captor_view = gFocusMgr.getMouseCaptureView();
 
     //FIXME: only include captor and captor's ancestors if mouse is truly over them --RN
 
@@ -3679,59 +4010,6 @@ void LLViewerWindow::updateUI()
         root_view = mRootView;
     }
 
-    static LLCachedControl<bool> dump_floater_view_child (gSavedSettings, "AlchemyDumpFloaterViewSize", false);
-    if (dump_floater_view_child)
-    {
-        static bool fv_init = false;
-        static LLFrameTimer fv_child_count_timer;
-        static std::vector <std::string> fv_child_vec;
-        if (!fv_init)
-        {
-            fv_child_count_timer.resetWithExpiry(5.f);
-            fv_init = true;
-        }
-        if (fv_child_count_timer.hasExpired())
-        {
-            LL_INFOS() << "gFloaterView child count: " << gFloaterView->getChildCount() << LL_ENDL;
-            std::vector<std::string> local_child_vec;
-            LLView::child_list_t child_list = *gFloaterView->getChildList();
-            for (auto child : child_list)
-            {
-                local_child_vec.emplace_back(child->getName());
-            }
-            if (!local_child_vec.empty() && local_child_vec != fv_child_vec)
-            {
-                std::vector<std::string> out_vec;
-                std::sort(local_child_vec.begin(), local_child_vec.end());
-                std::sort(fv_child_vec.begin(), fv_child_vec.end());
-                std::set_difference(fv_child_vec.begin(), fv_child_vec.end(), local_child_vec.begin(), local_child_vec.end(), std::inserter(out_vec, out_vec.begin()));
-                if (!out_vec.empty())
-                {
-                    LL_INFOS() << "gFloaterView removal diff size: '" << out_vec.size() << "' begin_child_diff";
-                    for (const auto& str : out_vec)
-                    {
-                        LL_CONT << " : " << str;
-                    }
-                    LL_CONT << " : end_child_diff" << LL_ENDL;
-                }
-
-                out_vec.clear();
-                std::set_difference(local_child_vec.begin(), local_child_vec.end(), fv_child_vec.begin(), fv_child_vec.end(), std::inserter(out_vec, out_vec.begin()));
-                if (!out_vec.empty())
-                {
-                    LL_INFOS() << "gFloaterView addition diff size: '" << out_vec.size() << "' begin_child_diff";
-                    for (const auto& str : out_vec)
-                    {
-                        LL_CONT << " : " << str;
-                    }
-                    LL_CONT << " : end_child_diff" << LL_ENDL;
-                }
-                fv_child_vec.swap(local_child_vec);
-            }
-            fv_child_count_timer.resetWithExpiry(5.f);
-        }
-    }
-
     static LLCachedControl<bool> dump_menu_holder(gSavedSettings, "DumpMenuHolderSize", false);
     if (dump_menu_holder)
     {
@@ -3745,7 +4023,7 @@ void LLViewerWindow::updateUI()
         }
         if (child_count_timer.hasExpired())
         {
-            LL_INFOS() << "gMenuHolder child count: " << gMenuHolder->getChildCount() << LL_ENDL;
+            LL_INFOS("Window") << "gMenuHolder child count: " << gMenuHolder->getChildCount() << LL_ENDL;
             std::vector<std::string> local_child_vec;
             LLView::child_list_t child_list = *gMenuHolder->getChildList();
             for (auto child : child_list)
@@ -3760,8 +4038,8 @@ void LLViewerWindow::updateUI()
                 std::set_difference(child_vec.begin(), child_vec.end(), local_child_vec.begin(), local_child_vec.end(), std::inserter(out_vec, out_vec.begin()));
                 if (!out_vec.empty())
                 {
-                    LL_INFOS() << "gMenuHolder removal diff size: '"<<out_vec.size() <<"' begin_child_diff";
-                    for (const auto& str : out_vec)
+                    LL_INFOS("Window") << "gMenuHolder removal diff size: '"<<out_vec.size() <<"' begin_child_diff";
+                    for (auto str : out_vec)
                     {
                         LL_CONT << " : " << str;
                     }
@@ -3772,8 +4050,8 @@ void LLViewerWindow::updateUI()
                 std::set_difference(local_child_vec.begin(), local_child_vec.end(), child_vec.begin(), child_vec.end(), std::inserter(out_vec, out_vec.begin()));
                 if (!out_vec.empty())
                 {
-                    LL_INFOS() << "gMenuHolder addition diff size: '" << out_vec.size() << "' begin_child_diff";
-                    for (const auto& str : out_vec)
+                    LL_INFOS("Window") << "gMenuHolder addition diff size: '" << out_vec.size() << "' begin_child_diff";
+                    for (auto str : out_vec)
                     {
                         LL_CONT << " : " << str;
                     }
@@ -3962,7 +4240,7 @@ void LLViewerWindow::updateUI()
                         last_handle_msg = LLView::sMouseHandlerMessage;
                         LL_INFOS() << "Hover" << LLView::sMouseHandlerMessage << LL_ENDL;
                     }
-                    handled = TRUE;
+                    handled = true;
                 }
                 else if (LLView::sDebugMouseHandling)
                 {
@@ -3986,7 +4264,8 @@ void LLViewerWindow::updateUI()
         }
 
         // Show a new tool tip (or update one that is already shown)
-        BOOL tool_tip_handled = FALSE;
+        bool tool_tip_handled = false;
+        std::string tool_tip_msg;
         if( handled
             && !mWindow->isCursorHidden())
         {
@@ -4012,12 +4291,12 @@ void LLViewerWindow::updateUI()
                     }
                     // only report xui names for LLUICtrls,
                     // and blacklist the various containers we don't care about
-                    else if (dynamic_cast<LLUICtrl*>(viewp)
+                    else if (viewp->as<LLUICtrl>()
                             && viewp != gMenuHolder
                             && viewp != gFloaterView
                             && viewp != gConsole)
                     {
-                        if (dynamic_cast<LLFloater*>(viewp))
+                        if (viewp->as<LLFloater>())
                         {
                             // constrain search to descendants of this (frontmost) floater
                             // by resetting iterator
@@ -4105,13 +4384,14 @@ void LLViewerWindow::updateUI()
 
 void LLViewerWindow::updateLayout()
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
     LLTool* tool = LLToolMgr::getInstance()->getCurrentTool();
     if (gFloaterTools != NULL
         && tool != NULL
         && tool != gToolNull
         && tool != LLToolCompInspect::getInstance()
         && tool != LLToolDragAndDrop::getInstance()
-        && !LLPipeline::FreezeTime)
+        && !gSavedSettings.getBOOL("FreezeTime"))
     {
         // Suppress the toolbox view if our source tool was the pie tool,
         // and we've overridden to something else.
@@ -4128,7 +4408,7 @@ void LLViewerWindow::updateLayout()
                 && tool != LLToolCompGun::getInstance()                 // not coming out of mouselook
                 && !suppress_toolbox                                    // not override in third person
                 && LLToolMgr::getInstance()->getCurrentToolset()->isShowFloaterTools()
-                && (!captor || dynamic_cast<LLView*>(captor) != NULL)))                     // not dragging
+                && (!captor || gFocusMgr.getMouseCaptureView() != NULL)))                     // not dragging
         {
             // Force floater tools to be visible (unless minimized)
             if (!gFloaterTools->getVisible())
@@ -4137,15 +4417,12 @@ void LLViewerWindow::updateLayout()
             }
             // Update the location of the blue box tool popup
             LLCoordGL select_center_screen;
-            MASK    mask = gKeyboard->currentMask(TRUE);
+            MASK    mask = gKeyboard->currentMask(true);
             gFloaterTools->updatePopup( select_center_screen, mask );
         }
         else
         {
-            if (gFloaterTools->getVisible())
-            {
-                gFloaterTools->setVisible(FALSE);
-            }
+            gFloaterTools->setVisible(false);
         }
         //gMenuBarView->setItemVisible("BuildTools", gFloaterTools->getVisible());
     }
@@ -4161,8 +4438,13 @@ void LLViewerWindow::updateLayout()
 
 void LLViewerWindow::updateMouseDelta()
 {
-#if LL_WINDOWS
-    LLCoordCommon delta;
+#if LL_WINDOWS || LL_SDL_WINDOW
+    // Pull the accumulated per-event motion delta from the backend.
+    // Win32 sources this from raw input; SDL3 from SDL_EVENT_MOUSE_MOTION
+    // event.motion.xrel/yrel. Either way it captures every sub-frame
+    // motion event, which the position-difference fallback below truncates
+    // away at high frame rates where the per-frame motion is sub-pixel.
+    LLCoordCommon delta { 0, 0 };
     mWindow->getCursorDelta(&delta);
     S32 dx = delta.mX;
     S32 dy = delta.mY;
@@ -4179,17 +4461,16 @@ void LLViewerWindow::updateMouseDelta()
         mouse_pos.mX > mWindowRectRaw.getWidth() ||
         mouse_pos.mY > mWindowRectRaw.getHeight())
     {
-        mMouseInWindow = FALSE;
+        mMouseInWindow = false;
     }
     else
     {
-        mMouseInWindow = TRUE;
+        mMouseInWindow = true;
     }
 
     LLVector2 mouse_vel;
 
-    static const LLCachedControl<bool> mouseSmooth(gSavedSettings, "MouseSmooth");
-    if (mouseSmooth)
+    if (gSavedSettings.getBOOL("MouseSmooth"))
     {
         static F32 fdx = 0.f;
         static F32 fdy = 0.f;
@@ -4218,10 +4499,12 @@ void LLViewerWindow::updateKeyboardFocus()
     }
 
     // clean up current focus
-    LLUICtrl* cur_focus = dynamic_cast<LLUICtrl*>(gFocusMgr.getKeyboardFocus());
+    LLUICtrl* cur_focus = gFocusMgr.getKeyboardFocusCtrl();
     if (cur_focus)
     {
-        if (!cur_focus->isInVisibleChain() || !cur_focus->isInEnabledChain())
+        bool is_in_visible_chain = cur_focus->isInVisibleChain();
+        bool is_in_enabled_chain = cur_focus->isInEnabledChain();
+        if (!is_in_visible_chain || !is_in_enabled_chain)
         {
             // don't release focus, just reassign so that if being given
             // to a sibling won't call onFocusLost on all the ancestors
@@ -4232,15 +4515,23 @@ void LLViewerWindow::updateKeyboardFocus()
             bool new_focus_found = false;
             while(parent)
             {
+                if (!is_in_visible_chain)
+                {
+                    is_in_visible_chain = parent->isInVisibleChain();
+                }
+                if (!is_in_enabled_chain)
+                {
+                    is_in_enabled_chain = parent->isInEnabledChain();
+                }
                 if (parent->isCtrl()
                     && (parent->hasTabStop() || parent == focus_root)
                     && !parent->getIsChrome()
-                    && parent->isInVisibleChain()
-                    && parent->isInEnabledChain())
+                    && is_in_visible_chain
+                    && is_in_enabled_chain)
                 {
                     if (!parent->focusFirstItem())
                     {
-                        parent->setFocus(TRUE);
+                        parent->setFocus(true);
                     }
                     new_focus_found = true;
                     break;
@@ -4253,7 +4544,7 @@ void LLViewerWindow::updateKeyboardFocus()
             // are only moving focus higher in the hierarchy
             if (!new_focus_found)
             {
-                cur_focus->setFocus(FALSE);
+                cur_focus->setFocus(false);
             }
         }
         else if (cur_focus->isFocusRoot())
@@ -4275,11 +4566,11 @@ void LLViewerWindow::updateKeyboardFocus()
         // sync all floaters with their focus state
         gFloaterView->highlightFocusedFloater();
         gSnapshotFloaterView->highlightFocusedFloater();
-        MASK    mask = gKeyboard->currentMask(TRUE);
+        MASK    mask = gKeyboard->currentMask(true);
         if ((mask & MASK_CONTROL) == 0)
         {
             // control key no longer held down, finish cycle mode
-            gFloaterView->setCycleMode(FALSE);
+            gFloaterView->setCycleMode(false);
 
             gFloaterView->syncFloaterTabOrder();
         }
@@ -4298,15 +4589,17 @@ void LLViewerWindow::updateKeyboardFocus()
     }
 }
 
-static LLTrace::BlockTimerStatHandle FTM_UPDATE_WORLD_VIEW("Update World View");
 void LLViewerWindow::updateWorldViewRect(bool use_full_window)
 {
-    LL_RECORD_BLOCK_TIME(FTM_UPDATE_WORLD_VIEW);
+    LL_PROFILE_ZONE_SCOPED;
 
     // start off using whole window to render world
     LLRect new_world_rect = mWindowRectRaw;
 
-    if (use_full_window == false && mWorldViewPlaceholder.get())
+#if 0 // Disable dynamic world view resizing for now since it causes some peformance issues on large displays when entering/leaving
+      // mouselook or hiding UI. We can re-enable this in the future when we have a better solution for the performance issues, such as
+      // rendering to a smaller offscreen buffer and then upscaling to the window size.
+    if (!use_full_window && mWorldViewPlaceholder.get())
     {
         new_world_rect = mWorldViewPlaceholder.get()->calcScreenRect();
         // clamp to at least a 1x1 rect so we don't try to allocate zero width gl buffers
@@ -4318,16 +4611,26 @@ void LLViewerWindow::updateWorldViewRect(bool use_full_window)
         new_world_rect.mBottom = ll_round((F32)new_world_rect.mBottom * mDisplayScale.mV[VY]);
         new_world_rect.mTop = ll_round((F32)new_world_rect.mTop * mDisplayScale.mV[VY]);
     }
+#endif
 
-    if (mWorldViewRectRaw != new_world_rect)
+    const bool raw_changed = mWorldViewRectRaw != new_world_rect;
+    if (raw_changed)
     {
         mWorldViewRectRaw = new_world_rect;
-        gResizeScreenTexture = TRUE;
+        gPipeline.markRenderInputsDirty();
         LLViewerCamera::getInstance()->setViewHeightInPixels( mWorldViewRectRaw.getHeight() );
         LLViewerCamera::getInstance()->setAspect( getWorldViewAspectRatio() );
+    }
 
+    // A UI scale change leaves the raw pixel rect alone, so the comparison
+    // above does not run. mouseDirectionGlobal() measures scaled click
+    // coordinates against this rect, so a stale scaled rect leaves the
+    // pick ray offset from the cursor.
+    const LLRect new_world_rect_scaled = calcScaledRect(mWorldViewRectRaw, mDisplayScale);
+    if (raw_changed || mWorldViewRectScaled != new_world_rect_scaled)
+    {
         LLRect old_world_rect_scaled = mWorldViewRectScaled;
-        mWorldViewRectScaled = calcScaledRect(mWorldViewRectRaw, mDisplayScale);
+        mWorldViewRectScaled = new_world_rect_scaled;
 
         // sending a signal with a new WorldView rect
         mOnWorldViewRectUpdated(old_world_rect_scaled, mWorldViewRectScaled);
@@ -4370,17 +4673,28 @@ void LLViewerWindow::saveLastMouse(const LLCoordGL &point)
 // Draws the selection outlines for the currently selected objects
 // Must be called after displayObjects is called, which sets the mGLName parameter
 // NOTE: This function gets called 3 times:
-//  render_ui_3d:           FALSE, FALSE, TRUE
-//  render_hud_elements:    FALSE, FALSE, FALSE
-void LLViewerWindow::renderSelections( BOOL for_gl_pick, BOOL pick_parcel_walls, BOOL for_hud )
+//  render_ui_3d:           false, false, true
+//  render_hud_elements:    false, false, false
+void LLViewerWindow::renderSelections( bool for_gl_pick, bool pick_parcel_walls, bool for_hud )
 {
     LLObjectSelectionHandle selection = LLSelectMgr::getInstance()->getSelection();
 
     if (!for_hud && !for_gl_pick)
     {
         // Call this once and only once
-        LLSelectMgr::getInstance()->updateSilhouettes();
+        LLSelectMgr::getInstance()->updateHighlightedObjects();
     }
+
+    // <FS:Beq> render the poser manipulator guides
+    // if we have something selected those toosl should override
+    if (!for_hud && selection->isEmpty())
+    {
+        if (LLToolMgr::getInstance()->getCurrentTool() == FSToolCompPose::getInstance())
+            FSToolCompPose::getInstance()->render();
+        if (LLToolMgr::getInstance()->getCurrentTool() == FSToolCompPoseTranslate::getInstance())
+            FSToolCompPoseTranslate::getInstance()->render();
+    }
+    // </FS:Beq>
 
     // Draw fence around land selections
     if (for_gl_pick)
@@ -4389,12 +4703,19 @@ void LLViewerWindow::renderSelections( BOOL for_gl_pick, BOOL pick_parcel_walls,
         {
             LLViewerParcelMgr::getInstance()->renderParcelCollision();
         }
+        return;
     }
-    else if (( for_hud && selection->getSelectType() == SELECT_TYPE_HUD) ||
-             (!for_hud && selection->getSelectType() != SELECT_TYPE_HUD))
+
+    // The world's outlines every frame, for what the pointer is over glows in the world wherever the selection is;
+    // the HUD's while the selection is on it.
+    if (!for_hud || selection->getSelectType() == SELECT_TYPE_HUD)
     {
         LLSelectMgr::getInstance()->renderSilhouettes(for_hud);
+    }
 
+    if (( for_hud && selection->getSelectType() == SELECT_TYPE_HUD) ||
+        (!for_hud && selection->getSelectType() != SELECT_TYPE_HUD))
+    {
         stop_glerror();
 
         // setup HUD render
@@ -4412,14 +4733,14 @@ void LLViewerWindow::renderSelections( BOOL for_gl_pick, BOOL pick_parcel_walls,
             gGL.matrixMode(LLRender::MM_MODELVIEW);
             gGL.pushMatrix();
             gGL.loadIdentity();
-            gGL.loadMatrix(OGL_TO_CFR_ROTATION_4A);     // Load Cory's favorite reference frame
+            gGL.loadMatrix(OGL_TO_CFR_ROTATION);        // Load Cory's favorite reference frame
             gGL.translatef(-hud_bbox.getCenterLocal().mV[VX] + (depth *0.5f), 0.f, 0.f);
         }
 
         // Render light for editing
         if (LLSelectMgr::sRenderLightRadius && LLToolMgr::getInstance()->inEdit())
         {
-            gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+            gGL.getTextureSlot(0)->unbind();
             LLGLEnable gls_blend(GL_BLEND);
             LLGLEnable gls_cull(GL_CULL_FACE);
             LLGLDepthTest gls_depth(GL_TRUE, GL_FALSE);
@@ -4454,9 +4775,9 @@ void LLViewerWindow::renderSelections( BOOL for_gl_pick, BOOL pick_parcel_walls,
                         gSphere.render();
 
                         // Render Inside
-                        glCullFace(GL_FRONT);
+                        gGL.setCullFace(GL_FRONT);
                         gSphere.render();
-                        glCullFace(GL_BACK);
+                        gGL.setCullFace(GL_BACK);
 
                         gGL.popMatrix();
                     }
@@ -4491,21 +4812,21 @@ void LLViewerWindow::renderSelections( BOOL for_gl_pick, BOOL pick_parcel_walls,
                     // make whole viewer benefit.
                     LLSelectMgr::getInstance()->selectGetEditMoveLinksetPermissions(all_selected_objects_move, all_selected_objects_modify);
 
-                    BOOL draw_handles = TRUE;
+                    bool draw_handles = true;
 
                     if (tool == LLToolCompTranslate::getInstance() && !all_selected_objects_move && !LLSelectMgr::getInstance()->isMovableAvatarSelected())
                     {
-                        draw_handles = FALSE;
+                        draw_handles = false;
                     }
 
                     if (tool == LLToolCompRotate::getInstance() && !all_selected_objects_move && !LLSelectMgr::getInstance()->isMovableAvatarSelected())
                     {
-                        draw_handles = FALSE;
+                        draw_handles = false;
                     }
 
                     if ( !all_selected_objects_modify && tool == LLToolCompScale::getInstance() )
                     {
-                        draw_handles = FALSE;
+                        draw_handles = false;
                     }
 
                     if( draw_handles )
@@ -4514,15 +4835,17 @@ void LLViewerWindow::renderSelections( BOOL for_gl_pick, BOOL pick_parcel_walls,
                     }
                 }
             }
-            if (selection->getSelectType() == SELECT_TYPE_HUD && selection->getObjectCount())
-            {
-                gGL.matrixMode(LLRender::MM_PROJECTION);
-                gGL.popMatrix();
+        }
 
-                gGL.matrixMode(LLRender::MM_MODELVIEW);
-                gGL.popMatrix();
-                stop_glerror();
-            }
+        // un-setup HUD render
+        if (selection->getSelectType() == SELECT_TYPE_HUD && selection->getObjectCount())
+        {
+            gGL.matrixMode(LLRender::MM_PROJECTION);
+            gGL.popMatrix();
+
+            gGL.matrixMode(LLRender::MM_MODELVIEW);
+            gGL.popMatrix();
+            stop_glerror();
         }
     }
 }
@@ -4549,19 +4872,19 @@ LLVector3d LLViewerWindow::clickPointInWorldGlobal(S32 x, S32 y_from_bot, LLView
 }
 
 
-BOOL LLViewerWindow::clickPointOnSurfaceGlobal(const S32 x, const S32 y, LLViewerObject *objectp, LLVector3d &point_global) const
+bool LLViewerWindow::clickPointOnSurfaceGlobal(const S32 x, const S32 y, LLViewerObject *objectp, LLVector3d &point_global) const
 {
-    BOOL intersect = FALSE;
+    bool intersect = false;
 
 //  U8 shape = objectp->mPrimitiveCode & LL_PCODE_BASE_MASK;
     if (!intersect)
     {
         point_global = clickPointInWorldGlobal(x, y, objectp);
-        LL_INFOS() << "approx intersection at " <<  (objectp->getPositionGlobal() - point_global) << LL_ENDL;
+        LL_INFOS("Window") << "approx intersection at " <<  (objectp->getPositionGlobal() - point_global) << LL_ENDL;
     }
     else
     {
-        LL_INFOS() << "good intersection at " <<  (objectp->getPositionGlobal() - point_global) << LL_ENDL;
+        LL_INFOS("Window") << "good intersection at " <<  (objectp->getPositionGlobal() - point_global) << LL_ENDL;
     }
 
     return intersect;
@@ -4571,20 +4894,20 @@ void LLViewerWindow::pickAsync( S32 x,
                                 S32 y_from_bot,
                                 MASK mask,
                                 void (*callback)(const LLPickInfo& info),
-                                BOOL pick_transparent,
-                                BOOL pick_rigged,
-                                BOOL pick_unselectable,
-                                BOOL pick_reflection_probes)
+                                bool pick_transparent,
+                                bool pick_rigged,
+                                bool pick_unselectable,
+                                bool pick_reflection_probes)
 {
+    static LLCachedControl<bool> select_invisible_objects(gSavedSettings, "SelectInvisibleObjects");
     // "Show Debug Alpha" means no object actually transparent
-    BOOL in_build_mode = LLFloaterReg::instanceVisible("build");
-    if (LLDrawPoolAlpha::sShowDebugAlpha
-        || (in_build_mode && gSavedSettings.getBOOL("SelectInvisibleObjects")))
+    bool in_build_mode = LLFloaterReg::instanceVisible("build");
+    if (LLDrawPoolAlpha::sShowDebugAlpha || (in_build_mode && select_invisible_objects))
     {
-        pick_transparent = TRUE;
+        pick_transparent = true;
     }
 
-    LLPickInfo pick_info(LLCoordGL(x, y_from_bot), mask, pick_transparent, pick_rigged, FALSE, pick_reflection_probes, pick_unselectable, TRUE, callback);
+    LLPickInfo pick_info(LLCoordGL(x, y_from_bot), mask, pick_transparent, pick_rigged, false, pick_reflection_probes, true, pick_unselectable, callback);
     schedulePick(pick_info);
 }
 
@@ -4607,7 +4930,6 @@ void LLViewerWindow::schedulePick(LLPickInfo& pick_info)
     // until the pick triggered in handleMouseDown has been processed, for example
     mWindow->delayInputProcessing();
 }
-
 
 void LLViewerWindow::performPick()
 {
@@ -4640,19 +4962,20 @@ void LLViewerWindow::returnEmptyPicks()
 }
 
 // Performs the GL object/land pick.
-LLPickInfo LLViewerWindow::pickImmediate(S32 x, S32 y_from_bot, BOOL pick_transparent, BOOL pick_rigged, BOOL pick_particle, BOOL pick_unselectable, BOOL pick_reflection_probe)
+LLPickInfo LLViewerWindow::pickImmediate(S32 x, S32 y_from_bot, bool pick_transparent, bool pick_rigged, bool pick_particle, bool pick_unselectable, bool pick_reflection_probe)
 {
-    BOOL in_build_mode = LLFloaterReg::instanceVisible("build");
-    if ((in_build_mode && gSavedSettings.getBOOL("SelectInvisibleObjects")) || LLDrawPoolAlpha::sShowDebugAlpha)
+    static LLCachedControl<bool> select_invisible_objects(gSavedSettings, "SelectInvisibleObjects");
+    bool in_build_mode = LLFloaterReg::instanceVisible("build");
+    if ((in_build_mode && select_invisible_objects) || LLDrawPoolAlpha::sShowDebugAlpha)
     {
         // build mode allows interaction with all transparent objects
         // "Show Debug Alpha" means no object actually transparent
-        pick_transparent = TRUE;
+        pick_transparent = true;
     }
 
     // shortcut queueing in mPicks and just update mLastPick in place
-    MASK    key_mask = gKeyboard->currentMask(TRUE);
-    mLastPick = LLPickInfo(LLCoordGL(x, y_from_bot), key_mask, pick_transparent, pick_rigged, pick_particle, pick_reflection_probe, TRUE, FALSE, NULL);
+    MASK key_mask = gKeyboard->currentMask(true);
+    mLastPick = LLPickInfo(LLCoordGL(x, y_from_bot), key_mask, pick_transparent, pick_rigged, pick_particle, pick_reflection_probe, true, false, NULL);
     mLastPick.fetchResults();
 
     return mLastPick;
@@ -4687,13 +5010,11 @@ LLHUDIcon* LLViewerWindow::cursorIntersectIcon(S32 mouse_x, S32 mouse_y, F32 dep
 LLViewerObject* LLViewerWindow::cursorIntersect(S32 mouse_x, S32 mouse_y, F32 depth,
                                                 LLViewerObject *this_object,
                                                 S32 this_face,
-                                                BOOL pick_transparent,
-                                                BOOL pick_rigged,
-                                                BOOL pick_unselectable,
-                                                BOOL pick_reflection_probe,
+                                                bool pick_transparent,
+                                                bool pick_rigged,
+                                                bool pick_unselectable,
+                                                bool pick_reflection_probe,
                                                 S32* face_hit,
-                                                S32* gltf_node_hit,
-                                                S32* gltf_primitive_hit,
                                                 LLVector4a *intersection,
                                                 LLVector2 *uv,
                                                 LLVector4a *normal,
@@ -4731,9 +5052,10 @@ LLViewerObject* LLViewerWindow::cursorIntersect(S32 mouse_x, S32 mouse_y, F32 de
     LLVector3 mouse_world_start = mouse_point_global;
     LLVector3 mouse_world_end   = mouse_point_global + mouse_direction_global * depth;
 
-    if (!LLViewerJoystick::getInstance()->getOverrideCamera() && !gPipeline.RenderFocusPointFollowsPointer)
+    static LLCachedControl<bool> focus_point_follows_pointer(gSavedSettings, "RenderFocusPointFollowsPointer", false);
+    if (!gAgent.isCameraExternallyDriven() && !focus_point_follows_pointer)
     { //always set raycast intersection to mouse_world_end unless
-        //flycam is on (for DoF effect)
+        //flycam is on or the focus point is following the pointer (for DoF effect)
         gDebugRaycastIntersection.load3(mouse_world_end.mV);
     }
 
@@ -4786,7 +5108,7 @@ LLViewerObject* LLViewerWindow::cursorIntersect(S32 mouse_x, S32 mouse_y, F32 de
 
 // [RLVa:KB] - Checked: 2010-03-31 (RLVa-1.2.0c) | Modified: RLVa-1.2.0c
         if ( (rlv_handler_t::isEnabled()) && (found) &&
-             (LLToolCamera::getInstance()->hasMouseCapture()) && (gKeyboard->currentMask(TRUE) & MASK_ALT) )
+             (LLToolCamera::getInstance()->hasMouseCapture()) && (gKeyboard->currentMask(true) & MASK_ALT) )
         {
             found = NULL;
         }
@@ -4794,8 +5116,8 @@ LLViewerObject* LLViewerWindow::cursorIntersect(S32 mouse_x, S32 mouse_y, F32 de
         if (!found) // if not found in HUD, look in world:
         {
             found = gPipeline.lineSegmentIntersectInWorld(mw_start, mw_end, pick_transparent, pick_rigged, pick_unselectable, pick_reflection_probe,
-                                                          face_hit, gltf_node_hit, gltf_primitive_hit, intersection, uv, normal, tangent);
-            if (found && !pick_transparent)
+                                                          face_hit, intersection, uv, normal, tangent);
+            if (found && !pick_transparent && intersection)
             {
                 gDebugRaycastIntersection = *intersection;
             }
@@ -4826,14 +5148,12 @@ LLViewerObject* LLViewerWindow::cursorIntersect(S32 mouse_x, S32 mouse_y, F32 de
 // indicating direction of point on screen x,y
 LLVector3 LLViewerWindow::mouseDirectionGlobal(const S32 x, const S32 y) const
 {
-    auto& viewerCamera = LLViewerCamera::instance();
-
     // find vertical field of view
-    F32         fov = viewerCamera.getView();
+    F32         fov = LLViewerCamera::getInstance()->getView();
 
     // find world view center in scaled ui coordinates
-    F32         center_x = getWorldViewRectScaled().getCenterX();
-    F32         center_y = getWorldViewRectScaled().getCenterY();
+    F32         center_x = (F32)getWorldViewRectScaled().getCenterX();
+    F32         center_y = (F32)getWorldViewRectScaled().getCenterY();
 
     // calculate pixel distance to screen
     F32         distance = ((F32)getWorldViewHeightScaled() * 0.5f) / (tan(fov / 2.f));
@@ -4843,9 +5163,9 @@ LLVector3 LLViewerWindow::mouseDirectionGlobal(const S32 x, const S32 y) const
     F32         click_y = y - center_y;
 
     // compute mouse vector
-    LLVector3   mouse_vector =  distance * viewerCamera.getAtAxis()
-                                - click_x * viewerCamera.getLeftAxis()
-                                + click_y * viewerCamera.getUpAxis();
+    LLVector3   mouse_vector =  distance * LLViewerCamera::getInstance()->getAtAxis()
+                                - click_x * LLViewerCamera::getInstance()->getLeftAxis()
+                                + click_y * LLViewerCamera::getInstance()->getUpAxis();
 
     mouse_vector.normVec();
 
@@ -4858,8 +5178,8 @@ LLVector3 LLViewerWindow::mousePointHUD(const S32 x, const S32 y) const
     S32         height = getWorldViewHeightScaled();
 
     // find world view center
-    F32         center_x = getWorldViewRectScaled().getCenterX();
-    F32         center_y = getWorldViewRectScaled().getCenterY();
+    F32         center_x = (F32)getWorldViewRectScaled().getCenterX();
+    F32         center_y = (F32)getWorldViewRectScaled().getCenterY();
 
     // remap with uniform scale (1/height) so that top is -0.5, bottom is +0.5
     F32 hud_x = -((F32)x - center_x)  / height;
@@ -4872,19 +5192,17 @@ LLVector3 LLViewerWindow::mousePointHUD(const S32 x, const S32 y) const
 // indicating direction of point on screen x,y
 LLVector3 LLViewerWindow::mouseDirectionCamera(const S32 x, const S32 y) const
 {
-    auto& viewerCamera = LLViewerCamera::instance();
-
     // find vertical field of view
-    F32         fov_height = viewerCamera.getView();
-    F32         fov_width = fov_height * viewerCamera.getAspect();
+    F32         fov_height = LLViewerCamera::getInstance()->getView();
+    F32         fov_width = fov_height * LLViewerCamera::getInstance()->getAspect();
 
     // find screen resolution
     S32         height = getWorldViewHeightScaled();
     S32         width = getWorldViewWidthScaled();
 
     // find world view center
-    F32         center_x = getWorldViewRectScaled().getCenterX();
-    F32         center_y = getWorldViewRectScaled().getCenterY();
+    F32         center_x = (F32)getWorldViewRectScaled().getCenterX();
+    F32         center_y = (F32)getWorldViewRectScaled().getCenterY();
 
     // calculate click point relative to middle of screen
     F32         click_x = (((F32)x - center_x) / (F32)width) * fov_width * -1.f;
@@ -4904,7 +5222,7 @@ LLVector3 LLViewerWindow::mouseDirectionCamera(const S32 x, const S32 y) const
 
 
 
-BOOL LLViewerWindow::mousePointOnPlaneGlobal(LLVector3d& point, const S32 x, const S32 y,
+bool LLViewerWindow::mousePointOnPlaneGlobal(LLVector3d& point, const S32 x, const S32 y,
                                         const LLVector3d &plane_point_global,
                                         const LLVector3 &plane_normal_global)
 {
@@ -4935,21 +5253,38 @@ BOOL LLViewerWindow::mousePointOnPlaneGlobal(LLVector3d& point, const S32 x, con
 
 
 // Returns global position
-BOOL LLViewerWindow::mousePointOnLandGlobal(const S32 x, const S32 y, LLVector3d *land_position_global, BOOL ignore_distance)
+bool LLViewerWindow::mousePointOnLandGlobal(const S32 x, const S32 y, LLVector3d *land_position_global, bool ignore_distance)
 {
     LLVector3       mouse_direction_global = mouseDirectionGlobal(x,y);
     F32             mouse_dir_scale;
-    BOOL            hit_land = FALSE;
+    bool            hit_land = false;
     LLViewerRegion  *regionp;
     F32         land_z;
     const F32   FIRST_PASS_STEP = 1.0f;     // meters
     const F32   SECOND_PASS_STEP = 0.1f;    // meters
-    const F32   draw_distance = ignore_distance ? MAX_FAR_CLIP : gAgentCamera.mDrawDistance;
+    const F32   draw_distance = ignore_distance ? llmax(FORWARD_Z_MAX_FAR_CLIP, gAgentCamera.mDrawDistance) : gAgentCamera.mDrawDistance;
     LLVector3d  camera_pos_global;
 
     camera_pos_global = gAgentCamera.getCameraPositionGlobal();
     LLVector3d      probe_point_global;
     LLVector3       probe_point_region;
+
+    // The walk probes every metre out to the draw distance, and a 2048 m draw distance loads up to some 200 regions,
+    // all of which LLWorld::resolveRegionGlobal scans. A probe almost always lies in the region the last one did, so
+    // that one is asked first; regions do not overlap, so the answer is the scan's.
+    LLViewerRegion* last_region = nullptr;
+    const auto resolve_region = [&last_region](LLVector3& pos_region, const LLVector3d& pos_global) -> LLViewerRegion*
+    {
+        if (!last_region || !last_region->pointInRegionGlobal(pos_global))
+        {
+            last_region = LLWorld::getInstance()->getRegionFromPosGlobal(pos_global);
+        }
+        if (last_region)
+        {
+            pos_region = last_region->getPosRegionFromGlobal(pos_global);
+        }
+        return last_region;
+    };
 
     // walk forwards to find the point
     for (mouse_dir_scale = FIRST_PASS_STEP; mouse_dir_scale < draw_distance; mouse_dir_scale += FIRST_PASS_STEP)
@@ -4958,7 +5293,7 @@ BOOL LLViewerWindow::mousePointOnLandGlobal(const S32 x, const S32 y, LLVector3d
         mouse_direction_global_d.setVec(mouse_direction_global * mouse_dir_scale);
         probe_point_global = camera_pos_global + mouse_direction_global_d;
 
-        regionp = LLWorld::getInstance()->resolveRegionGlobal(probe_point_region, probe_point_global);
+        regionp = resolve_region(probe_point_region, probe_point_global);
 
         if (!regionp)
         {
@@ -4985,7 +5320,7 @@ BOOL LLViewerWindow::mousePointOnLandGlobal(const S32 x, const S32 y, LLVector3d
 
             // cout << "under land at " << probe_point << " scale " << mouse_vec_scale << endl;
 
-            hit_land = TRUE;
+            hit_land = true;
             break;
         }
     }
@@ -5005,7 +5340,7 @@ BOOL LLViewerWindow::mousePointOnLandGlobal(const S32 x, const S32 y, LLVector3d
             mouse_direction_global_d.setVec(mouse_direction_global * mouse_dir_scale);
             probe_point_global = camera_pos_global + mouse_direction_global_d;
 
-            regionp = LLWorld::getInstance()->resolveRegionGlobal(probe_point_region, probe_point_global);
+            regionp = resolve_region(probe_point_region, probe_point_global);
 
             if (!regionp)
             {
@@ -5033,16 +5368,16 @@ BOOL LLViewerWindow::mousePointOnLandGlobal(const S32 x, const S32 y, LLVector3d
                 // ...just went under land again
 
                 *land_position_global = probe_point_global;
-                return TRUE;
+                return true;
             }
         }
     }
 
-    return FALSE;
+    return false;
 }
 
 // Saves an image to the harddrive as "SnapshotX" where X >= 1.
-void LLViewerWindow::saveImageNumbered(LLImageFormatted *image, BOOL force_picker, const snapshot_saved_signal_t::slot_type& success_cb, const snapshot_saved_signal_t::slot_type& failure_cb)
+void LLViewerWindow::saveImageNumbered(LLImageFormatted *image, bool force_picker, const snapshot_saved_signal_t::slot_type& success_cb, const snapshot_saved_signal_t::slot_type& failure_cb)
 {
     if (!image)
     {
@@ -5072,6 +5407,8 @@ void LLViewerWindow::saveImageNumbered(LLImageFormatted *image, BOOL force_picke
             pick_type = LLFilePicker::FFSAVE_TGA;
         else if (extension == ".webp")
             pick_type = LLFilePicker::FFSAVE_WEBP;
+        else if (extension == ".avif")
+            pick_type = LLFilePicker::FFSAVE_AVIF;
         else
             pick_type = LLFilePicker::FFSAVE_ALL;
 
@@ -5110,14 +5447,9 @@ void LLViewerWindow::saveImageLocal(LLImageFormatted *image, const snapshot_save
     }
 
     // Check if there is enough free space to save snapshot
-    boost::system::error_code ec;
-#ifdef LL_WINDOWS
-    boost::filesystem::path b_path(ll_convert_string_to_wide(lastSnapshotDir));
-#else
-    boost::filesystem::path b_path(lastSnapshotDir);
-#endif
-    bool is_dir = boost::filesystem::is_directory(b_path, ec);
-    if (!is_dir || ec.failed())
+    std::filesystem::path b_path = fsyspath(lastSnapshotDir);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(b_path, ec) || ec)
     {
         LLSD args;
         args["PATH"] = lastSnapshotDir;
@@ -5126,10 +5458,9 @@ void LLViewerWindow::saveImageLocal(LLImageFormatted *image, const snapshot_save
         failure_cb();
         return;
     }
-    boost::filesystem::space_info b_space = boost::filesystem::space(b_path, ec);
-    if (ec.failed())
+    std::filesystem::space_info b_space = std::filesystem::space(b_path, ec);
+    if (ec)
     {
-        LL_WARNS() << "Failed to read disk space for filesystem path " << lastSnapshotDir << " : " << ec.message() << LL_ENDL;
         LLSD args;
         args["PATH"] = lastSnapshotDir;
         LLNotificationsUtil::add("SnapshotToLocalDirNotExist", args);
@@ -5143,51 +5474,63 @@ void LLViewerWindow::saveImageLocal(LLImageFormatted *image, const snapshot_save
         args["PATH"] = lastSnapshotDir;
 
         std::string needM_bytes_string;
-        LLResMgr::getIntegerString(needM_bytes_string, (image->getDataSize()) >> 10);
+        LLResMgr::getInstance()->getIntegerString(needM_bytes_string, (image->getDataSize()) >> 10);
         args["NEED_MEMORY"] = needM_bytes_string;
 
         std::string freeM_bytes_string;
-        LLResMgr::getIntegerString(freeM_bytes_string, (b_space.free) >> 10);
+        LLResMgr::getInstance()->getIntegerString(freeM_bytes_string, (S32)(b_space.free >> 10));
         args["FREE_MEMORY"] = freeM_bytes_string;
 
         LLNotificationsUtil::add("SnapshotToComputerFailed", args);
 
         failure_cb();
-        return;
+
+        // Shouldn't there be a return here?
     }
 
+    static LLCachedControl<std::string> sSnapshotBaseName(LLCachedControl<std::string>(gSavedPerAccountSettings, "SnapshotBaseName", "Snapshot"));
+    static LLCachedControl<std::string> sSnapshotDir(LLCachedControl<std::string>(gSavedPerAccountSettings, "SnapshotBaseDir", ""));
+
     // Look for an unused file name
-    BOOL is_snapshot_name_loc_set = isSnapshotLocSet();
+    auto is_snapshot_name_loc_set = isSnapshotLocSet();
     std::string filepath;
-    S32 i = 1;
-    S32 err = 0;
-    std::string extension("." + image->getExtension());
-    static LLCachedControl<std::string> sSnapshotBaseName(gSavedPerAccountSettings, "SnapshotBaseName", "Snapshot");
-    static LLCachedControl<std::string> sSnapshotDir(gSavedPerAccountSettings, "SnapshotBaseDir", "");
+    auto i = 1;
+    auto err = 0;
+    auto extension("." + image->getExtension());
+    auto now = LLDate::now();
     do
     {
         filepath = sSnapshotDir;
         filepath += gDirUtilp->getDirDelimiter();
         filepath += sSnapshotBaseName;
-
-        if (is_snapshot_name_loc_set)
-        {
-            filepath += llformat("_%.3d",i);
-        }
-
+        filepath += now.toLocalDateString("_%Y-%m-%d_%H%M%S");
+        filepath += llformat("%.2d", i);
         filepath += extension;
 
         llstat stat_info;
-        err = LLFile::stat( filepath, &stat_info );
+        err = LLFile::stat(filepath, &stat_info);
         i++;
     }
     while( -1 != err  // Search until the file is not found (i.e., stat() gives an error).
             && is_snapshot_name_loc_set); // Or stop if we are rewriting.
 
-    LL_INFOS() << "Saving snapshot to " << filepath << LL_ENDL;
+    LL_INFOS("Window") << "Saving snapshot to " << filepath << LL_ENDL;
     if (image->save(filepath))
     {
         playSnapshotAnimAndSound();
+
+        // Show clickable notification with filepath
+        LLSD args;
+        args["FILEPATH"] = filepath;
+
+        LLSD payload;
+        payload["filepath"] = filepath;
+
+        LLNotificationsUtil::add("SnapshotSavedToComputer",
+                                 args,
+                                 payload.with("respond_on_mousedown", true),
+                                 boost::bind(&LLViewerWindow::onSnapshotNotificationClick, _1, _2));
+
         success_cb();
     }
     else
@@ -5202,6 +5545,16 @@ void LLViewerWindow::resetSnapshotLoc()
 }
 
 // static
+void LLViewerWindow::onSnapshotNotificationClick(const LLSD& notification, const LLSD& response)
+{
+    std::string filepath = notification["payload"]["filepath"].asString();
+    if (!filepath.empty())
+    {
+        gDirUtilp->openDir(filepath);
+    }
+}
+
+// static
 void LLViewerWindow::movieSize(S32 new_width, S32 new_height)
 {
     LLCoordWindow size;
@@ -5213,12 +5566,21 @@ void LLViewerWindow::movieSize(S32 new_width, S32 new_height)
     }
 }
 
-BOOL LLViewerWindow::saveSnapshot(const std::string& filepath, S32 image_width, S32 image_height, BOOL show_ui, BOOL show_hud, BOOL do_rebuild, LLSnapshotModel::ESnapshotLayerType type, LLSnapshotModel::ESnapshotFormat format)
+bool LLViewerWindow::saveSnapshot(const std::string& filepath, S32 image_width, S32 image_height, bool show_ui, bool show_hud, bool do_rebuild, bool show_balance, LLSnapshotModel::ESnapshotLayerType type, LLSnapshotModel::ESnapshotFormat format)
 {
-    LL_INFOS() << "Saving snapshot to: " << filepath << LL_ENDL;
+    LL_INFOS("Window") << "Saving snapshot to: " << filepath << LL_ENDL;
 
     LLPointer<LLImageRaw> raw = new LLImageRaw;
-    BOOL success = rawSnapshot(raw, image_width, image_height, TRUE, FALSE, show_ui, show_hud, do_rebuild);
+    // no_post is passed explicitly because it sits between do_rebuild and
+    // show_balance: when show_balance was added to this function the call site
+    // was not widened to match, so show_balance landed in the no_post slot and
+    // show_balance itself fell back to its default. Every snapshot saved
+    // through here has therefore been rendering with post-processing disabled,
+    // which for an HDR scene means no tonemapping at all. The layer type was
+    // stranded the same way, one slot further along: a depth snapshot asked
+    // for through here came back as colour.
+    bool success = rawSnapshot(raw, image_width, image_height, true, false, show_ui, show_hud, do_rebuild,
+                               false /* no_post */, show_balance, type);
 
     if (success)
     {
@@ -5233,6 +5595,10 @@ BOOL LLViewerWindow::saveSnapshot(const std::string& filepath, S32 image_width, 
             break;
         case LLSnapshotModel::SNAPSHOT_FORMAT_WEBP:
             image_codec = IMG_CODEC_WEBP;
+            break;
+        case LLSnapshotModel::SNAPSHOT_FORMAT_AVIF:
+        case LLSnapshotModel::SNAPSHOT_FORMAT_AVIF_LOSSLESS:
+            image_codec = IMG_CODEC_AVIF;
             break;
         default:
             image_codec = IMG_CODEC_BMP;
@@ -5269,9 +5635,9 @@ void LLViewerWindow::playSnapshotAnimAndSound()
     send_sound_trigger(LLUUID(gSavedSettings.getString("UISndSnapshot")), 1.0f);
 }
 
-BOOL LLViewerWindow::isSnapshotLocSet() const
+bool LLViewerWindow::isSnapshotLocSet() const
 {
-    static LLCachedControl<std::string> sSnapshotDir(gSavedPerAccountSettings, "SnapshotBaseDir", "");
+    static LLCachedControl<std::string> sSnapshotDir(LLCachedControl<std::string>(gSavedPerAccountSettings, "SnapshotBaseDir", ""));
     return !sSnapshotDir().empty();
 }
 
@@ -5280,51 +5646,175 @@ void LLViewerWindow::resetSnapshotLoc() const
     gSavedPerAccountSettings.setString("SnapshotBaseDir", std::string());
 }
 
-BOOL LLViewerWindow::thumbnailSnapshot(LLImageRaw *raw, S32 preview_width, S32 preview_height, BOOL show_ui, BOOL show_hud, BOOL do_rebuild, BOOL no_post, LLSnapshotModel::ESnapshotLayerType type)
+bool LLViewerWindow::thumbnailSnapshot(LLImageRaw *raw, S32 preview_width, S32 preview_height, bool show_ui, bool show_hud, bool do_rebuild, bool no_post, LLSnapshotModel::ESnapshotLayerType type)
 {
-    return rawSnapshot(raw, preview_width, preview_height, FALSE, FALSE, show_ui, show_hud, do_rebuild, no_post, type);
+    return rawSnapshot(raw, preview_width, preview_height, false, false, show_ui, show_hud, do_rebuild, no_post, gSavedSettings.getBOOL("RenderBalanceInSnapshot"), type);
+}
+
+namespace
+{
+    // Runs a callable when the scope that declares it is left, however it is left.
+    template <typename F>
+    class OnScopeExit
+    {
+    public:
+        explicit OnScopeExit(F f) : mF(std::move(f)) {}
+        ~OnScopeExit() { mF(); }
+        OnScopeExit(const OnScopeExit&) = delete;
+        OnScopeExit& operator=(const OnScopeExit&) = delete;
+
+    private:
+        F mF;
+    };
 }
 
 // Saves the image from the screen to a raw image
 // Since the required size might be bigger than the available screen, this method rerenders the scene in parts (called subimages) and copy
 // the results over to the final raw image.
-BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_height,
-    BOOL keep_window_aspect, BOOL is_texture, BOOL show_ui, BOOL show_hud, BOOL do_rebuild, BOOL no_post, LLSnapshotModel::ESnapshotLayerType type, S32 max_size)
+bool LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_height,
+    bool keep_window_aspect, bool is_texture, bool show_ui, bool show_hud, bool do_rebuild, bool no_post, bool show_balance, LLSnapshotModel::ESnapshotLayerType type, S32 max_size,
+    const ALSnapshotCutout* cutout, bool* cutout_drawn)
 {
     if (!raw)
     {
-        return FALSE;
+        return false;
     }
+
+    // A cutout is colour without the interface. It renders offscreen, always:
+    // the tiled path reads the window's back buffer, which may have no alpha
+    // or two bits of it. It renders a whole multiple larger than the image it
+    // makes, and averages down after (ALCutoutImage::resolve) -- its edges
+    // cannot come from anti-aliasing, which blends the subject into what is
+    // to be left empty without telling the coverage.
+    S32 cutout_width = 0;
+    S32 cutout_height = 0;
+    if (cutout)
+    {
+        show_ui = false;
+        show_hud = false;
+        show_balance = false;
+        type = LLSnapshotModel::SNAPSHOT_TYPE_COLOR;
+
+        // The image, within max_size as the rest of this function would keep it.
+        if (image_width > max_size || image_height > max_size)
+        {
+            const F32 fit = llmin((F32)max_size / image_width, (F32)max_size / image_height);
+            image_width = llmax(1, (S32)(image_width * fit));
+            image_height = llmax(1, (S32)(image_height * fit));
+        }
+        cutout_width = image_width;
+        cutout_height = image_height;
+
+        // Then the render, as many times larger as allowed, down to once. The
+        // read-back is the render's size, and the screen targets are that with
+        // RenderResolutionDivisor or RenderResolutionMultiplier applied, so a
+        // multiplier of 2 is already twice the render each way. Neither may have
+        // a side past what the GL can target, nor more pixels than the largest
+        // snapshot the floater offers anyway (MAX_SNAPSHOT_IMAGE_SIZE by 4320):
+        // every screen pixel carries the whole G-buffer, and the read-back has
+        // to fit LLImageBase's 256 MB allocation cap besides.
+        const S64 max_side = (S64)gGLManager.mGLMaxTextureSize;
+        constexpr S64 MAX_CUTOUT_RENDER_PIXELS = (S64)MAX_SNAPSHOT_IMAGE_SIZE * 4320;
+        const auto fits = [&](S32 supersample)
+        {
+            const U32 read_width = (U32)(image_width * supersample);
+            const U32 read_height = (U32)(image_height * supersample);
+            U32 screen_width = read_width;
+            U32 screen_height = read_height;
+            LLPipeline::scaleToRenderResolution(screen_width, screen_height);
+            return (S64)llmax(read_width, screen_width) <= max_side && (S64)llmax(read_height, screen_height) <= max_side &&
+                   llmax((S64)read_width * read_height, (S64)screen_width * screen_height) <= MAX_CUTOUT_RENDER_PIXELS;
+        };
+        S32 supersample = (S32)cutout->mSupersample;
+        while (supersample > 1 && !fits(supersample))
+        {
+            --supersample;
+        }
+        if (image_width > max_side || image_height > max_side)
+        {
+            LL_WARNS("Snapshot") << "A cutout at " << image_width << "x" << image_height
+                                 << " is larger than the GL can render in one pass." << LL_ENDL;
+            return false;
+        }
+        image_width *= supersample;
+        image_height *= supersample;
+        max_size = llmax(image_width, image_height);
+    }
+
     //check if there is enough memory for the snapshot image
     if(image_width * image_height > (1 << 22)) //if snapshot image is larger than 2K by 2K
     {
-        if(!LLMemory::tryToAlloc(NULL, image_width * image_height * 3))
+        if(!LLMemory::tryToAlloc(NULL, image_width * image_height * (cutout ? 4 : 3)))
         {
             LL_WARNS() << "No enough memory to take the snapshot with size (w : h): " << image_width << " : " << image_height << LL_ENDL ;
-            return FALSE ; //there is no enough memory for taking this snapshot.
+            return false ; //there is no enough memory for taking this snapshot.
         }
     }
 
+    // What the single-pass path below changes, recorded so the restore can undo it.
+    std::optional<ALRenderSizeOverride> render_size;
+    LLRenderTarget scratch_space;
+    scratch_space.setLabel("snapshot.scratch");
+    bool reset_deferred = false;
+    LLRect window_rect;
+
     // PRE SNAPSHOT
     gSnapshotNoPost = no_post;
-    gDisplaySwapBuffers = FALSE;
+    gDisplaySwapBuffers = false;
 
-    glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT); // stencil buffer is deprecated | GL_STENCIL_BUFFER_BIT);
+    gGL.clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT); // stencil buffer is deprecated | GL_STENCIL_BUFFER_BIT);
     setCursor(UI_CURSOR_WAIT);
 
     // Hide all the UI widgets first and draw a frame
-    BOOL prev_draw_ui = gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI) ? TRUE : FALSE;
+    const bool prev_draw_ui = gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI);
 
     if ( prev_draw_ui != show_ui)
     {
         LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
     }
 
-    BOOL hide_hud = !show_hud && LLPipeline::sShowHUDAttachments;
+    const bool hide_hud = !show_hud && LLPipeline::sShowHUDAttachments;
     if (hide_hud)
     {
-        LLPipeline::sShowHUDAttachments = FALSE;
+        LLPipeline::sShowHUDAttachments = false;
     }
+
+    // POST SNAPSHOT, on every way out. The early returns below used to skip all
+    // of it: the UI stayed hidden, the wait cursor stayed up, and past the
+    // single-pass branch the screen buffers stayed at the snapshot's size with
+    // the scratch target still bound.
+    OnScopeExit restore([&]()
+    {
+        gDisplaySwapBuffers = false;
+        gSnapshotNoPost = false;
+        gDepthDirty = true;
+
+        // Put the UI back the way it was found, rather than forcing it on: a
+        // snapshot taken with the interface hidden should leave it hidden.
+        if (gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI) != prev_draw_ui)
+        {
+            LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
+        }
+
+        if (hide_hud)
+        {
+            LLPipeline::sShowHUDAttachments = true;
+        }
+
+        setCursor(UI_CURSOR_ARROW);
+
+        if (reset_deferred)
+        {
+            mWorldViewRectRaw = window_rect;
+            LLViewerCamera::getInstance()->setViewHeightInPixels( mWorldViewRectRaw.getHeight() );
+            LLViewerCamera::getInstance()->setAspect( getWorldViewAspectRatio() );
+            scratch_space.flush();
+            scratch_space.release();
+            render_size.reset();
+        }
+
+        setBalanceVisible(true);
+    });
 
     // if not showing ui, use full window to render world view
     updateWorldViewRect(!show_ui);
@@ -5332,7 +5822,7 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
     // Copy screen to a buffer
     // crop sides or top and bottom, if taking a snapshot of different aspect ratio
     // from window
-    LLRect window_rect = show_ui ? getWindowRectRaw() : getWorldViewRectRaw();
+    window_rect = show_ui ? getWindowRectRaw() : getWorldViewRectRaw();
 
     S32 snapshot_width  = window_rect.getWidth();
     S32 snapshot_height = window_rect.getHeight();
@@ -5346,29 +5836,36 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         // If the user wants the UI, limit the output size to the available screen size
         image_width  = llmin(image_width, window_width);
         image_height = llmin(image_height, window_height);
+
+        setBalanceVisible(show_balance);
     }
 
-    S32 original_width = 0;
-    S32 original_height = 0;
-    bool reset_deferred = false;
-
-    LLRenderTarget scratch_space;
-
-    auto& viewerCamera = LLViewerCamera::instance();
-
     F32 scale_factor = 1.0f ;
-    if (!keep_window_aspect || (image_width > window_width) || (image_height > window_height))
+    if (cutout || !keep_window_aspect || (image_width > window_width) || (image_height > window_height))
     {
         if ((image_width <= gGLManager.mGLMaxTextureSize && image_height <= gGLManager.mGLMaxTextureSize) &&
-            (image_width > window_width || image_height > window_height) && LLPipeline::sRenderDeferred && !show_ui)
+            (cutout || image_width > window_width || image_height > window_height) && LLPipeline::sRenderDeferred && !show_ui)
         {
-            U32 color_fmt = (type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH || type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH24) ? GL_DEPTH_COMPONENT : GL_RGBA;
-            if (scratch_space.allocate(image_width, image_height, color_fmt, true))
+            // GL_RGBA8, not GL_RGBA, and not GL_DEPTH_COMPONENT for the depth layers.
+            //
+            // Storage is immutable, so this format reaches glTexStorage2D, which only accepts
+            // sized ones -- an unsized format comes back GL_INVALID_ENUM and the target fails to
+            // allocate. That failure is silent here: the block below is simply skipped, the
+            // screen buffers are never widened to the requested size, and the snapshot drops to
+            // the tiled path underneath, where the whole post chain runs once per window-sized
+            // tile. Bloom, chromatic aberration, vignette and DoF are then computed against a
+            // tile rather than the frame, which is visible as each effect restarting at the tile
+            // seams past the first.
+            //
+            // The depth layers ask for depth through the `true` below, which allocates the real
+            // (sized) depth attachment that the GL_DEPTH_COMPONENT readback further down reads.
+            // This is the colour attachment, and it needs a colour format whatever the layer is.
+            if (scratch_space.allocate(image_width, image_height, GL_RGBA8, true))
             {
-                original_width = gPipeline.mRT->deferredScreen.getWidth();
-                original_height = gPipeline.mRT->deferredScreen.getHeight();
-
-                if (gPipeline.allocateScreenBuffer(image_width, image_height))
+                // The main view at the snapshot's size, before the resolution scale, until the
+                // restore ends the override and the world view's size is back.
+                render_size.emplace(image_width, image_height);
+                if (render_size->applied())
                 {
                     window_width = image_width;
                     window_height = image_height;
@@ -5376,16 +5873,24 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
                     snapshot_height = image_height;
                     reset_deferred = true;
                     mWorldViewRectRaw.set(0, image_height, image_width, 0);
-                    viewerCamera.setViewHeightInPixels( mWorldViewRectRaw.getHeight() );
-                    viewerCamera.setAspect( getWorldViewAspectRatio() );
+                    LLViewerCamera::getInstance()->setViewHeightInPixels( mWorldViewRectRaw.getHeight() );
+                    LLViewerCamera::getInstance()->setAspect( getWorldViewAspectRatio() );
                     scratch_space.bindTarget();
                 }
                 else
                 {
                     scratch_space.release();
-                    gPipeline.allocateScreenBuffer(original_width, original_height);
+                    render_size.reset();
                 }
             }
+        }
+
+        if (!reset_deferred && cutout)
+        {
+            // No tiled fallback for a cutout: see above.
+            LL_WARNS("Snapshot") << "A cutout at " << image_width << "x" << image_height
+                                 << " could not get its offscreen target." << LL_ENDL;
+            return false;
         }
 
         if (!reset_deferred)
@@ -5395,6 +5900,21 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
             snapshot_width  = (S32)(ratio * image_width) ;
             snapshot_height = (S32)(ratio * image_height) ;
             scale_factor = llmax(1.0f, 1.0f / ratio) ;
+
+            // Above 1 the capture is tiled, and display() -- with the whole post chain behind
+            // it -- runs once per window-sized tile. Every screen-space effect is then computed
+            // against a tile rather than the frame and restarts at the seams, which looks like a
+            // rendering fault rather than the capacity decision it is. The single-pass path
+            // declines silently, so say so here.
+            //
+            // scale_factor cannot exceed 1 with the UI shown: image_width/height were clamped to
+            // the window above, which is what makes this a fallback notice rather than a
+            // to-be-expected one.
+            if (scale_factor > 1.f)
+            {
+                LL_WARNS("Snapshot") << "Single-pass snapshot at " << image_width << "x" << image_height
+                                     << " is unavailable; using tiled mode." << LL_ENDL;
+            }
         }
     }
 
@@ -5416,20 +5936,24 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         image_buffer_x = llfloor(snapshot_width  * scale_factor) ;
         image_buffer_y = llfloor(snapshot_height * scale_factor) ;
     }
+
+    LLImageDataLock lock(raw);
+
     if ((image_buffer_x > 0) && (image_buffer_y > 0))
     {
-        raw->resize(image_buffer_x, image_buffer_y, 3);
+        raw->resize(image_buffer_x, image_buffer_y, cutout ? 4 : 3);
     }
     else
     {
-        return FALSE ;
-    }
-    if (raw->isBufferInvalid())
-    {
-        return FALSE ;
+        return false;
     }
 
-    BOOL high_res = scale_factor >= 2.f; // Font scaling is slow, only do so if rez is much higher
+    if (raw->isBufferInvalid())
+    {
+        return false;
+    }
+
+    bool high_res = scale_factor >= 2.f; // Font scaling is slow, only do so if rez is much higher
     if (high_res && show_ui)
     {
         // Note: we should never get there...
@@ -5442,8 +5966,38 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
 
     S32 output_buffer_offset_y = 0;
 
-    F32 depth_conversion_factor_1 = (viewerCamera.getFar() + viewerCamera.getNear()) / (2.f * viewerCamera.getFar() * viewerCamera.getNear());
-    F32 depth_conversion_factor_2 = (viewerCamera.getFar() - viewerCamera.getNear()) / (2.f * viewerCamera.getFar() * viewerCamera.getNear());
+    // Depth-buffer sample -> linear eye distance.
+    //
+    // glReadPixels(GL_DEPTH_COMPONENT) yields WINDOW depth in [0,1], not NDC. Inverting a
+    // perspective projection from a forward window depth W gives
+    //
+    //     d_eye = f*n / (f - W*(f - n))            (W=0 -> near, W=1 -> far)
+    //
+    // Reverse-Z stores 1-W, so normalising the sample to a forward window depth first lets
+    // both conventions share the one expression. near/far are hoisted out of the per-pixel
+    // body; the subtraction is exact at both ends and the denominator cannot cancel, since
+    // W*(f-n) <= f-n < f for any W in range.
+    const bool reverse_z_snapshot = LLRender::sReverseZ;
+    const F32 snap_near = LLViewerCamera::getInstance()->getNear();
+    // The projection's far plane, which depth was stored against, not the draw distance (getFar()).
+    const F32 snap_far  = LLViewerCamera::getInstance()->getProjectionFar();
+    const bool infinite_snapshot = al_projection_is_infinite(LLViewerCamera::getInstance()->getProjection());
+    auto linearize_snapshot_depth = [&](F32 d) -> F32
+    {
+        // An infinite projection stores near / distance, and its cleared depth reads as MAX_RECONSTRUCT_DISTANCE.
+        if (infinite_snapshot)
+        {
+            return snap_near / llmax(d, snap_near / MAX_RECONSTRUCT_DISTANCE);
+        }
+        const F32 window_depth = reverse_z_snapshot ? (1.f - d) : d;
+        return (snap_far * snap_near) / (snap_far - window_depth * (snap_far - snap_near));
+    };
+
+    std::optional<ALRenderIsolation::Scope> isolation;
+    if (cutout)
+    {
+        isolation.emplace(cutout->mTarget, cutout->mIncludeSeated);
+    }
 
     // Subimages are in fact partial rendering of the final view. This happens when the final view is bigger than the screen.
     // In most common cases, scale_factor is 1 and there's no more than 1 iteration on x and y
@@ -5457,8 +6011,8 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         S32 output_buffer_offset_x = 0;
         for (int subimage_x = 0; subimage_x < scale_factor; ++subimage_x)
         {
-            gDisplaySwapBuffers = FALSE;
-            gDepthDirty = TRUE;
+            gDisplaySwapBuffers = false;
+            gDepthDirty = true;
 
             S32 subimage_x_offset = llclamp(buffer_x_offset - (subimage_x * window_width), 0, window_width);
             // handle fractional rows
@@ -5469,12 +6023,19 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
             if (read_width && read_height)
             {
                 const U32 subfield = subimage_x+(subimage_y*llceil(scale_factor));
-                display(do_rebuild, scale_factor, subfield, TRUE);
+                display(do_rebuild, scale_factor, subfield, true);
+
+                if (cutout)
+                {
+                    // The colour is the subject premultiplied by its coverage;
+                    // the coverage itself goes into alpha here.
+                    gPipeline.copyCutoutCoverageToAlpha();
+                }
 
                 if (!LLPipeline::sRenderDeferred)
                 {
                     // Required for showing the GUI in snapshots and performing bloom composite overlay
-                    // Call even if show_ui is FALSE
+                    // Call even if show_ui is false
                     render_ui(scale_factor, subfield);
                     swap();
                 }
@@ -5499,17 +6060,17 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
                     {
                         if (type == LLSnapshotModel::SNAPSHOT_TYPE_COLOR)
                         {
-                            glReadPixels(
+                            gGL.readPixels(
                                      subimage_x_offset, out_y + subimage_y_offset,
                                      read_width, 1,
-                                     GL_RGB, GL_UNSIGNED_BYTE,
+                                     cutout ? GL_RGBA : GL_RGB, GL_UNSIGNED_BYTE,
                                      raw->getData() + output_buffer_offset
                                      );
                         }
                         else if (type == LLSnapshotModel::SNAPSHOT_TYPE_DEPTH24)
                         {
                             LLPointer<LLImageRaw> depth_line_buffer = new LLImageRaw(read_width, 1, sizeof(GLfloat)); // need to store floating point values
-                            glReadPixels(
+                            gGL.readPixels(
                                          subimage_x_offset, out_y + subimage_y_offset,
                                          read_width, 1,
                                          GL_DEPTH_COMPONENT, GL_FLOAT,
@@ -5520,8 +6081,8 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
                             {
                                 F32 depth_float = *(F32*)(depth_line_buffer->getData() + (i * sizeof(F32)));
 
-                                F32 linear_depth_float = 1.f / (depth_conversion_factor_1 - (depth_float * depth_conversion_factor_2));
-                                U32 RGB24 = F32_to_U32(linear_depth_float, viewerCamera.getNear(), viewerCamera.getFar());
+                                F32 linear_depth_float = linearize_snapshot_depth(depth_float);
+                                U32 RGB24 = F32_to_U32(linear_depth_float, LLViewerCamera::instance().getNear(), LLViewerCamera::instance().getFar());
                                 //A max value of 16777215 for RGB24 evaluates to black when it shold be white.  The clamp assures that the divisions do not somehow become >=256.
                                 U8 depth_byteR = (U8)(llclamp(llfloor(RGB24 / 65536.f), 0, 255));
                                 U8 depth_byteG = (U8)(llclamp(llfloor((RGB24 - depth_byteR * 65536) / 256.f), 0, 255));
@@ -5539,7 +6100,7 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
                         else // LLSnapshotModel::SNAPSHOT_TYPE_DEPTH
                         {
                             LLPointer<LLImageRaw> depth_line_buffer = new LLImageRaw(read_width, 1, sizeof(GLfloat)); // need to store floating point values
-                            glReadPixels(
+                            gGL.readPixels(
                                          subimage_x_offset, out_y + subimage_y_offset,
                                          read_width, 1,
                                          GL_DEPTH_COMPONENT, GL_FLOAT,
@@ -5550,8 +6111,8 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
                             {
                                 F32 depth_float = *(F32*)(depth_line_buffer->getData() + (i * sizeof(F32)));
 
-                                F32 linear_depth_float = 1.f / (depth_conversion_factor_1 - (depth_float * depth_conversion_factor_2));
-                                U8 depth_byte = F32_to_U8(linear_depth_float, viewerCamera.getNear(), viewerCamera.getFar());
+                                F32 linear_depth_float = linearize_snapshot_depth(depth_float);
+                                U8 depth_byte = F32_to_U8(linear_depth_float, LLViewerCamera::getInstance()->getNear(), LLViewerCamera::getInstance()->getFar());
                                 // write converted scanline out to result image
                                 for (S32 j = 0; j < raw->getComponents(); j++)
                                 {
@@ -5568,44 +6129,35 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         output_buffer_offset_y += subimage_y_offset;
     }
 
-    gDisplaySwapBuffers = FALSE;
-    gSnapshotNoPost = FALSE;
-    gDepthDirty = TRUE;
-
-    // POST SNAPSHOT
-    if (!gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
-    {
-        LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
-    }
-
-    if (hide_hud)
-    {
-        LLPipeline::sShowHUDAttachments = TRUE;
-    }
-
     /*if (high_res)
     {
         initFonts(1.f);
         LLHUDObject::reshapeAll();
     }*/
 
-    // Pre-pad image to number of pixels such that the line length is a multiple of 4 bytes (for BMP encoding)
-    // Note: this formula depends on the number of components being 3.  Not obvious, but it's correct.
-    image_width += (image_width * 3) % 4;
-
-    BOOL ret = TRUE ;
-    // Resize image
-    if(llabs(image_width - image_buffer_x) > 4 || llabs(image_height - image_buffer_y) > 4)
+    bool ret = true ;
+    if (cutout)
     {
-        ret = raw->scale( image_width, image_height );
+        // Left premultiplied at the size asked for, not padded as below: the
+        // fill goes on after, and a BMP encoder pads its own rows.
+        ret = ALCutoutImage::resolve(*raw, cutout_width, cutout_height, cutout_drawn);
     }
-    else if(image_width != image_buffer_x || image_height != image_buffer_y)
+    else
     {
-        ret = raw->scale( image_width, image_height, FALSE );
+        // Pre-pad image to number of pixels such that the line length is a multiple of 4 bytes (for BMP encoding)
+        // Note: this formula depends on the number of components being 3.  Not obvious, but it's correct.
+        image_width += (image_width * 3) % 4;
+
+        // Resize image
+        if(llabs(image_width - image_buffer_x) > 4 || llabs(image_height - image_buffer_y) > 4)
+        {
+            ret = raw->scale( image_width, image_height );
+        }
+        else if(image_width != image_buffer_x || image_height != image_buffer_y)
+        {
+            ret = raw->scale( image_width, image_height, false );
+        }
     }
-
-
-    setCursor(UI_CURSOR_ARROW);
 
     if (do_rebuild)
     {
@@ -5617,17 +6169,6 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
         gPipeline.resetDrawOrders();
     }
 
-    if (reset_deferred)
-    {
-        mWorldViewRectRaw = window_rect;
-        viewerCamera.setViewHeightInPixels( mWorldViewRectRaw.getHeight() );
-        viewerCamera.setAspect( getWorldViewAspectRatio() );
-        scratch_space.flush();
-        scratch_space.release();
-        gPipeline.allocateScreenBuffer(original_width, original_height);
-
-    }
-
     if (high_res)
     {
         send_agent_resume();
@@ -5636,36 +6177,39 @@ BOOL LLViewerWindow::rawSnapshot(LLImageRaw *raw, S32 image_width, S32 image_hei
     return ret;
 }
 
-BOOL LLViewerWindow::simpleSnapshot(LLImageRaw* raw, S32 image_width, S32 image_height, const int num_render_passes)
+bool LLViewerWindow::simpleSnapshot(LLImageRaw* raw, S32 image_width, S32 image_height, const int num_render_passes)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_APP;
-    gDisplaySwapBuffers = FALSE;
+    gDisplaySwapBuffers = false;
 
-    glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT); // stencil buffer is deprecated | GL_STENCIL_BUFFER_BIT);
+    gGL.clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT); // stencil buffer is deprecated | GL_STENCIL_BUFFER_BIT);
     setCursor(UI_CURSOR_WAIT);
 
-    BOOL prev_draw_ui = gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI) ? TRUE : FALSE;
-    if (prev_draw_ui != false)
+    bool prev_draw_ui = gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI);
+    if (prev_draw_ui)
     {
         LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
     }
 
-    BOOL hide_hud = LLPipeline::sShowHUDAttachments;
+    bool hide_hud = LLPipeline::sShowHUDAttachments;
     if (hide_hud)
     {
-        LLPipeline::sShowHUDAttachments = FALSE;
+        LLPipeline::sShowHUDAttachments = false;
     }
 
     LLRect window_rect = getWorldViewRectRaw();
 
-    S32 original_width = LLPipeline::sRenderDeferred ? gPipeline.mRT->deferredScreen.getWidth() : gViewerWindow->getWorldViewWidthRaw();
-    S32 original_height = LLPipeline::sRenderDeferred ? gPipeline.mRT->deferredScreen.getHeight() : gViewerWindow->getWorldViewHeightRaw();
-
+    std::optional<ALRenderSizeOverride> render_size;
     LLRenderTarget scratch_space;
-    U32 color_fmt = GL_RGBA;
-    if (scratch_space.allocate(image_width, image_height, color_fmt, true))
+    scratch_space.setLabel("snapshot.simple");
+    // Sized format, for the reason spelled out in rawSnapshot: immutable storage means
+    // glTexStorage2D sees this, and it rejects unsized formats. There is no tiled fallback on
+    // this path -- a failure here means the screen buffers are never resized and the readback
+    // below pulls image_width x image_height out of window-sized ones.
+    if (scratch_space.allocate(image_width, image_height, GL_RGBA8, true))
     {
-        if (gPipeline.allocateScreenBuffer(image_width, image_height))
+        render_size.emplace(image_width, image_height);
+        if (render_size->applied())
         {
             mWorldViewRectRaw.set(0, image_height, image_width, 0);
 
@@ -5674,7 +6218,7 @@ BOOL LLViewerWindow::simpleSnapshot(LLImageRaw* raw, S32 image_width, S32 image_
         else
         {
             scratch_space.release();
-            gPipeline.allocateScreenBuffer(original_width, original_height);
+            render_size.reset();
         }
     }
 
@@ -5687,6 +6231,8 @@ BOOL LLViewerWindow::simpleSnapshot(LLImageRaw* raw, S32 image_width, S32 image_
     // property in pipeline but that the use in pipeline.cpp
     // lags by a frame or two so rendering more than once
     // appears to help a lot.
+    // The faces look away from the main view, whose probes' occlusion says nothing of them.
+    gSnapshotOffMainView = true;
     for (int i = 0; i < num_render_passes; ++i)
     {
         // turning this flag off here prohibits the screen swap
@@ -5694,18 +6240,21 @@ BOOL LLViewerWindow::simpleSnapshot(LLImageRaw* raw, S32 image_width, S32 image_
         // the black flash in between captures when the number
         // of render passes is more than 1. We need to also
         // set it here because code in LLViewerDisplay resets
-        // it to TRUE each time.
-        gDisplaySwapBuffers = FALSE;
+        // it to true each time.
+        gDisplaySwapBuffers = false;
 
         // actually render the scene
         const U32 subfield = 0;
         const bool do_rebuild = true;
         const F32 zoom = 1.0;
-        const bool for_snapshot = TRUE;
+        const bool for_snapshot = true;
         display(do_rebuild, zoom, subfield, for_snapshot);
     }
+    gSnapshotOffMainView = false;
 
-    glReadPixels(
+    LLImageDataSharedLock lock(raw);
+
+    gGL.readPixels(
         0, 0,
         image_width,
         image_height,
@@ -5714,12 +6263,12 @@ BOOL LLViewerWindow::simpleSnapshot(LLImageRaw* raw, S32 image_width, S32 image_
     );
     stop_glerror();
 
-    gDisplaySwapBuffers = FALSE;
-    gDepthDirty = TRUE;
+    gDisplaySwapBuffers = false;
+    gDepthDirty = true;
 
     if (!gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
     {
-        if (prev_draw_ui != false)
+        if (prev_draw_ui)
         {
             LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
         }
@@ -5727,7 +6276,7 @@ BOOL LLViewerWindow::simpleSnapshot(LLImageRaw* raw, S32 image_width, S32 image_
 
     if (hide_hud)
     {
-        LLPipeline::sShowHUDAttachments = TRUE;
+        LLPipeline::sShowHUDAttachments = true;
     }
 
     setCursor(UI_CURSOR_ARROW);
@@ -5736,14 +6285,14 @@ BOOL LLViewerWindow::simpleSnapshot(LLImageRaw* raw, S32 image_width, S32 image_
     mWorldViewRectRaw = window_rect;
     scratch_space.flush();
     scratch_space.release();
-    gPipeline.allocateScreenBuffer(original_width, original_height);
+    render_size.reset();
 
     return true;
 }
 
 void display_cube_face();
 
-BOOL LLViewerWindow::cubeSnapshot(const LLVector3& origin, LLCubeMapArray* cubearray, S32 cubeIndex, S32 face, F32 near_clip, bool dynamic_render, bool useCustomClipPlane, LLPlane clipPlane)
+bool LLViewerWindow::cubeSnapshot(const LLVector3& origin, LLCubeMapArray* cubearray, S32 cubeIndex, S32 face, F32 near_clip, bool dynamic_render, bool useCustomClipPlane, LLPlane clipPlane)
 {
     // NOTE: implementation derived from LLFloater360Capture::capture360Images() and simpleSnapshot
     LL_PROFILE_ZONE_SCOPED_CATEGORY_APP;
@@ -5764,8 +6313,7 @@ BOOL LLViewerWindow::cubeSnapshot(const LLVector3& origin, LLCubeMapArray* cubea
     LLViewerCamera* camera = LLViewerCamera::getInstance();
 
     LLViewerCamera saved_camera = LLViewerCamera::instance();
-    LLMatrix4a saved_proj = get_current_projection();
-    LLMatrix4a saved_mod = get_current_modelview();
+    const LLCamera saved_current = LLViewerCamera::getCurrent();
 
     // camera constants for the square, cube map capture image
     camera->setAspect(1.0); // must set aspect ratio first to avoid undesirable clamping of vertical FoV
@@ -5782,7 +6330,9 @@ BOOL LLViewerWindow::cubeSnapshot(const LLVector3& origin, LLCubeMapArray* cubea
         camera->setUserClipPlane(clipPlane);
     }
 
-    glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT); // stencil buffer is deprecated | GL_STENCIL_BUFFER_BIT);
+    gPipeline.pushRenderTypeMask();
+
+    gGL.clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT); // stencil buffer is deprecated | GL_STENCIL_BUFFER_BIT);
 
     U32 dynamic_render_types[] = {
         LLPipeline::RENDER_TYPE_AVATAR,
@@ -5805,16 +6355,16 @@ BOOL LLViewerWindow::cubeSnapshot(const LLVector3& origin, LLCubeMapArray* cubea
         }
     }
 
-    BOOL prev_draw_ui = gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI) ? TRUE : FALSE;
-    if (prev_draw_ui != false)
+    bool prev_draw_ui = gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI);
+    if (prev_draw_ui)
     {
         LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
     }
 
-    BOOL hide_hud = LLPipeline::sShowHUDAttachments;
+    bool hide_hud = LLPipeline::sShowHUDAttachments;
     if (hide_hud)
     {
-        LLPipeline::sShowHUDAttachments = FALSE;
+        LLPipeline::sShowHUDAttachments = false;
     }
     LLRect window_rect = getWorldViewRectRaw();
 
@@ -5851,39 +6401,30 @@ BOOL LLViewerWindow::cubeSnapshot(const LLVector3& origin, LLCubeMapArray* cubea
         // the black flash in between captures when the number
         // of render passes is more than 1. We need to also
         // set it here because code in LLViewerDisplay resets
-        // it to TRUE each time.
-        gDisplaySwapBuffers = FALSE;
+        // it to true each time.
+        gDisplaySwapBuffers = false;
 
         // actually render the scene
-        gCubeSnapshot = TRUE;
+        gCubeSnapshot = true;
         display_cube_face();
-        gCubeSnapshot = FALSE;
+        gCubeSnapshot = false;
     }
 
-    gDisplaySwapBuffers = TRUE;
+    gDisplaySwapBuffers = true;
 
     if (!gPipeline.hasRenderDebugFeatureMask(LLPipeline::RENDER_DEBUG_FEATURE_UI))
     {
-        if (prev_draw_ui != false)
+        if (prev_draw_ui)
         {
             LLPipeline::toggleRenderDebugFeature(LLPipeline::RENDER_DEBUG_FEATURE_UI);
         }
     }
 
-    if (!dynamic_render)
-    {
-        for (int i = 0; i < dynamic_render_type_count; ++i)
-        {
-            if (prev_dynamic_render_type[i])
-            {
-                gPipeline.toggleRenderType(dynamic_render_types[i]);
-            }
-        }
-    }
+    gPipeline.popRenderTypeMask();
 
     if (hide_hud)
     {
-        LLPipeline::sShowHUDAttachments = TRUE;
+        LLPipeline::sShowHUDAttachments = true;
     }
 
     gPipeline.resetDrawOrders();
@@ -5896,8 +6437,7 @@ BOOL LLViewerWindow::cubeSnapshot(const LLVector3& origin, LLCubeMapArray* cubea
 
     // restore original view/camera/avatar settings settings
     *camera = saved_camera;
-    set_current_modelview(saved_mod);
-    set_current_projection(saved_proj);
+    LLViewerCamera::setCurrent(saved_current);
     setup3DViewport();
     LLPipeline::sUseOcclusion = old_occlusion;
 
@@ -5956,13 +6496,8 @@ void LLViewerWindow::drawMouselookInstructions()
             const bool allow_damage = vpm->allowAgentDamage(gAgent.getRegion(), vpm->getAgentParcel());
             if (allow_damage)
             {
-                S32 health = -1;
-                if (gStatusBar)
-                {
-                    health = gStatusBar->getHealth();
-                }
                 font->renderUTF8(
-                    llformat("HP: %d%%", health), 0,
+                    llformat("HP: %d%%", gAgent.getHealth()), 0,
                     text_pos_start + 300,
                     INSTRUCTIONS_TOP_PAD,
                     LLColor4(1.0f, 1.0f, 1.0f, 0.5f),
@@ -5993,11 +6528,6 @@ void LLViewerWindow::drawMouselookInstructions()
 void* LLViewerWindow::getPlatformWindow() const
 {
     return mWindow->getPlatformWindow();
-}
-
-void* LLViewerWindow::getMediaWindow()  const
-{
-    return mWindow->getMediaWindow();
 }
 
 void LLViewerWindow::focusClient()      const
@@ -6069,25 +6599,25 @@ void LLViewerWindow::setup2DViewport(S32 x_offset, S32 y_offset)
     gGLViewport[1] = mWindowRectRaw.mBottom + y_offset;
     gGLViewport[2] = mWindowRectRaw.getWidth();
     gGLViewport[3] = mWindowRectRaw.getHeight();
-    glViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+    gGL.setViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
 }
 
 
 void LLViewerWindow::setup3DRender()
 {
     // setup perspective camera
-    LLViewerCamera::getInstance()->setPerspective(NOT_FOR_SELECTION, mWorldViewRectRaw.mLeft, mWorldViewRectRaw.mBottom,  mWorldViewRectRaw.getWidth(), mWorldViewRectRaw.getHeight(), FALSE, LLViewerCamera::getInstance()->getNear(), MAX_FAR_CLIP*2.f);
+    LLViewerCamera::getInstance()->setPerspective(NOT_FOR_SELECTION, mWorldViewRectRaw.mLeft, mWorldViewRectRaw.mBottom,  mWorldViewRectRaw.getWidth(), mWorldViewRectRaw.getHeight(), false, LLViewerCamera::getInstance()->getNear(), LLViewerCamera::getInstance()->getProjectionFar());
     setup3DViewport();
 }
 
 void LLViewerWindow::setup3DViewport(S32 x_offset, S32 y_offset)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
     gGLViewport[0] = mWorldViewRectRaw.mLeft + x_offset;
     gGLViewport[1] = mWorldViewRectRaw.mBottom + y_offset;
     gGLViewport[2] = mWorldViewRectRaw.getWidth();
     gGLViewport[3] = mWorldViewRectRaw.getHeight();
-    glViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
+    gGL.setViewport(gGLViewport[0], gGLViewport[1], gGLViewport[2], gGLViewport[3]);
 }
 
 void LLViewerWindow::revealIntroPanel()
@@ -6102,11 +6632,11 @@ void LLViewerWindow::initTextures(S32 location_id)
 {
     if (mProgressView)
     {
-        mProgressView->initTextures(location_id, !LLGridManager::getInstance()->isInSLBeta());
+        mProgressView->initTextures(location_id, LLGridManager::getInstance()->isInProductionGrid());
     }
 }
 
-void LLViewerWindow::setShowProgress(const BOOL show)
+void LLViewerWindow::setShowProgress(const bool show)
 {
     if (mProgressView)
     {
@@ -6122,7 +6652,7 @@ void LLViewerWindow::setStartupComplete()
     }
 }
 
-BOOL LLViewerWindow::getShowProgress() const
+bool LLViewerWindow::getShowProgress() const
 {
     return (mProgressView && mProgressView->getVisible());
 }
@@ -6151,9 +6681,9 @@ void LLViewerWindow::setProgressPercent(const F32 percent)
     }
 }
 
-void LLViewerWindow::setProgressCancelButtonVisible( BOOL b, const std::string& label )
+void LLViewerWindow::setProgressCancelButtonVisible( bool b, const std::string& label )
 {
-    LLFloaterProgressView* pProgFloater = LLFloaterReg::findTypedInstance<LLFloaterProgressView>("progress_view");
+    ALFloaterProgressView* pProgFloater = LLFloaterReg::findTypedInstance<ALFloaterProgressView>("progress_view");
     if(pProgFloater)
     {
         pProgFloater->setProgressCancelButtonVisible(b, label);
@@ -6161,6 +6691,14 @@ void LLViewerWindow::setProgressCancelButtonVisible( BOOL b, const std::string& 
     if (mProgressView)
     {
         mProgressView->setCancelButtonVisible( b, label );
+    }
+}
+
+void LLViewerWindow::setBalanceVisible(bool visible)
+{
+    if (gStatusBar)
+    {
+        gStatusBar->setBalanceVisible(visible);
     }
 }
 
@@ -6177,7 +6715,7 @@ void LLViewerWindow::dumpState()
         << LL_ENDL;
 }
 
-void LLViewerWindow::stopGL(BOOL save_state)
+void LLViewerWindow::stopGL()
 {
     //Note: --bao
     //if not necessary, do not change the order of the function calls in this function.
@@ -6185,14 +6723,11 @@ void LLViewerWindow::stopGL(BOOL save_state)
     //especially be careful to put anything behind gTextureList.destroyGL(save_state);
     if (!gGLManager.mIsDisabled)
     {
-        LL_INFOS() << "Shutting down GL..." << LL_ENDL;
+        LL_INFOS("Window") << "Shutting down GL..." << LL_ENDL;
 
         // Pause texture decode threads (will get unpaused during main loop)
         LLAppViewer::getTextureCache()->pause();
         LLAppViewer::getTextureFetch()->pause();
-
-        gSky.destroyGL();
-        stop_glerror();
 
         LLManipTranslate::destroyGL() ;
         stop_glerror();
@@ -6207,7 +6742,6 @@ void LLViewerWindow::stopGL(BOOL save_state)
         stop_glerror();
 
         LLVOPartGroup::destroyGL();
-        stop_glerror();
 
         LLViewerDynamicTexture::destroyGL();
         stop_glerror();
@@ -6216,19 +6750,17 @@ void LLViewerWindow::stopGL(BOOL save_state)
         {
             gPipeline.destroyGL();
         }
-        stop_glerror();
 
         gBox.cleanupGL();
+
+        gTextureList.destroyGL();
         stop_glerror();
 
-        gTextureList.destroyGL(save_state);
-        stop_glerror();
-
-        gGLManager.mIsDisabled = TRUE;
+        gGLManager.mIsDisabled = true;
         stop_glerror();
 
         //unload shader's
-        while (!LLGLSLShader::sInstances.empty())
+        while (LLGLSLShader::sInstances.size())
         {
             LLGLSLShader* shader = *(LLGLSLShader::sInstances.begin());
             shader->unload();
@@ -6238,27 +6770,30 @@ void LLViewerWindow::stopGL(BOOL save_state)
 
 void LLViewerWindow::restoreGL(const std::string& progress_message)
 {
+    llassert(false);
+    // DEPRECATED -- this is left over from when we would completely destroy and restore a GL context
+    // when switching from windowed to fullscreen.  None of this machinery has been exercised in years
+    // and is unreliable.  If we ever *do* have another use case where completely unloading and reloading
+    // everthing is necessary, requiring a viewer restart for that operation is a fine thing to do.
+    // -- davep
+
+
     //Note: --bao
     //if not necessary, do not change the order of the function calls in this function.
     //if change something, make sure it will not break anything.
     //especially, be careful to put something before gTextureList.restoreGL();
     if (gGLManager.mIsDisabled)
     {
-        LL_INFOS() << "Restoring GL..." << LL_ENDL;
-        gGLManager.mIsDisabled = FALSE;
+        LL_INFOS("Window") << "Restoring GL..." << LL_ENDL;
+        gGLManager.mIsDisabled = false;
 
-        gGL.init(true);
         initGLDefaults();
-        gGL.refreshState();
         LLGLState::restoreGL();
-
-        gTextureList.restoreGL();
 
         // for future support of non-square pixels, and fonts that are properly stretched
         //LLFontGL::destroyDefaultFonts();
         initFonts();
 
-        gSky.restoreGL();
         gPipeline.restoreGL();
         LLManipTranslate::restoreGL();
 
@@ -6267,8 +6802,7 @@ void LLViewerWindow::restoreGL(const std::string& progress_message)
         LLVOAvatar::restoreGL();
         LLVOPartGroup::restoreGL();
 
-        gResizeScreenTexture = TRUE;
-        gWindowResized = TRUE;
+        gPipeline.markRenderInputsDirty(ALRenderInputRequests::Change::Window);
 
         if (isAgentAvatarValid() && gAgentAvatarp->isEditingAppearance())
         {
@@ -6278,11 +6812,11 @@ void LLViewerWindow::restoreGL(const std::string& progress_message)
         if (!progress_message.empty())
         {
             gRestoreGLTimer.reset();
-            gRestoreGL = TRUE;
-            setShowProgress(TRUE);
+            gRestoreGL = true;
+            setShowProgress(true);
             setProgressString(progress_message);
         }
-        LL_INFOS() << "...Restoring GL done" << LL_ENDL;
+        LL_INFOS("Window") << "...Restoring GL done" << LL_ENDL;
         if(!LLAppViewer::instance()->restoreErrorTrap())
         {
             LL_WARNS() << " Someone took over my signal/exception handler (post restoreGL)!" << LL_ENDL;
@@ -6293,28 +6827,27 @@ void LLViewerWindow::restoreGL(const std::string& progress_message)
 
 void LLViewerWindow::initFonts(F32 zoom_factor)
 {
-    LLFontGL::destroyAllGL();
-    // Initialize with possibly different zoom factor
-
+    // initClass internally decides between the heavy full-reload path
+    // (which needs destroyAllGL up front to clear stale face state) and
+    // the fast DPI-only reload, which keeps the existing GL atlases
+    // alive — so we no longer destroyAllGL unconditionally here.
     LLFontManager::initClass();
 
-    std::string font_dir;
-#if LL_WINDOWS
-    font_dir = gDirUtilp->getExecutableDir();
-#else
-    font_dir = gDirUtilp->getAppRODataDir();
-#endif
-    std::vector<std::string> font_files(1, "fonts.xml");
-    std::string strFontOverride = gSavedSettings.getString("FontOverrideMain");
-    if (!strFontOverride.empty())
-        font_files.push_back(strFontOverride);
-    strFontOverride = gSavedSettings.getString("FontOverrideMonospace");
-    if (!strFontOverride.empty())
-        font_files.push_back(strFontOverride);
-    LLFontGL::initClass(font_files, gSavedSettings.getF32("FontScreenDPI"),
+    // Seed dark-palette flag before initClass so the freshly-loaded faces
+    // pick the right CPAL palette. The setting listener keeps it in sync
+    // afterward; without seeding here the first font load runs with the
+    // default (false) regardless of the persisted preference.
+    LLFontGL::sUseDarkEmojiPalette = gSavedSettings.getBOOL("EmojiUseDarkPalette");
+    // Same logic for the force-monochrome COLRv1 toggle: must be live before
+    // the first font load so the renderer sees the right glyph types from
+    // the start.
+    LLFontGL::sForceMonochromeEmoji = gSavedSettings.getBOOL("AlchemyForceMonochromeEmoji");
+
+    LLFontGL::initClass( gSavedSettings.getF32("FontScreenDPI"),
                                 mDisplayScale.mV[VX] * zoom_factor,
                                 mDisplayScale.mV[VY] * zoom_factor,
-                                font_dir);
+                                gDirUtilp->getAppRODataDir(),
+                                gSavedSettings.getLLSD("AlchemyUIFontOverrides"));
 }
 
 void LLViewerWindow::requestResolutionUpdate()
@@ -6322,140 +6855,47 @@ void LLViewerWindow::requestResolutionUpdate()
     mResDirty = true;
 }
 
-static LLTrace::BlockTimerStatHandle FTM_WINDOW_CHECK_SETTINGS("Window Settings");
-
 void LLViewerWindow::checkSettings()
 {
-    LL_RECORD_BLOCK_TIME(FTM_WINDOW_CHECK_SETTINGS);
-    if (mStatesDirty)
+    LL_PROFILE_ZONE_SCOPED;
+    // Drain any pending font reload before doing anything else this frame.
+    // The setting listener for AlchemyUIFontOverrides defers the reload
+    // here so we never tear down LLFontFreetype state mid-render. Routes
+    // through initFonts(), which forwards the current overrides into
+    // LLFontGL::initClass — the single entry point for font system
+    // re-init (UI scale, font override, fonts.xml mtime).
+    if (LLFontGL::consumePendingReload())
     {
-        gGL.refreshState();
-        LLViewerShaderMgr::instance()->setShaders();
-        mStatesDirty = false;
+        initFonts();
+
+        // Force a reshape to update the font scaling for the new display resolution.
+        reshape(getWindowWidthRaw(), getWindowHeightRaw(), true);
+        mResDirty = false; // reshape will have already updated the resolution, so clear the dirty flag to avoid doing it again.
     }
 
-    // We want to update the resolution AFTER the states getting refreshed not before.
     if (mResDirty)
     {
-        reshape(getWindowWidthRaw(), getWindowHeightRaw());
-        mResDirty = false;
-    }
-}
-
-void LLViewerWindow::restartDisplay(BOOL show_progress_bar)
-{
-    LL_INFOS() << "Restaring GL" << LL_ENDL;
-    stopGL();
-    if (show_progress_bar)
-    {
-        restoreGL(LLTrans::getString("ProgressChangingResolution"));
-    }
-    else
-    {
-        restoreGL();
-    }
-}
-
-BOOL LLViewerWindow::changeDisplaySettings(LLCoordScreen size, BOOL enable_vsync, BOOL show_progress_bar)
-{
-    //BOOL was_maximized = gSavedSettings.getBOOL("WindowMaximized");
-
-    //gResizeScreenTexture = TRUE;
-
-
-    //U32 fsaa = gSavedSettings.getU32("RenderFSAASamples");
-    //U32 old_fsaa = mWindow->getFSAASamples();
-
-    // if not maximized, use the request size
-    if (!mWindow->getMaximized())
-    {
-        mWindow->setSize(size);
-    }
-
-    //if (fsaa == old_fsaa)
-    {
-        return TRUE;
-    }
-
-/*
-
-    // Close floaters that don't handle settings change
-    LLFloaterReg::hideInstance("snapshot");
-
-    BOOL result_first_try = FALSE;
-    BOOL result_second_try = FALSE;
-
-    LLFocusableElement* keyboard_focus = gFocusMgr.getKeyboardFocus();
-    send_agent_pause();
-    LL_INFOS() << "Stopping GL during changeDisplaySettings" << LL_ENDL;
-    stopGL();
-    mIgnoreActivate = TRUE;
-    LLCoordScreen old_size;
-    LLCoordScreen old_pos;
-    mWindow->getSize(&old_size);
-
-    //mWindow->setFSAASamples(fsaa);
-
-    result_first_try = mWindow->switchContext(false, size, disable_vsync);
-    if (!result_first_try)
-    {
-        // try to switch back
-        //mWindow->setFSAASamples(old_fsaa);
-        result_second_try = mWindow->switchContext(false, old_size, disable_vsync);
-
-        if (!result_second_try)
+        // Deferred resolution update after states have been refreshed.
+        LLCoordWindow window_size;
+        if (mWindow->getSize(&window_size))
         {
-            // we are stuck...try once again with a minimal resolution?
-            send_agent_resume();
-            mIgnoreActivate = FALSE;
-            return FALSE;
-        }
-    }
-    send_agent_resume();
-
-    LL_INFOS() << "Restoring GL during resolution change" << LL_ENDL;
-    if (show_progress_bar)
-    {
-        restoreGL(LLTrans::getString("ProgressChangingResolution"));
-    }
-    else
-    {
-        restoreGL();
-    }
-
-    if (!result_first_try)
-    {
-        LLSD args;
-        args["RESX"] = llformat("%d",size.mX);
-        args["RESY"] = llformat("%d",size.mY);
-        LLNotificationsUtil::add("ResolutionSwitchFail", args);
-        size = old_size; // for reshape below
-    }
-
-    BOOL success = result_first_try || result_second_try;
-
-    if (success)
-    {
-        // maximize window if was maximized, else reposition
-        if (was_maximized)
-        {
-            mWindow->maximize();
+            reshape(window_size.mX, window_size.mY);
         }
         else
         {
-            S32 windowX = gSavedSettings.getS32("WindowX");
-            S32 windowY = gSavedSettings.getS32("WindowY");
-
-            mWindow->setPosition(LLCoordScreen ( windowX, windowY ) );
+            S32 width = getWindowWidthRaw();
+            S32 height = getWindowHeightRaw();
+            LL_WARNS() << "Failed to get window size, using raw window size " << width << "x" << height << "  instead" << LL_ENDL;
+            reshape(width, height);
         }
+        mResDirty = false;
     }
 
-    mIgnoreActivate = FALSE;
-    gFocusMgr.setKeyboardFocus(keyboard_focus);
-
-    return success;
-
-    */
+    // Per-frame glyph atlas eviction. Self-throttled inside each
+    // freetype, so most frames this is a cheap walk that does no real
+    // work. Was previously called from inside LLFontGL::render which
+    // forced the throttle check onto every glyph render.
+    LLFontGL::sweepGlyphCaches();
 }
 
 F32 LLViewerWindow::getWorldViewAspectRatio() const
@@ -6479,7 +6919,19 @@ void LLViewerWindow::calcDisplayScale()
 
     if (display_scale != mDisplayScale)
     {
-        LL_INFOS() << "Setting display scale to " << display_scale << " for ui scale: " << ui_scale_factor << LL_ENDL;
+        LL_INFOS("Window") << "Setting display scale to " << display_scale << " for ui scale: " << ui_scale_factor << LL_ENDL;
+
+        LL_DEBUGS("Window") << "calcDisplayScale changing:";
+
+        LLCoordWindow win_size;
+        mWindow->getSize(&win_size);
+        LL_CONT << " old=" << mDisplayScale
+            << " new=" << display_scale
+            << " UIScaleFactor=" << gSavedSettings.getF32("UIScaleFactor")
+            << " systemUISize=" << mWindow->getSystemUISize()
+            << " windowSize=" << win_size.mX << "x" << win_size.mY
+            << " mWindowRectRaw=" << mWindowRectRaw.getWidth() << "x" << mWindowRectRaw.getHeight()
+            << LL_ENDL;
 
         mDisplayScale = display_scale;
         // Init default fonts
@@ -6523,7 +6975,7 @@ LLRect LLViewerWindow::getChatConsoleRect()
 
     console_rect.mLeft   += CONSOLE_PADDING_LEFT;
 
-    static const BOOL CHAT_FULL_WIDTH = gSavedSettings.getBOOL("ChatFullWidth");
+    static const bool CHAT_FULL_WIDTH = gSavedSettings.getBOOL("ChatFullWidth");
 
     if (CHAT_FULL_WIDTH)
     {
@@ -6548,12 +7000,24 @@ void LLViewerWindow::reshapeStatusBarContainer()
     if (gSavedSettings.getU32("NavigationBarStyle") == 2)
     {
         // Navigation bar is outside visible area, expand status_bar_container to show it
-        new_height += mNavBarBarContainer->getRect().getHeight();
+        new_height += mNavBarContainer->getRect().getHeight();
     }
 
-    mStatusBarContainer
-        ->reshape(new_width, new_height, TRUE);
+    mStatusBarContainer->reshape(new_width, new_height, true);
 }
+
+//void LLViewerWindow::resetStatusBarContainer()
+//{
+//    LLNavigationBar* navbar = LLNavigationBar::getInstance();
+//    if (gSavedSettings.getBOOL("ShowNavbarNavigationPanel") || navbar->getVisible())
+//    {
+//        // was previously showing navigation bar
+//        S32 new_height = mStatusBarContainer->getRect().getHeight();
+//        S32 new_width = mStatusBarContainer->getRect().getWidth();
+//        new_height -= mNavBarContainer->getRect().getHeight();
+//        mStatusBarContainer->reshape(new_width, new_height, true);
+//    }
+//}
 //----------------------------------------------------------------------------
 
 
@@ -6563,7 +7027,7 @@ void LLViewerWindow::setUIVisibility(bool visible)
 
     if (!visible)
     {
-        gAgentCamera.changeCameraToThirdPerson(FALSE);
+        gAgentCamera.changeCameraToThirdPerson(false);
         gFloaterView->hideAllFloaters();
     }
     else
@@ -6577,8 +7041,14 @@ void LLViewerWindow::setUIVisibility(bool visible)
     }
 
     const U32 location_bar = gSavedSettings.getU32("NavigationBarStyle");
-    LLNavigationBar::getInstance()->setVisible(visible ? (location_bar == 2) : FALSE);
-    LLPanelTopInfoBar::getInstance()->setVisible(visible ? (location_bar == 1) : FALSE);
+    if (LLNavigationBar::instanceExists())
+    {
+        LLNavigationBar::getInstance()->setVisible(visible ? (location_bar == 2) : false);
+    }
+    if (LLPanelTopInfoBar::instanceExists())
+    {
+        LLPanelTopInfoBar::getInstance()->setVisible(visible ? (location_bar == 1) : false);
+    }
     mStatusBarContainer->setVisible(visible);
 }
 
@@ -6593,9 +7063,9 @@ bool LLViewerWindow::getUIVisibility()
 //
 LLPickInfo::LLPickInfo()
     : mKeyMask(MASK_NONE),
-      mPickCallback(NULL),
+      mPickCallback(nullptr),
       mPickType(PICK_INVALID),
-      mWantSurfaceInfo(FALSE),
+      mWantSurfaceInfo(false),
       mObjectFace(-1),
       mUVCoords(-1.f, -1.f),
       mSTCoords(-1.f, -1.f),
@@ -6604,27 +7074,27 @@ LLPickInfo::LLPickInfo()
       mNormal(),
       mTangent(),
       mBinormal(),
-      mHUDIcon(NULL),
-      mPickTransparent(FALSE),
-      mPickRigged(FALSE),
-      mPickParticle(FALSE)
+      mHUDIcon(nullptr),
+      mPickTransparent(false),
+      mPickRigged(false),
+      mPickParticle(false)
 {
 }
 
 LLPickInfo::LLPickInfo(const LLCoordGL& mouse_pos,
     MASK keyboard_mask,
-    BOOL pick_transparent,
-    BOOL pick_rigged,
-    BOOL pick_particle,
-    BOOL pick_reflection_probe,
-    BOOL pick_uv_coords,
-    BOOL pick_unselectable,
+    bool pick_transparent,
+    bool pick_rigged,
+    bool pick_particle,
+    bool pick_reflection_probe,
+    bool pick_surface_info,
+    bool pick_unselectable,
     void (*pick_callback)(const LLPickInfo& pick_info))
     : mMousePt(mouse_pos),
     mKeyMask(keyboard_mask),
     mPickCallback(pick_callback),
     mPickType(PICK_INVALID),
-    mWantSurfaceInfo(pick_uv_coords),
+    mWantSurfaceInfo(pick_surface_info),
     mObjectFace(-1),
     mUVCoords(-1.f, -1.f),
     mSTCoords(-1.f, -1.f),
@@ -6667,7 +7137,7 @@ void LLPickInfo::fetchResults()
     }
 
     LLViewerObject* hit_object = gViewerWindow->cursorIntersect(mMousePt.mX, mMousePt.mY, 512.f,
-                                    nullptr, -1, mPickTransparent, mPickRigged, mPickUnselectable, mPickReflectionProbe, &face_hit, &mGLTFNodeIndex, &mGLTFPrimitiveIndex,
+                                    nullptr, -1, mPickTransparent, mPickRigged, mPickUnselectable, mPickReflectionProbe, &face_hit,
                                 &intersection, &uv, &normal, &tangent, &start, &end);
 
     mPickPt = mMousePt;
@@ -6754,7 +7224,7 @@ void LLPickInfo::fetchResults()
             mObjectOffset = gAgentCamera.calcFocusOffset(objectp, v_intersection, mPickPt.mX, mPickPt.mY);
             mObjectID = objectp->mID;
             mObjectFace = (te_offset == NO_FACE) ? -1 : (S32)te_offset;
-
+            mPickHUD = objectp->isHUDAttachment();
 
 
             mPosGlobal = gAgent.getPosGlobalFromAgent(v_intersection);
@@ -6830,8 +7300,6 @@ void LLPickInfo::getSurfaceInfo()
         if (gViewerWindow->cursorIntersect(ll_round((F32)mMousePt.mX), ll_round((F32)mMousePt.mY), 1024.f,
                                            objectp, -1, mPickTransparent, mPickRigged, mPickUnselectable, mPickReflectionProbe,
                                            &mObjectFace,
-                                           &mGLTFNodeIndex,
-                                           &mGLTFPrimitiveIndex,
                                            &intersection,
                                            &mSTCoords,
                                            &normal,

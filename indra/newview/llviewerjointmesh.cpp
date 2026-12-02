@@ -29,10 +29,8 @@
 //-----------------------------------------------------------------------------
 #include "llviewerprecompiledheaders.h"
 
-#include "llfasttimer.h"
 #include "llrender.h"
 
-#include "llapr.h"
 #include "llbox.h"
 #include "lldrawable.h"
 #include "lldrawpoolavatar.h"
@@ -46,7 +44,6 @@
 #include "llviewertexturelist.h"
 #include "llviewerjointmesh.h"
 #include "llvoavatar.h"
-#include "llsky.h"
 #include "pipeline.h"
 #include "llviewershadermgr.h"
 #include "llmath.h"
@@ -89,10 +86,9 @@ const S32 NUM_AXES = 3;
 // rotation Z 0-n
 // pivot parent 0-n -- child = n+1
 
-static LLMatrix4    gJointMatUnaligned[32];
-static LLMatrix4a   gJointMatAligned[32];
-static LLMatrix3    gJointRotUnaligned[32];
-static LLVector4    gJointPivot[32];
+static LLMatrix4    gJointMatUnaligned[LL_CHARACTER_MAX_JOINTS_PER_MESH];
+static LLMatrix3    gJointRotUnaligned[LL_CHARACTER_MAX_JOINTS_PER_MESH];
+static LLVector4    gJointPivot[LL_CHARACTER_MAX_JOINTS_PER_MESH];
 
 //-----------------------------------------------------------------------------
 // uploadJointMatrices()
@@ -101,23 +97,21 @@ void LLViewerJointMesh::uploadJointMatrices()
 {
     S32 joint_num;
     LLPolyMesh *reference_mesh = mMesh->getReferenceMesh();
-    LLDrawPool *poolp = mFace ? mFace->getPool() : NULL;
-    BOOL hardware_skinning = (poolp && poolp->getShaderLevel() > 0) ? TRUE : FALSE;
 
     //calculate joint matrices
-    for (joint_num = 0; joint_num < reference_mesh->mJointRenderData.size(); joint_num++)
+    LLMatrix4a model_view;
+    model_view.loadu(&LLDrawPoolAvatar::getModelView().mMatrix[0][0]);
+    size_t num_joints = llmin(reference_mesh->mJointRenderData.size(), LL_CHARACTER_MAX_JOINTS_PER_MESH);
+    for (joint_num = 0; joint_num < num_joints; joint_num++)
     {
-        LLMatrix4a joint_mat = *reference_mesh->mJointRenderData[joint_num]->mWorldMatrix;
-
-        if (hardware_skinning)
-        {
-            joint_mat.setMul(LLDrawPoolAvatar::getModelView(),joint_mat);
-        }
-        gJointMatUnaligned[joint_num] = LLMatrix4(joint_mat.getF32ptr());
+        // joint to world to eye, in registers; only the result is stored
+        LLMatrix4a joint_mat;
+        joint_mat.setMulNoAlias(reference_mesh->mJointRenderData[joint_num]->mJoint->getWorldMatrix(), model_view);
+        gJointMatUnaligned[joint_num] = joint_mat.toMatrix4();
         gJointRotUnaligned[joint_num] = gJointMatUnaligned[joint_num].getMat3();
     }
 
-    BOOL last_pivot_uploaded = FALSE;
+    bool last_pivot_uploaded{ false };
     S32 j = 0;
 
     //upload joint pivots
@@ -131,18 +125,26 @@ void LLViewerJointMesh::uploadJointMatrices()
                 LLVector4 parent_pivot(sj->mRootToParentJointSkinOffset);
                 parent_pivot.mV[VW] = 0.f;
                 gJointPivot[j++] = parent_pivot;
+                if (j >= LL_CHARACTER_MAX_JOINTS_PER_MESH)
+                {
+                    break;
+                }
             }
 
             LLVector4 child_pivot(sj->mRootToJointSkinOffset);
             child_pivot.mV[VW] = 0.f;
 
             gJointPivot[j++] = child_pivot;
+            if (j >= LL_CHARACTER_MAX_JOINTS_PER_MESH)
+            {
+                break;
+            }
 
-            last_pivot_uploaded = TRUE;
+            last_pivot_uploaded = true;
         }
         else
         {
-            last_pivot_uploaded = FALSE;
+            last_pivot_uploaded = false;
         }
     }
 
@@ -156,12 +158,10 @@ void LLViewerJointMesh::uploadJointMatrices()
     }
 
     // upload matrices
-    if (hardware_skinning)
-    {
         GLfloat mat[45*4];
         memset(mat, 0, sizeof(GLfloat)*45*4);
 
-        for (joint_num = 0; joint_num < reference_mesh->mJointRenderData.size(); joint_num++)
+        for (joint_num = 0; joint_num < num_joints; joint_num++)
         {
             gJointMatUnaligned[joint_num].transpose();
 
@@ -178,15 +178,6 @@ void LLViewerJointMesh::uploadJointMatrices()
             LLGLSLShader::sCurBoundShaderPtr->uniform4fv(LLViewerShaderMgr::AVATAR_MATRIX, 45, mat);
         }
         stop_glerror();
-    }
-    else
-    {
-        //load gJointMatUnaligned into gJointMatAligned
-        for (joint_num = 0; joint_num < reference_mesh->mJointRenderData.size(); ++joint_num)
-        {
-            gJointMatAligned[joint_num].loadu(gJointMatUnaligned[joint_num]);
-        }
-    }
 }
 
 //--------------------------------------------------------------------
@@ -210,11 +201,12 @@ int compare_int(const void *a, const void *b)
 //--------------------------------------------------------------------
 // LLViewerJointMesh::drawShape()
 //--------------------------------------------------------------------
-U32 LLViewerJointMesh::drawShape( F32 pixelArea, BOOL first_pass, BOOL is_dummy)
+U32 LLViewerJointMesh::drawShape( F32 pixelArea, bool first_pass, bool is_dummy)
 {
     if (!mValid || !mMesh || !mFace || !mVisible ||
         !mFace->getVertexBuffer() ||
         mMesh->getNumFaces() == 0 ||
+        mMesh->mFaceVertexCount == 0 ||
         LLGLSLShader::sCurBoundShaderPtr == NULL)
     {
         return 0;
@@ -242,9 +234,20 @@ U32 LLViewerJointMesh::drawShape( F32 pixelArea, BOOL first_pass, BOOL is_dummy)
     llassert( !(mTexture.notNull() && mLayerSet) );  // mutually exclusive
 
     LLViewerTexLayerSet *layerset = dynamic_cast<LLViewerTexLayerSet*>(mLayerSet);
+
+    // The avatar skin composite (and the stand-in diffuse below) is an sRGB texture. Decode
+    // it on the sampler when the bound program shades in linear -- the deferred avatar writer
+    // and the forward avatar-skin alpha both do (mLinearDiffuse), and both had their in-shader
+    // decode removed, so the decode has to happen here or the skin reads too bright. The
+    // deferred writer's gbuffer store re-encodes via FRAMEBUFFER_SRGB (see LLDrawPoolAvatar).
+    const LLGLSLShader* bound = LLGLSLShader::sCurBoundShaderPtr;
+    const ALSampler skin_key = (bound && bound->mLinearDiffuse)
+                             ? ALSamplers::AnisoWrapSRGB
+                             : ALSamplers::AnisoWrap;
+
     if (mTestImageName)
     {
-        gGL.getTexUnit(diffuse_channel)->bindManual(LLTexUnit::TT_TEXTURE, mTestImageName);
+        gGL.getTextureSlot(diffuse_channel)->bindManual(ALTextureSlot::TT_TEXTURE, mTestImageName);
 
         if (mIsTransparent)
         {
@@ -255,24 +258,28 @@ U32 LLViewerJointMesh::drawShape( F32 pixelArea, BOOL first_pass, BOOL is_dummy)
             gGL.diffuseColor4f(0.7f, 0.6f, 0.3f, 1.f);
         }
     }
-    else if( !is_dummy && layerset )
-    {
-        if( layerset->hasComposite() )
-        {
-            gGL.getTexUnit(diffuse_channel)->bind(layerset->getViewerComposite());
-        }
-        else
-        {
-            gGL.getTexUnit(diffuse_channel)->bind(LLViewerTextureManager::getFetchedTexture(IMG_DEFAULT));
-        }
-    }
-    else if ( !is_dummy && mTexture.notNull() )
-    {
-        gGL.getTexUnit(diffuse_channel)->bind(mTexture);
-    }
     else
     {
-        gGL.getTexUnit(diffuse_channel)->bind(LLViewerTextureManager::getFetchedTexture(IMG_DEFAULT));
+        LLGLTexture* diffuse = nullptr;
+        if (!is_dummy && layerset)
+        {
+            diffuse = layerset->hasComposite() ? layerset->getViewerComposite() : nullptr;
+        }
+        else if (!is_dummy)
+        {
+            diffuse = mTexture.get();
+        }
+        if (!diffuse)
+        {
+            diffuse = LLViewerTextureManager::getFetchedTexture(IMG_DEFAULT);
+        }
+
+        if (!LLDrawPoolAvatar::shadowDrawsBake(diffuse))
+        {
+            return 0;
+        }
+
+        gGL.getTextureSlot(diffuse_channel)->bindSampled(diffuse, skin_key);
     }
 
     U32 start = mMesh->mFaceVertexOffset;
@@ -284,12 +291,9 @@ U32 LLViewerJointMesh::drawShape( F32 pixelArea, BOOL first_pass, BOOL is_dummy)
 
     if (mMesh->hasWeights())
     {
-        if ((mFace->getPool()->getShaderLevel() > 0))
+        if (first_pass)
         {
-            if (first_pass)
-            {
-                uploadJointMatrices();
-            }
+            uploadJointMatrices();
         }
 
         buff->setBuffer();
@@ -298,11 +302,13 @@ U32 LLViewerJointMesh::drawShape( F32 pixelArea, BOOL first_pass, BOOL is_dummy)
     else
     {
         gGL.pushMatrix();
-        gGL.multMatrix(getWorldMatrix());
+        LLMatrix4 jointToWorld = getWorldMatrix().toMatrix4();
+        gGL.multMatrix((GLfloat*)jointToWorld.mMatrix);
         buff->setBuffer();
         buff->drawRange(LLRender::TRIANGLES, start, end, count, offset);
         gGL.popMatrix();
     }
+    gPipeline.addTrianglesDrawn(count);
 
     triangle_count += count;
 
@@ -336,7 +342,7 @@ void LLViewerJointMesh::updateFaceSizes(U32 &num_vertices, U32& num_indices, F32
 // updateFaceData()
 //-----------------------------------------------------------------------------
 
-void LLViewerJointMesh::updateFaceData(LLFace *face, F32 pixel_area, BOOL damp_wind, bool terse_update)
+void LLViewerJointMesh::updateFaceData(LLFace *face, F32 pixel_area, bool damp_wind, bool terse_update)
 {
     //IF THIS FUNCTION BREAKS, SEE LLPOLYMESH CONSTRUCTOR AND CHECK ALIGNMENT OF INPUT ARRAYS
 
@@ -347,22 +353,13 @@ void LLViewerJointMesh::updateFaceData(LLFace *face, F32 pixel_area, BOOL damp_w
         return;
     }
 
-    LLDrawPool *poolp = mFace->getPool();
-    BOOL hardware_skinning = (poolp && poolp->getShaderLevel() > 0) ? TRUE : FALSE;
-
-    if (!hardware_skinning && terse_update)
-    { //no need to do terse updates if we're doing software vertex skinning
-     // since mMesh is being copied into mVertexBuffer every frame
-        return;
-    }
-
     LL_PROFILE_ZONE_SCOPED;
 
     LLStrider<LLVector3> verticesp;
     LLStrider<LLVector3> normalsp;
     LLStrider<LLVector2> tex_coordsp;
     LLStrider<F32>       vertex_weightsp;
-    LLStrider<LLVector4a> clothing_weightsp;
+    LLStrider<LLVector4> clothing_weightsp;
     LLStrider<U16> indicesp;
 
     // Copy data into the faces from the polymesh data.
@@ -397,10 +394,16 @@ void LLViewerJointMesh::updateFaceData(LLFace *face, F32 pixel_area, BOOL damp_w
                 F32* vw = (F32*) vertex_weightsp.get();
                 F32* cw = (F32*) clothing_weightsp.get();
 
-                S32 tc_size = (num_verts*sizeof(LLVector2)+0xF) & ~0xF;
-                LLVector4a::memcpyNonAliased16(tc, (F32*) mMesh->getTexCoords(), tc_size);
-                S32 vw_size = (num_verts*sizeof(F32)+0xF) & ~0xF;
-                LLVector4a::memcpyNonAliased16(vw, (F32*) mMesh->getWeights(), vw_size);
+                //S32 tc_size = (num_verts*2*sizeof(F32)+0xF) & ~0xF;
+                //LLVector4a::memcpyNonAliased16(tc, (F32*) mMesh->getTexCoords(), tc_size);
+                //S32 vw_size = (num_verts*sizeof(F32)+0xF) & ~0xF;
+                //LLVector4a::memcpyNonAliased16(vw, (F32*) mMesh->getWeights(), vw_size);
+
+                // Both allocated in LLPolyMeshSharedData::allocateVertexData(unsigned int)
+
+                memcpy(tc, mMesh->getTexCoords(), num_verts*2*sizeof(F32) );
+                memcpy(vw, mMesh->getWeights(), num_verts*sizeof(F32) );
+
                 LLVector4a::memcpyNonAliased16(cw, (F32*) mMesh->getClothingWeights(), num_verts*4*sizeof(F32));
             }
 
@@ -413,7 +416,7 @@ void LLViewerJointMesh::updateFaceData(LLFace *face, F32 pixel_area, BOOL damp_w
 
             const S32 offset = (S32) mMesh->mFaceVertexOffset;
 
-            for (S32 i = 0; i < idx_count; ++i)
+            for (U32 i = 0; i < idx_count; ++i)
             {
                 *(idx++) = *(src_idx++)+offset;
             }
@@ -426,82 +429,15 @@ void LLViewerJointMesh::updateFaceData(LLFace *face, F32 pixel_area, BOOL damp_w
 //-----------------------------------------------------------------------------
 // updateLOD()
 //-----------------------------------------------------------------------------
-BOOL LLViewerJointMesh::updateLOD(F32 pixel_area, BOOL activate)
+bool LLViewerJointMesh::updateLOD(F32 pixel_area, bool activate)
 {
-    BOOL valid = mValid;
-    setValid(activate, TRUE);
+    bool valid = mValid;
+    setValid(activate, true);
     return (valid != activate);
-}
-
-// static
-void LLViewerJointMesh::updateGeometry(LLFace *mFace, LLPolyMesh *mMesh)
-{
-    LLStrider<LLVector3> o_vertices;
-    LLStrider<LLVector3> o_normals;
-
-    //get vertex and normal striders
-    LLVertexBuffer* buffer = mFace->getVertexBuffer();
-    buffer->getVertexStrider(o_vertices,  0);
-    buffer->getNormalStrider(o_normals,   0);
-
-    F32* __restrict vert = o_vertices[0].mV;
-    F32* __restrict norm = o_normals[0].mV;
-
-    const F32* __restrict weights = mMesh->getWeights();
-    const LLVector4a* __restrict coords = (LLVector4a*) mMesh->getCoords();
-    const LLVector4a* __restrict normals = (LLVector4a*) mMesh->getNormals();
-
-    U32 offset = mMesh->mFaceVertexOffset*4;
-    vert += offset;
-    norm += offset;
-
-    for (U32 index = 0; index < mMesh->getNumVertices(); index++)
-    {
-        // equivalent to joint = floorf(weights[index]);
-        S32 joint = _mm_cvtt_ss2si(_mm_load_ss(weights+index));
-        F32 w = weights[index] - joint;
-
-        LLMatrix4a gBlendMat;
-
-        if (w != 0.f)
-        {
-            // blend between matrices and apply
-            gBlendMat.setLerp(gJointMatAligned[joint+0],
-                              gJointMatAligned[joint+1], w);
-
-            LLVector4a res;
-            gBlendMat.affineTransform(coords[index], res);
-            res.store4a(vert+index*4);
-            gBlendMat.rotate(normals[index], res);
-            res.store4a(norm+index*4);
-        }
-        else
-        {  // No lerp required in this case.
-            LLVector4a res;
-            gJointMatAligned[joint].affineTransform(coords[index], res);
-            res.store4a(vert+index*4);
-            gJointMatAligned[joint].rotate(normals[index], res);
-            res.store4a(norm+index*4);
-        }
-    }
-
-    buffer->unmapBuffer();
 }
 
 void LLViewerJointMesh::updateJointGeometry()
 {
-    if (!(mValid
-          && mMesh
-          && mFace
-          && mMesh->hasWeights()
-          && mFace->getVertexBuffer()
-          && LLViewerShaderMgr::instance()->getShaderLevel(LLViewerShaderMgr::SHADER_AVATAR) == 0))
-    {
-        return;
-    }
-
-    uploadJointMatrices();
-    updateGeometry(mFace, mMesh);
 }
 
 void LLViewerJointMesh::dump()

@@ -108,6 +108,8 @@ bool LLImageTGA::updateData()
 {
     resetLastError();
 
+    LLImageDataLock lock(this);
+
     // Check to make sure that this instance has been initialized with data
     if (!getData() || (0 == getDataSize()))
     {
@@ -328,6 +330,8 @@ bool LLImageTGA::decode(LLImageRaw* raw_image, F32 decode_time)
 {
     llassert_always(raw_image);
 
+    LLImageDataCopyLock lock(this, raw_image);
+
     // Check to make sure that this instance has been initialized with data
     if (!getData() || (0 == getDataSize()))
     {
@@ -462,7 +466,7 @@ bool LLImageTGA::decodeTruecolorNonRle( LLImageRaw* raw_image, bool &alpha_opaqu
 
     S32 pixels = getWidth() * getHeight();
 
-    if (pixels * (mIs15Bit ? 2 : getComponents()) > getDataSize() - mDataOffset)
+    if (pixels * (mIs15Bit ? 2 : getComponents()) > getDataSize() - (S32)mDataOffset)
     { //here we have situation when data size in src less than actually needed
         return false;
     }
@@ -644,6 +648,8 @@ bool LLImageTGA::encode(const LLImageRaw* raw_image, F32 encode_time)
 {
     llassert_always(raw_image);
 
+    LLImageDataCopyLock lock(raw_image, this);
+
     deleteData();
 
     setSize(raw_image->getWidth(), raw_image->getHeight(), raw_image->getComponents());
@@ -796,7 +802,6 @@ bool LLImageTGA::decodeTruecolorRle32( LLImageRaw* raw_image, bool &alpha_opaque
     alpha_opaque = true;
 
     U8* dst = raw_image->getData();
-    U32* dst_pixels = (U32*) dst;
 
     U8* src = getData() + mDataOffset;
     U8* last_src = src + getDataSize();
@@ -804,8 +809,8 @@ bool LLImageTGA::decodeTruecolorRle32( LLImageRaw* raw_image, bool &alpha_opaque
     U32 rgba;
     U8* rgba_byte_p = (U8*) &rgba;
 
-    U32* last_dst_pixel = dst_pixels + getHeight() * getWidth() - 1;
-    while( dst_pixels <= last_dst_pixel )
+    U8* last_dst = dst + (getHeight() * getWidth() - 1) * 4;
+    while( dst <= last_dst )
     {
         // Read RLE block header
 
@@ -833,11 +838,10 @@ bool LLImageTGA::decodeTruecolorRle32( LLImageRaw* raw_image, bool &alpha_opaque
             }
 
             src += 4;
-            U32 value = rgba;
             do
             {
-                *dst_pixels = value;
-                dst_pixels++;
+                memcpy(dst, &rgba, sizeof(rgba));
+                dst += sizeof(rgba);
                 block_pixel_count--;
             }
             while( block_pixel_count > 0 );
@@ -850,16 +854,16 @@ bool LLImageTGA::decodeTruecolorRle32( LLImageRaw* raw_image, bool &alpha_opaque
                 if (src + 3 >= last_src)
                     return false;
 
-                ((U8*)dst_pixels)[0] = src[2];
-                ((U8*)dst_pixels)[1] = src[1];
-                ((U8*)dst_pixels)[2] = src[0];
-                ((U8*)dst_pixels)[3] = src[3];
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = src[3];
                 if (src[3] != 255)
                 {
                     alpha_opaque = false;
                 }
                 src += 4;
-                dst_pixels++;
+                dst += 4;
                 block_pixel_count--;
             }
             while( block_pixel_count > 0 );
@@ -1062,6 +1066,8 @@ bool LLImageTGA::decodeAndProcess( LLImageRaw* raw_image, F32 domain, F32 weight
     // --+---Input--------------------------------
     //   |
 
+    LLImageDataCopyLock lock(this, raw_image);
+
     if (!getData() || (0 == getDataSize()))
     {
         setLastError("LLImageTGA trying to decode an image with no data!");
@@ -1168,7 +1174,7 @@ bool LLImageTGA::decodeAndProcess( LLImageRaw* raw_image, F32 domain, F32 weight
 // Reads a .tga file and creates an LLImageTGA with its data.
 bool LLImageTGA::loadFile( const std::string& path )
 {
-    S32 len = path.size();
+    auto len = path.size();
     if( len < 5 )
     {
         return false;
@@ -1180,7 +1186,7 @@ bool LLImageTGA::loadFile( const std::string& path )
         return false;
     }
 
-    LLFILE* file = LLFile::fopen(path, "rb");   /* Flawfinder: ignore */
+    LLFILE* file = LLFile::fopen(path, LLFILE_MODE("rb")); /* Flawfinder: ignore */
     if( !file )
     {
         LL_WARNS() << "Couldn't open file " << path << LL_ENDL;
@@ -1194,20 +1200,12 @@ bool LLImageTGA::loadFile( const std::string& path )
         fseek(file, 0, SEEK_SET);
     }
 
-    if (file_size < 0)
-    {
-        LL_WARNS() << "Couldn't determine file size " << path << LL_ENDL;
-        fclose(file);
-        return false;
-    }
-
     U8* buffer = allocateData(file_size);
-    S32 bytes_read = fread(buffer, 1, file_size, file);
+    S32 bytes_read = static_cast<S32>(fread(buffer, 1, file_size, file));
     if( bytes_read != file_size )
     {
         deleteData();
         LL_WARNS() << "Couldn't read file " << path << LL_ENDL;
-        fclose(file);
         return false;
     }
 

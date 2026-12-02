@@ -126,7 +126,7 @@ void LLHTTPNode::get(LLHTTPNode::ResponsePtr response, const LLSD& context) cons
     {
         response->result(simpleGet());
     }
-    catch (const NotImplemented&)
+    catch (NotImplemented&)
     {
         response->methodNotAllowed();
     }
@@ -140,7 +140,7 @@ void LLHTTPNode::put(LLHTTPNode::ResponsePtr response, const LLSD& context, cons
     {
         response->result(simplePut(input));
     }
-    catch (const NotImplemented&)
+    catch (NotImplemented&)
     {
         response->methodNotAllowed();
     }
@@ -154,7 +154,7 @@ void LLHTTPNode::post(LLHTTPNode::ResponsePtr response, const LLSD& context, con
     {
         response->result(simplePost(input));
     }
-    catch (const NotImplemented&)
+    catch (NotImplemented&)
     {
         response->methodNotAllowed();
     }
@@ -168,7 +168,7 @@ void LLHTTPNode::del(LLHTTPNode::ResponsePtr response, const LLSD& context) cons
     {
     response->result(simpleDel(context));
     }
-    catch (const NotImplemented&)
+    catch (NotImplemented&)
     {
     response->methodNotAllowed();
     }
@@ -271,7 +271,7 @@ const LLHTTPNode* LLHTTPNode::traverse(
 
 
 
-void LLHTTPNode::addNode(const std::string& path, LLHTTPNode* nodeToAdd)
+bool LLHTTPNode::addNode(const std::string& path, LLHTTPNode* nodeToAdd)
 {
     typedef boost::tokenizer< boost::char_separator<char> > tokenizer;
     boost::char_separator<char> sep("/", "", boost::drop_empty_tokens);
@@ -291,7 +291,7 @@ void LLHTTPNode::addNode(const std::string& path, LLHTTPNode* nodeToAdd)
     {
         LL_WARNS() << "LLHTTPNode::addNode: already a node that handles "
             << path << LL_ENDL;
-        return;
+        return false;
     }
 
     while (true)
@@ -334,6 +334,7 @@ void LLHTTPNode::addNode(const std::string& path, LLHTTPNode* nodeToAdd)
         if (lastOne) break;
         node = nextNode;
     }
+    return true;
 }
 
 static void append_node_paths(LLSD& result,
@@ -392,6 +393,10 @@ const LLHTTPNode* LLHTTPNode::findNode(const std::string& name) const
     return impl.findNamedChild(name);
 }
 
+LLHTTPNode::Response::~Response()
+{
+}
+
 void LLHTTPNode::Response::statusUnknownError(S32 code)
 {
     status(code, "Unknown Error");
@@ -443,6 +448,8 @@ namespace
     }
 }
 
+LLHTTPRegistrar::NodeFactory::~NodeFactory() { }
+
 void LLHTTPRegistrar::registerFactory(
     const std::string& path, NodeFactory& factory)
 {
@@ -460,13 +467,21 @@ void LLHTTPRegistrar::buildAllServices(LLHTTPNode& root)
         LL_DEBUGS("AppInit") << "LLHTTPRegistrar::buildAllServices adding node for path "
             << i->first << LL_ENDL;
 
-        root.addNode(i->first, i->second->build());
+        LLHTTPNode* node = i->second->build();
+        if (!root.addNode(i->first, node))
+        {
+            delete node;
+        }
     }
 }
 
 LLPointer<LLSimpleResponse> LLSimpleResponse::create()
 {
     return new LLSimpleResponse();
+}
+
+LLSimpleResponse::~LLSimpleResponse()
+{
 }
 
 void LLSimpleResponse::result(const LLSD& result)

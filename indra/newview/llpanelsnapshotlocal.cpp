@@ -40,25 +40,26 @@
 /**
  * The panel provides UI for saving snapshot to a local folder.
  */
-class LLPanelSnapshotLocal
+class LLPanelSnapshotLocal final
 :   public LLPanelSnapshot
 {
     LOG_CLASS(LLPanelSnapshotLocal);
 
 public:
+    AL_VIEW_TYPE(LLPanelSnapshotLocal, LLPanelSnapshot);
     LLPanelSnapshotLocal();
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& key);
+    bool postBuild() override;
+    void onOpen(const LLSD& key) override;
 
 private:
-    /*virtual*/ std::string getWidthSpinnerName() const     { return "local_snapshot_width"; }
-    /*virtual*/ std::string getHeightSpinnerName() const    { return "local_snapshot_height"; }
-    /*virtual*/ std::string getAspectRatioCBName() const    { return "local_keep_aspect_check"; }
-    /*virtual*/ std::string getImageSizeComboName() const   { return "local_size_combo"; }
-    /*virtual*/ std::string getImageSizePanelName() const   { return "local_image_size_lp"; }
-    /*virtual*/ LLSnapshotModel::ESnapshotFormat getImageFormat() const;
-    /*virtual*/ LLSnapshotModel::ESnapshotType getSnapshotType();
-    /*virtual*/ void updateControls(const LLSD& info);
+    std::string getWidthSpinnerName() const  override  { return "local_snapshot_width"; }
+    std::string getHeightSpinnerName() const override  { return "local_snapshot_height"; }
+    std::string getAspectRatioCBName() const override  { return "local_keep_aspect_check"; }
+    std::string getImageSizeComboName() const override { return "local_size_combo"; }
+    std::string getImageSizePanelName() const override { return "local_image_size_lp"; }
+    LLSnapshotModel::ESnapshotFormat getImageFormat() const override;
+    LLSnapshotModel::ESnapshotType getSnapshotType() override;
+    void updateControls(const LLSD& info) override;
 
     S32 mLocalFormat;
 
@@ -79,7 +80,7 @@ LLPanelSnapshotLocal::LLPanelSnapshotLocal()
 }
 
 // virtual
-BOOL LLPanelSnapshotLocal::postBuild()
+bool LLPanelSnapshotLocal::postBuild()
 {
     getChild<LLUICtrl>("image_quality_slider")->setCommitCallback(boost::bind(&LLPanelSnapshotLocal::onQualitySliderCommit, this, _1));
     getChild<LLUICtrl>("local_format_combo")->setCommitCallback(boost::bind(&LLPanelSnapshotLocal::onFormatComboCommit, this, _1));
@@ -121,6 +122,14 @@ LLSnapshotModel::ESnapshotFormat LLPanelSnapshotLocal::getImageFormat() const
     {
         fmt = LLSnapshotModel::SNAPSHOT_FORMAT_WEBP;
     }
+    else if (id == "AVIF")
+    {
+        fmt = LLSnapshotModel::SNAPSHOT_FORMAT_AVIF;
+    }
+    else if (id == "AVIF_LOSSLESS")
+    {
+        fmt = LLSnapshotModel::SNAPSHOT_FORMAT_AVIF_LOSSLESS;
+    }
 
     return fmt;
 }
@@ -132,7 +141,7 @@ void LLPanelSnapshotLocal::updateControls(const LLSD& info)
         (LLSnapshotModel::ESnapshotFormat) gSavedSettings.getS32("SnapshotFormat");
     getChild<LLComboBox>("local_format_combo")->selectNthItem((S32) fmt);
 
-    const bool show_quality_ctrls = (fmt == LLSnapshotModel::SNAPSHOT_FORMAT_JPEG);
+    const bool show_quality_ctrls = (fmt == LLSnapshotModel::SNAPSHOT_FORMAT_JPEG || fmt == LLSnapshotModel::SNAPSHOT_FORMAT_AVIF);
     getChild<LLUICtrl>("image_quality_slider")->setVisible(show_quality_ctrls);
     getChild<LLUICtrl>("image_quality_level")->setVisible(show_quality_ctrls);
 

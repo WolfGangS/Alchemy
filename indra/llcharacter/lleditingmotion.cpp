@@ -67,6 +67,14 @@ LLEditingMotion::LLEditingMotion( const LLUUID &id) : LLMotion(id)
 
 
 //-----------------------------------------------------------------------------
+// ~LLEditingMotion()
+// Class Destructor
+//-----------------------------------------------------------------------------
+LLEditingMotion::~LLEditingMotion()
+{
+}
+
+//-----------------------------------------------------------------------------
 // LLEditingMotion::onInitialize(LLCharacter *character)
 //-----------------------------------------------------------------------------
 LLMotion::LLMotionInitStatus LLEditingMotion::onInitialize(LLCharacter *character)
@@ -133,7 +141,7 @@ LLMotion::LLMotionInitStatus LLEditingMotion::onInitialize(LLCharacter *characte
 //-----------------------------------------------------------------------------
 // LLEditingMotion::onActivate()
 //-----------------------------------------------------------------------------
-BOOL LLEditingMotion::onActivate()
+bool LLEditingMotion::onActivate()
 {
     // propagate joint positions to kinematic chain
     // SL-315
@@ -147,25 +155,25 @@ BOOL LLEditingMotion::onActivate()
     mShoulderJoint.setRotation( mShoulderState->getJoint()->getRotation() );
     mElbowJoint.setRotation(    mElbowState->getJoint()->getRotation() );
 
-    return TRUE;
+    return true;
 }
 
 //-----------------------------------------------------------------------------
 // LLEditingMotion::onUpdate()
 //-----------------------------------------------------------------------------
-BOOL LLEditingMotion::onUpdate(F32 time, U8* joint_mask)
+bool LLEditingMotion::onUpdate(F64 time, U8* joint_mask)
 {
-    LL_PROFILE_ZONE_SCOPED;
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
     LLVector3 focus_pt;
-    LLVector3* pointAtPt = (LLVector3*)mCharacter->getAnimationData("PointAtPoint");
+    LLVector3* pointAtPt = (LLVector3*)mCharacter->getAnimationData(LLCharacter::ANIM_CHANNEL_POINT_AT_POINT);
 
 
-    BOOL result = TRUE;
+    bool result = true;
 
     if (!pointAtPt)
     {
         focus_pt = mLastSelectPt;
-        result = FALSE;
+        result = false;
     }
     else
     {
@@ -239,8 +247,7 @@ BOOL LLEditingMotion::onUpdate(F32 time, U8* joint_mask)
         mWristState->setRotation(LLQuaternion::DEFAULT);
     }
 
-    mCharacter->setAnimationData("Hand Pose", &sHandPose);
-    mCharacter->setAnimationData("Hand Pose Priority", &sHandPosePriority);
+    mCharacter->requestHandPose(sHandPose, sHandPosePriority);
     return result;
 }
 

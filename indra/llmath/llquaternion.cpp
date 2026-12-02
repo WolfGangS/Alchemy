@@ -30,7 +30,6 @@
 
 #include "llquaternion.h"
 
-//#include "vmath.h"
 #include "v3math.h"
 #include "v3dmath.h"
 #include "v4math.h"
@@ -38,9 +37,8 @@
 #include "m3math.h"
 #include "llquantize.h"
 
-// WARNING: Don't use this for global const definitions!  using this
-// at the top of a *.cpp file might not give you what you think.
-const LLQuaternion LLQuaternion::DEFAULT;
+// LLQuaternion::DEFAULT is now inline constexpr in llquaternion.h so it can be
+// used as a compile-time constant.
 
 // Constructors
 
@@ -58,10 +56,10 @@ LLQuaternion::LLQuaternion(const LLMatrix3 &mat)
 
 LLQuaternion::LLQuaternion(F32 angle, const LLVector4 &vec)
 {
-    F32 mag = sqrtf(vec.mV[VX] * vec.mV[VX] + vec.mV[VY] * vec.mV[VY] + vec.mV[VZ] * vec.mV[VZ]);
+    F32 mag = vec.length();
     if (mag > FP_MAG_THRESHOLD)
     {
-        angle *= 0.5f;
+        angle *= 0.5;
         F32 c = cosf(angle);
         F32 s = sinf(angle) / mag;
         mQ[VX] = vec.mV[VX] * s;
@@ -77,10 +75,10 @@ LLQuaternion::LLQuaternion(F32 angle, const LLVector4 &vec)
 
 LLQuaternion::LLQuaternion(F32 angle, const LLVector3 &vec)
 {
-    F32 mag = sqrtf(vec.mV[VX] * vec.mV[VX] + vec.mV[VY] * vec.mV[VY] + vec.mV[VZ] * vec.mV[VZ]);
+    F32 mag = vec.length();
     if (mag > FP_MAG_THRESHOLD)
     {
-        angle *= 0.5f;
+        angle *= 0.5;
         F32 c = cosf(angle);
         F32 s = sinf(angle) / mag;
         mQ[VX] = vec.mV[VX] * s;
@@ -150,7 +148,7 @@ const LLQuaternion& LLQuaternion::setAngleAxis(F32 angle, F32 x, F32 y, F32 z)
     F32 mag = sqrtf(x * x + y * y + z * z);
     if (mag > FP_MAG_THRESHOLD)
     {
-        angle *= 0.5f;
+        angle *= 0.5;
         F32 c = cosf(angle);
         F32 s = sinf(angle) / mag;
         mQ[VX] = x * s;
@@ -170,7 +168,7 @@ const LLQuaternion& LLQuaternion::setAngleAxis(F32 angle, const LLVector3 &vec)
     F32 mag = sqrtf(vec.mV[VX] * vec.mV[VX] + vec.mV[VY] * vec.mV[VY] + vec.mV[VZ] * vec.mV[VZ]);
     if (mag > FP_MAG_THRESHOLD)
     {
-        angle *= 0.5f;
+        angle *= 0.5;
         F32 c = cosf(angle);
         F32 s = sinf(angle) / mag;
         mQ[VX] = vec.mV[VX] * s;
@@ -190,7 +188,7 @@ const LLQuaternion& LLQuaternion::setAngleAxis(F32 angle, const LLVector4 &vec)
     F32 mag = sqrtf(vec.mV[VX] * vec.mV[VX] + vec.mV[VY] * vec.mV[VY] + vec.mV[VZ] * vec.mV[VZ]);
     if (mag > FP_MAG_THRESHOLD)
     {
-        angle *= 0.5f;
+        angle *= 0.5;
         F32 c = cosf(angle);
         F32 s = sinf(angle) / mag;
         mQ[VX] = vec.mV[VX] * s;
@@ -237,7 +235,7 @@ const LLQuaternion& LLQuaternion::setQuat(F32 angle, F32 x, F32 y, F32 z)
     F32 mag = sqrtf(x * x + y * y + z * z);
     if (mag > FP_MAG_THRESHOLD)
     {
-        angle *= 0.5f;
+        angle *= 0.5;
         F32 c = cosf(angle);
         F32 s = sinf(angle) / mag;
         mQ[VX] = x * s;
@@ -258,7 +256,7 @@ const LLQuaternion& LLQuaternion::setQuat(F32 angle, const LLVector3 &vec)
     F32 mag = sqrtf(vec.mV[VX] * vec.mV[VX] + vec.mV[VY] * vec.mV[VY] + vec.mV[VZ] * vec.mV[VZ]);
     if (mag > FP_MAG_THRESHOLD)
     {
-        angle *= 0.5f;
+        angle *= 0.5;
         F32 c = cosf(angle);
         F32 s = sinf(angle) / mag;
         mQ[VX] = vec.mV[VX] * s;
@@ -278,7 +276,7 @@ const LLQuaternion& LLQuaternion::setQuat(F32 angle, const LLVector4 &vec)
     F32 mag = sqrtf(vec.mV[VX] * vec.mV[VX] + vec.mV[VY] * vec.mV[VY] + vec.mV[VZ] * vec.mV[VZ]);
     if (mag > FP_MAG_THRESHOLD)
     {
-        angle *= 0.5f;
+        angle *= 0.5;
         F32 c = cosf(angle);
         F32 s = sinf(angle) / mag;
         mQ[VX] = vec.mV[VX] * s;
@@ -308,6 +306,11 @@ const LLQuaternion& LLQuaternion::setQuat(F32 roll, F32 pitch, F32 yaw)
     mQ[VX] = sinX * cosY * cosZ + cosX * sinY * sinZ;
     mQ[VY] = cosX * sinY * cosZ - sinX * cosY * sinZ;
     mQ[VZ] = cosX * cosY * sinZ + sinX * sinY * cosZ;
+    // The Euler-to-quat formula is unit in exact arithmetic, but every sin/cos
+    // and multiply introduces float error. Every sibling setQuat / set
+    // overload normalizes; do the same here so chained rotations don't
+    // accumulate drift.
+    normalize();
     return (*this);
 }
 
@@ -455,7 +458,10 @@ void LLQuaternion::shortestArc(const LLVector3 &a, const LLVector3 &b)
     F32 ab = a * b; // dotproduct
     LLVector3 c = a % b; // crossproduct
     F32 cc = c * c; // squared length of the crossproduct
-    if (ab * ab + cc) // test if the arguments have sufficient magnitude
+    // ab*ab + cc = |a|^2 * |b|^2, so this checks that both inputs have nonzero
+    // length. The previous truthiness-of-float test was equivalent on IEEE but
+    // hard to read.
+    if (ab * ab + cc > 0.f) // test if the arguments have sufficient magnitude
     {
         if (cc > 0.0f) // test if the arguments are (anti)parallel
         {
@@ -532,18 +538,6 @@ std::ostream& operator<<(std::ostream &s, const LLQuaternion &a)
 
 
 // Does NOT renormalize the result
-LLQuaternion    operator*(const LLQuaternion &a, const LLQuaternion &b)
-{
-//  LLQuaternion::mMultCount++;
-
-    LLQuaternion q(
-        b.mQ[3] * a.mQ[0] + b.mQ[0] * a.mQ[3] + b.mQ[1] * a.mQ[2] - b.mQ[2] * a.mQ[1],
-        b.mQ[3] * a.mQ[1] + b.mQ[1] * a.mQ[3] + b.mQ[2] * a.mQ[0] - b.mQ[0] * a.mQ[2],
-        b.mQ[3] * a.mQ[2] + b.mQ[2] * a.mQ[3] + b.mQ[0] * a.mQ[1] - b.mQ[1] * a.mQ[0],
-        b.mQ[3] * a.mQ[3] - b.mQ[0] * a.mQ[0] - b.mQ[1] * a.mQ[1] - b.mQ[2] * a.mQ[2]
-    );
-    return q;
-}
 
 /*
 LLMatrix4   operator*(const LLMatrix4 &m, const LLQuaternion &q)
@@ -597,13 +591,6 @@ LLVector3d      operator*(const LLVector3d &a, const LLQuaternion &rot)
     return LLVector3d(nx, ny, nz);
 }
 
-F32 dot(const LLQuaternion &a, const LLQuaternion &b)
-{
-    return a.mQ[VX] * b.mQ[VX] +
-           a.mQ[VY] * b.mQ[VY] +
-           a.mQ[VZ] * b.mQ[VZ] +
-           a.mQ[VW] * b.mQ[VW];
-}
 
 // DEMO HACK: This lerp is probably inocrrect now due intermediate normalization
 // it should look more like the lerp below
@@ -621,11 +608,16 @@ LLQuaternion lerp(F32 t, const LLQuaternion &p, const LLQuaternion &q)
 // lerp from identity to q
 LLQuaternion lerp(F32 t, const LLQuaternion &q)
 {
+    // lerp from identity (0,0,0,1) to q:
+    //   r = (1-t)*identity + t*q
+    //   r.W = (1-t)*1 + t*q.W = 1 + t*(q.W - 1)
+    // The previous version used q.mQ[VZ] in the W computation, which was a
+    // typo (VZ instead of VW). Then normalize cleans up any non-unit result.
     LLQuaternion r;
     r.mQ[VX] = t * q.mQ[VX];
     r.mQ[VY] = t * q.mQ[VY];
     r.mQ[VZ] = t * q.mQ[VZ];
-    r.mQ[VW] = t * (q.mQ[VZ] - 1.f) + 1.f;
+    r.mQ[VW] = t * (q.mQ[VW] - 1.f) + 1.f;
     r.normalize();
     return r;
 }
@@ -653,14 +645,14 @@ LLQuaternion slerp( F32 u, const LLQuaternion &a, const LLQuaternion &b )
     F32 cos_t = a.mQ[0]*b.mQ[0] + a.mQ[1]*b.mQ[1] + a.mQ[2]*b.mQ[2] + a.mQ[3]*b.mQ[3];
 
     // if b is on opposite hemisphere from a, use -a instead
-    int bflip;
+    bool bflip;
     if (cos_t < 0.0f)
     {
         cos_t = -cos_t;
-        bflip = TRUE;
+        bflip = true;
     }
     else
-        bflip = FALSE;
+        bflip = false;
 
     // if B is (within precision limits) the same as A,
     // just linear interpolate between A and B.
@@ -720,17 +712,25 @@ LLQuaternion nlerp(F32 t, const LLQuaternion &q)
 // slerp from identity quaternion to another quaternion
 LLQuaternion slerp(F32 t, const LLQuaternion &q)
 {
-    F32 c = q.mQ[VW];
-    if (1.0f == t  ||  1.0f == c)
+    const F32 c = q.mQ[VW];
+
+    // Trivial cases:
+    //   t == 1: result is q.
+    //   c near +1: q is essentially identity, the rotation is zero.
+    //   c near -1: q is essentially -identity (same rotation as identity), and
+    //   the previous implementation divided by sqrt(1 - c*c) which is zero
+    //   here, returning NaN. The same is true for any c slightly outside
+    //   [-1, 1] from a non-unit input -- sqrt of a negative is NaN.
+    constexpr F32 SLERP_EPS = 0.00001f;
+    if (1.0f == t || c >= 1.0f - SLERP_EPS || c <= -1.0f + SLERP_EPS)
     {
-        // the trivial cases
         return q;
     }
 
     LLQuaternion r;
-    F32 s, angle, stq, stp;
+    F32 angle, stq, stp;
 
-    s = (F32) sqrt(1.f - c*c);
+    const F32 s = sqrtf(1.f - c * c);
 
     if (c < 0.0f)
     {
@@ -739,15 +739,15 @@ LLQuaternion slerp(F32 t, const LLQuaternion &q)
         // p or q to reduce unecessary spins
         // A equivalent way to do it is to convert acos(c) as if it had
         // been negative, and to negate stp
-        angle   = (F32) acos(-c);
-        stp     = -(F32) sin(angle * (1.f - t));
-        stq     = (F32) sin(angle * t);
+        angle   = acosf(-c);
+        stp     = -sinf(angle * (1.f - t));
+        stq     = sinf(angle * t);
     }
     else
     {
-        angle   = (F32) acos(c);
-        stp     = (F32) sin(angle * (1.f - t));
-        stq     = (F32) sin(angle * t);
+        angle   = acosf(c);
+        stp     = sinf(angle * (1.f - t));
+        stq     = sinf(angle * t);
     }
 
     r.mQ[VX] = (q.mQ[VX] * stq) / s;
@@ -888,8 +888,8 @@ void LLQuaternion::getAzimuthAndAltitude(F32 &azimuthRadians, F32 &altitudeRadia
 // quaternion does not need to be normalized
 void LLQuaternion::getEulerAngles(F32 *roll, F32 *pitch, F32 *yaw) const
 {
-    F32 sx = 2.f * (mQ[VX] * mQ[VW] - mQ[VY] * mQ[VZ]); // sine of the roll
-    F32 sy = 2.f * (mQ[VY] * mQ[VW] + mQ[VX] * mQ[VZ]); // sine of the pitch
+    F32 sx = 2 * (mQ[VX] * mQ[VW] - mQ[VY] * mQ[VZ]); // sine of the roll
+    F32 sy = 2 * (mQ[VY] * mQ[VW] + mQ[VX] * mQ[VZ]); // sine of the pitch
     F32 ys = mQ[VW] * mQ[VW] - mQ[VY] * mQ[VY]; // intermediate cosine 1
     F32 xz = mQ[VX] * mQ[VX] - mQ[VZ] * mQ[VZ]; // intermediate cosine 2
     F32 cx = ys - xz; // cosine of the roll
@@ -902,17 +902,17 @@ void LLQuaternion::getEulerAngles(F32 *roll, F32 *pitch, F32 *yaw) const
     }
     else // gimbal lock
     {
-        if (sy > 0.0f)
+        if (sy > 0)
         {
             *pitch = F_PI_BY_TWO;
-            *yaw = 2.f * atan2f(mQ[VZ] + mQ[VX], mQ[VW] + mQ[VY]);
+            *yaw = 2 * atan2f(mQ[VZ] + mQ[VX], mQ[VW] + mQ[VY]);
         }
         else
         {
             *pitch = -F_PI_BY_TWO;
-            *yaw = 2.f * atan2f(mQ[VZ] - mQ[VX], mQ[VW] - mQ[VY]);
+            *yaw = 2 * atan2f(mQ[VZ] - mQ[VX], mQ[VW] - mQ[VY]);
         }
-        *roll = 0.0f;
+        *roll = 0;
     }
 }
 
@@ -930,7 +930,7 @@ LLVector3 LLQuaternion::packToVector3() const
         y /= mag;
         z /= mag; // no need to normalize w, it's not used
     }
-    if( mQ[VW] >= 0.0f)
+    if( mQ[VW] >= 0 )
     {
         return LLVector3( x, y , z );
     }
@@ -946,8 +946,8 @@ void LLQuaternion::unpackFromVector3( const LLVector3& vec )
     mQ[VX] = vec.mV[VX];
     mQ[VY] = vec.mV[VY];
     mQ[VZ] = vec.mV[VZ];
-    F32 t = 1.0f - vec.magVecSquared();
-    if( t > 0.0f)
+    F32 t = 1.f - vec.magVecSquared();
+    if( t > 0 )
     {
         mQ[VW] = sqrt( t );
     }
@@ -955,15 +955,15 @@ void LLQuaternion::unpackFromVector3( const LLVector3& vec )
     {
         // Need this to avoid trying to find the square root of a negative number due
         // to floating point error.
-        mQ[VW] = 0.0f;
+        mQ[VW] = 0;
     }
 }
 
-BOOL LLQuaternion::parseQuat(const std::string& buf, LLQuaternion* value)
+bool LLQuaternion::parseQuat(const std::string& buf, LLQuaternion* value)
 {
     if( buf.empty() || value == NULL)
     {
-        return FALSE;
+        return false;
     }
 
     LLQuaternion quat;
@@ -971,10 +971,10 @@ BOOL LLQuaternion::parseQuat(const std::string& buf, LLQuaternion* value)
     if( 4 == count )
     {
         value->set( quat );
-        return TRUE;
+        return true;
     }
 
-    return FALSE;
+    return false;
 }
 
 

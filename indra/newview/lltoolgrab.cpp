@@ -65,10 +65,10 @@
 const S32 SLOP_DIST_SQ = 4;
 
 // Override modifier key behavior with these buttons
-BOOL gGrabBtnVertical = FALSE;
-BOOL gGrabBtnSpin = FALSE;
+bool gGrabBtnVertical = false;
+bool gGrabBtnSpin = false;
 LLTool* gGrabTransientTool = NULL;
-extern BOOL gDebugClicks;
+extern bool gDebugClicks;
 
 //
 // Methods
@@ -76,20 +76,20 @@ extern BOOL gDebugClicks;
 LLToolGrabBase::LLToolGrabBase( LLToolComposite* composite )
 :   LLTool( std::string("Grab"), composite ),
     mMode( GRAB_INACTIVE ),
-    mVerticalDragging( FALSE ),
-    mHitLand(FALSE),
+    mVerticalDragging( false ),
+    mHitLand(false),
     mLastMouseX(0),
     mLastMouseY(0),
     mAccumDeltaX(0),
     mAccumDeltaY(0),
-    mHasMoved( FALSE ),
-    mOutsideSlop(FALSE),
-    mDeselectedThisClick(FALSE),
+    mHasMoved( false ),
+    mOutsideSlop(false),
+    mDeselectedThisClick(false),
     mLastFace(0),
-    mSpinGrabbing( FALSE ),
+    mSpinGrabbing( false ),
     mSpinRotation(),
-    mClickedInMouselook( FALSE ),
-    mHideBuildHighlight(FALSE)
+    mClickedInMouselook( false ),
+    mHideBuildHighlight(false)
 { }
 
 LLToolGrabBase::~LLToolGrabBase()
@@ -106,19 +106,19 @@ void LLToolGrabBase::handleSelect()
         // in case we start from tools floater, we count any selection as valid
         mValidSelection = gFloaterTools->getVisible();
     }
-    gGrabBtnVertical = FALSE;
-    gGrabBtnSpin = FALSE;
+    gGrabBtnVertical = false;
+    gGrabBtnSpin = false;
 }
 
 void LLToolGrabBase::handleDeselect()
 {
     if( hasMouseCapture() )
     {
-        setMouseCapture( FALSE );
+        setMouseCapture( false );
     }
 
     // Make sure that temporary(invalid) selection won't pass anywhere except pie tool.
-    MASK override_mask = gKeyboard ? gKeyboard->currentMask(TRUE) : 0;
+    MASK override_mask = gKeyboard ? gKeyboard->currentMask(true) : 0;
     if (!mValidSelection && (override_mask != MASK_NONE || (gFloaterTools && gFloaterTools->getVisible())))
     {
         LLMenuGL::sMenuContainer->hideMenus();
@@ -127,17 +127,17 @@ void LLToolGrabBase::handleDeselect()
 
 }
 
-BOOL LLToolGrabBase::handleDoubleClick(S32 x, S32 y, MASK mask)
+bool LLToolGrabBase::handleDoubleClick(S32 x, S32 y, MASK mask)
 {
     if (gDebugClicks)
     {
         LL_INFOS() << "LLToolGrab handleDoubleClick (becoming mouseDown)" << LL_ENDL;
     }
 
-    return FALSE;
+    return false;
 }
 
-BOOL LLToolGrabBase::handleMouseDown(S32 x, S32 y, MASK mask)
+bool LLToolGrabBase::handleMouseDown(S32 x, S32 y, MASK mask)
 {
     if (gDebugClicks)
     {
@@ -150,7 +150,7 @@ BOOL LLToolGrabBase::handleMouseDown(S32 x, S32 y, MASK mask)
     if (!gAgent.leftButtonGrabbed() || ((mask & DEFAULT_GRAB_MASK) != 0 && !gAgentCamera.cameraMouselook()))
     {
         // can grab transparent objects (how touch event propagates, scripters rely on this)
-        gViewerWindow->pickAsync(x, y, mask, pickCallback, /*BOOL pick_transparent*/ TRUE);
+        gViewerWindow->pickAsync(x, y, mask, pickCallback, /*bool pick_transparent*/ true);
     }
     mClickedInMouselook = gAgentCamera.cameraMouselook();
 
@@ -166,7 +166,7 @@ BOOL LLToolGrabBase::handleMouseDown(S32 x, S32 y, MASK mask)
         // Todo: LLToolGrabBase probably shouldn't consume the event if there is nothing
         // to grab in Mouselook, it intercepts handling in scanMouse
     }
-    return TRUE;
+    return true;
 }
 
 void LLToolGrabBase::pickCallback(const LLPickInfo& pick_info)
@@ -174,16 +174,16 @@ void LLToolGrabBase::pickCallback(const LLPickInfo& pick_info)
     LLToolGrab::getInstance()->mGrabPick = pick_info;
     LLViewerObject  *objectp = pick_info.getObject();
 
-    BOOL extend_select = (pick_info.mKeyMask & MASK_SHIFT);
+    bool extend_select = (pick_info.mKeyMask & MASK_SHIFT);
 
     if (!extend_select && !LLSelectMgr::getInstance()->getSelection()->isEmpty())
     {
         LLSelectMgr::getInstance()->deselectAll();
-        LLToolGrab::getInstance()->mDeselectedThisClick = TRUE;
+        LLToolGrab::getInstance()->mDeselectedThisClick = true;
     }
     else
     {
-        LLToolGrab::getInstance()->mDeselectedThisClick = FALSE;
+        LLToolGrab::getInstance()->mDeselectedThisClick = false;
     }
 
     // if not over object, do nothing
@@ -193,7 +193,7 @@ void LLToolGrabBase::pickCallback(const LLPickInfo& pick_info)
     if ( (!objectp) || ((RlvActions::isRlvEnabled()) && (!RlvActions::canTouch(objectp, pick_info.mObjectOffset))) )
 // [/RLVa:KB]
     {
-        LLToolGrab::getInstance()->setMouseCapture(TRUE);
+        LLToolGrab::getInstance()->setMouseCapture(true);
         LLToolGrab::getInstance()->mMode = GRAB_NOOBJECT;
         LLToolGrab::getInstance()->mGrabPick.mObjectID.setNull();
     }
@@ -203,7 +203,7 @@ void LLToolGrabBase::pickCallback(const LLPickInfo& pick_info)
     }
 }
 
-BOOL LLToolGrabBase::handleObjectHit(const LLPickInfo& info)
+bool LLToolGrabBase::handleObjectHit(const LLPickInfo& info)
 {
     mGrabPick = info;
     LLViewerObject* objectp = mGrabPick.getObject();
@@ -215,8 +215,8 @@ BOOL LLToolGrabBase::handleObjectHit(const LLPickInfo& info)
 
     if (NULL == objectp) // unexpected
     {
-        LL_WARNS() << "objectp was NULL; returning FALSE" << LL_ENDL;
-        return FALSE;
+        LL_WARNS() << "objectp was NULL; returning false" << LL_ENDL;
+        return false;
     }
 
     if (objectp->isAvatar())
@@ -226,16 +226,16 @@ BOOL LLToolGrabBase::handleObjectHit(const LLPickInfo& info)
             gBasicToolset->selectTool( gGrabTransientTool );
             gGrabTransientTool = NULL;
         }
-        return TRUE;
+        return true;
     }
 
-    setMouseCapture( TRUE );
+    setMouseCapture( true );
 
     // Grabs always start from the root
     // objectp = (LLViewerObject *)objectp->getRoot();
 
     LLViewerObject* parent = objectp->getRootEdit();
-    BOOL script_touch = (objectp->flagHandleTouch()) || (parent && parent->flagHandleTouch());
+    bool script_touch = (objectp->flagHandleTouch()) || (parent && parent->flagHandleTouch());
 
     // Clicks on scripted or physical objects are temporary grabs, so
     // not "Build mode"
@@ -298,8 +298,8 @@ BOOL LLToolGrabBase::handleObjectHit(const LLPickInfo& info)
     mLastMouseY = gViewerWindow->getCurrentMouseY();
     mAccumDeltaX = 0;
     mAccumDeltaY = 0;
-    mHasMoved = FALSE;
-    mOutsideSlop = FALSE;
+    mHasMoved = false;
+    mOutsideSlop = false;
 
     mVerticalDragging = (info.mKeyMask == MASK_VERTICAL) || gGrabBtnVertical;
 
@@ -332,18 +332,19 @@ BOOL LLToolGrabBase::handleObjectHit(const LLPickInfo& info)
         gGrabTransientTool = NULL;
     }
 
-    return TRUE;
+    return true;
 }
 
 
 void LLToolGrabBase::startSpin()
 {
     LLViewerObject* objectp = mGrabPick.getObject();
-    if (!objectp)
+    if (!objectp || objectp->isLocalOnly())
     {
+        // Client-only local previews have no sim object to spin.
         return;
     }
-    mSpinGrabbing = TRUE;
+    mSpinGrabbing = true;
 
     // Was saveSelectedObjectTransform()
     LLViewerObject *root = (LLViewerObject *)objectp->getRoot();
@@ -362,10 +363,10 @@ void LLToolGrabBase::startSpin()
 
 void LLToolGrabBase::stopSpin()
 {
-    mSpinGrabbing = FALSE;
+    mSpinGrabbing = false;
 
     LLViewerObject* objectp = mGrabPick.getObject();
-    if (!objectp)
+    if (!objectp || objectp->isLocalOnly())
     {
         return;
     }
@@ -443,13 +444,13 @@ void LLToolGrabBase::startGrab()
 }
 
 
-BOOL LLToolGrabBase::handleHover(S32 x, S32 y, MASK mask)
+bool LLToolGrabBase::handleHover(S32 x, S32 y, MASK mask)
 {
     if (!gViewerWindow->getLeftMouseDown())
     {
         gViewerWindow->setCursor(UI_CURSOR_TOOLGRAB);
-        setMouseCapture(FALSE);
-        return TRUE;
+        setMouseCapture(false);
+        return true;
     }
 
 // [RLVa:KB] - Checked: RLVa-1.1.0
@@ -462,8 +463,8 @@ BOOL LLToolGrabBase::handleHover(S32 x, S32 y, MASK mask)
             gBasicToolset->selectTool(gGrabTransientTool);
             gGrabTransientTool = NULL;
         }
-        setMouseCapture(FALSE);
-        return TRUE;
+        setMouseCapture(false);
+        return true;
     }
 // [/RLVa:KB]
 
@@ -492,7 +493,7 @@ BOOL LLToolGrabBase::handleHover(S32 x, S32 y, MASK mask)
     mLastMouseX = x;
     mLastMouseY = y;
 
-    return TRUE;
+    return true;
 }
 
 const F32 GRAB_SENSITIVITY_X = 0.0075f;
@@ -509,7 +510,7 @@ void LLToolGrabBase::handleHoverActive(S32 x, S32 y, MASK mask)
     if (objectp->isDead())
     {
         // Bail out of drag because object has been killed
-        setMouseCapture(FALSE);
+        setMouseCapture(false);
         return;
     }
 
@@ -521,12 +522,12 @@ void LLToolGrabBase::handleHoverActive(S32 x, S32 y, MASK mask)
     if ((mask == MASK_VERTICAL)
         || (gGrabBtnVertical && (mask != MASK_SPIN)))
     {
-        vertical_dragging = TRUE;
+        vertical_dragging = true;
     }
     else if ((mask == MASK_SPIN)
             || (gGrabBtnSpin && (mask != MASK_VERTICAL)))
     {
-        spin_grabbing = TRUE;
+        spin_grabbing = true;
     }
 
     //--------------------------------------------------
@@ -574,11 +575,11 @@ void LLToolGrabBase::handleHoverActive(S32 x, S32 y, MASK mask)
         S32 dist_sq = mAccumDeltaX * mAccumDeltaX + mAccumDeltaY * mAccumDeltaY;
         if (dist_sq > SLOP_DIST_SQ)
         {
-            mOutsideSlop = TRUE;
+            mOutsideSlop = true;
         }
 
         // mouse has moved outside center
-        mHasMoved = TRUE;
+        mHasMoved = true;
 
         if (mSpinGrabbing)
         {
@@ -598,16 +599,22 @@ void LLToolGrabBase::handleHoverActive(S32 x, S32 y, MASK mask)
             mSpinRotation = mSpinRotation * rotation_around_vertical;
             mSpinRotation = mSpinRotation * rotation_around_left;
 
-            // TODO: Throttle these
-            LLMessageSystem *msg = gMessageSystem;
-            msg->newMessageFast(_PREHASH_ObjectSpinUpdate);
-            msg->nextBlockFast(_PREHASH_AgentData);
-            msg->addUUIDFast(_PREHASH_AgentID, gAgent.getID() );
-            msg->addUUIDFast(_PREHASH_SessionID, gAgent.getSessionID());
-            msg->nextBlockFast(_PREHASH_ObjectData);
-            msg->addUUIDFast(_PREHASH_ObjectID, objectp->getID() );
-            msg->addQuatFast(_PREHASH_Rotation, mSpinRotation );
-            msg->sendMessage( objectp->getRegion()->getHost() );
+            // Client-only local previews have no sim object to spin. The toggle
+            // above re-sets mSpinGrabbing from the mask every hover, so
+            // startSpin()'s early-out alone doesn't keep us out of this block.
+            if (!objectp->isLocalOnly())
+            {
+                // TODO: Throttle these
+                LLMessageSystem *msg = gMessageSystem;
+                msg->newMessageFast(_PREHASH_ObjectSpinUpdate);
+                msg->nextBlockFast(_PREHASH_AgentData);
+                msg->addUUIDFast(_PREHASH_AgentID, gAgent.getID() );
+                msg->addUUIDFast(_PREHASH_SessionID, gAgent.getSessionID());
+                msg->nextBlockFast(_PREHASH_ObjectData);
+                msg->addUUIDFast(_PREHASH_ObjectID, objectp->getID() );
+                msg->addQuatFast(_PREHASH_Rotation, mSpinRotation );
+                msg->sendMessage( objectp->getRegion()->getHost() );
+            }
         }
         else
         {
@@ -650,10 +657,10 @@ void LLToolGrabBase::handleHoverActive(S32 x, S32 y, MASK mask)
 
             /* Snap to grid disabled for grab tool - very confusing
             // Handle snapping to grid, but only when the tool is formally selected.
-            BOOL snap_on = gSavedSettings.getBOOL("SnapEnabled");
+            bool snap_on = gSavedSettings.getBOOL("SnapEnabled");
             if (snap_on && !gGrabTransientTool)
             {
-                F64 snap_size = ALControlCache::GridResolution;
+                F64 snap_size = gSavedSettings.getF32("GridResolution");
                 U8 snap_dimensions = (mVerticalDragging ? 3 : 2);
 
                 for (U8 i = 0; i < snap_dimensions; i++)
@@ -665,7 +672,7 @@ void LLToolGrabBase::handleHoverActive(S32 x, S32 y, MASK mask)
             */
 
             // Don't let object centers go underground.
-            F32 land_height = LLWorld::getInstance()->resolveLandHeightGlobal(grab_point_global);
+            F32 land_height = LLWorld::getInstance()->resolveLandHeightGlobal(grab_point_global, objectp->getRegion());
 
             if (grab_point_global.mdV[VZ] < land_height)
             {
@@ -673,9 +680,9 @@ void LLToolGrabBase::handleHoverActive(S32 x, S32 y, MASK mask)
             }
 
             // For safety, cap heights where objects can be dragged
-            if (grab_point_global.mdV[VZ] > LLWorld::getInstance()->getRegionMaxHeight())
+            if (grab_point_global.mdV[VZ] > MAX_OBJECT_Z)
             {
-                grab_point_global.mdV[VZ] = LLWorld::getInstance()->getRegionMaxHeight();
+                grab_point_global.mdV[VZ] = MAX_OBJECT_Z;
             }
 
             grab_point_global = LLWorld::getInstance()->clipToVisibleRegions(mDragStartPointGlobal, grab_point_global);
@@ -690,7 +697,7 @@ void LLToolGrabBase::handleHoverActive(S32 x, S32 y, MASK mask)
 
             const S32 ROTATE_H_MARGIN = gViewerWindow->getWorldViewWidthScaled() / 20;
             const F32 ROTATE_ANGLE_PER_SECOND = 30.f * DEG_TO_RAD;
-            const F32 rotate_angle = ROTATE_ANGLE_PER_SECOND / gFPSClamped;
+            const F32 rotate_angle = ROTATE_ANGLE_PER_SECOND * gFrameDTClamped;
             // ...build mode moves camera about focus point
             if (grab_center_gl.mX < ROTATE_H_MARGIN)
             {
@@ -715,8 +722,10 @@ void LLToolGrabBase::handleHoverActive(S32 x, S32 y, MASK mask)
                 }
             }
 
-            // Don't move above top of screen or below bottom
-            if ((grab_center_gl.mY < gViewerWindow->getWorldViewHeightScaled() - 6)
+            // Don't move above top of screen or below bottom; client-only local
+            // previews have no sim object to update.
+            if (!objectp->isLocalOnly()
+                && (grab_center_gl.mY < gViewerWindow->getWorldViewHeightScaled() - 6)
                 && (grab_center_gl.mY > 24))
             {
                 // Transmit update to simulator
@@ -763,7 +772,7 @@ void LLToolGrabBase::handleHoverActive(S32 x, S32 y, MASK mask)
                 // force focus to point in space where we were looking previously
                 // Example of use: follow cam scripts shouldn't affect you when movng objects arouns
                 gAgentCamera.setFocusGlobal(gAgentCamera.calcFocusPositionTargetGlobal(), LLUUID::null);
-                gAgentCamera.setFocusOnAvatar(FALSE, ANIMATE);
+                gAgentCamera.setFocusOnAvatar(false, ANIMATE);
             }
         }
         else
@@ -775,9 +784,7 @@ void LLToolGrabBase::handleHoverActive(S32 x, S32 y, MASK mask)
     // HACK to avoid assert: error checking system makes sure that the cursor is set during every handleHover.  This is actually a no-op since the cursor is hidden.
     gViewerWindow->setCursor(UI_CURSOR_ARROW);
 
-#ifdef SHOW_DEBUG
     LL_DEBUGS("UserInput") << "hover handled by LLToolGrab (active) [cursor hidden]" << LL_ENDL;
-#endif
 }
 
 
@@ -788,7 +795,7 @@ void LLToolGrabBase::handleHoverNonPhysical(S32 x, S32 y, MASK mask)
     if (objectp->isDead())
     {
         // Bail out of drag because object has been killed
-        setMouseCapture(FALSE);
+        setMouseCapture(false);
         return;
     }
 
@@ -806,7 +813,7 @@ void LLToolGrabBase::handleHoverNonPhysical(S32 x, S32 y, MASK mask)
 
     LLVector3 grab_pos_region(0,0,0);
 
-    const BOOL SUPPORT_LLDETECTED_GRAB = TRUE;
+    const bool SUPPORT_LLDETECTED_GRAB = true;
     if (SUPPORT_LLDETECTED_GRAB)
     {
         //--------------------------------------------------
@@ -814,13 +821,13 @@ void LLToolGrabBase::handleHoverNonPhysical(S32 x, S32 y, MASK mask)
         //--------------------------------------------------
         if (!(mask == MASK_VERTICAL) && !gGrabBtnVertical)
         {
-            mVerticalDragging = FALSE;
+            mVerticalDragging = false;
         }
 
         else if ((gGrabBtnVertical && (mask != MASK_SPIN))
                 || (mask == MASK_VERTICAL))
         {
-            mVerticalDragging = TRUE;
+            mVerticalDragging = true;
         }
 
         S32 dx = x - mLastMouseX;
@@ -834,11 +841,11 @@ void LLToolGrabBase::handleHoverNonPhysical(S32 x, S32 y, MASK mask)
             S32 dist_sq = mAccumDeltaX * mAccumDeltaX + mAccumDeltaY * mAccumDeltaY;
             if (dist_sq > SLOP_DIST_SQ)
             {
-                mOutsideSlop = TRUE;
+                mOutsideSlop = true;
             }
 
             // mouse has moved
-            mHasMoved = TRUE;
+            mHasMoved = true;
 
             //------------------------------------------------------
             // Handle grabbing
@@ -877,7 +884,7 @@ void LLToolGrabBase::handleHoverNonPhysical(S32 x, S32 y, MASK mask)
 
     // only send message if something has changed since last message
 
-    BOOL changed_since_last_update = FALSE;
+    bool changed_since_last_update = false;
 
     // test if touch data needs to be updated
     if ((pick.mObjectFace != mLastFace) ||
@@ -888,10 +895,10 @@ void LLToolGrabBase::handleHoverNonPhysical(S32 x, S32 y, MASK mask)
         (pick.mBinormal != mLastBinormal) ||
         (grab_pos_region != mLastGrabPos))
     {
-        changed_since_last_update = TRUE;
+        changed_since_last_update = true;
     }
 
-    if (changed_since_last_update)
+    if (changed_since_last_update && !objectp->isLocalOnly())
     {
         LLMessageSystem *msg = gMessageSystem;
         msg->newMessageFast(_PREHASH_ObjectGrabUpdate);
@@ -942,9 +949,7 @@ void LLToolGrabBase::handleHoverNonPhysical(S32 x, S32 y, MASK mask)
 void LLToolGrabBase::handleHoverInactive(S32 x, S32 y, MASK mask)
 {
     // JC - TODO - change cursor based on gGrabBtnVertical, gGrabBtnSpin
-#ifdef SHOW_DEBUG
     LL_DEBUGS("UserInput") << "hover handled by LLToolGrab (inactive-not over editable object)" << LL_ENDL;
-#endif
     gViewerWindow->setCursor(UI_CURSOR_TOOLGRAB);
 }
 
@@ -954,24 +959,20 @@ void LLToolGrabBase::handleHoverFailed(S32 x, S32 y, MASK mask)
     if( GRAB_NOOBJECT == mMode )
     {
         gViewerWindow->setCursor(UI_CURSOR_NO);
-#ifdef SHOW_DEBUG
         LL_DEBUGS("UserInput") << "hover handled by LLToolGrab (not on object)" << LL_ENDL;
-#endif
     }
     else
     {
         S32 dist_sq = (x-mGrabPick.mMousePt.mX) * (x-mGrabPick.mMousePt.mX) + (y-mGrabPick.mMousePt.mY) * (y-mGrabPick.mMousePt.mY);
         if( mOutsideSlop || dist_sq > SLOP_DIST_SQ )
         {
-            mOutsideSlop = TRUE;
+            mOutsideSlop = true;
 
             switch( mMode )
             {
             case GRAB_LOCKED:
                 gViewerWindow->setCursor(UI_CURSOR_GRABLOCKED);
-#ifdef SHOW_DEBUG
                 LL_DEBUGS("UserInput") << "hover handled by LLToolGrab (grab failed, no move permission)" << LL_ENDL;
-#endif
                 break;
 
 //  Non physical now handled by handleHoverActive - CRO
@@ -986,9 +987,7 @@ void LLToolGrabBase::handleHoverFailed(S32 x, S32 y, MASK mask)
         else
         {
             gViewerWindow->setCursor(UI_CURSOR_ARROW);
-#ifdef SHOW_DEBUG
             LL_DEBUGS("UserInput") << "hover handled by LLToolGrab (grab failed but within slop)" << LL_ENDL;
-#endif
         }
     }
 }
@@ -996,7 +995,7 @@ void LLToolGrabBase::handleHoverFailed(S32 x, S32 y, MASK mask)
 
 
 
-BOOL LLToolGrabBase::handleMouseUp(S32 x, S32 y, MASK mask)
+bool LLToolGrabBase::handleMouseUp(S32 x, S32 y, MASK mask)
 {
     LLTool::handleMouseUp(x, y, mask);
 
@@ -1012,14 +1011,14 @@ BOOL LLToolGrabBase::handleMouseUp(S32 x, S32 y, MASK mask)
 
     if( hasMouseCapture() )
     {
-        setMouseCapture( FALSE );
+        setMouseCapture( false );
     }
 
     mMode = GRAB_INACTIVE;
 
     if(mClickedInMouselook && !gAgentCamera.cameraMouselook())
     {
-        mClickedInMouselook = FALSE;
+        mClickedInMouselook = false;
     }
     else
     {
@@ -1033,14 +1032,14 @@ BOOL LLToolGrabBase::handleMouseUp(S32 x, S32 y, MASK mask)
 
     //gAgent.setObjectTracking(gSavedSettings.getBOOL("TrackFocusObject"));
 
-    return TRUE;
+    return true;
 }
 
 void LLToolGrabBase::stopEditing()
 {
     if( hasMouseCapture() )
     {
-        setMouseCapture( FALSE );
+        setMouseCapture( false );
     }
 }
 
@@ -1061,7 +1060,7 @@ void LLToolGrabBase::onMouseCaptureLost()
             // ...move cursor "naturally", as if it had moved when hidden
             S32 x = mGrabPick.mMousePt.mX + mAccumDeltaX;
             S32 y = mGrabPick.mMousePt.mY + mAccumDeltaY;
-            LLUI::setMousePositionScreen(x, y);
+            LLUI::getInstance()->setMousePositionScreen(x, y);
         }
         else if (mHasMoved)
         {
@@ -1071,13 +1070,13 @@ void LLToolGrabBase::onMouseCaptureLost()
             LLCoordGL gl_point;
             if (LLViewerCamera::getInstance()->projectPosAgentToScreen(grab_point_agent, gl_point))
             {
-                LLUI::setMousePositionScreen(gl_point.mX, gl_point.mY);
+                LLUI::getInstance()->setMousePositionScreen(gl_point.mX, gl_point.mY);
             }
         }
         else
         {
             // ...move cursor back to click position
-            LLUI::setMousePositionScreen(mGrabPick.mMousePt.mX, mGrabPick.mMousePt.mY);
+            LLUI::getInstance()->setMousePositionScreen(mGrabPick.mMousePt.mX, mGrabPick.mMousePt.mY);
         }
 
         gViewerWindow->showCursor();
@@ -1089,7 +1088,7 @@ void LLToolGrabBase::onMouseCaptureLost()
 
     mMode = GRAB_INACTIVE;
 
-    mHideBuildHighlight = FALSE;
+    mHideBuildHighlight = false;
 
     mGrabPick.mObjectID.setNull();
 
@@ -1128,7 +1127,7 @@ void LLToolGrabBase::stopGrab()
     case GRAB_NONPHYSICAL:
     case GRAB_LOCKED:
         send_ObjectDeGrab_message(objectp, pick);
-        mVerticalDragging = FALSE;
+        mVerticalDragging = false;
         break;
 
     case GRAB_NOOBJECT:
@@ -1138,7 +1137,7 @@ void LLToolGrabBase::stopGrab()
         break;
     }
 
-    mHideBuildHighlight = FALSE;
+    mHideBuildHighlight = false;
 }
 
 
@@ -1148,7 +1147,7 @@ void LLToolGrabBase::draw()
 void LLToolGrabBase::render()
 { }
 
-BOOL LLToolGrabBase::isEditing()
+bool LLToolGrabBase::isEditing()
 {
     return (mGrabPick.getObject().notNull());
 }
@@ -1183,7 +1182,8 @@ LLVector3d LLToolGrabBase::getGrabPointGlobal()
 
 void send_ObjectGrab_message(LLViewerObject* object, const LLPickInfo & pick, const LLVector3 &grab_offset)
 {
-    if (!object) return;
+    // Client-only local previews have no sim object; localid 0 means nothing there.
+    if (!object || object->isLocalOnly()) return;
 
     LLMessageSystem *msg = gMessageSystem;
 
@@ -1220,7 +1220,7 @@ void send_ObjectGrab_message(LLViewerObject* object, const LLPickInfo & pick, co
 
 void send_ObjectDeGrab_message(LLViewerObject* object, const LLPickInfo & pick)
 {
-    if (!object) return;
+    if (!object || object->isLocalOnly()) return;
 
     LLMessageSystem *msg = gMessageSystem;
 

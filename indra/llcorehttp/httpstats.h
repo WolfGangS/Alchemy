@@ -29,35 +29,44 @@
 
 #include "lltracerecording.h"
 #include "lltrace.h"
+#include "llcoros.h"
 #include "llstatsaccumulator.h"
 #include "llsingleton.h"
 #include "llsd.h"
 
+#include LLCOROS_MUTEX_HEADER
+
 namespace LLCore
 {
-    class HTTPStats final : public LLSingleton<HTTPStats>
+    class HTTPStats final : public LLSimpleton<HTTPStats>
     {
-        LLSINGLETON(HTTPStats);
-        virtual ~HTTPStats() = default;
-
     public:
+        HTTPStats();
+        ~HTTPStats();
+
         void resetStats();
 
         typedef LLStatsAccumulator StatsAccumulator;
 
         void    recordDataDown(size_t bytes)
         {
-            mDataDown.push(bytes);
+            LLCoros::LockType lock(mStatsMutex);
+            mDataDown.push((F32)bytes);
         }
 
         void    recordDataUp(size_t bytes)
         {
-            mDataUp.push(bytes);
+            LLCoros::LockType lock(mStatsMutex);
+            mDataUp.push((F32)bytes);
         }
 
-        void    recordHTTPRequest() { ++mRequests; }
+        void    recordHTTPRequest()
+        {
+            LLCoros::LockType lock(mStatsMutex);
+            ++mRequests;
+        }
 
-        void    recordResultCode(S32 code);
+        void    recordResultCode(S32 code); // http thread
 
         void    dumpStats();
     private:
@@ -67,6 +76,9 @@ namespace LLCore
         S32              mRequests;
 
         std::map<S32, S32> mResutCodes;
+
+        // Taken where a request is made, which a coroutine may do.
+        LLCoros::Mutex mStatsMutex;
     };
 
 

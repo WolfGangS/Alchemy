@@ -6,21 +6,9 @@
 	<string name="upload_fee_string">
 		アップロード費用L$ [FEE]
 	</string>
-	<string name="material_selection_title">
-		マテリアル選択
-	</string>
-	<string name="material_selection_text">
-		マテリアルを選択：
-	</string>
-	<string name="material_batch_import_text">
-		‐一括アップロード‐
-	</string>
 	<string name="material_override_title">
 		マテリアルの編集
 	</string>
-	<scroll_container name="materials_scroll">
-		<panel name="panel_material"/>
-	</scroll_container>
 	<panel name="button_panel">
 		<text name="unsaved_changes">
 			保存されていない変更があります。
@@ -30,7 +18,6 @@
 		<text name="total_upload_fee">
 			アップロード費用：L$ [FEE]
 		</text>
-		<view_border name="button_border"/>
 		<button label="キャンセル" name="cancel"/>
 	</panel>
 </floater>

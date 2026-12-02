@@ -46,11 +46,12 @@ class LLFloaterScriptLimits final : public LLFloater
 {
     friend class LLFloaterReg;
 public:
+    AL_VIEW_TYPE(LLFloaterScriptLimits, LLFloater);
 
-    /*virtual*/ BOOL postBuild();
+    /*virtual*/ bool postBuild() override;
 
     // from LLPanel
-    virtual void refresh();
+    virtual void refresh() override;
 
 private:
 
@@ -69,9 +70,11 @@ protected:
 class LLPanelScriptLimitsInfo : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelScriptLimitsInfo, LLPanel);
+
     LLPanelScriptLimitsInfo();
 
-    virtual BOOL postBuild();
+    virtual bool postBuild() override;
     virtual void updateChild(LLUICtrl* child_ctrl);
 
 protected:
@@ -86,10 +89,12 @@ protected:
 // Memory panel
 /////////////////////////////////////////////////////////////////////////////
 
-class LLPanelScriptLimitsRegionMemory : public LLPanelScriptLimitsInfo, LLRemoteParcelInfoObserver
+class LLPanelScriptLimitsRegionMemory final : public LLPanelScriptLimitsInfo, LLRemoteParcelInfoObserver
 {
 
 public:
+    AL_VIEW_TYPE(LLPanelScriptLimitsRegionMemory, LLPanelScriptLimitsInfo);
+
     LLPanelScriptLimitsRegionMemory()
         : LLPanelScriptLimitsInfo(), LLRemoteParcelInfoObserver(),
 
@@ -102,14 +107,14 @@ public:
     ~LLPanelScriptLimitsRegionMemory();
 
     // LLPanel
-    virtual BOOL postBuild();
+    virtual bool postBuild() override;
 
     void setRegionDetails(LLSD content);
     void setRegionSummary(LLSD content);
 
-    BOOL StartRequestChain();
+    bool StartRequestChain();
 
-    BOOL getLandScriptResources();
+    bool getLandScriptResources();
     void clearList();
     void showBeacon();
     void returnObjectsFromParcel(S32 local_id);
@@ -136,6 +141,9 @@ private:
 
     std::vector<LLSD> mObjectListItems;
 
+    boost::signals2::scoped_connection mAvatarNameCacheConnection;
+    boost::signals2::scoped_connection mGroupNameCacheConnection;
+
     void getLandScriptResourcesCoro(std::string url);
     void getLandScriptSummaryCoro(std::string url);
     void getLandScriptDetailsCoro(std::string url);
@@ -143,9 +151,9 @@ private:
 protected:
 
 // LLRemoteParcelInfoObserver interface:
-/*virtual*/ void processParcelInfo(const LLParcelData& parcel_data);
-/*virtual*/ void setParcelID(const LLUUID& parcel_id);
-/*virtual*/ void setErrorStatus(S32 status, const std::string& reason);
+/*virtual*/ void processParcelInfo(const LLParcelData& parcel_data) override;
+/*virtual*/ void setParcelID(const LLUUID& parcel_id) override;
+/*virtual*/ void setErrorStatus(S32 status, const std::string& reason) override;
 
     static void onClickRefresh(void* userdata);
     static void onClickHighlight(void* userdata);

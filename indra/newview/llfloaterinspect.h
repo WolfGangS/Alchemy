@@ -31,7 +31,7 @@
 
 #include "llavatarname.h"
 #include "llfloater.h"
-#include "llviewerobject.h" // PoundLife - Improved Object Inspect
+#include "llviewerobject.h"
 
 //class LLTool;
 class LLObjectSelection;
@@ -40,22 +40,23 @@ class LLUICtrl;
 // [RLVa:KB] - Checked: RLVa-2.0.1
 class LLSelectNode;
 // [/RLVa:KB]
-class LLMenuButton; // <FS:Ansariel> FIRE-22292: Configurable columns
+class LLMenuButton;
 
 class LLFloaterInspect final : public LLFloater
 {
     friend class LLFloaterReg;
 public:
+    AL_VIEW_TYPE(LLFloaterInspect, LLFloater);
 
 //  static void show(void* ignored = NULL);
-    void onOpen(const LLSD& key);
-    virtual BOOL postBuild();
+    void onOpen(const LLSD& key) override;
+    virtual bool postBuild() override;
     void dirty();
     LLUUID getSelectedUUID();
-    virtual void draw();
-    virtual void refresh();
-//  static BOOL isVisible();
-    virtual void onFocusReceived();
+    virtual void draw() override;
+    virtual void refresh() override;
+//  static bool isVisible();
+    virtual void onFocusReceived() override;
     void onClickCreatorProfile();
     void onClickOwnerProfile();
     void onSelectObject();
@@ -64,7 +65,7 @@ public:
     LLScrollListCtrl* mObjectList;
 protected:
     // protected members
-    void setDirty() { mDirty = TRUE; }
+    void setDirty() { mDirty = true; }
     bool mDirty;
 
 // [RLVa:KB] - Checked: RLVa-2.0.1

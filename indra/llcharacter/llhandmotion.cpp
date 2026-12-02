@@ -77,6 +77,14 @@ LLHandMotion::LLHandMotion(const LLUUID &id) : LLMotion(id)
 
 
 //-----------------------------------------------------------------------------
+// ~LLHandMotion()
+// Class Destructor
+//-----------------------------------------------------------------------------
+LLHandMotion::~LLHandMotion()
+{
+}
+
+//-----------------------------------------------------------------------------
 // LLHandMotion::onInitialize(LLCharacter *character)
 //-----------------------------------------------------------------------------
 LLMotion::LLMotionInitStatus LLHandMotion::onInitialize(LLCharacter *character)
@@ -90,7 +98,7 @@ LLMotion::LLMotionInitStatus LLHandMotion::onInitialize(LLCharacter *character)
 //-----------------------------------------------------------------------------
 // LLHandMotion::onActivate()
 //-----------------------------------------------------------------------------
-BOOL LLHandMotion::onActivate()
+bool LLHandMotion::onActivate()
 {
     LLPolyMesh *upperBodyMesh = mCharacter->getUpperBodyMesh();
 
@@ -104,24 +112,22 @@ BOOL LLHandMotion::onActivate()
         mCharacter->setVisualParamWeight(gHandPoseNames[mCurrentPose], 1.f);
         mCharacter->updateVisualParams();
     }
-    return TRUE;
+    return true;
 }
 
 
 //-----------------------------------------------------------------------------
 // LLHandMotion::onUpdate()
 //-----------------------------------------------------------------------------
-BOOL LLHandMotion::onUpdate(F32 time, U8* joint_mask)
+bool LLHandMotion::onUpdate(F64 time, U8* joint_mask)
 {
-    LL_PROFILE_ZONE_SCOPED;
-    eHandPose *requestedHandPose;
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
 
-    F32 timeDelta = time - mLastTime;
+    F32 timeDelta = (F32)(time - mLastTime);
     mLastTime = time;
 
-    requestedHandPose = (eHandPose *)mCharacter->getAnimationData("Hand Pose");
     // check to see if requested pose has changed
-    if (!requestedHandPose)
+    if (!mCharacter->hasHandPoseRequest())
     {
         if (mNewPose != HAND_POSE_RELAXED && mNewPose != mCurrentPose)
         {
@@ -154,12 +160,13 @@ BOOL LLHandMotion::onUpdate(F32 time, U8* joint_mask)
     {
         // Sometimes we seem to get garbage here, with poses that are out of bounds.
         // So check for a valid pose first.
-        if (*requestedHandPose >= 0 && *requestedHandPose < NUM_HAND_POSES)
+        const S32 requestedHandPose = mCharacter->getHandPoseRequest();
+        if (requestedHandPose >= 0 && requestedHandPose < NUM_HAND_POSES)
         {
             // This is a new morph we didn't know about before:
             // Reset morph weight for both current and new pose
             // back their starting values while still blending.
-            if (*requestedHandPose != mNewPose && mNewPose != mCurrentPose)
+            if (requestedHandPose != mNewPose && mNewPose != mCurrentPose)
             {
                 if (mNewPose != HAND_POSE_SPREAD)
                 {
@@ -176,12 +183,12 @@ BOOL LLHandMotion::onUpdate(F32 time, U8* joint_mask)
                 }
 
                 // Update visual params now if we won't blend
-                if (mCurrentPose == *requestedHandPose)
+                if (mCurrentPose == requestedHandPose)
                 {
                     mCharacter->updateVisualParams();
                 }
             }
-            mNewPose = *requestedHandPose;
+            mNewPose = (eHandPose)requestedHandPose;
         }
         else
         {
@@ -189,11 +196,7 @@ BOOL LLHandMotion::onUpdate(F32 time, U8* joint_mask)
         }
     }
 
-    mCharacter->removeAnimationData("Hand Pose");
-    mCharacter->removeAnimationData("Hand Pose Priority");
-
-//  if (requestedHandPose)
-//      LL_INFOS() << "Hand Pose " << *requestedHandPose << LL_ENDL;
+    mCharacter->clearHandPoseRequest();
 
     // if we are still blending...
     if (mCurrentPose != mNewPose)
@@ -225,7 +228,7 @@ BOOL LLHandMotion::onUpdate(F32 time, U8* joint_mask)
         }
     }
 
-    return TRUE;
+    return true;
 }
 
 
@@ -245,10 +248,10 @@ std::string LLHandMotion::getHandPoseName(eHandPose pose)
     {
         return std::string(gHandPoseNames[pose]);
     }
-    return std::string();
+    return LLStringUtil::null;
 }
 
-LLHandMotion::eHandPose LLHandMotion::getHandPose(std::string_view posename)
+LLHandMotion::eHandPose LLHandMotion::getHandPose(std::string posename)
 {
     for (S32 pose = 0; pose < LLHandMotion::NUM_HAND_POSES; ++pose)
     {

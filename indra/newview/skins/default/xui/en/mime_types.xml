@@ -240,7 +240,7 @@
 			audio
 		</widgettype>
 		<impl>
-			media_plugin_libvlc
+			media_plugin_cef
 		</impl>
 	</mimetype>
 	<mimetype name="application/pdf">
@@ -309,17 +309,6 @@
 			media_plugin_cef
 		</impl>
 	</mimetype>
-    <mimetype name="application/octet-stream">
-        <label name="application/octet-stream_label">
-            Stream
-        </label>
-        <widgettype>
-            movie
-        </widgettype>
-        <impl>
-            media_plugin_libvlc
-        </impl>
-    </mimetype>
 	<mimetype name="audio/mid">
 		<label name="audio/mid_label">
 			Audio (MIDI)
@@ -328,7 +317,7 @@
 			audio
 		</widgettype>
 		<impl>
-			media_plugin_libvlc
+			media_plugin_cef
 		</impl>
 	</mimetype>
 	<mimetype name="audio/mpeg">
@@ -496,8 +485,8 @@
             media_plugin_libvlc
         </impl>
     </mimetype>
-  <mimetype name="application/octet-stream">
-    <label name="video/octet-stream">
+  <mimetype name="video/octet-stream">
+    <label name="video/octet-stream_label">
       Movie
     </label>
     <widgettype>
@@ -537,7 +526,7 @@
 			movie
 		</widgettype>
 		<impl>
-			media_plugin_libvlc
+			media_plugin_cef
 		</impl>
 	</mimetype>
 	<mimetype menu="1" name="video/x-msvideo">

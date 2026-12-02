@@ -29,19 +29,22 @@
 #ifndef LL_LLPLUGINCLASSMEDIA_H
 #define LL_LLPLUGINCLASSMEDIA_H
 
-#include "llgltypes.h"
 #include "llpluginprocessparent.h"
 #include "llrect.h"
 #include "llpluginclassmediaowner.h"
 #include <queue>
 #include "v4color.h"
 
-class LLPluginClassMedia final : public LLPluginProcessParentOwner
+class LLPluginClassMedia : public LLPluginProcessParentOwner
 {
     LOG_CLASS(LLPluginClassMedia);
 public:
     LLPluginClassMedia(LLPluginClassMediaOwner *owner);
     virtual ~LLPluginClassMedia();
+
+    // While held, idle() keeps the texture's shared memory where it is, a size change waiting: an upload of it read
+    // on another thread reads it after the frame that handed it over.
+    void holdSharedMemory(bool hold) { mHoldSharedMemory = hold; }
 
     // local initialization, called by the media manager when creating a source
     bool init(const std::string &launcher_filename,
@@ -135,6 +138,10 @@ public:
     // Text may be unicode (utf8 encoded)
     bool textInput(const std::string &text, MASK modifiers, LLSD native_key_data);
 
+#if LL_LINUX
+    void enablePipeWireVolumeCatcher( bool enable );
+#endif
+
     static std::string sOIDcookieUrl;
     static std::string sOIDcookieName;
     static std::string sOIDcookieValue;
@@ -164,10 +171,53 @@ public:
     // "Exited" means any regular or error state after "Running" (plugin may have crashed or exited normally)
     bool isPluginExited(void) { return mPlugin?mPlugin->isDone():false; };
 
-    std::string getPluginVersion() { return mPlugin?mPlugin->getPluginVersion():std::string(); };
+    std::string getPluginVersion() { return mPlugin?mPlugin->getPluginVersion():std::string(""); };
+
+    int getProcessID() { return mPlugin ? (int)mPlugin->getProcessID() : 0; };
+
+    // 0 means remote debugging is disabled for this plugin instance.
+    U32 getCefRemoteDebuggingPort() const { return mCefRemoteDebuggingPort; };
 
     bool getDisableTimeout() { return mPlugin?mPlugin->getDisableTimeout():false; };
     void setDisableTimeout(bool disable) { if(mPlugin) mPlugin->setDisableTimeout(disable); };
+
+    // Route this media instance through the shared CEF daemon host, using a
+    // user-writable rendezvous path (see LLPluginProcessParent::setUseDaemon).
+    // Set before init().
+    void setUseDaemon(bool use_daemon, const std::string& rendezvous_path = std::string())
+    { mUseDaemon = use_daemon; mDaemonRendezvous = rendezvous_path; if(mPlugin) mPlugin->setUseDaemon(use_daemon, rendezvous_path); };
+    bool getUseDaemon() const { return mUseDaemon; };
+
+    // Zero-copy paint: ask the plugin to deliver a GPU shared-texture handle
+    // (duplicated into this process) instead of CPU pixels. Set before init().
+    void setUseAcceleratedPaint(bool b) { mUseAcceleratedPaint = b; };
+    bool getUseAcceleratedPaint() const { return mUseAcceleratedPaint; };
+
+    // Linux: the viewer's windowing backend ("wayland"/"x11"), forwarded to the
+    // CEF plugin in init() so its Ozone platform matches ours. Empty lets the
+    // plugin auto-detect. Set before init().
+    void setDisplayServer(const std::string& display_server) { mDisplayServer = display_server; };
+
+    // Per-media id sent to the plugin in init() and tagged onto each macOS
+    // IOSurface mach-port message, so the process-global viewer-side receiver can
+    // demux surfaces from many tabs/plugin processes back to the right media.
+    int getAccelId() const { return mAccelId; }
+
+    // The plugin's stable shared texture: a native handle already duplicated into
+    // THIS process (Windows: a D3D11 shared-texture HANDLE), plus its
+    // cef_color_type format and coded size. The handle is PERSISTENT - it is only
+    // (re)sent when the plugin recreates the texture (per size), so it is kept,
+    // not consumed: the consumer compares it against what it last bound and only
+    // re-opens when it changes. mAcceleratedPaintDirty marks a fresh frame.
+    bool getAcceleratedPaintDirty() const { return mAcceleratedPaintDirty; };
+    int getAcceleratedPaintFormat() const { return mAcceleratedPaintFormat; };
+    int getAcceleratedPaintWidth() const { return mAcceleratedPaintWidth; };
+    int getAcceleratedPaintHeight() const { return mAcceleratedPaintHeight; };
+    unsigned long long getAcceleratedPaintHandle() const { return mAcceleratedPaintHandle; };
+    void clearAcceleratedPaintDirty() { mAcceleratedPaintDirty = false; };
+    // The accelerated frame's pixel layout/handle travels out-of-band on macOS
+    // (IOSurface mach port) and Linux (dma-buf fds via SCM_RIGHTS, demuxed by accel
+    // id - see LLCEFSurfaceReceiver), so no dma-buf plumbing is carried here.
 
     // Inherited from LLPluginProcessParentOwner
     /* virtual */ void receivePluginMessage(const LLPluginMessage &message);
@@ -222,11 +272,15 @@ public:
     void    selectAll();
     bool    canSelectAll() const { return mCanSelectAll; };
 
+    // page coordinate of the last context-menu (right-click) request,
+    // accompanying MEDIA_EVENT_CONTEXT_MENU
+    int     getContextMenuX() const { return mContextMenuX; };
+    int     getContextMenuY() const { return mContextMenuY; };
+
     void    showPageSource();
 
     // These can be called before init(), and they will be queued and sent before the media init message.
-    void    setCEFProgramDirs(const std::string& helper_path, const std::string& resources_path = std::string(), const std::string& locales_path = std::string());
-    void    setUserDataPath(const std::string &user_data_path_cache, const std::string &username, const std::string &user_data_path_cef_log, bool verbose_log);
+    void    setUserDataPath(const std::string &user_data_path_cache, const std::string &username, const std::string &user_data_path_cef_log);
     void    setLanguageCode(const std::string &language_code);
     void    setPluginsEnabled(const bool enabled);
     void    setJavascriptEnabled(const bool enabled);
@@ -317,11 +371,18 @@ public:
     std::string getHoverText() const { return mHoverText; };
     std::string getHoverLink() const { return mHoverLink; };
 
-    // these are valid during MEDIA_EVENT_LINK_HOVERED
+    // These are valid during MEDIA_EVENT_FILE_DOWNLOAD
     std::string getFileDownloadFilename() const { return mFileDownloadFilename; }
+
+    // these are valid during MEDIA_EVENT_FILE_DOWNLOAD_PROGRESS
+    int getFileDownloadProgressPercent() const { return mFileDownloadProgressPercent; }
+    bool getFileDownloadProgressComplete() const { return mFileDownloadProgressComplete; }
 
 
     const std::string& getMediaName() const { return mMediaName; };
+    // The stream's tags, as a movie plugin gives them with the name: TITLE,
+    // ARTIST, icy-name and icy-url, as the music ticker reads them.
+    const LLSD& getMediaMetadata() const { return mMediaMetadata; };
     std::string getMediaDescription() const { return mMediaDescription; };
 
     // Crash the plugin.  If you use this outside of a testbed, you will be punished.
@@ -352,6 +413,8 @@ public:
 
     std::shared_ptr<LLPluginClassMedia> getSharedPtr() { return std::dynamic_pointer_cast<LLPluginClassMedia>(shared_from_this()); } // due to enable_shared_from_this
 
+    void forceRenderRefresh();
+
 protected:
 
     LLPluginClassMediaOwner *mOwner;
@@ -365,10 +428,11 @@ protected:
     void setSizeInternal(void);
 
     bool        mTextureParamsReceived;     // the mRequestedTexture* fields are only valid when this is true
+    bool        mHoldSharedMemory = false;  // holdSharedMemory()
     S32         mRequestedTextureDepth;
-    LLGLenum    mRequestedTextureInternalFormat;
-    LLGLenum    mRequestedTextureFormat;
-    LLGLenum    mRequestedTextureType;
+    U32         mRequestedTextureInternalFormat;
+    U32         mRequestedTextureFormat;
+    U32         mRequestedTextureType;
     bool        mRequestedTextureSwapBytes;
     bool        mRequestedTextureCoordsOpenGL;
 
@@ -421,6 +485,20 @@ protected:
 
 
     LLPluginProcessParent::ptr_t mPlugin;
+    bool mUseDaemon = false;
+    std::string mDaemonRendezvous;
+
+    // accelerated (zero-copy) paint - see setUseAcceleratedPaint / the getters above
+    bool mUseAcceleratedPaint = false;
+    // Linux windowing backend name forwarded to the CEF plugin - see setDisplayServer.
+    std::string mDisplayServer;
+    // Unique per-media id (macOS mach-port demux); assigned at construction.
+    int mAccelId = 0;
+    unsigned long long mAcceleratedPaintHandle = 0;   // native handle, dup'd into this process
+    int mAcceleratedPaintFormat = 0;
+    int mAcceleratedPaintWidth = 0;
+    int mAcceleratedPaintHeight = 0;
+    bool mAcceleratedPaintDirty = false;
 
     LLRect mDirtyRect;
 
@@ -434,6 +512,8 @@ protected:
 
     F64             mSleepTime;
 
+    U32             mCefRemoteDebuggingPort {0};
+
     bool            mCanUndo;
     bool            mCanRedo;
     bool            mCanCut;
@@ -442,7 +522,11 @@ protected:
     bool            mCanDoDelete;
     bool            mCanSelectAll;
 
+    int             mContextMenuX;
+    int             mContextMenuY;
+
     std::string     mMediaName;
+    LLSD            mMediaMetadata;
     std::string     mMediaDescription;
 
     LLColor4        mBackgroundColor;
@@ -477,6 +561,8 @@ protected:
     std::string     mHoverText;
     std::string     mHoverLink;
     std::string     mFileDownloadFilename;
+    int             mFileDownloadProgressPercent = 0;
+    bool            mFileDownloadProgressComplete = false;
     bool            mIsMultipleFilePick;
 
     /////////////////////////////////////////

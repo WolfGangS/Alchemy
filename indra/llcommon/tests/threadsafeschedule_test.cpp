@@ -18,53 +18,89 @@
 #include <chrono>
 // external library headers
 // other Linden headers
-#include "../test/lltut.h"
+#include <catch2/catch_test_macros.hpp>
+#include "llcond.h"
+#include "llcoros.h"
+#include "lleventcoro.h"
+#include "lltimer.h"
 
 using namespace std::literals::chrono_literals; // ms suffix
 using namespace std::literals::string_literals; // s suffix
 using Queue = LL::ThreadSafeSchedule<std::string>;
 
 /*****************************************************************************
-*   TUT
+*   Tests
 *****************************************************************************/
-namespace tut
+namespace
 {
     struct threadsafeschedule_data
     {
         Queue queue;
     };
-    typedef test_group<threadsafeschedule_data> threadsafeschedule_group;
-    typedef threadsafeschedule_group::object object;
-    threadsafeschedule_group threadsafeschedulegrp("threadsafeschedule");
 
-    template<> template<>
-    void object::test<1>()
+    TEST_CASE_METHOD(threadsafeschedule_data, "threadsafeschedule: entries pop in timestamp order and a closed queue drains", "[threadsafeschedule]")
     {
-        set_test_name("push");
         // Simply calling push() a few times might result in indeterminate
         // delivery order if the resolution of steady_clock is coarser than
         // the real time required for each push() call. Explicitly increment
         // the timestamp for each one -- but since we're passing explicit
         // timestamps, make the queue reorder them.
         auto now{ Queue::Clock::now() };
-        queue.push(Queue::TimeTuple(now + 200ms, "ghi"));
+        queue.push(Queue::TimeTuple(now + 200ms, "ghi"s));
         // Given the various push() overloads, you have to match the type
         // exactly: conversions are ambiguous.
-        queue.push("abc"s);
-        queue.push(now + 100ms, "def");
+        queue.push(now, "abc"s);
+        queue.push(now + 100ms, "def"s);
         queue.close();
         auto entry = queue.pop();
-        ensure_equals("failed to pop first", std::get<0>(entry), "abc"s);
+        CHECK(std::get<0>(entry) == "abc"s);
         entry = queue.pop();
-        ensure_equals("failed to pop second", std::get<0>(entry), "def"s);
-        ensure("queue not closed", queue.isClosed());
-        ensure("queue prematurely done", ! queue.done());
+        CHECK(std::get<0>(entry) == "def"s);
+        CHECK(queue.isClosed());
+        CHECK_FALSE(queue.done());
         std::string s;
         bool popped = queue.tryPopFor(1s, s);
-        ensure("failed to pop third", popped);
-        ensure_equals("third is wrong", s, "ghi"s);
+        UNSCOPED_INFO("failed to pop third");
+        CHECK(popped);
+        CHECK(s == "ghi"s);
         popped = queue.tryPop(s);
-        ensure("queue not empty", ! popped);
-        ensure("queue not done", queue.done());
+        UNSCOPED_INFO("queue not empty");
+        CHECK_FALSE(popped);
+        CHECK(queue.done());
     }
-} // namespace tut
+
+    TEST_CASE_METHOD(threadsafeschedule_data, "threadsafeschedule: a consumer already waiting pops an entry pushed for later at its time", "[threadsafeschedule]")
+    {
+        // The consumer, a coroutine, is waiting on the empty queue for up to
+        // ten seconds when the entry is pushed, due 50 ms on. Coroutines on
+        // one thread take turns only when one suspends, so it is certainly
+        // waiting by then. Its wait has to end at the entry's time, not run
+        // on to its own limit.
+        LLTimer       waited;
+        std::string   got;
+        bool          popped{ false };
+        F64           popped_at{ 0.0 };
+        LLOneShotCond finished;
+        LLCoros::instance().launch("threadsafeschedule consumer", [&]()
+            {
+                popped = queue.tryPopFor(10s, got);
+                popped_at = waited.getElapsedTimeF64();
+                finished.set_one();
+            });
+        llcoro::suspend();
+        queue.push(Queue::Clock::now() + 50ms, "later"s);
+        const bool finished_in_time(finished.wait_for(15s));
+        if (! finished_in_time)
+        {
+            // The coroutine holds this case's locals: closing the queue
+            // ends its wait, so it is done with them before they go.
+            queue.close();
+            finished.wait();
+        }
+        REQUIRE(finished_in_time);
+        CHECK(popped);
+        CHECK(got == "later"s);
+        CHECK(popped_at >= 0.05);
+        CHECK(popped_at < 5.0);
+    }
+} // anonymous namespace

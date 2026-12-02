@@ -34,8 +34,6 @@
 #include <cmath>
 #include <unordered_map>
 
-#include <meshoptimizer.h>
-
 #include "llerror.h"
 
 #include "llvolumemgr.h"
@@ -51,76 +49,76 @@
 #include "llsdserialize.h"
 #include "llvector4a.h"
 #include "llmatrix4a.h"
-#include "llmeshoptimizer.h"
+#include "alscratcharena.h"
+#include "alsimdkernels.h"
 #include "lltimer.h"
 #include "llvolumeoctree.h"
+#include "workqueue.h"
 
-#include "mikktspace/mikktspace.hh"
+#include <meshoptimizer.h>
 
-#define DEBUG_SILHOUETTE_BINORMALS 0
-#define DEBUG_SILHOUETTE_NORMALS 0 // TomY: Use this to display normals using the silhouette
-#define DEBUG_SILHOUETTE_EDGE_MAP 0 // DaveP: Use this to display edge map using the silhouette
+#include <bit>
 
-const F32 MIN_CUT_DELTA = 0.02f;
+constexpr F32 MIN_CUT_DELTA = 0.02f;
 
-const F32 HOLLOW_MIN = 0.f;
-const F32 HOLLOW_MAX = 0.99f;
-const F32 HOLLOW_MAX_SQUARE = 0.7f;
+constexpr F32 HOLLOW_MIN = 0.f;
+constexpr F32 HOLLOW_MAX = 0.95f;
+constexpr F32 HOLLOW_MAX_SQUARE = 0.7f;
 
-const F32 TWIST_MIN = -1.f;
-const F32 TWIST_MAX =  1.f;
+constexpr F32 TWIST_MIN = -1.f;
+constexpr F32 TWIST_MAX =  1.f;
 
-const F32 RATIO_MIN = 0.f;
-const F32 RATIO_MAX = 2.f; // Tom Y: Inverted sense here: 0 = top taper, 2 = bottom taper
+constexpr F32 RATIO_MIN = 0.f;
+constexpr F32 RATIO_MAX = 2.f; // Tom Y: Inverted sense here: 0 = top taper, 2 = bottom taper
 
-const F32 HOLE_X_MIN= 0.01f;
-const F32 HOLE_X_MAX= 1.0f;
+constexpr F32 HOLE_X_MIN= 0.01f;
+constexpr F32 HOLE_X_MAX= 1.0f;
 
-const F32 HOLE_Y_MIN= 0.01f;
-const F32 HOLE_Y_MAX= 0.5f;
+constexpr F32 HOLE_Y_MIN= 0.01f;
+constexpr F32 HOLE_Y_MAX= 0.5f;
 
-const F32 SHEAR_MIN = -0.5f;
-const F32 SHEAR_MAX =  0.5f;
+constexpr F32 SHEAR_MIN = -0.5f;
+constexpr F32 SHEAR_MAX =  0.5f;
 
-const F32 REV_MIN = 1.f;
-const F32 REV_MAX = 4.f;
+constexpr F32 REV_MIN = 1.f;
+constexpr F32 REV_MAX = 4.f;
 
-const F32 TAPER_MIN = -1.f;
-const F32 TAPER_MAX =  1.f;
+constexpr F32 TAPER_MIN = -1.f;
+constexpr F32 TAPER_MAX =  1.f;
 
-const F32 SKEW_MIN  = -0.95f;
-const F32 SKEW_MAX  =  0.95f;
+constexpr F32 SKEW_MIN  = -0.95f;
+constexpr F32 SKEW_MAX  =  0.95f;
 
-const F32 SCULPT_MIN_AREA = 0.002f;
-const S32 SCULPT_MIN_AREA_DETAIL = 1;
+constexpr F32 SCULPT_MIN_AREA = 0.002f;
+constexpr S32 SCULPT_MIN_AREA_DETAIL = 1;
 
-BOOL gDebugGL = FALSE; // See settings.xml "RenderDebugGL"
+bool gDebugGL = false; // See settings.xml "RenderDebugGL"
 
-BOOL check_same_clock_dir( const LLVector3& pt1, const LLVector3& pt2, const LLVector3& pt3, const LLVector3& norm)
+bool check_same_clock_dir( const LLVector3& pt1, const LLVector3& pt2, const LLVector3& pt3, const LLVector3& norm)
 {
     LLVector3 test = (pt2-pt1)%(pt3-pt2);
 
     //answer
     if(test * norm < 0)
     {
-        return FALSE;
+        return false;
     }
     else
     {
-        return TRUE;
+        return true;
     }
 }
 
-BOOL LLLineSegmentBoxIntersect(const LLVector3& start, const LLVector3& end, const LLVector3& center, const LLVector3& size)
+bool LLLineSegmentBoxIntersect(const LLVector3& start, const LLVector3& end, const LLVector3& center, const LLVector3& size)
 {
     return LLLineSegmentBoxIntersect(start.mV, end.mV, center.mV, size.mV);
 }
 
-BOOL LLLineSegmentBoxIntersect(const F32* start, const F32* end, const F32* center, const F32* size)
+bool LLLineSegmentBoxIntersect(const F32* start, const F32* end, const F32* center, const F32* size)
 {
-    F32 fAWdU[3];
-    F32 dir[3];
-    F32 diff[3];
+    F32 fAWdU[3]{};
+    F32 dir[3]{};
+    F32 diff[3]{};
 
     for (U32 i = 0; i < 3; i++)
     {
@@ -218,11 +216,11 @@ void calc_tangent_from_triangle(
 
 
 // intersect test between triangle vert0, vert1, vert2 and a ray from orig in direction dir.
-// returns TRUE if intersecting and returns barycentric coordinates in intersection_a, intersection_b,
+// returns true if intersecting and returns barycentric coordinates in intersection_a, intersection_b,
 // and returns the intersection point along dir in intersection_t.
 
 // Moller-Trumbore algorithm
-BOOL LLTriangleRayIntersect(const LLVector4a& vert0, const LLVector4a& vert1, const LLVector4a& vert2, const LLVector4a& orig, const LLVector4a& dir,
+bool LLTriangleRayIntersect(const LLVector4a& vert0, const LLVector4a& vert1, const LLVector4a& vert2, const LLVector4a& orig, const LLVector4a& dir,
                             F32& intersection_a, F32& intersection_b, F32& intersection_t)
 {
 
@@ -284,15 +282,15 @@ BOOL LLTriangleRayIntersect(const LLVector4a& vert0, const LLVector4a& vert1, co
                 intersection_a = u[0];
                 intersection_b = v[0];
                 intersection_t = t[0];
-                return TRUE;
+                return true;
             }
         }
     }
 
-    return FALSE;
+    return false;
 }
 
-BOOL LLTriangleRayIntersectTwoSided(const LLVector4a& vert0, const LLVector4a& vert1, const LLVector4a& vert2, const LLVector4a& orig, const LLVector4a& dir,
+bool LLTriangleRayIntersectTwoSided(const LLVector4a& vert0, const LLVector4a& vert1, const LLVector4a& vert2, const LLVector4a& orig, const LLVector4a& dir,
                             F32& intersection_a, F32& intersection_b, F32& intersection_t)
 {
     F32 u, v, t;
@@ -315,7 +313,7 @@ BOOL LLTriangleRayIntersectTwoSided(const LLVector4a& vert0, const LLVector4a& v
 
     if (det > -F_APPROXIMATELY_ZERO && det < F_APPROXIMATELY_ZERO)
     {
-        return FALSE;
+        return false;
     }
 
     F32 inv_det = 1.f / det;
@@ -328,7 +326,7 @@ BOOL LLTriangleRayIntersectTwoSided(const LLVector4a& vert0, const LLVector4a& v
     u = (tvec.dot3(pvec).getF32()) * inv_det;
     if (u < 0.f || u > 1.f)
     {
-        return FALSE;
+        return false;
     }
 
     /* prepare to test V parameter */
@@ -339,7 +337,7 @@ BOOL LLTriangleRayIntersectTwoSided(const LLVector4a& vert0, const LLVector4a& v
 
     if (v < 0.f || u + v > 1.f)
     {
-        return FALSE;
+        return false;
     }
 
     /* calculate t, ray intersects triangle */
@@ -350,30 +348,7 @@ BOOL LLTriangleRayIntersectTwoSided(const LLVector4a& vert0, const LLVector4a& v
     intersection_t = t;
 
 
-    return TRUE;
-}
-
-//helper for non-aligned vectors
-BOOL LLTriangleRayIntersect(const LLVector3& vert0, const LLVector3& vert1, const LLVector3& vert2, const LLVector3& orig, const LLVector3& dir,
-                            F32& intersection_a, F32& intersection_b, F32& intersection_t, BOOL two_sided)
-{
-    LLVector4a vert0a, vert1a, vert2a, origa, dira;
-    vert0a.load3(vert0.mV);
-    vert1a.load3(vert1.mV);
-    vert2a.load3(vert2.mV);
-    origa.load3(orig.mV);
-    dira.load3(dir.mV);
-
-    if (two_sided)
-    {
-        return LLTriangleRayIntersectTwoSided(vert0a, vert1a, vert2a, origa, dira,
-                intersection_a, intersection_b, intersection_t);
-    }
-    else
-    {
-        return LLTriangleRayIntersect(vert0a, vert1a, vert2a, origa, dira,
-                intersection_a, intersection_b, intersection_t);
-    }
+    return true;
 }
 
 //-------------------------------------------------------------------
@@ -390,12 +365,12 @@ LLProfile::Face* LLProfile::addCap(S16 faceID)
     face->mIndex = 0;
     face->mCount = mTotal;
     face->mScaleU= 1.0f;
-    face->mCap   = TRUE;
+    face->mCap   = true;
     face->mFaceID = faceID;
     return face;
 }
 
-LLProfile::Face* LLProfile::addFace(S32 i, S32 count, F32 scaleU, S16 faceID, BOOL flat)
+LLProfile::Face* LLProfile::addFace(S32 i, S32 count, F32 scaleU, S16 faceID, bool flat)
 {
     Face *face   = vector_append(mFaces, 1);
 
@@ -404,7 +379,7 @@ LLProfile::Face* LLProfile::addFace(S32 i, S32 count, F32 scaleU, S16 faceID, BO
     face->mScaleU= scaleU;
 
     face->mFlat = flat;
-    face->mCap   = FALSE;
+    face->mCap   = false;
     face->mFaceID = faceID;
     return face;
 }
@@ -450,6 +425,8 @@ S32 LLProfile::getNumNGonPoints(const LLProfileParams& params, S32 sides, F32 of
         t += t_step;
     }
 
+    t_fraction = (end - (t - t_step))*sides;
+
     // Find the fraction that we need to add to the end point.
     t_fraction = (end - (t - t_step))*sides;
     if (t_fraction > 0.0001f)
@@ -473,11 +450,11 @@ S32 LLProfile::getNumNGonPoints(const LLProfileParams& params, S32 sides, F32 of
 // What is the bevel parameter used for? - DJS 04/05/02
 // Bevel parameter is currently unused but presumedly would support
 // filleted and chamfered corners
-void LLProfile::genNGon(const LLProfileParams& params, S32 sides, F32 offset, F32 bevel, F32 ang_scale, S32 split)
+bool LLProfile::genNGon(const LLProfileParams& params, S32 sides, F32 offset, F32 bevel, F32 ang_scale, S32 split)
 {
     // Generate an n-sided "circular" path.
     // 0 is (1,0), and we go counter-clockwise along a circular path from there.
-    static const F32 tableScale[] = { 1, 1, 1, 0.5f, 0.707107f, 0.53f, 0.525f, 0.5f };
+    constexpr F32 tableScale[] = { 1, 1, 1, 0.5f, 0.707107f, 0.53f, 0.525f, 0.5f };
     F32 scale = 0.5f;
     F32 t, t_step, t_first, t_fraction, ang, ang_step;
     LLVector4a pt1,pt2;
@@ -499,6 +476,30 @@ void LLProfile::genNGon(const LLProfileParams& params, S32 sides, F32 offset, F3
 
     t_first = floor(begin * sides) / (F32)sides;
 
+    // Room for every point at once: a cut point at each end, a point at each
+    // step with its split points before it, and the cut profile's centre.
+    // The array would otherwise grow, and move, a few times on the way.
+    const U32 room = mProfile.size() + (U32)((sides + 2) * (split + 1)) + 2;
+    if (mProfile.mCapacity < room)
+    {
+        const U32 count = mProfile.size();
+        mProfile.resize(room);
+        mProfile.resize(count);
+    }
+
+    // A cut point that falls between two steps lies on the chord of its
+    // step; its tangent is the circle's at the cut's angle.
+    auto keep_cut = [&](F32 cut)
+    {
+        if (mCutCount < (S32)LL_ARRAY_SIZE(mCutPoints))
+        {
+            const F32 at = 2.0f*F_PI*(cut*ang_scale + offset);
+            mCutPoints[mCutCount] = mProfile.size();
+            mCutTangents[mCutCount].set(-sin(at)*scale, cos(at)*scale, 0.f);
+            ++mCutCount;
+        }
+    };
+
     // pt1 is the first point on the fractional face.
     // Starting t and ang values for the first face
     t = t_first;
@@ -514,10 +515,15 @@ void LLProfile::genNGon(const LLProfileParams& params, S32 sides, F32 offset, F3
     t_fraction = (begin - t_first)*sides;
 
     // Only use if it's not almost exactly on an edge.
-    if (t_fraction < 0.9999f)
+    const bool begin_point = t_fraction < 0.9999f;
+    if (begin_point)
     {
         LLVector4a new_pt;
         new_pt.setLerp(pt1, pt2, t_fraction);
+        if (t_fraction > 0.0001f)
+        {
+            keep_cut(begin);
+        }
         mProfile.push_back(new_pt);
     }
 
@@ -569,6 +575,10 @@ void LLProfile::genNGon(const LLProfileParams& params, S32 sides, F32 offset, F3
                 mProfile.push_back(pt1);
             }
         }
+        if (t_fraction < 0.9999f)
+        {
+            keep_cut(end);
+        }
         mProfile.push_back(new_pt);
     }
 
@@ -577,13 +587,13 @@ void LLProfile::genNGon(const LLProfileParams& params, S32 sides, F32 offset, F3
     {
         if ((end - begin)*ang_scale > 0.5f)
         {
-            mConcave = TRUE;
+            mConcave = true;
         }
         else
         {
-            mConcave = FALSE;
+            mConcave = false;
         }
-        mOpen = TRUE;
+        mOpen = true;
         if (params.getHollow() <= 0)
         {
             // put center point if not hollow.
@@ -593,17 +603,18 @@ void LLProfile::genNGon(const LLProfileParams& params, S32 sides, F32 offset, F3
     else
     {
         // The profile isn't open.
-        mOpen = FALSE;
-        mConcave = FALSE;
+        mOpen = false;
+        mConcave = false;
     }
 
     mTotal = mProfile.size();
+    return begin_point;
 }
 
 // Hollow is percent of the original bounding box, not of this particular
 // profile's geometry.  Thus, a swept triangle needs lower hollow values than
 // a swept square.
-LLProfile::Face* LLProfile::addHole(const LLProfileParams& params, BOOL flat, F32 sides, F32 offset, F32 box_hollow, F32 ang_scale, S32 split)
+LLProfile::Face* LLProfile::addHole(const LLProfileParams& params, bool flat, F32 sides, F32 offset, F32 box_hollow, F32 ang_scale, S32 split)
 {
     // Note that addHole will NOT work for non-"circular" profiles, if we ever decide to use them.
 
@@ -611,7 +622,7 @@ LLProfile::Face* LLProfile::addHole(const LLProfileParams& params, BOOL flat, F3
     mTotalOut = mTotal;
 
     // Why is the "bevel" parameter -1? DJS 04/05/02
-    genNGon(params, llfloor(sides),offset,-1, ang_scale, split);
+    const bool begin_point = genNGon(params, llfloor(sides),offset,-1, ang_scale, split);
 
     Face *face = addFace(mTotalOut, mTotal-mTotalOut,0,LL_FACE_INNER_SIDE, flat);
 
@@ -624,10 +635,98 @@ LLProfile::Face* LLProfile::addHole(const LLProfileParams& params, BOOL flat, F3
         pt[i].mul(box_hollow);
     }
 
+    // A hole stays inside its wall. A point that would go through it, as a
+    // square hole's corners do above 0.707 in a round profile or in a
+    // triangle, is drawn in along its own direction to where it meets the
+    // wall, which is of no thickness there. The wall is convex about the
+    // origin, so the ray from the origin through a point leaves it where it
+    // first crosses the line of any of its edges. A point nearer the origin
+    // than an edge's line cannot cross it, and an edge of no length or one
+    // whose line runs through the origin stops no ray, so the points are
+    // only tried where the hole's farthest reaches the line of some edge.
+    F32 farthest2 = 0.f;
+    for (S32 i=mTotalOut;i<mTotal;i++)
+    {
+        farthest2 = llmax(farthest2, pt[i][0] * pt[i][0] + pt[i][1] * pt[i][1]);
+    }
+    bool may_reach = false;
+    for (S32 k = 0; k + 1 < mTotalOut && !may_reach; k++)
+    {
+        const F32 ex = mProfile[k + 1][0] - mProfile[k][0];
+        const F32 ey = mProfile[k + 1][1] - mProfile[k][1];
+        const F32 toward = mProfile[k][0] * ey - mProfile[k][1] * ex;
+        const F32 length2 = ex * ex + ey * ey;
+        if (length2 == 0.f || toward == 0.f)
+        {
+            continue;
+        }
+        // The line is |toward| / |e| from the origin, whichever way the
+        // profile winds.
+        may_reach = farthest2 * length2 * 1.0001f >= toward * toward;
+    }
+    for (S32 i=mTotalOut;i<mTotal && may_reach;i++)
+    {
+        const F32 px = pt[i][0];
+        const F32 py = pt[i][1];
+        F32 nearest = 1.f;
+        for (S32 k = 0; k + 1 < mTotalOut; k++)
+        {
+            // Where the ray s * p crosses the line a + u * e: at s = toward /
+            // across. A point well inside the line, on the origin's side,
+            // crosses it beyond itself.
+            const F32 ax = mProfile[k][0];
+            const F32 ay = mProfile[k][1];
+            const F32 ex = mProfile[k + 1][0] - ax;
+            const F32 ey = mProfile[k + 1][1] - ay;
+            const F32 toward = ax * ey - ay * ex;
+            const F32 across = px * ey - py * ex;
+            if ((toward > 0.f && toward - across > 1e-6f) || across == 0.f)
+            {
+                continue;
+            }
+            const F32 s = toward / across;
+            if (s > 0.f)
+            {
+                nearest = llmin(nearest, s);
+            }
+        }
+        if (nearest < 1.f)
+        {
+            pt[i].getF32ptr()[0] = px * nearest;
+            pt[i].getF32ptr()[1] = py * nearest;
+            mHoleTouchesWall = true;
+        }
+    }
+
     S32 j=mTotal-1;
     for (S32 i=mTotalOut;i<mTotal;i++)
     {
         mProfile[i] = pt[j--];
+    }
+
+    // The hole runs the other way round, and so do its cut points and their
+    // tangents.
+    mHoleBegin = mTotalOut;
+    for (S32 c = 0; c < mCutCount; ++c)
+    {
+        if (mCutPoints[c] >= mTotalOut)
+        {
+            mCutPoints[c] = mTotalOut + mTotal - 1 - mCutPoints[c];
+            mCutTangents[c].negate();
+        }
+    }
+
+    // A flat hole's corners. genNGon laid the points out as its begin point,
+    // where it has one, then split points and a corner by turns, split
+    // points first, to its end; they run the other way here. A hole drawn
+    // in to its wall may fold at any point.
+    if (flat)
+    {
+        const S32 count = mTotal - mTotalOut;
+        const S32 step = mHoleTouchesWall ? 1 : split + 1;
+        const S32 first_laid = (begin_point ? 1 : 0) + split;
+        face->mCornerStep = step;
+        face->mFirstCorner = ((count - 1 - first_laid) % step + step) % step;
     }
 
     for (S32 i=0;i<(S32)mFaces.size();i++)
@@ -642,8 +741,8 @@ LLProfile::Face* LLProfile::addHole(const LLProfileParams& params, BOOL flat, F3
 }
 
 //static
-S32 LLProfile::getNumPoints(const LLProfileParams& params, BOOL path_open,F32 detail, S32 split,
-                         BOOL is_sculpted, S32 sculpt_size)
+S32 LLProfile::getNumPoints(const LLProfileParams& params, bool path_open,F32 detail, S32 split,
+                         bool is_sculpted, S32 sculpt_size)
 { // this is basically LLProfile::generate stripped down to only operations that influence the number of points
     if (detail < MIN_LOD)
     {
@@ -752,16 +851,16 @@ S32 LLProfile::getNumPoints(const LLProfileParams& params, BOOL path_open,F32 de
 }
 
 
-BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detail, S32 split,
-                         BOOL is_sculpted, S32 sculpt_size)
+bool LLProfile::generate(const LLProfileParams& params, bool path_open,F32 detail, S32 split,
+                         bool is_sculpted, S32 sculpt_size)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
 
     if ((!mDirty) && (!is_sculpted))
     {
-        return FALSE;
+        return false;
     }
-    mDirty = FALSE;
+    mDirty = false;
 
     if (detail < MIN_LOD)
     {
@@ -771,6 +870,9 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
 
     mProfile.resize(0);
     mFaces.resize(0);
+    mHoleTouchesWall = false;
+    mCutCount = 0;
+    mHoleBegin = S32_MAX;
 
     // Generate the face data
     S32 i;
@@ -782,7 +884,7 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
     if (begin > end - 0.01f)
     {
         LL_WARNS() << "LLProfile::generate() assertion failed (begin >= end)" << LL_ENDL;
-        return FALSE;
+        return false;
     }
 
     S32 face_num = 0;
@@ -799,7 +901,7 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
 
             for (i = llfloor(begin * 4.f); i < llfloor(end * 4.f + .999f); i++)
             {
-                addFace((face_num++) * (split +1), split+2, 1, LL_FACE_OUTER_SIDE_0 << i, TRUE);
+                addFace((face_num++) * (split +1), split+2, 1, LL_FACE_OUTER_SIDE_0 << i, true);
             }
 
             LLVector4a scale(1,1,4,1);
@@ -817,16 +919,16 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
                 {
                 case LL_PCODE_HOLE_TRIANGLE:
                     // This offset is not correct, but we can't change it now... DK 11/17/04
-                    addHole(params, TRUE, 3, -0.375f, hollow, 1.f, split);
+                    addHole(params, true, 3, -0.375f, hollow, 1.f, split);
                     break;
                 case LL_PCODE_HOLE_CIRCLE:
                     // TODO: Compute actual detail levels for cubes
-                    addHole(params, FALSE, MIN_DETAIL_FACES * detail, -0.375f, hollow, 1.f);
+                    addHole(params, false, MIN_DETAIL_FACES * detail, -0.375f, hollow, 1.f);
                     break;
                 case LL_PCODE_HOLE_SAME:
                 case LL_PCODE_HOLE_SQUARE:
                 default:
-                    addHole(params, TRUE, 4, -0.375f, hollow, 1.f, split);
+                    addHole(params, true, 4, -0.375f, hollow, 1.f, split);
                     break;
                 }
             }
@@ -856,7 +958,7 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
 
             for (i = llfloor(begin * 3.f); i < llfloor(end * 3.f + .999f); i++)
             {
-                addFace((face_num++) * (split +1), split+2, 1, LL_FACE_OUTER_SIDE_0 << i, TRUE);
+                addFace((face_num++) * (split +1), split+2, 1, LL_FACE_OUTER_SIDE_0 << i, true);
             }
             if (hollow)
             {
@@ -868,15 +970,15 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
                 {
                 case LL_PCODE_HOLE_CIRCLE:
                     // TODO: Actually generate level of detail for triangles
-                    addHole(params, FALSE, MIN_DETAIL_FACES * detail, 0, triangle_hollow, 1.f);
+                    addHole(params, false, MIN_DETAIL_FACES * detail, 0, triangle_hollow, 1.f);
                     break;
                 case LL_PCODE_HOLE_SQUARE:
-                    addHole(params, TRUE, 4, 0, triangle_hollow, 1.f, split);
+                    addHole(params, true, 4, 0, triangle_hollow, 1.f, split);
                     break;
                 case LL_PCODE_HOLE_SAME:
                 case LL_PCODE_HOLE_TRIANGLE:
                 default:
-                    addHole(params, TRUE, 3, 0, triangle_hollow, 1.f, split);
+                    addHole(params, true, 3, 0, triangle_hollow, 1.f, split);
                     break;
                 }
             }
@@ -913,11 +1015,11 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
 
             if (mOpen && !hollow)
             {
-                addFace(0,mTotal-1,0,LL_FACE_OUTER_SIDE_0, FALSE);
+                addFace(0,mTotal-1,0,LL_FACE_OUTER_SIDE_0, false);
             }
             else
             {
-                addFace(0,mTotal,0,LL_FACE_OUTER_SIDE_0, FALSE);
+                addFace(0,mTotal,0,LL_FACE_OUTER_SIDE_0, false);
             }
 
             if (hollow)
@@ -925,15 +1027,15 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
                 switch (hole_type)
                 {
                 case LL_PCODE_HOLE_SQUARE:
-                    addHole(params, TRUE, 4, 0, hollow, 1.f, split);
+                    addHole(params, true, 4, 0, hollow, 1.f, split);
                     break;
                 case LL_PCODE_HOLE_TRIANGLE:
-                    addHole(params, TRUE, 3, 0, hollow, 1.f, split);
+                    addHole(params, true, 3, 0, hollow, 1.f, split);
                     break;
                 case LL_PCODE_HOLE_CIRCLE:
                 case LL_PCODE_HOLE_SAME:
                 default:
-                    addHole(params, FALSE, circle_detail, 0, hollow, 1.f);
+                    addHole(params, false, circle_detail, 0, hollow, 1.f);
                     break;
                 }
             }
@@ -963,11 +1065,11 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
             }
             if (mOpen && !params.getHollow())
             {
-                addFace(0,mTotal-1,0,LL_FACE_OUTER_SIDE_0, FALSE);
+                addFace(0,mTotal-1,0,LL_FACE_OUTER_SIDE_0, false);
             }
             else
             {
-                addFace(0,mTotal,0,LL_FACE_OUTER_SIDE_0, FALSE);
+                addFace(0,mTotal,0,LL_FACE_OUTER_SIDE_0, false);
             }
 
             if (hollow)
@@ -975,15 +1077,15 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
                 switch (hole_type)
                 {
                 case LL_PCODE_HOLE_SQUARE:
-                    addHole(params, TRUE, 2, 0.5f, hollow, 0.5f, split);
+                    addHole(params, true, 2, 0.5f, hollow, 0.5f, split);
                     break;
                 case LL_PCODE_HOLE_TRIANGLE:
-                    addHole(params, TRUE, 3,  0.5f, hollow, 0.5f, split);
+                    addHole(params, true, 3,  0.5f, hollow, 0.5f, split);
                     break;
                 case LL_PCODE_HOLE_CIRCLE:
                 case LL_PCODE_HOLE_SAME:
                 default:
-                    addHole(params, FALSE, circle_detail,  0.5f, hollow, 0.5f);
+                    addHole(params, false, circle_detail,  0.5f, hollow, 0.5f);
                     break;
                 }
             }
@@ -991,11 +1093,11 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
             // Special case for openness of sphere
             if ((params.getEnd() - params.getBegin()) < 1.f)
             {
-                mOpen = TRUE;
+                mOpen = true;
             }
             else if (!hollow)
             {
-                mOpen = FALSE;
+                mOpen = false;
                 mProfile.push_back(mProfile[0]);
                 mTotal++;
             }
@@ -1013,24 +1115,24 @@ BOOL LLProfile::generate(const LLProfileParams& params, BOOL path_open,F32 detai
 
     if ( mOpen) // interior edge caps
     {
-        addFace(mTotal-1, 2,0.5,LL_FACE_PROFILE_BEGIN, TRUE);
+        addFace(mTotal-1, 2,0.5,LL_FACE_PROFILE_BEGIN, true);
 
         if (hollow)
         {
-            addFace(mTotalOut-1, 2,0.5,LL_FACE_PROFILE_END, TRUE);
+            addFace(mTotalOut-1, 2,0.5,LL_FACE_PROFILE_END, true);
         }
         else
         {
-            addFace(mTotal-2, 2,0.5,LL_FACE_PROFILE_END, TRUE);
+            addFace(mTotal-2, 2,0.5,LL_FACE_PROFILE_END, true);
         }
     }
 
-    return TRUE;
+    return true;
 }
 
 
 
-BOOL LLProfileParams::importFile(LLFILE *fp)
+bool LLProfileParams::importFile(LLFILE *fp)
 {
     const S32 BUFSIZE = 16384;
     char buffer[BUFSIZE];   /* Flawfinder: ignore */
@@ -1088,11 +1190,11 @@ BOOL LLProfileParams::importFile(LLFILE *fp)
         }
     }
 
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLProfileParams::exportFile(LLFILE *fp) const
+bool LLProfileParams::exportFile(LLFILE *fp) const
 {
     fprintf(fp,"\t\tprofile 0\n");
     fprintf(fp,"\t\t{\n");
@@ -1101,11 +1203,11 @@ BOOL LLProfileParams::exportFile(LLFILE *fp) const
     fprintf(fp,"\t\t\tend\t%g\n", getEnd());
     fprintf(fp,"\t\t\thollow\t%g\n", getHollow());
     fprintf(fp, "\t\t}\n");
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLProfileParams::importLegacyStream(std::istream& input_stream)
+bool LLProfileParams::importLegacyStream(std::istream& input_stream)
 {
     const S32 BUFSIZE = 16384;
     char buffer[BUFSIZE];   /* Flawfinder: ignore */
@@ -1160,11 +1262,11 @@ BOOL LLProfileParams::importLegacyStream(std::istream& input_stream)
         }
     }
 
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLProfileParams::exportLegacyStream(std::ostream& output_stream) const
+bool LLProfileParams::exportLegacyStream(std::ostream& output_stream) const
 {
     output_stream <<"\t\tprofile 0\n";
     output_stream <<"\t\t{\n";
@@ -1173,7 +1275,7 @@ BOOL LLProfileParams::exportLegacyStream(std::ostream& output_stream) const
     output_stream <<"\t\t\tend\t" << getEnd() << "\n";
     output_stream <<"\t\t\thollow\t" << getHollow() << "\n";
     output_stream << "\t\t}\n";
-    return TRUE;
+    return true;
 }
 
 LLSD LLProfileParams::asLLSD() const
@@ -1205,6 +1307,10 @@ void LLProfileParams::copyParams(const LLProfileParams &params)
 }
 
 
+LLPath::~LLPath()
+{
+}
+
 S32 LLPath::getNumNGonPoints(const LLPathParams& params, S32 sides, F32 startOff, F32 end_scale, F32 twist_scale)
 { //this is basically LLPath::genNGon stripped down to only operations that influence the number of points added
     S32 ret = 0;
@@ -1219,8 +1325,9 @@ S32 LLPath::getNumNGonPoints(const LLPathParams& params, S32 sides, F32 startOff
     // affect most sample points.
     t = ((S32)(t * sides)) / (F32)sides;
 
-    // Run through the non-cut dependent points.
-    while (t < params.getEnd())
+    // Run through the non-cut dependent points, as genNGon does.
+    const F32 end_before = params.getEnd() - step * 0.01f;
+    while (t < end_before)
     {
         ret++;
         t+=step;
@@ -1231,36 +1338,146 @@ S32 LLPath::getNumNGonPoints(const LLPathParams& params, S32 sides, F32 startOff
     return ret;
 }
 
-void LLPath::genNGon(const LLPathParams& params, S32 sides, F32 startOff, F32 end_scale, F32 twist_scale)
+namespace
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME
+    // A station's frame from the first two rows of its rotation, R, its
+    // scale, S, and how fast each changes: M = S R, and M' = S' R + S R'.
+    void set_frame(LLPath::PathFrame& frame, const LLVector4a& row0, const LLVector4a& row1, F32 scale_x, F32 scale_y, F32 scale_x_rate,
+                   F32 scale_y_rate, const LLVector4a& row0_rate, const LLVector4a& row1_rate, const LLVector4a& velocity)
+    {
+        LLVector4a turning;
+        frame.mRow[0] = row0;
+        frame.mRow[0].mul(scale_x);
+        frame.mRow[1] = row1;
+        frame.mRow[1].mul(scale_y);
+        frame.mRate[0] = row0;
+        frame.mRate[0].mul(scale_x_rate);
+        turning = row0_rate;
+        turning.mul(scale_x);
+        frame.mRate[0].add(turning);
+        frame.mRate[1] = row1;
+        frame.mRate[1].mul(scale_y_rate);
+        turning = row1_rate;
+        turning.mul(scale_y);
+        frame.mRate[1].add(turning);
+        frame.mVelocity = velocity;
+    }
+
+    // A circular path as LLPath::genNGon lays it out: its station at any t,
+    // and how fast the station changes there, per unit of t. A station's
+    // rotation is a twist about the profile's z, then a turn about the
+    // path's x, each at a steady rate about its own axis, so it changes as
+    // twist' Kz R + turn' R Kx: Kz R is R's second row, its first negated,
+    // and nothing, and R Kx crosses x with each row.
+    struct CirclePath
+    {
+        F32 revolutions;
+        F32 skew;
+        F32 shear_x;
+        F32 shear_y;
+        F32 hole_x;
+        F32 hole_y;
+        F32 taper_x_begin;
+        F32 taper_x_end;
+        F32 taper_y_begin;
+        F32 taper_y_end;
+        F32 radius_start;
+        F32 radius_end;
+        F32 twist_begin;
+        F32 twist_end;
+
+        void station(F32 t, LLPath::PathPt& pt, LLPath::PathFrame* frame) const
+        {
+            const F32 ang = 2.0f*F_PI*revolutions * t;
+            const F32 c   = cos(ang)*lerp(radius_start, radius_end, t);
+            const F32 s   = sin(ang)*lerp(radius_start, radius_end, t);
+
+            pt.mPos.set(0 + lerp(0.f, shear_x, s)
+                              + lerp(-skew ,skew, t) * 0.5f,
+                        c + lerp(0.f, shear_y, s),
+                        s);
+
+            pt.mScale.set(hole_x * lerp(taper_x_begin, taper_x_end, t),
+                          hole_y * lerp(taper_y_begin, taper_y_end, t),
+                          0.f, 1.f);
+            pt.mTexT  = t;
+
+            // Twist rotates the path along the x,y plane (I think) - DJS 04/05/02
+            LLQuaternion twist, qang;
+            twist.setQuat  (lerp(twist_begin,twist_end,t) * 2.f * F_PI - F_PI,0,0,1);
+            // Rotate the point around the circle's center.
+            qang.setQuat   (ang,LLVector3(1.f, 0.f, 0.f));
+            LLMatrix3 rot(twist*qang);
+            pt.mRot.set(rot);
+
+            if (!frame)
+            {
+                return;
+            }
+
+            // The turn's cosine and sine are the rotation's last row, (0,
+            // -sin, cos), which the twist about z leaves as it is.
+            const LLVector4a& row0 = pt.mRot.getRow<0>();
+            const LLVector4a& row1 = pt.mRot.getRow<1>();
+            const LLVector4a& row2 = pt.mRot.getRow<2>();
+            const F32 turn_rate = 2.0f*F_PI*revolutions;
+            const F32 radius_rate = radius_end - radius_start;
+            const F32 dc = -s*turn_rate + row2[2]*radius_rate;
+            const F32 ds = c*turn_rate - row2[1]*radius_rate;
+            const LLVector4a velocity(shear_x * ds + skew, dc + shear_y * ds, ds);
+
+            const F32 twist_rate = (twist_end - twist_begin) * 2.f * F_PI;
+            const LLVector4a x_axis(1.f, 0.f, 0.f);
+            LLVector4a row0_rate, row1_rate, twisting;
+            row0_rate.setCross3(x_axis, row0);
+            row0_rate.mul(turn_rate);
+            twisting = row1;
+            twisting.mul(twist_rate);
+            row0_rate.add(twisting);
+            row1_rate.setCross3(x_axis, row1);
+            row1_rate.mul(turn_rate);
+            twisting = row0;
+            twisting.mul(twist_rate);
+            row1_rate.sub(twisting);
+            set_frame(*frame, row0, row1, pt.mScale[0], pt.mScale[1], hole_x * (taper_x_end - taper_x_begin), hole_y * (taper_y_end - taper_y_begin),
+                      row0_rate, row1_rate, velocity);
+        }
+    };
+}
+
+void LLPath::genNGon(const LLPathParams& params, S32 sides, F32 startOff, F32 end_scale, F32 twist_scale, bool is_sculpted)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
 
     // Generates a circular path, starting at (1, 0, 0), counterclockwise along the xz plane.
-    static const F32 tableScale[] = { 1, 1, 1, 0.5f, 0.707107f, 0.53f, 0.525f, 0.5f };
+    constexpr F32 tableScale[] = { 1, 1, 1, 0.5f, 0.707107f, 0.53f, 0.525f, 0.5f };
 
-    F32 revolutions = params.getRevolutions();
-    F32 skew        = params.getSkew();
-    F32 skew_mag    = fabs(skew);
-    F32 hole_x      = params.getScaleX() * (1.0f - skew_mag);
-    F32 hole_y      = params.getScaleY();
+    CirclePath circle;
+    circle.revolutions = params.getRevolutions();
+    circle.skew        = params.getSkew();
+    circle.shear_x     = params.getShear().mV[VX];
+    circle.shear_y     = params.getShear().mV[VY];
+    F32 skew_mag       = fabs(circle.skew);
+    circle.hole_x      = params.getScaleX() * (1.0f - skew_mag);
+    circle.hole_y      = params.getScaleY();
 
     // Calculate taper begin/end for x,y (Negative means taper the beginning)
-    F32 taper_x_begin   = 1.0f;
-    F32 taper_x_end     = 1.0f - params.getTaperX();
-    F32 taper_y_begin   = 1.0f;
-    F32 taper_y_end     = 1.0f - params.getTaperY();
+    circle.taper_x_begin = 1.0f;
+    circle.taper_x_end   = 1.0f - params.getTaperX();
+    circle.taper_y_begin = 1.0f;
+    circle.taper_y_end   = 1.0f - params.getTaperY();
 
-    if ( taper_x_end > 1.0f )
+    if ( circle.taper_x_end > 1.0f )
     {
         // Flip tapering.
-        taper_x_begin   = 2.0f - taper_x_end;
-        taper_x_end     = 1.0f;
+        circle.taper_x_begin = 2.0f - circle.taper_x_end;
+        circle.taper_x_end   = 1.0f;
     }
-    if ( taper_y_end > 1.0f )
+    if ( circle.taper_y_end > 1.0f )
     {
         // Flip tapering.
-        taper_y_begin   = 2.0f - taper_y_end;
-        taper_y_end     = 1.0f;
+        circle.taper_y_begin = 2.0f - circle.taper_y_end;
+        circle.taper_y_end   = 1.0f;
     }
 
     // For spheres, the radius is usually zero.
@@ -1271,7 +1488,7 @@ void LLPath::genNGon(const LLPathParams& params, S32 sides, F32 startOff, F32 en
     }
 
     // Scale the radius to take the hole size into account.
-    radius_start *= 1.0f - hole_y;
+    radius_start *= 1.0f - circle.hole_y;
 
     // Now check the radius offset to calculate the start,end radius.  (Negative means
     // decrease the start radius instead).
@@ -1285,50 +1502,43 @@ void LLPath::genNGon(const LLPathParams& params, S32 sides, F32 startOff, F32 en
     {
         radius_end   *= 1.f - radius_offset;
     }
+    circle.radius_start = radius_start;
+    circle.radius_end   = radius_end;
 
     // Is the path NOT a closed loop?
     mOpen = ( (params.getEnd()*end_scale - params.getBegin() < 1.0f) ||
               (skew_mag > 0.001f) ||
-              (fabs(taper_x_end - taper_x_begin) > 0.001f) ||
-              (fabs(taper_y_end - taper_y_begin) > 0.001f) ||
+              (fabs(circle.taper_x_end - circle.taper_x_begin) > 0.001f) ||
+              (fabs(circle.taper_y_end - circle.taper_y_begin) > 0.001f) ||
               (fabs(radius_end - radius_start) > 0.001f) );
 
-    F32 ang, c, s;
-    LLQuaternion twist, qang;
-    PathPt *pt;
-    LLVector3 path_axis (1.f, 0.f, 0.f);
-    //LLVector3 twist_axis(0.f, 0.f, 1.f);
-    F32 twist_begin = params.getTwistBegin() * twist_scale;
-    F32 twist_end   = params.getTwist() * twist_scale;
+    circle.twist_begin = params.getTwistBegin() * twist_scale;
+    circle.twist_end   = params.getTwist() * twist_scale;
+
+    // A sculpt's normals come from its points.
+    mHasFrames = !is_sculpted;
+    auto station = [&](F32 t)
+    {
+        PathPt& pt = *mPath.append(1);
+        circle.station(t, pt, is_sculpted ? nullptr : &pt.mFrame);
+    };
+
+    // Room for every station at once, the begin's, a step's each and the
+    // end's: the array would otherwise grow, and move, a few times on the
+    // way.
+    const U32 room = (U32)sides + 3;
+    if (mPath.mCapacity < room)
+    {
+        const U32 count = mPath.size();
+        mPath.resize(room);
+        mPath.resize(count);
+    }
 
     // We run through this once before the main loop, to make sure
     // the path begins at the correct cut.
     F32 step= 1.0f / sides;
     F32 t   = params.getBegin();
-    pt      = mPath.append(1);
-    ang     = 2.0f*F_PI*revolutions * t;
-    s       = sin(ang)*ll_lerp(radius_start, radius_end, t);
-    c       = cos(ang)*ll_lerp(radius_start, radius_end, t);
-
-
-    const LLVector2& shearval = params.getShear();
-    pt->mPos.set(0 + ll_lerp(0,shearval.mV[0],s)
-                      + ll_lerp(-skew ,skew, t) * 0.5f,
-                    c + ll_lerp(0,shearval.mV[1],s),
-                    s);
-    pt->mScale.set(hole_x * ll_lerp(taper_x_begin, taper_x_end, t),
-        hole_y * ll_lerp(taper_y_begin, taper_y_end, t),
-        0,1);
-    pt->mTexT  = t;
-
-    // Twist rotates the path along the x,y plane (I think) - DJS 04/05/02
-    twist.setQuat  (ll_lerp(twist_begin,twist_end,t) * 2.f * F_PI - F_PI,0,0,1);
-    // Rotate the point around the circle's center.
-    qang.setQuat   (ang,path_axis);
-
-    LLMatrix3 rot(twist * qang);
-
-    pt->mRot.loadu(rot);
+    station(t);
 
     t+=step;
 
@@ -1336,57 +1546,32 @@ void LLPath::genNGon(const LLPathParams& params, S32 sides, F32 startOff, F32 en
     // affect most sample points.
     t = ((S32)(t * sides)) / (F32)sides;
 
-    // Run through the non-cut dependent points.
-    while (t < params.getEnd())
+    // A step the snap brings within a hundredth of a step of the begin cut,
+    // as it does a cut just short of a step, or the first step where the
+    // rounding of the step's size takes it back to the cut, is the begin's
+    // own: it would leave a row with no height after the begin's. A sculpt
+    // keeps it, as it keeps the end's, and so does a circle2 path, a spiral
+    // whose stations alternate sides: leaving one out would turn every
+    // station after it the other way.
+    if (!is_sculpted && (params.getCurveType() & 0xf0) == LL_PCODE_PATH_CIRCLE && t - params.getBegin() < step * 0.01f)
     {
-        pt      = mPath.append(1);
+        t += step;
+    }
 
-        ang = 2.0f*F_PI*revolutions * t;
-        c   = cos(ang)*ll_lerp(radius_start, radius_end, t);
-        s   = sin(ang)*ll_lerp(radius_start, radius_end, t);
-
-        pt->mPos.set(0 + ll_lerp(0,params.getShear().mV[0],s)
-                          + ll_lerp(-skew ,skew, t) * 0.5f,
-                        c + ll_lerp(0,params.getShear().mV[1],s),
-                        s);
-
-        pt->mScale.set(hole_x * ll_lerp(taper_x_begin, taper_x_end, t),
-                    hole_y * ll_lerp(taper_y_begin, taper_y_end, t),
-                    0,1);
-        pt->mTexT  = t;
-
-        // Twist rotates the path along the x,y plane (I think) - DJS 04/05/02
-        twist.setQuat  (ll_lerp(twist_begin,twist_end,t) * 2.f * F_PI - F_PI,0,0,1);
-        // Rotate the point around the circle's center.
-        qang.setQuat   (ang,path_axis);
-        LLMatrix3 tmp(twist*qang);
-        pt->mRot.loadu(tmp);
-
+    // Run through the non-cut dependent points. A point within a hundredth
+    // of a step of the end cut is the end's own, short of it only by the
+    // rounding the steps add up to: it would leave a row with no height
+    // before the end's. A sculpt keeps it: its rows are the rows of its map
+    // it samples, one a station, as every viewer samples them.
+    const F32 end_before = is_sculpted ? params.getEnd() : params.getEnd() - step * 0.01f;
+    while (t < end_before)
+    {
+        station(t);
         t+=step;
     }
 
     // Make one final pass for the end cut.
-    t = params.getEnd();
-    pt      = mPath.append(1);
-    ang = 2.0f*F_PI*revolutions * t;
-    c   = cos(ang)*ll_lerp(radius_start, radius_end, t);
-    s   = sin(ang)*ll_lerp(radius_start, radius_end, t);
-
-    pt->mPos.set(0 + ll_lerp(0,params.getShear().mV[0],s)
-                      + ll_lerp(-skew ,skew, t) * 0.5f,
-                    c + ll_lerp(0,params.getShear().mV[1],s),
-                    s);
-    pt->mScale.set(hole_x * ll_lerp(taper_x_begin, taper_x_end, t),
-                   hole_y * ll_lerp(taper_y_begin, taper_y_end, t),
-                   0,1);
-    pt->mTexT  = t;
-
-    // Twist rotates the path along the x,y plane (I think) - DJS 04/05/02
-    twist.setQuat  (ll_lerp(twist_begin,twist_end,t) * 2.f * F_PI - F_PI,0,0,1);
-    // Rotate the point around the circle's center.
-    qang.setQuat   (ang,path_axis);
-    LLMatrix3 tmp(twist*qang);
-    pt->mRot.loadu(tmp);
+    station(params.getEnd());
 
     mTotal = mPath.size();
 }
@@ -1467,14 +1652,14 @@ S32 LLPath::getNumPoints(const LLPathParams& params, F32 detail)
     return np;
 }
 
-BOOL LLPath::generate(const LLPathParams& params, F32 detail, S32 split,
-                      BOOL is_sculpted, S32 sculpt_size)
+bool LLPath::generate(const LLPathParams& params, F32 detail, S32 split,
+                      bool is_sculpted, S32 sculpt_size)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
 
     if ((!mDirty) && (!is_sculpted))
     {
-        return FALSE;
+        return false;
     }
 
     if (detail < MIN_LOD)
@@ -1483,11 +1668,14 @@ BOOL LLPath::generate(const LLPathParams& params, F32 detail, S32 split,
         detail = MIN_LOD;
     }
 
-    mDirty = FALSE;
+    mDirty = false;
     S32 np = 2; // hardcode for line
 
     mPath.resize(0);
-    mOpen = TRUE;
+    mHasFrames = false;
+    mFramesRepeat = false;
+    mFramesTurn = false;
+    mOpen = true;
 
     // Is this 0xf0 mask really necessary?  DK 03/02/05
     switch (params.getCurveType() & 0xf0)
@@ -1509,20 +1697,44 @@ BOOL LLPath::generate(const LLPathParams& params, F32 detail, S32 split,
             LLVector2 start_scale = params.getBeginScale();
             LLVector2 end_scale = params.getEndScale();
 
+            // Along a line every station moves, scales and twists at one
+            // rate: the rotation turns about z, and so changes as
+            // twist' Kz R, R's second row and its first negated.
+            const F32 twist_rate = F_PI * params.getTwist() - F_PI * params.getTwistBegin();
+            const F32 scale_x_rate = end_scale.mV[0] - start_scale.mV[0];
+            const F32 scale_y_rate = end_scale.mV[1] - start_scale.mV[1];
+            const LLVector4a velocity(params.getShear().mV[VX], params.getShear().mV[VY], 1.f);
+            mHasFrames = !is_sculpted;
+            mFramesTurn = mHasFrames && scale_x_rate == 0.f && scale_y_rate == 0.f && params.getShear().mV[VX] == 0.f &&
+                          params.getShear().mV[VY] == 0.f;
+            mFramesRepeat = mHasFrames && twist_rate == 0.f && scale_x_rate == 0.f && scale_y_rate == 0.f;
+
             for (S32 i=0;i<np;i++)
             {
-                F32 t = ll_lerp(params.getBegin(),params.getEnd(),(F32)i * mStep);
-                mPath[i].mPos.set(ll_lerp(0,params.getShear().mV[0],t),
-                                     ll_lerp(0,params.getShear().mV[1],t),
+                F32 t = lerp(params.getBegin(),params.getEnd(),(F32)i * mStep);
+                mPath[i].mPos.set(lerp(0.f, params.getShear().mV[VX], t),
+                                     lerp(0.f ,params.getShear().mV[VY], t),
                                      t - 0.5f);
                 LLQuaternion quat;
-                quat.setQuat(ll_lerp(F_PI * params.getTwistBegin(),F_PI * params.getTwist(),t),0,0,1);
+                quat.setQuat(lerp(F_PI * params.getTwistBegin(),F_PI * params.getTwist(),t),0,0,1);
                 LLMatrix3 tmp(quat);
-                mPath[i].mRot.loadu(tmp);
-                mPath[i].mScale.set(ll_lerp(start_scale.mV[0],end_scale.mV[0],t),
-                                    ll_lerp(start_scale.mV[1],end_scale.mV[1],t),
+                mPath[i].mRot.set(tmp);
+                mPath[i].mScale.set(lerp(start_scale.mV[0],end_scale.mV[0],t),
+                                    lerp(start_scale.mV[1],end_scale.mV[1],t),
                                     0,1);
                 mPath[i].mTexT        = t;
+
+                if (!is_sculpted)
+                {
+                    const LLVector4a& row0 = mPath[i].mRot.getRow<0>();
+                    const LLVector4a& row1 = mPath[i].mRot.getRow<1>();
+                    LLVector4a row0_rate = row1;
+                    row0_rate.mul(twist_rate);
+                    LLVector4a row1_rate = row0;
+                    row1_rate.mul(-twist_rate);
+                    set_frame(mPath[i].mFrame, row0, row1, mPath[i].mScale[0], mPath[i].mScale[1], scale_x_rate, scale_y_rate, row0_rate, row1_rate,
+                              velocity);
+                }
             }
         }
         break;
@@ -1538,7 +1750,7 @@ BOOL LLPath::generate(const LLPathParams& params, F32 detail, S32 split,
                 sides = llmax(sculpt_size, 1);
 
             if (0 < sides)
-                genNGon(params, sides);
+                genNGon(params, sides, 0.f, 1.f, 1.f, is_sculpted);
         }
         break;
 
@@ -1547,11 +1759,12 @@ BOOL LLPath::generate(const LLPathParams& params, F32 detail, S32 split,
             if (params.getEnd() - params.getBegin() >= 0.99f &&
                 params.getScaleX() >= .99f)
             {
-                mOpen = FALSE;
+                mOpen = false;
             }
 
             //genNGon(params, llfloor(MIN_DETAIL_FACES * detail), 4.f, 0.f);
             genNGon(params, llfloor(MIN_DETAIL_FACES * detail));
+            mHasFrames = false;
 
             F32 toggle = 0.5f;
             for (S32 i=0;i<(S32)mPath.size();i++)
@@ -1577,33 +1790,33 @@ BOOL LLPath::generate(const LLPathParams& params, F32 detail, S32 split,
         {
             F32 t = (F32)i * mStep;
             mPath[i].mPos.set(0,
-                                ll_lerp(0,   -sin(F_PI*params.getTwist()*t)*0.5f,t),
-                                ll_lerp(-0.5f, cos(F_PI*params.getTwist()*t)*0.5f,t));
-            mPath[i].mScale.set(ll_lerp(1,params.getScale().mV[0],t),
-                                ll_lerp(1,params.getScale().mV[1],t), 0,1);
+                                lerp(0.f,  -sin(F_PI*params.getTwist() * t) * 0.5f, t),
+                                lerp(-0.5f, cos(F_PI*params.getTwist() * t) * 0.5f, t));
+            mPath[i].mScale.set(lerp(1.f, params.getScale().mV[VX], t),
+                                lerp(1.f, params.getScale().mV[VY], t), 0.f, 1.f);
             mPath[i].mTexT  = t;
             LLQuaternion quat;
             quat.setQuat(F_PI * params.getTwist() * t,1,0,0);
             LLMatrix3 tmp(quat);
-            mPath[i].mRot.loadu(tmp);
+            mPath[i].mRot.set(tmp);
         }
 
         break;
     };
 
-    if (params.getTwist() != params.getTwistBegin()) mOpen = TRUE;
+    if (params.getTwist() != params.getTwistBegin()) mOpen = true;
 
     //if ((int(fabsf(params.getTwist() - params.getTwistBegin())*100))%100 != 0) {
-    //  mOpen = TRUE;
+    //  mOpen = true;
     //}
 
-    return TRUE;
+    return true;
 }
 
-BOOL LLDynamicPath::generate(const LLPathParams& params, F32 detail, S32 split,
-                             BOOL is_sculpted, S32 sculpt_size)
+bool LLDynamicPath::generate(const LLPathParams& params, F32 detail, S32 split,
+                             bool is_sculpted, S32 sculpt_size)
 {
-    mOpen = TRUE; // Draw end caps
+    mOpen = true; // Draw end caps
     if (getPathLength() == 0)
     {
         // Path hasn't been generated yet.
@@ -1616,17 +1829,17 @@ BOOL LLDynamicPath::generate(const LLPathParams& params, F32 detail, S32 split,
         for (U32 i = 0; i < 2; i++)
         {
             mPath[i].mPos.set(0, 0, 0);
-            mPath[i].mRot.loadu(tmp);
+            mPath[i].mRot.set(tmp);
             mPath[i].mScale.set(1, 1, 0, 1);
             mPath[i].mTexT = 0;
         }
     }
 
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLPathParams::importFile(LLFILE *fp)
+bool LLPathParams::importFile(LLFILE *fp)
 {
     const S32 BUFSIZE = 16384;
     char buffer[BUFSIZE];   /* Flawfinder: ignore */
@@ -1741,11 +1954,11 @@ BOOL LLPathParams::importFile(LLFILE *fp)
             LL_WARNS() << "unknown keyword " << " in path import" << LL_ENDL;
         }
     }
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLPathParams::exportFile(LLFILE *fp) const
+bool LLPathParams::exportFile(LLFILE *fp) const
 {
     fprintf(fp, "\t\tpath 0\n");
     fprintf(fp, "\t\t{\n");
@@ -1766,11 +1979,11 @@ BOOL LLPathParams::exportFile(LLFILE *fp) const
     fprintf(fp,"\t\t\tskew\t%g\n", getSkew());
 
     fprintf(fp, "\t\t}\n");
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLPathParams::importLegacyStream(std::istream& input_stream)
+bool LLPathParams::importLegacyStream(std::istream& input_stream)
 {
     const S32 BUFSIZE = 16384;
     char buffer[BUFSIZE];   /* Flawfinder: ignore */
@@ -1881,11 +2094,11 @@ BOOL LLPathParams::importLegacyStream(std::istream& input_stream)
             LL_WARNS() << "unknown keyword " << " in path import" << LL_ENDL;
         }
     }
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLPathParams::exportLegacyStream(std::ostream& output_stream) const
+bool LLPathParams::exportLegacyStream(std::ostream& output_stream) const
 {
     output_stream << "\t\tpath 0\n";
     output_stream << "\t\t{\n";
@@ -1906,7 +2119,7 @@ BOOL LLPathParams::exportLegacyStream(std::ostream& output_stream) const
     output_stream <<"\t\t\tskew\t" << getSkew() << "\n";
 
     output_stream << "\t\t}\n";
-    return TRUE;
+    return true;
 }
 
 LLSD LLPathParams::asLLSD() const
@@ -1964,12 +2177,17 @@ void LLPathParams::copyParams(const LLPathParams &params)
     setSkew(params.getSkew());
 }
 
-S32 LLVolume::sNumMeshPoints = 0;
+LLProfile::~LLProfile()
+{
+}
 
-LLVolume::LLVolume(const LLVolumeParams &params, const F32 detail, const BOOL generate_single_face, const BOOL is_unique)
+
+
+LLVolume::LLVolume(const LLVolumeParams &params, const F32 detail, const bool generate_single_face, const bool is_unique)
     : mParams(params)
 {
     mUnique = is_unique;
+    mLODInvariant = false;
     mFaceMask = 0x0;
     mDetail = detail;
     mSculptLevel = -2;
@@ -1977,8 +2195,8 @@ LLVolume::LLVolume(const LLVolumeParams &params, const F32 detail, const BOOL ge
     mIsMeshAssetLoaded = false;
     mIsMeshAssetUnavaliable = false;
     mLODScaleBias.setVec(1,1,1);
-    mHullPoints = NULL;
-    mHullIndices = NULL;
+    mHullPoints = nullptr;
+    mHullIndices = nullptr;
     mNumHullPoints = 0;
     mNumHullIndices = 0;
 
@@ -2025,7 +2243,6 @@ void LLVolume::genTangents(S32 face)
 
 LLVolume::~LLVolume()
 {
-    sNumMeshPoints -= mMesh.size();
     delete mPathp;
 
     delete mProfilep;
@@ -2040,11 +2257,124 @@ LLVolume::~LLVolume()
     mHullIndices = NULL;
 }
 
-BOOL LLVolume::generate()
+namespace
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME
+    // Which details split a prim's profile edges.
+    enum class ProfileSplit
+    {
+        // Every detail splits them as it asks.
+        BY_DETAIL,
+        // None does.
+        NONE,
+        // None does unless the profile's hole is drawn in to its wall, which
+        // takes the split its detail asks for.
+        NONE_UNLESS_HOLE_TOUCHES_WALL,
+    };
 
-    LL_CHECK_MEMORY
+    ProfileSplit profile_split(const LLVolumeParams& params)
+    {
+        const LLPathParams& path_params = params.getPathParams();
+        if (path_params.getCurveType() != LL_PCODE_PATH_LINE)
+        {
+            return ProfileSplit::BY_DETAIL;
+        }
+
+        // A straight path tapering a square or a triangle whose hole type is
+        // the default, the profile's own shape.
+        const U8 profile_curve = params.getProfileParams().getCurveType();
+        const bool tapered = path_params.getScale().mV[0] != 1.0f || path_params.getScale().mV[1] != 1.0f;
+        if (tapered)
+        {
+            return profile_curve == LL_PCODE_PROFILE_SQUARE || profile_curve == LL_PCODE_PROFILE_ISOTRI ||
+                           profile_curve == LL_PCODE_PROFILE_EQUALTRI || profile_curve == LL_PCODE_PROFILE_RIGHTTRI
+                       ? ProfileSplit::NONE
+                       : ProfileSplit::BY_DETAIL;
+        }
+
+        // A straight path that neither twists nor tapers sweeps every profile
+        // edge into a parallelogram, and every face is flat or ruled straight
+        // along the path: positions and UVs are affine over each quad, and the
+        // split points and the rings between the ends lie on the triangles the
+        // ends make. A hole drawn in to its wall is the exception: the wall
+        // draws in some of its points and not others, its edges no longer run
+        // straight between its corners, and its split points shape it.
+        return path_params.getTwistBegin() == path_params.getTwist() ? ProfileSplit::NONE_UNLESS_HOLE_TOUCHES_WALL : ProfileSplit::BY_DETAIL;
+    }
+
+    // Whether a prim's parameters build it the same at every detail, as far
+    // as they say without laying its profile out.
+    enum class LODInvariance
+    {
+        NONE,
+        INVARIANT,
+        INVARIANT_UNLESS_HOLE_TOUCHES_WALL,
+    };
+
+    LODInvariance lod_invariance(const LLVolumeParams& params)
+    {
+        // A sculpt or a mesh has a resolution of its own.
+        if (params.getSculptType() != LL_SCULPT_TYPE_NONE || params.getSculptID().notNull())
+        {
+            return LODInvariance::NONE;
+        }
+
+        // The profile must take no split at any detail, and the path its two
+        // ends alone, which a line path does where it does not twist.
+        const ProfileSplit split = profile_split(params);
+        const LLPathParams& path_params = params.getPathParams();
+        if (split == ProfileSplit::BY_DETAIL || path_params.getTwistBegin() != path_params.getTwist())
+        {
+            return LODInvariance::NONE;
+        }
+
+        // Unsplit, a square or a triangle has the same points at every
+        // detail, and so does a hole of straight sides; a round hole has as
+        // many sides as its detail asks for.
+        const LLProfileParams& profile_params = params.getProfileParams();
+        const U8 profile_curve = profile_params.getCurveType() & LL_PCODE_PROFILE_MASK;
+        if (profile_curve != LL_PCODE_PROFILE_SQUARE && profile_curve != LL_PCODE_PROFILE_ISOTRI && profile_curve != LL_PCODE_PROFILE_EQUALTRI &&
+            profile_curve != LL_PCODE_PROFILE_RIGHTTRI)
+        {
+            return LODInvariance::NONE;
+        }
+        if (profile_params.getHollow() == 0.f)
+        {
+            return LODInvariance::INVARIANT;
+        }
+        if ((profile_params.getCurveType() & LL_PCODE_HOLE_MASK) == LL_PCODE_HOLE_CIRCLE)
+        {
+            return LODInvariance::NONE;
+        }
+        return split == ProfileSplit::NONE ? LODInvariance::INVARIANT : LODInvariance::INVARIANT_UNLESS_HOLE_TOUCHES_WALL;
+    }
+
+    // Whether a prim is LOD-invariant, from what its parameters say and its
+    // profile as LLVolume::generate first lays it out, without split points.
+    bool keeps_lod_invariance(LODInvariance invariance, const LLProfile& profile)
+    {
+        return invariance == LODInvariance::INVARIANT || (invariance == LODInvariance::INVARIANT_UNLESS_HOLE_TOUCHES_WALL && !profile.holeTouchesWall());
+    }
+}
+
+// static
+bool LLVolume::isLODInvariant(const LLVolumeParams& params)
+{
+    const LODInvariance invariance = lod_invariance(params);
+    if (invariance == LODInvariance::NONE)
+    {
+        return false;
+    }
+
+    // The profile as generate() first lays it out.
+    thread_local LLProfile profile;
+    profile.setDirty();
+    return profile.generate(params.getProfileParams(), true) && keeps_lod_invariance(invariance, profile);
+}
+
+bool LLVolume::generate()
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
+
     llassert_always(mProfilep);
 
     //Added 10.03.05 Dave Parks
@@ -2053,16 +2383,9 @@ BOOL LLVolume::generate()
     // stretched due to twisting or scaling on the path.
     S32 split = (S32) ((mDetail)*0.66f);
 
-    const auto& path_params = mParams.getPathParams();
-    const auto& profile_params = mParams.getProfileParams();
-
-    if (path_params.getCurveType() == LL_PCODE_PATH_LINE &&
-        (path_params.getScale().mV[0] != 1.0f ||
-         path_params.getScale().mV[1] != 1.0f) &&
-        (profile_params.getCurveType() == LL_PCODE_PROFILE_SQUARE ||
-         profile_params.getCurveType() == LL_PCODE_PROFILE_ISOTRI ||
-         profile_params.getCurveType() == LL_PCODE_PROFILE_EQUALTRI ||
-         profile_params.getCurveType() == LL_PCODE_PROFILE_RIGHTTRI))
+    const ProfileSplit split_rule = profile_split(mParams);
+    const S32 lighting_split = split_rule == ProfileSplit::NONE ? 0 : split;
+    if (split_rule != ProfileSplit::BY_DETAIL)
     {
         split = 0;
     }
@@ -2074,8 +2397,8 @@ BOOL LLVolume::generate()
 
     if ((mParams.getSculptType() & LL_SCULPT_TYPE_MASK) != LL_SCULPT_TYPE_MESH)
     {
-        U8 path_type = path_params.getCurveType();
-        U8 profile_type = profile_params.getCurveType();
+        U8 path_type = mParams.getPathParams().getCurveType();
+        U8 profile_type = mParams.getProfileParams().getCurveType();
         if (path_type == LL_PCODE_PATH_LINE && profile_type == LL_PCODE_PROFILE_CIRCLE)
         {
             //cylinders don't care about Z-Axis
@@ -2087,17 +2410,24 @@ BOOL LLVolume::generate()
         }
     }
 
-    BOOL regenPath = mPathp->generate(path_params, path_detail, split);
-    BOOL regenProf = mProfilep->generate(profile_params, mPathp->isOpen(),profile_detail, split);
+    bool regenPath = mPathp->generate(mParams.getPathParams(), path_detail, split);
+    bool regenProf = mProfilep->generate(mParams.getProfileParams(), mPathp->isOpen(),profile_detail, split);
+    if (regenProf)
+    {
+        mLODInvariant = !mUnique && !mGenerateSingleFace && keeps_lod_invariance(lod_invariance(mParams), *mProfilep);
+    }
+    if (regenProf && split < lighting_split && mProfilep->holeTouchesWall())
+    {
+        mProfilep->setDirty();
+        mProfilep->generate(mParams.getProfileParams(), mPathp->isOpen(), profile_detail, lighting_split);
+    }
 
     if (regenPath || regenProf )
     {
         S32 sizeS = mPathp->mPath.size();
         S32 sizeT = mProfilep->mProfile.size();
 
-        sNumMeshPoints -= mMesh.size();
         mMesh.resize(sizeT * sizeS);
-        sNumMeshPoints += mMesh.size();
 
         //generate vertex positions
 
@@ -2114,16 +2444,17 @@ BOOL LLVolume::generate()
                 0, 0, scale[2], 0,
                     0, 0, 0, 1 };
 
-            LLMatrix4 rot((F32*) mPathp->mPath[s].mRot.mMatrix);
+            // Was: LLMatrix4 rot((F32*) mPathp->mPath[s].mRot.mMatrix) -- reading
+            // LLVector4a[4] through F32* is strict-aliasing UB. toMatrix4()
+            // round-trips via SSE unaligned stores, which is well-defined.
+            LLMatrix4 rot = mPathp->mPath[s].mRot.toMatrix4();
             LLMatrix4 scale_mat(sc);
 
             scale_mat *= rot;
 
             LLMatrix4a rot_mat;
-            rot_mat.loadu(scale_mat);
+            rot_mat.set(scale_mat);
 
-            LLVector4a* profile = mProfilep->mProfile.mArray;
-            LLVector4a* end_profile = profile+sizeT;
             LLVector4a offset = mPathp->mPath[s].mPos;
 
             // hack to work around MAINT-5660 for debug until we can suss out
@@ -2133,15 +2464,9 @@ BOOL LLVolume::generate()
                 offset.clear();
             }
 
-            LLVector4a tmp;
-
             // Run along the profile.
-            while (profile < end_profile)
-            {
-                rot_mat.rotate(*profile++, tmp);
-                dst->setAdd(tmp,offset);
-                ++dst;
-            }
+            alsimd::transform_directions_offset(rot_mat, offset, mProfilep->mProfile.mArray, dst, sizeT);
+            dst += sizeT;
         }
 
         for (std::vector<LLProfile::Face>::iterator iter = mProfilep->mFaces.begin();
@@ -2150,80 +2475,11 @@ BOOL LLVolume::generate()
             LLFaceID id = iter->mFaceID;
             mFaceMask |= id;
         }
-        LL_CHECK_MEMORY
-        return TRUE;
+
+        return true;
     }
 
-    LL_CHECK_MEMORY
-    return FALSE;
-}
-
-void LLVolumeFace::VertexData::init()
-{
-    if (!mData)
-    {
-        mData = (LLVector4a*) ll_aligned_malloc_16(sizeof(LLVector4a)*2);
-    }
-}
-
-LLVolumeFace::VertexData::VertexData()
-{
-    mData = NULL;
-    init();
-}
-
-LLVolumeFace::VertexData::VertexData(const VertexData& rhs)
-{
-    mData = NULL;
-    *this = rhs;
-}
-
-const LLVolumeFace::VertexData& LLVolumeFace::VertexData::operator=(const LLVolumeFace::VertexData& rhs)
-{
-    if (this != &rhs)
-    {
-        init();
-        LLVector4a::memcpyNonAliased16((F32*) mData, (F32*) rhs.mData, 2*sizeof(LLVector4a));
-        mTexCoord = rhs.mTexCoord;
-    }
-    return *this;
-}
-
-LLVolumeFace::VertexData::~VertexData()
-{
-    ll_aligned_free_16(mData);
-    mData = NULL;
-}
-
-LLVector4a& LLVolumeFace::VertexData::getPosition()
-{
-    return mData[POSITION];
-}
-
-LLVector4a& LLVolumeFace::VertexData::getNormal()
-{
-    return mData[NORMAL];
-}
-
-const LLVector4a& LLVolumeFace::VertexData::getPosition() const
-{
-    return mData[POSITION];
-}
-
-const LLVector4a& LLVolumeFace::VertexData::getNormal() const
-{
-    return mData[NORMAL];
-}
-
-
-void LLVolumeFace::VertexData::setPosition(const LLVector4a& pos)
-{
-    mData[POSITION] = pos;
-}
-
-void LLVolumeFace::VertexData::setNormal(const LLVector4a& norm)
-{
-    mData[NORMAL] = norm;
+    return false;
 }
 
 bool LLVolumeFace::VertexData::operator<(const LLVolumeFace::VertexData& rhs)const
@@ -2274,73 +2530,216 @@ bool LLVolumeFace::VertexData::operator<(const LLVolumeFace::VertexData& rhs)con
 
 bool LLVolumeFace::VertexData::operator==(const LLVolumeFace::VertexData& rhs)const
 {
-    return mData[POSITION].equals3(rhs.getPosition()) &&
-            mData[NORMAL].equals3(rhs.getNormal()) &&
+    return mPosition.equals3(rhs.mPosition) &&
+            mNormal.equals3(rhs.mNormal) &&
             mTexCoord == rhs.mTexCoord;
-}
-
-bool LLVolumeFace::VertexData::compareNormal(const LLVolumeFace::VertexData& rhs, F32 angle_cutoff) const
-{
-    bool retval = false;
-
-    const F32 epsilon = 0.00001f;
-
-    if (rhs.mData[POSITION].equals3(mData[POSITION], epsilon) &&
-        fabs(rhs.mTexCoord[0]-mTexCoord[0]) < epsilon &&
-        fabs(rhs.mTexCoord[1]-mTexCoord[1]) < epsilon)
-    {
-        if (angle_cutoff > 1.f)
-        {
-            retval = (mData[NORMAL].equals3(rhs.mData[NORMAL], epsilon));
-        }
-        else
-        {
-            F32 cur_angle = rhs.mData[NORMAL].dot3(mData[NORMAL]).getF32();
-            retval = cur_angle > angle_cutoff;
-        }
-    }
-
-    return retval;
 }
 
 bool LLVolume::unpackVolumeFaces(std::istream& is, S32 size)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
+
+    // Sanity-check before even trying to decompress
+    constexpr S32 MAX_MESH_COMPRESSED_SIZE = 128 * 1024 * 1024; // 128 MB
+    const LLUUID& mesh_id = getParams().getSculptID();
+
+    if (size <= 0 || size > MAX_MESH_COMPRESSED_SIZE)
+    {
+        LL_WARNS("MeshStreaming") << "Rejecting implausible compressed mesh size " << size
+            << " for mesh id " << mesh_id << LL_ENDL;
+        return false;
+    }
 
     //input stream is now pointing at a zlib compressed block of LLSD
     //decompress block
-    LLSD mdl;
-    U32 uzip_result = LLUZipHelper::unzip_llsd(mdl, is, size);
-    if (uzip_result != LLUZipHelper::ZR_OK)
+    try
     {
-        LL_DEBUGS("MeshStreaming") << "Failed to unzip LLSD blob for LoD with code " << uzip_result << " , will probably fetch from sim again." << LL_ENDL;
+        LLSD mdl;
+        U32 uzip_result = LLUZipHelper::unzip_llsd(mdl, is, size);
+        if (uzip_result != LLUZipHelper::ZR_OK)
+        {
+            LL_DEBUGS("MeshStreaming") << "Failed to unzip LLSD blob for LoD with code " << uzip_result << " , will probably fetch from sim again." << LL_ENDL;
+            return false;
+        }
+        return unpackVolumeFacesInternal(mdl);
+    }
+    catch (const std::bad_alloc&)
+    {
+        constexpr S32 SMALL_MESH_THRESHOLD = 4000;
+        if (size < SMALL_MESH_THRESHOLD)
+        {
+            // showOutOfMemory and LL_ERRS must run on the main thread.
+            // Post to mainloop WorkQueue, mirroring LLThread::tryRun().
+            LL::WorkQueue::ptr_t main_queue = LL::WorkQueue::getInstance("mainloop");
+            bool done = false;
+            if (main_queue)
+            {
+                const LLUUID mesh_id_copy = mesh_id; // capture by value for the lambda
+                done = main_queue->post([mesh_id_copy, size]()
+                {
+                    LLError::LLUserWarningMsg::showOutOfMemory();
+                    LL_ERRS("MeshStreaming") << "Out of memory unpacking mesh id " << mesh_id_copy
+                        << " of compressed size " << size << LL_ENDL;
+                });
+            }
+            if (!done)
+            {
+                // No main queue available (e.g. during shutdown)
+                LL_WARNS("MeshStreaming") << "Out of memory unpacking mesh id " << mesh_id
+                    << " of compressed size " << size << " (main queue unavailable)" << LL_ENDL;
+            }
+        }
+        else
+        {
+            LL_WARNS("MeshStreaming") << "Out of memory unpacking mesh id " << mesh_id
+                << " of compressed size " << size << LL_ENDL;
+        }
         return false;
     }
-    return unpackVolumeFacesInternal(mdl);
+    catch (const std::exception& e)
+    {
+        LL_WARNS("MeshStreaming") << "Exception unpacking mesh id " << mesh_id
+            << " of compressed size " << size << ": " << e.what() << LL_ENDL;
+        return false;
+    }
+    catch (...)
+    {
+        LL_WARNS("MeshStreaming") << "Unknown exception unpacking mesh id " << mesh_id
+            << " of compressed size " << size << LL_ENDL;
+        return false;
+    }
 }
 
 bool LLVolume::unpackVolumeFaces(U8* in_data, S32 size)
 {
-    //input data is now pointing at a zlib compressed block of LLSD
-    //decompress block
-    LLSD mdl;
-    U32 uzip_result = LLUZipHelper::unzip_llsd(mdl, in_data, size);
-    if (uzip_result != LLUZipHelper::ZR_OK)
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
+    constexpr S32 MAX_MESH_COMPRESSED_SIZE = 128 * 1024 * 1024; // 128 MB
+    const LLUUID& mesh_id = getParams().getSculptID();
+
+    if (!in_data || size <= 0 || size > MAX_MESH_COMPRESSED_SIZE)
     {
-        LL_DEBUGS("MeshStreaming") << "Failed to unzip LLSD blob for LoD with code " << uzip_result << " , will probably fetch from sim again." << LL_ENDL;
+        LL_WARNS("MeshStreaming") << "Rejecting implausible compressed mesh size " << size
+            << " for mesh id " << mesh_id << LL_ENDL;
         return false;
     }
-    return unpackVolumeFacesInternal(mdl);
+
+    //input data is now pointing at a zlib compressed block of LLSD
+    //decompress block
+    try
+    {
+        LLSD mdl;
+        U32 uzip_result = LLUZipHelper::unzip_llsd(mdl, in_data, size);
+        if (uzip_result != LLUZipHelper::ZR_OK)
+        {
+            LL_DEBUGS("MeshStreaming") << "Failed to unzip LLSD blob for LoD, mesh id " << mesh_id
+                << ", code " << uzip_result << " , will probably fetch from sim again." << LL_ENDL;
+            return false;
+        }
+        return unpackVolumeFacesInternal(mdl);
+    }
+    catch (const std::bad_alloc&)
+    {
+        constexpr S32 SMALL_MESH_THRESHOLD = 4000;
+        if (size < SMALL_MESH_THRESHOLD)
+        {
+            // showOutOfMemory and LL_ERRS must run on the main thread.
+            // Post to mainloop WorkQueue, mirroring LLThread::tryRun().
+            LL::WorkQueue::ptr_t main_queue = LL::WorkQueue::getInstance("mainloop");
+            bool done = false;
+            if (main_queue)
+            {
+                const LLUUID mesh_id_copy = mesh_id; // capture by value for the lambda
+                done = main_queue->post([mesh_id_copy, size]()
+                {
+                    LLError::LLUserWarningMsg::showOutOfMemory();
+                    LL_ERRS("MeshStreaming") << "Out of memory unpacking mesh id " << mesh_id_copy
+                        << " of compressed size " << size << LL_ENDL;
+                });
+            }
+            if (!done)
+            {
+                // No main queue available (e.g. during shutdown)
+                LL_WARNS("MeshStreaming") << "Out of memory unpacking mesh id " << mesh_id
+                    << " of compressed size " << size << " (main queue unavailable)" << LL_ENDL;
+            }
+        }
+        else
+        {
+            LL_WARNS("MeshStreaming") << "Out of memory unpacking mesh id " << mesh_id
+                << " of compressed size " << size << LL_ENDL;
+        }
+        return false;
+    }
+    catch (const std::exception& e)
+    {
+        LL_WARNS("MeshStreaming") << "Exception unpacking mesh id " << mesh_id
+            << " of compressed size " << size << ": " << e.what() << LL_ENDL;
+        return false;
+    }
+    catch (...)
+    {
+        LL_WARNS("MeshStreaming") << "Unknown exception unpacking mesh id " << mesh_id
+            << " of compressed size " << size << LL_ENDL;
+        return false;
+    }
 }
 
 bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
+    if (!decodeVolumeFaces(mdl))
     {
-        U32 face_count = mdl.size();
+        return false;
+    }
+
+    if (!cacheOptimize(true))
+    {
+        // Out of memory?
+        LL_WARNS() << "Failed to optimize!" << LL_ENDL;
+        mVolumeFaces.clear();
+        return false;
+    }
+
+    mSculptLevel = 0;  // success!
+
+    return true;
+}
+
+bool LLVolume::decodeVolumeFaces(const LLSD& mdl)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
+    {
+        auto face_count = mdl.size();
 
         if (face_count == 0)
         { //no faces unpacked, treat as failed decode
             LL_WARNS() << "found no faces!" << LL_ENDL;
+            return false;
+        }
+
+        // A face of no indices costs nothing against the index budget, but
+        // is made all the same.
+        if (face_count > (size_t)LL_SCULPT_MESH_MAX_FACES)
+        {
+            LL_WARNS() << "Invalid face count " << face_count << " exceeds maximum" << LL_ENDL;
+            mVolumeFaces.clear();
+            return false;
+        }
+
+        // The LOD's indices between its faces, summed before any face is
+        // made.
+        size_t lod_indices = 0;
+        for (size_t i = 0; i < face_count; ++i)
+        {
+            if (!mdl[i].has("NoGeometry"))
+            {
+                lod_indices += mdl[i]["TriangleList"].asBinary().size() / sizeof(U16);
+            }
+        }
+        if (lod_indices > (size_t)LL_SCULPT_MESH_MAX_LOD_INDICES)
+        {
+            LL_WARNS() << "Invalid index count " << lod_indices << " exceeds maximum for a LOD of " << face_count << " faces" << LL_ENDL;
+            mVolumeFaces.clear();
             return false;
         }
 
@@ -2350,9 +2749,7 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
         {
             LLVolumeFace& face = mVolumeFaces[i];
 
-            const auto& mdl_face = mdl[i];
-
-            if (mdl_face.has("NoGeometry"))
+            if (mdl[i].has("NoGeometry"))
             { //face has no geometry, continue
                 face.resizeIndices(3);
                 face.resizeVertices(1);
@@ -2363,16 +2760,16 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
                 continue;
             }
 
-            const LLSD::Binary& pos = mdl_face["Position"].asBinary();
-            const LLSD::Binary& norm = mdl_face["Normal"].asBinary();
+            const LLSD::Binary& pos = mdl[i]["Position"].asBinary();
+            const LLSD::Binary& norm = mdl[i]["Normal"].asBinary();
 #if 0 // keep this code for now in case we decide to add support for on-the-wire tangents
-            const LLSD::Binary& tangent = mdl_face["Tangent"].asBinary();
+            const LLSD::Binary& tangent = mdl[i]["Tangent"].asBinary();
 #endif
-            const LLSD::Binary& tc = mdl_face["TexCoord0"].asBinary();
-            const LLSD::Binary& idx = mdl_face["TriangleList"].asBinary();
+            const LLSD::Binary& tc = mdl[i]["TexCoord0"].asBinary();
+            const LLSD::Binary& idx = mdl[i]["TriangleList"].asBinary();
 
             //copy out indices
-            S32 num_indices = idx.size() / 2;
+            auto num_indices = idx.size() / 2;
             const S32 indices_to_discard = num_indices % 3;
             if (indices_to_discard > 0)
             {
@@ -2380,7 +2777,15 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
                 LL_WARNS() << "Incomplete triangle discarded from face! Indices count " << num_indices << " was not divisible by 3. face index: " << i << " Total: " << face_count << LL_ENDL;
                 num_indices -= indices_to_discard;
             }
-            face.resizeIndices(num_indices);
+
+            if (num_indices > (size_t)LL_SCULPT_MESH_MAX_FACE_INDICES)
+            {
+                LL_WARNS() << "Invalid index count " << num_indices << " exceeds maximum for face index: " << i << LL_ENDL;
+                mVolumeFaces.clear();
+                return false;
+            }
+
+            face.resizeIndices(static_cast<S32>(num_indices));
 
             if (num_indices > 2 && !face.mIndices)
             {
@@ -2394,19 +2799,49 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
                 continue;
             }
 
-            U16* indices = (U16*) &(idx[0]);
-            for (U32 j = 0; j < num_indices; ++j)
+            // idx is std::vector<U8>; the on-wire indices are pairs of bytes
+            // representing little-endian U16 values. Casting U8* -> U16* and
+            // dereferencing is strict-aliasing UB (you may not access a
+            // char-typed object through a non-char pointer). std::memcpy is
+            // defined and compiles down to a load on every supported target.
             {
-                face.mIndices[j] = indices[j];
+                const U8* indices_bytes = idx.data();
+                LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("unpackVolumeFaces - indices");
+                for (U32 j = 0; j < num_indices; ++j)
+                {
+                    U16 idx_v;
+                    std::memcpy(&idx_v, indices_bytes + j * sizeof(U16), sizeof(U16));
+                    face.mIndices[j] = idx_v;
+                }
             }
 
             //copy out vertices
-            U32 num_verts = pos.size()/(3*2);
+            U32 num_verts = static_cast<U32>(pos.size())/(3*2);
+            if (num_verts == 0)
+            {
+                LL_WARNS() << "Zero vertices for face index: " << i << LL_ENDL;
+                face.resizeIndices(3);
+                face.resizeVertices(1);
+                face.mPositions->clear();
+                face.mNormals->clear();
+                face.mTexCoords->setZero();
+                memset(face.mIndices, 0, sizeof(U16) * 3);
+                continue;
+            }
+
+            if (num_verts > 65535) // U16 indices
+            {
+                LL_WARNS() << "Invalid vertex count " << num_verts << " exceeds maximum for face index: " << i << LL_ENDL;
+                mVolumeFaces.clear();
+                return false;
+            }
+
             face.resizeVertices(num_verts);
 
             if (num_verts > 0 && !face.mPositions)
             {
                 LL_WARNS() << "Failed to allocate " << num_verts << " vertices for face index: " << i << " Total: " << face_count << LL_ENDL;
+                face.resizeVertices(0);
                 face.resizeIndices(0);
                 continue;
             }
@@ -2416,19 +2851,19 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
             LLVector2 min_tc;
             LLVector2 max_tc;
 
-            minp.setValue(mdl_face["PositionDomain"]["Min"]);
-            maxp.setValue(mdl_face["PositionDomain"]["Max"]);
+            minp.setValue(mdl[i]["PositionDomain"]["Min"]);
+            maxp.setValue(mdl[i]["PositionDomain"]["Max"]);
             LLVector4a min_pos, max_pos;
             min_pos.load3(minp.mV);
             max_pos.load3(maxp.mV);
 
-            min_tc.setValue(mdl_face["TexCoord0Domain"]["Min"]);
-            max_tc.setValue(mdl_face["TexCoord0Domain"]["Max"]);
+            min_tc.setValue(mdl[i]["TexCoord0Domain"]["Min"]);
+            max_tc.setValue(mdl[i]["TexCoord0Domain"]["Max"]);
 
             //unpack normalized scale/translation
-            if (mdl_face.has("NormalizedScale"))
+            if (mdl[i].has("NormalizedScale"))
             {
-                face.mNormalizedScale.setValue(mdl_face["NormalizedScale"]);
+                face.mNormalizedScale.setValue(mdl[i]["NormalizedScale"]);
             }
             else
             {
@@ -2443,44 +2878,37 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
             tc_range.set(tc_range2[0], tc_range2[1], tc_range2[0], tc_range2[1]);
             LLVector4a min_tc4(min_tc[0], min_tc[1], min_tc[0], min_tc[1]);
 
-            LLVector4a* pos_out = face.mPositions;
-            LLVector4a* norm_out = face.mNormals;
-            LLVector4a* tc_out = (LLVector4a*) face.mTexCoords;
+            // mTexCoords is LLVector2* into a 16-byte-aligned slab holding
+            // two texture coordinates per vector
+            F32* tc_out = (F32*) face.mTexCoords;
+
+            // each quantized value is its sixteen bits over 65535, times
+            // the range, plus the minimum; the range over 65535 is one
+            // multiply per lane
+            const LLVector4a u16_step(1.f / 65535.f);
 
             {
-                U16* v = (U16*) &(pos[0]);
-                for (U32 j = 0; j < num_verts; ++j)
-                {
-                    pos_out->set((F32) v[0], (F32) v[1], (F32) v[2]);
-                    pos_out->div(65535.f);
-                    pos_out->mul(pos_range);
-                    pos_out->add(min_pos);
-                    pos_out++;
-                    v += 3;
-                }
-
+                LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("unpackVolumeFaces - positions");
+                LLVector4a pos_scale;
+                pos_scale.setMul(pos_range, u16_step);
+                alsimd::dequantize_u16x3(pos.data(), num_verts, pos_scale, min_pos, face.mPositions);
             }
 
             {
-                if (!norm.empty())
+                LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("unpackVolumeFaces - normals");
+                // An array short of the positions' count is taken as none.
+                if (norm.size() >= (size_t)num_verts * 3 * sizeof(U16))
                 {
-                    U16* n = (U16*) &(norm[0]);
-                    for (U32 j = 0; j < num_verts; ++j)
-                    {
-                        norm_out->set((F32) n[0], (F32) n[1], (F32) n[2]);
-                        norm_out->div(65535.f);
-                        norm_out->mul(2.f);
-                        norm_out->sub(1.f);
-                        norm_out++;
-                        n += 3;
-                    }
+                    // from sixteen bits to -1..1
+                    alsimd::dequantize_u16x3(norm.data(), num_verts, LLVector4a(2.f / 65535.f), LLVector4a(-1.f), face.mNormals);
                 }
                 else
                 {
+                    LLVector4a* norm_out = face.mNormals;
                     for (U32 j = 0; j < num_verts; ++j)
                     {
                         norm_out->clear();
-                        norm_out++; // or just norm_out[j].clear();
+                        norm_out++;
                     }
                 }
             }
@@ -2490,7 +2918,7 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
                 if (!tangent.empty())
                 {
                     face.allocateTangents(face.mNumVertices);
-                    U16* t = (U16*)&(tangent[0]);
+                    const U8* t_bytes = tangent.data();
 
                     // NOTE: tangents coming from the asset may not be mikkt space, but they should always be used by the GLTF shaders to
                     // maintain compliance with the GLTF spec
@@ -2498,6 +2926,8 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
 
                     for (U32 j = 0; j < num_verts; ++j)
                     {
+                        U16 t[4];
+                        std::memcpy(t, t_bytes + j * sizeof(t), sizeof(t));
                         t_out->set((F32)t[0], (F32)t[1], (F32)t[2], (F32) t[3]);
                         t_out->div(65535.f);
                         t_out->mul(2.f);
@@ -2507,47 +2937,32 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
                         tp[3] = tp[3] < 0.f ? -1.f : 1.f;
 
                         t_out++;
-                        t += 4;
                     }
                 }
             }
 #endif
 
             {
-                if (!tc.empty())
+                LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("unpackVolumeFaces - texcoords");
+                if (tc.size() >= (size_t)num_verts * 2 * sizeof(U16))
                 {
-                    U16* t = (U16*) &(tc[0]);
-                    for (U32 j = 0; j < num_verts; j+=2)
-                    {
-                        if (j < num_verts-1)
-                        {
-                            tc_out->set((F32) t[0], (F32) t[1], (F32) t[2], (F32) t[3]);
-                        }
-                        else
-                        {
-                            tc_out->set((F32) t[0], (F32) t[1], 0.f, 0.f);
-                        }
-
-                        t += 4;
-
-                        tc_out->div(65535.f);
-                        tc_out->mul(tc_range);
-                        tc_out->add(min_tc4);
-
-                        tc_out++;
-                    }
+                    LLVector4a tc_scale;
+                    tc_scale.setMul(tc_range, u16_step);
+                    alsimd::dequantize_u16x2(tc.data(), num_verts, tc_scale, min_tc4, tc_out);
                 }
                 else
                 {
+                    LLVector4a zero;
+                    zero.clear();
                     for (U32 j = 0; j < num_verts; j += 2)
                     {
-                        tc_out->clear();
-                        tc_out++;
+                        zero.store4a(tc_out);
+                        tc_out += 4;
                     }
                 }
             }
 
-            if (mdl_face.has("Weights"))
+            if (mdl[i].has("Weights"))
             {
                 face.allocateWeights(num_verts);
                 if (!face.mWeights && num_verts)
@@ -2558,13 +2973,13 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
                     continue;
                 }
 
-                const LLSD::Binary& weights = mdl_face["Weights"].asBinary();
+                const LLSD::Binary& weights = mdl[i]["Weights"].asBinary();
+                LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("unpackVolumeFaces - weights");
 
                 U32 idx = 0;
 
                 U32 cur_vertex = 0;
-                size_t weight_size = weights.size();
-                while (idx < weight_size && cur_vertex < num_verts)
+                while (idx < weights.size() && cur_vertex < num_verts)
                 {
                     const U8 END_INFLUENCES = 0xFF;
                     U8 joint = weights[idx++];
@@ -2574,8 +2989,16 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
                     U32 joints[4] = {0,0,0,0};
                     LLVector4 joints_with_weights(0,0,0,0);
 
-                    while (joint != END_INFLUENCES && idx < weight_size)
+                    while (joint != END_INFLUENCES)
                     {
+                        // An influence is its joint and two bytes of weight;
+                        // an array that ends inside one ends there, the
+                        // vertex keeping the influences before it.
+                        if (weights.size() - idx < 2)
+                        {
+                            idx = (U32)weights.size();
+                            break;
+                        }
                         U16 influence = weights[idx++];
                         influence |= ((U16) weights[idx++] << 8);
 
@@ -2584,7 +3007,7 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
                         joints[cur_influence] = joint;
                         cur_influence++;
 
-                        if (cur_influence >= 4)
+                        if (cur_influence >= 4 || idx >= weights.size())
                         {
                             joint = END_INFLUENCES;
                         }
@@ -2614,6 +3037,14 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
                 if (cur_vertex != num_verts || idx != weights.size())
                 {
                     LL_WARNS() << "Vertex weight count does not match vertex count!" << LL_ENDL;
+                }
+
+                // A vertex the weights run out before takes the weight of a
+                // vertex with no influence, rather than what the allocation
+                // held.
+                for (; cur_vertex < num_verts; ++cur_vertex)
+                {
+                    face.mWeights[cur_vertex].set(0.999f, 0.f, 0.f, 0.f);
                 }
 
             }
@@ -2666,7 +3097,7 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
 
             if (do_reverse_triangles)
             {
-                for (U32 j = 0; j < face.mNumIndices; j += 3)
+                for (S32 j = 0; j < face.mNumIndices; j += 3)
                 {
                     // swap the 2nd and 3rd index
                     S32 swap = face.mIndices[j+1];
@@ -2677,61 +3108,48 @@ bool LLVolume::unpackVolumeFacesInternal(const LLSD& mdl)
 
             //calculate bounding box
             // VFExtents change
-            LLVector4a& min = face.mExtents[0];
-            LLVector4a& max = face.mExtents[1];
-
-            if (face.mNumVertices < 3)
-            { //empty face, use a dummy 1cm (at 1m scale) bounding box
-                min.splat(-0.005f);
-                max.splat(0.005f);
-            }
-            else
             {
-                min = max = face.mPositions[0];
+                LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("unpackVolumeFaces - extents");
+                LLVector4a& min = face.mExtents[0];
+                LLVector4a& max = face.mExtents[1];
 
-                for (S32 i = 1; i < face.mNumVertices; ++i)
-                {
-                    min.setMin(min, face.mPositions[i]);
-                    max.setMax(max, face.mPositions[i]);
-                }
-
-                if (face.mTexCoords)
-                {
-                    LLVector2& min_tc = face.mTexCoordExtents[0];
-                    LLVector2& max_tc = face.mTexCoordExtents[1];
-
-                    min_tc = face.mTexCoords[0];
-                    max_tc = face.mTexCoords[0];
-
-                    for (U32 j = 1; j < face.mNumVertices; ++j)
-                    {
-                        update_min_max(min_tc, max_tc, face.mTexCoords[j]);
-                    }
+                if (face.mNumVertices < 3)
+                { //empty face, use a dummy 1cm (at 1m scale) bounding box
+                    min.splat(-0.005f);
+                    max.splat(0.005f);
                 }
                 else
                 {
-                    face.mTexCoordExtents[0].set(0,0);
-                    face.mTexCoordExtents[1].set(1,1);
+                    alsimd::extents(face.mPositions, face.mNumVertices, min, max);
+
+                    if (face.mTexCoords)
+                    {
+                        LLVector2& min_tc = face.mTexCoordExtents[0];
+                        LLVector2& max_tc = face.mTexCoordExtents[1];
+
+                        min_tc = face.mTexCoords[0];
+                        max_tc = face.mTexCoords[0];
+
+                        for (S32 j = 1; j < face.mNumVertices; ++j)
+                        {
+                            update_min_max(min_tc, max_tc, face.mTexCoords[j]);
+                        }
+                    }
+                    else
+                    {
+                        face.mTexCoordExtents[0].set(0,0);
+                        face.mTexCoordExtents[1].set(1,1);
+                    }
                 }
             }
         }
     }
 
-    if (!cacheOptimize(true))
-    {
-        // Out of memory?
-        LL_WARNS() << "Failed to optimize!" << LL_ENDL;
-        mVolumeFaces.clear();
-        return false;
-    }
-
-    mSculptLevel = 0;  // success!
-
     return true;
 }
 
 
-bool LLVolume::isMeshAssetLoaded()
+bool LLVolume::isMeshAssetLoaded() const
 {
     return mIsMeshAssetLoaded;
 }
@@ -2754,7 +3172,7 @@ void LLVolume::setMeshAssetUnavaliable(bool unavaliable)
     }
 }
 
-bool LLVolume::isMeshAssetUnavaliable()
+bool LLVolume::isMeshAssetUnavaliable() const
 {
     return mIsMeshAssetUnavaliable;
 }
@@ -2797,7 +3215,7 @@ S32 LLVolume::getNumFaces() const
 
 void LLVolume::createVolumeFaces()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
 
     if (mGenerateSingleFace)
     {
@@ -2805,69 +3223,76 @@ void LLVolume::createVolumeFaces()
     }
     else
     {
+        // A partial build rewrites each face's vertices in the buffers it
+        // has and keeps its indices, so it is made only where every face is
+        // laid out as the last build laid it out: the same type, profile
+        // range and path length, and so the same counts. Anything else is a
+        // full build of every face.
         S32 num_faces = getNumFaces();
-        BOOL partial_build = TRUE;
-        if (num_faces != mVolumeFaces.size())
-        {
-            partial_build = FALSE;
-            mVolumeFaces.resize(num_faces);
-        }
+        bool partial_build = num_faces == (S32)mVolumeFaces.size();
+        mVolumeFaces.resize(num_faces);
+
         // Initialize volume faces with parameter data
         for (S32 i = 0; i < (S32)mVolumeFaces.size(); i++)
         {
             LLVolumeFace& vf = mVolumeFaces[i];
             LLProfile::Face& face = mProfilep->mFaces[i];
-            vf.mBeginS = face.mIndex;
-            vf.mNumS = face.mCount;
-            if (vf.mNumS < 0)
+            S32 num_s = face.mCount;
+            if (num_s < 0)
             {
                 LL_ERRS() << "Volume face corruption detected." << LL_ENDL;
             }
 
-            vf.mBeginT = 0;
-            vf.mNumT= getPath().mPath.size();
-            vf.mID = i;
-
             // Set the type mask bits correctly
+            U32 type_mask = 0;
             if (mParams.getProfileParams().getHollow() > 0)
             {
-                vf.mTypeMask |= LLVolumeFace::HOLLOW_MASK;
+                type_mask |= LLVolumeFace::HOLLOW_MASK;
             }
             if (mProfilep->isOpen())
             {
-                vf.mTypeMask |= LLVolumeFace::OPEN_MASK;
+                type_mask |= LLVolumeFace::OPEN_MASK;
             }
             if (face.mCap)
             {
-                vf.mTypeMask |= LLVolumeFace::CAP_MASK;
+                type_mask |= LLVolumeFace::CAP_MASK;
                 if (face.mFaceID == LL_FACE_PATH_BEGIN)
                 {
-                    vf.mTypeMask |= LLVolumeFace::TOP_MASK;
+                    type_mask |= LLVolumeFace::TOP_MASK;
                 }
                 else
                 {
                     llassert(face.mFaceID == LL_FACE_PATH_END);
-                    vf.mTypeMask |= LLVolumeFace::BOTTOM_MASK;
+                    type_mask |= LLVolumeFace::BOTTOM_MASK;
                 }
             }
             else if (face.mFaceID & (LL_FACE_PROFILE_BEGIN | LL_FACE_PROFILE_END))
             {
-                vf.mTypeMask |= LLVolumeFace::FLAT_MASK | LLVolumeFace::END_MASK;
+                type_mask |= LLVolumeFace::FLAT_MASK | LLVolumeFace::END_MASK;
             }
             else
             {
-                vf.mTypeMask |= LLVolumeFace::SIDE_MASK;
+                type_mask |= LLVolumeFace::SIDE_MASK;
                 if (face.mFlat)
                 {
-                    vf.mTypeMask |= LLVolumeFace::FLAT_MASK;
+                    type_mask |= LLVolumeFace::FLAT_MASK;
                 }
                 if (face.mFaceID & LL_FACE_INNER_SIDE)
                 {
-                    vf.mTypeMask |= LLVolumeFace::INNER_MASK;
-                    if (face.mFlat && vf.mNumS > 2)
-                    { //flat inner faces have to copy vert normals
-                        vf.mNumS = vf.mNumS*2;
-                        if (vf.mNumS < 0)
+                    type_mask |= LLVolumeFace::INNER_MASK;
+                    if (face.mFlat && num_s > 2)
+                    {
+                        // A flat inner side has a column for each of its
+                        // points and a second for each corner, where its
+                        // normals turn.
+                        for (S32 point = 1; point + 1 < face.mCount; ++point)
+                        {
+                            if (face.isCorner(point))
+                            {
+                                ++num_s;
+                            }
+                        }
+                        if (num_s < 0)
                         {
                             LL_ERRS() << "Volume face corruption detected." << LL_ENDL;
                         }
@@ -2875,9 +3300,22 @@ void LLVolume::createVolumeFaces()
                 }
                 else
                 {
-                    vf.mTypeMask |= LLVolumeFace::OUTER_MASK;
+                    type_mask |= LLVolumeFace::OUTER_MASK;
                 }
             }
+
+            const S32 num_t = getPath().mPath.size();
+            if (vf.mTypeMask != type_mask || vf.mBeginS != face.mIndex || vf.mNumS != num_s || vf.mNumT != num_t)
+            {
+                partial_build = false;
+            }
+
+            vf.mTypeMask = type_mask;
+            vf.mBeginS = face.mIndex;
+            vf.mNumS = num_s;
+            vf.mBeginT = 0;
+            vf.mNumT = num_t;
+            vf.mID = i;
         }
 
         for (face_list_t::iterator iter = mVolumeFaces.begin();
@@ -3000,6 +3438,7 @@ void LLVolume::sculptGenerateEmptyPlaceholder()
             p[0] = 0;
             p[1] = 0;
             p[2] = 0;
+            p[3] = 0;
 
             llassert(pt.isFinite3());
         }
@@ -3007,7 +3446,9 @@ void LLVolume::sculptGenerateEmptyPlaceholder()
     }
 }
 
-// create sphere placeholder shape
+// create sphere placeholder shape, laid out as a sphere sculpt's map is
+// sampled: the profile runs around each row, and the path from pole to pole,
+// so that the sphere stitching's pole and seam normals land on it
 void LLVolume::sculptGenerateSpherePlaceholder()
 {
     S32 sizeS = mPathp->mPath.size();
@@ -3023,16 +3464,18 @@ void LLVolume::sculptGenerateSpherePlaceholder()
             LLVector4a& pt = mMesh[i];
 
 
-            F32 u = (F32)s / (sizeS - 1);
-            F32 v = (F32)t / (sizeT - 1);
+            F32 u = (F32)t / (sizeT - 1);
+            F32 v = (F32)s / (sizeS - 1);
 
             const F32 RADIUS = (F32) 0.3;
 
             F32* p = pt.getF32ptr();
 
             p[0] = (F32)(sin(F_PI * v) * cos(2.0 * F_PI * u) * RADIUS);
-            p[1] = (F32)(sin(F_PI * v) * sin(2.0 * F_PI * u) * RADIUS);
+            p[1] = (F32)(-sin(F_PI * v) * sin(2.0 * F_PI * u) * RADIUS);
             p[2] = (F32)(cos(F_PI * v) * RADIUS);
+            // mMesh's resize leaves what it adds as it found it.
+            p[3] = 0;
 
             llassert(pt.isFinite3());
         }
@@ -3044,9 +3487,9 @@ void LLVolume::sculptGenerateSpherePlaceholder()
 void LLVolume::sculptGenerateMapVertices(U16 sculpt_width, U16 sculpt_height, S8 sculpt_components, const U8* sculpt_data, U8 sculpt_type)
 {
     U8 sculpt_stitching = sculpt_type & LL_SCULPT_TYPE_MASK;
-    BOOL sculpt_invert = sculpt_type & LL_SCULPT_FLAG_INVERT;
-    BOOL sculpt_mirror = sculpt_type & LL_SCULPT_FLAG_MIRROR;
-    BOOL reverse_horizontal = (sculpt_invert ? !sculpt_mirror : sculpt_mirror);  // XOR
+    bool sculpt_invert = sculpt_type & LL_SCULPT_FLAG_INVERT;
+    bool sculpt_mirror = sculpt_type & LL_SCULPT_FLAG_MIRROR;
+    bool reverse_horizontal = (sculpt_invert ? !sculpt_mirror : sculpt_mirror);  // XOR
 
     S32 sizeS = mPathp->mPath.size();
     S32 sizeT = mProfilep->mProfile.size();
@@ -3131,14 +3574,13 @@ void LLVolume::sculptGenerateMapVertices(U16 sculpt_width, U16 sculpt_height, S8
 }
 
 
-const S32 SCULPT_REZ_1 = 6;  // changed from 4 to 6 - 6 looks round whereas 4 looks square
-const S32 SCULPT_REZ_2 = 8;
-const S32 SCULPT_REZ_3 = 16;
-const S32 SCULPT_REZ_4 = 32;
+constexpr S32 SCULPT_REZ_1 = 6;  // changed from 4 to 6 - 6 looks round whereas 4 looks square
+constexpr S32 SCULPT_REZ_2 = 8;
+constexpr S32 SCULPT_REZ_3 = 16;
+constexpr S32 SCULPT_REZ_4 = 32;
 
 S32 sculpt_sides(F32 detail)
 {
-
     // detail is usually one of: 1, 1.5, 2.5, 4.0.
 
     if (detail <= 1.0)
@@ -3196,60 +3638,176 @@ void sculpt_calc_mesh_resolution(U16 width, U16 height, U8 type, F32 detail, S32
     s = vertices / t;
 }
 
+// A sculpt map averaged down by two along x, y or both: each pixel the rounded mean of the two or four it covers.
+static std::vector<U8> sculpt_map_averaged_down(const U8* data, U16 width, U16 height, S8 components, bool along_x, bool along_y)
+{
+    const size_t pixel = (size_t)components;
+    const size_t out_width = along_x ? width / 2 : width;
+    const size_t out_height = along_y ? height / 2 : height;
+    const size_t in_row = (size_t)width * pixel;
+    const size_t out_row = out_width * pixel;
+    std::vector<U8> out(out_row * out_height);
+    for (size_t y = 0; y < out_height; ++y)
+    {
+        const U8* upper = data + (along_y ? 2 * y : y) * in_row;
+        const U8* lower = along_y ? upper + in_row : upper;
+        U8* to = out.data() + y * out_row;
+        if (along_x && along_y)
+        {
+            for (size_t x = 0; x < out_width; ++x, upper += 2 * pixel, lower += 2 * pixel)
+            {
+                for (size_t c = 0; c < pixel; ++c)
+                {
+                    *to++ = (U8)((upper[c] + upper[pixel + c] + lower[c] + lower[pixel + c] + 2) >> 2);
+                }
+            }
+        }
+        else if (along_x)
+        {
+            for (size_t x = 0; x < out_width; ++x, upper += 2 * pixel)
+            {
+                for (size_t c = 0; c < pixel; ++c)
+                {
+                    *to++ = (U8)((upper[c] + upper[pixel + c] + 1) >> 1);
+                }
+            }
+        }
+        else
+        {
+            for (size_t i = 0; i < out_row; ++i)
+            {
+                to[i] = (U8)((upper[i] + lower[i] + 1) >> 1);
+            }
+        }
+    }
+    return out;
+}
+
+// Whether every pixel of each row of a sculpt map is its row's first, or, where the stitching does not pinch its first
+// and last rows to their middle pixels, every row is the first: each mesh row of such a map samples one point, or
+// every mesh row the same points, and so does each of the map averaged down any number of times, which has each row one
+// colour or its rows alike as it does.
+static bool sculpt_map_has_no_area_at_any_size(const U8* data, U16 width, U16 height, S8 components, U8 sculpt_stitching)
+{
+    const size_t row = (size_t)width * components;
+    if (sculpt_stitching != LL_SCULPT_TYPE_SPHERE)
+    {
+        bool rows_alike = true;
+        for (U16 y = 1; y < height && rows_alike; ++y)
+        {
+            rows_alike = std::memcmp(data + y * row, data, row) == 0;
+        }
+        if (rows_alike)
+        {
+            return true;
+        }
+    }
+    for (U16 y = 0; y < height; ++y)
+    {
+        // Each pixel the one before it: the row from its second pixel on is the row up to its last.
+        const U8* start = data + y * row;
+        if (std::memcmp(start + components, start, row - components) != 0)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 // sculpt replaces generate() for sculpted surfaces
 void LLVolume::sculpt(U16 sculpt_width, U16 sculpt_height, S8 sculpt_components, const U8* sculpt_data, S32 sculpt_level, bool visible_placeholder)
 {
     U8 sculpt_type = mParams.getSculptType();
 
-    BOOL data_is_empty = FALSE;
+    bool data_is_empty = false;
 
     if (sculpt_width == 0 || sculpt_height == 0 || sculpt_components < 3 || sculpt_data == NULL)
     {
         sculpt_level = -1;
-        data_is_empty = TRUE;
+        data_is_empty = true;
     }
+    mSculptPixels = data_is_empty ? 0 : S32(sculpt_width) * S32(sculpt_height);
 
-    S32 requested_sizeS = 0;
-    S32 requested_sizeT = 0;
-
-    sculpt_calc_mesh_resolution(sculpt_width, sculpt_height, sculpt_type, mDetail, requested_sizeS, requested_sizeT);
-
-    mPathp->generate(mParams.getPathParams(), mDetail, 0, TRUE, requested_sizeS);
-    mProfilep->generate(mParams.getProfileParams(), mPathp->isOpen(), mDetail, 0, TRUE, requested_sizeT);
-
-    S32 sizeS = mPathp->mPath.size();         // we requested a specific size, now see what we really got
-    S32 sizeT = mProfilep->mProfile.size();   // we requested a specific size, now see what we really got
-
-    // weird crash bug - DEV-11158 - trying to collect more data:
-    if ((sizeS == 0) || (sizeT == 0))
+    // A map sampled more than two pixels apart along an axis can hold its surface between the samples: an oblong map
+    // that keeps each vertex on a pair of lines, with a line collapsed to a point every few pairs, gives a coarser
+    // detail nothing but the collapsed lines, and no area. Where the samples have no area, the map averaged down by
+    // two along each such axis is sampled instead, as the level below it would be, until one has or no axis is left
+    // to average; a map whose samples have their area builds as it always has.
+    // A map that no averaging down gives area is not averaged, and the sizes it would go through are taken as they
+    // would be, so that the sphere it ends as is the one it would.
+    U16 width = sculpt_width;
+    U16 height = sculpt_height;
+    const U8* data = sculpt_data;
+    std::vector<U8> averaged;
+    bool never_has_area = false;
+    while (true)
     {
-        LL_WARNS() << "sculpt bad mesh size " << sizeS << " " << sizeT << LL_ENDL;
-    }
+        S32 requested_sizeS = 0;
+        S32 requested_sizeT = 0;
 
-    sNumMeshPoints -= mMesh.size();
-    mMesh.resize(sizeS * sizeT);
-    sNumMeshPoints += mMesh.size();
+        sculpt_calc_mesh_resolution(width, height, sculpt_type, mDetail, requested_sizeS, requested_sizeT);
 
-    //generate vertex positions
-    if (!data_is_empty)
-    {
-        sculptGenerateMapVertices(sculpt_width, sculpt_height, sculpt_components, sculpt_data, sculpt_type);
+        mPathp->generate(mParams.getPathParams(), mDetail, 0, true, requested_sizeS);
+        mProfilep->generate(mParams.getProfileParams(), mPathp->isOpen(), mDetail, 0, true, requested_sizeT);
+
+        S32 sizeS = mPathp->mPath.size();         // we requested a specific size, now see what we really got
+        S32 sizeT = mProfilep->mProfile.size();   // we requested a specific size, now see what we really got
+
+        // weird crash bug - DEV-11158 - trying to collect more data:
+        if ((sizeS == 0) || (sizeT == 0))
+        {
+            LL_WARNS() << "sculpt bad mesh size " << sizeS << " " << sizeT << LL_ENDL;
+        }
+
+        mMesh.resize(sizeS * sizeT);
+
+        //generate vertex positions
+        if (data_is_empty)
+        {
+            break;
+        }
+
+        if (!never_has_area)
+        {
+            sculptGenerateMapVertices(width, height, sculpt_components, data, sculpt_type);
+        }
 
         // don't test lowest LOD to support legacy content DEV-33670
-        if (mDetail > SCULPT_MIN_AREA_DETAIL)
+        if (mDetail <= SCULPT_MIN_AREA_DETAIL)
         {
-            F32 area = sculptGetSurfaceArea();
-
-            mSurfaceArea = area;
-
-            const F32 SCULPT_MAX_AREA = 384.f;
-
-            if (area < SCULPT_MIN_AREA || area > SCULPT_MAX_AREA)
-            {
-                data_is_empty = TRUE;
-                visible_placeholder = true;
-            }
+            break;
         }
+
+        F32 area = never_has_area ? 0.f : sculptGetSurfaceArea();
+
+        mSurfaceArea = area;
+
+        const F32 SCULPT_MAX_AREA = 384.f;
+
+        if (area >= SCULPT_MIN_AREA && area <= SCULPT_MAX_AREA)
+        {
+            break;
+        }
+
+        // The samples run along x by the profile and along y by the path. Only a surface with too little area is
+        // averaged: one with too much, a map of noise, builds the sphere as it always has.
+        const bool along_x = area < SCULPT_MIN_AREA && sizeT > 1 && width >= 2 && width > 2 * (sizeT - 1);
+        const bool along_y = area < SCULPT_MIN_AREA && sizeS > 1 && height >= 2 && height > 2 * (sizeS - 1);
+        if (!along_x && !along_y)
+        {
+            data_is_empty = true;
+            visible_placeholder = true;
+            break;
+        }
+        never_has_area =
+            never_has_area || sculpt_map_has_no_area_at_any_size(data, width, height, sculpt_components, sculpt_type & LL_SCULPT_TYPE_MASK);
+        if (!never_has_area)
+        {
+            averaged = sculpt_map_averaged_down(data, width, height, sculpt_components, along_x, along_y);
+            data = averaged.data();
+        }
+        width = along_x ? width / 2 : width;
+        height = along_y ? height / 2 : height;
     }
 
     if (data_is_empty)
@@ -3265,14 +3823,13 @@ void LLVolume::sculpt(U16 sculpt_width, U16 sculpt_height, S8 sculpt_components,
         }
     }
 
-
-
     for (S32 i = 0; i < (S32)mProfilep->mFaces.size(); i++)
     {
         mFaceMask |= mProfilep->mFaces[i].mFaceID;
     }
 
     mSculptLevel = sculpt_level;
+    mSculptSpherePlaceholder = data_is_empty && visible_placeholder;
 
     // Delete any existing faces so that they get regenerated
     mVolumeFaces.clear();
@@ -3283,12 +3840,12 @@ void LLVolume::sculpt(U16 sculpt_width, U16 sculpt_height, S8 sculpt_components,
 
 
 
-BOOL LLVolume::isCap(S32 face)
+bool LLVolume::isCap(S32 face)
 {
     return mProfilep->mFaces[face].mCap;
 }
 
-BOOL LLVolume::isFlat(S32 face)
+bool LLVolume::isFlat(S32 face)
 {
     return mProfilep->mFaces[face].mFlat;
 }
@@ -3351,7 +3908,7 @@ void LLVolumeParams::copyParams(const LLVolumeParams &params)
 }
 
 // Less restricitve approx 0 for volumes
-const F32 APPROXIMATELY_ZERO = 0.001f;
+constexpr F32 APPROXIMATELY_ZERO = 0.001f;
 bool approx_zero( F32 f, F32 tolerance = APPROXIMATELY_ZERO)
 {
     return (f >= -tolerance) && (f <= tolerance);
@@ -3426,6 +3983,7 @@ bool LLVolumeParams::setHollow(const F32 h)
 
     F32 max_hollow = HOLLOW_MAX;
 
+#if 0 // Limit removal
     // Only square holes have trouble.
     if (LL_PCODE_HOLE_SQUARE == hole_type)
     {
@@ -3437,6 +3995,7 @@ bool LLVolumeParams::setHollow(const F32 h)
             max_hollow = HOLLOW_MAX_SQUARE;
         }
     }
+#endif
 
     F32 hollow = h;
     bool valid = limit_range(hollow, HOLLOW_MIN, max_hollow);
@@ -3607,9 +4166,9 @@ bool LLVolumeParams::setSkew(const F32 skew_value)
     return valid;
 }
 
-bool LLVolumeParams::setSculptID(LLUUID sculpt_id, U8 sculpt_type)
+bool LLVolumeParams::setSculptID(const LLUUID& sculpt_id, U8 sculpt_type)
 {
-    mSculptID = std::move(sculpt_id);
+    mSculptID = sculpt_id;
     mSculptType = sculpt_type;
     return true;
 }
@@ -3713,42 +4272,21 @@ bool LLVolumeParams::validate(U8 prof_curve, F32 prof_begin, F32 prof_end, F32 h
     return true;
 }
 
-void LLVolume::getLoDTriangleCounts(S32* counts)
+void LLVolume::getLoDTriangleCounts(const LLVolumeParams& params, S32* counts)
 { //attempt to approximate the number of triangles that will result from generating a volume LoD set for the
     //supplied LLVolumeParams -- inaccurate, but a close enough approximation for determining streaming cost
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
-    const LLVolumeParams& params = getParams();
-    const LLPathParams& path_params = params.getPathParams();
-    const LLProfileParams& profile_params = params.getProfileParams();
-
-    // Check the cached data first
-    if (mTrianglesCache && mTrianglesCache->mPathParams == path_params && mTrianglesCache->mProfileParams == profile_params)
-    {
-        counts[ 0 ] = mTrianglesCache->mTriangles[0];
-        counts[ 1 ] = mTrianglesCache->mTriangles[1];
-        counts[ 2 ] = mTrianglesCache->mTriangles[2];
-        counts[ 3 ] = mTrianglesCache->mTriangles[3];
-        return;
-    }
-
-    if(!mTrianglesCache)
-        mTrianglesCache = std::make_unique<TrianglesPerLODCache>();
-
-    mTrianglesCache->mPathParams = params.getPathParams();
-    mTrianglesCache->mProfileParams = params.getProfileParams();
-
     F32 detail[] = {1.f, 1.5f, 2.5f, 4.f};
     for (S32 i = 0; i < 4; i++)
     {
         S32 count = 0;
-        S32 path_points = LLPath::getNumPoints(path_params, detail[i]);
-        S32 profile_points = LLProfile::getNumPoints(profile_params, false, detail[i]);
+        S32 path_points = LLPath::getNumPoints(params.getPathParams(), detail[i]);
+        S32 profile_points = LLProfile::getNumPoints(params.getProfileParams(), false, detail[i]);
 
         count = (profile_points-1)*2*(path_points-1);
         count += profile_points*2;
 
         counts[i] = count;
-        mTrianglesCache->mTriangles[i] = count;
     }
 }
 
@@ -3758,7 +4296,7 @@ S32 LLVolume::getNumTriangles(S32* vcount) const
     U32 triangle_count = 0;
     U32 vertex_count = 0;
 
-    for (S32 i = 0, end = getNumVolumeFaces(); i < end; ++i)
+    for (S32 i = 0; i < getNumVolumeFaces(); ++i)
     {
         const LLVolumeFace& face = getVolumeFace(i);
         triangle_count += face.mNumIndices/3;
@@ -3775,270 +4313,8 @@ S32 LLVolume::getNumTriangles(S32* vcount) const
     return triangle_count;
 }
 
-
-//-----------------------------------------------------------------------------
-// generateSilhouetteVertices()
-//-----------------------------------------------------------------------------
-void LLVolume::generateSilhouetteVertices(std::vector<LLVector3> &vertices,
-                                          std::vector<LLVector3> &normals,
-                                          const LLVector3& obj_cam_vec_in,
-                                          const LLMatrix4a& mat,
-                                          const LLMatrix4a& norm_mat,
-                                          S32 face_mask)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME
-
-    LLVector4a obj_cam_vec;
-    obj_cam_vec.load3(obj_cam_vec_in.mV);
-
-    vertices.clear();
-    normals.clear();
-
-    if ((mParams.getSculptType() & LL_SCULPT_TYPE_MASK) == LL_SCULPT_TYPE_MESH)
-    {
-        return;
-    }
-
-    S32 cur_index = 0;
-    //for each face
-    for (face_list_t::iterator iter = mVolumeFaces.begin();
-         iter != mVolumeFaces.end(); ++iter)
-    {
-        LLVolumeFace& face = *iter;
-
-        if (!(face_mask & (0x1 << cur_index++)) ||
-             face.mNumIndices == 0 || face.mEdge.empty())
-        {
-            continue;
-        }
-
-        if (face.mTypeMask & (LLVolumeFace::CAP_MASK))
-        {
-            LLVector4a* v = (LLVector4a*)face.mPositions;
-            LLVector4a* n = (LLVector4a*)face.mNormals;
-
-            for (U32 j = 0; j < face.mNumIndices / 3; j++)
-            {
-                for (S32 k = 0; k < 3; k++)
-                {
-                    S32 index = face.mEdge[j * 3 + k];
-
-                    if (index == -1)
-                    {
-                        // silhouette edge, currently only cubes, so no other conditions
-
-                        S32 v1 = face.mIndices[j * 3 + k];
-                        S32 v2 = face.mIndices[j * 3 + ((k + 1) % 3)];
-
-                        LLVector4a t;
-                        mat.affineTransform(v[v1], t);
-                        vertices.emplace_back(t[0], t[1], t[2]);
-
-                        norm_mat.rotate(n[v1], t);
-
-                        t.normalize3fast();
-                        normals.emplace_back(t[0], t[1], t[2]);
-
-                        mat.affineTransform(v[v2], t);
-                        vertices.emplace_back(t[0], t[1], t[2]);
-
-                        norm_mat.rotate(n[v2], t);
-                        t.normalize3fast();
-                        normals.emplace_back(t[0], t[1], t[2]);
-                    }
-                }
-            }
-
-        }
-        else
-        {
-
-            //==============================================
-            //DEBUG draw edge map instead of silhouette edge
-            //==============================================
-
-#if DEBUG_SILHOUETTE_EDGE_MAP
-
-            //for each triangle
-            U32 tri_count = face.mNumIndices / 3;
-            for (U32 j = 0; j < tri_count; j++) {
-                //get vertices
-                S32 v1 = face.mIndices[j*3+0];
-                S32 v2 = face.mIndices[j*3+1];
-                S32 v3 = face.mIndices[j*3+2];
-
-                //get current face center
-                LLVector3 cCenter = (face.mVertices[v1].getPosition() +
-                                    face.mVertices[v2].getPosition() +
-                                    face.mVertices[v3].getPosition()) / 3.0f;
-
-                //for each edge
-                for (S32 k = 0; k < 3; k++) {
-                    S32 nIndex = face.mEdge[j*3+k];
-                    if (nIndex <= -1) {
-                        continue;
-                    }
-
-                    if (nIndex >= (S32)tri_count) {
-                        continue;
-                    }
-                    //get neighbor vertices
-                    v1 = face.mIndices[nIndex*3+0];
-                    v2 = face.mIndices[nIndex*3+1];
-                    v3 = face.mIndices[nIndex*3+2];
-
-                    //get neighbor face center
-                    LLVector3 nCenter = (face.mVertices[v1].getPosition() +
-                                    face.mVertices[v2].getPosition() +
-                                    face.mVertices[v3].getPosition()) / 3.0f;
-
-                    //draw line
-                    vertices.push_back(cCenter);
-                    vertices.push_back(nCenter);
-                    normals.push_back(LLVector3(1,1,1));
-                    normals.push_back(LLVector3(1,1,1));
-                    segments.push_back(vertices.size());
-                }
-            }
-
-            continue;
-
-            //==============================================
-            //DEBUG
-            //==============================================
-
-            //==============================================
-            //DEBUG draw normals instead of silhouette edge
-            //==============================================
-#elif DEBUG_SILHOUETTE_NORMALS
-
-            //for each vertex
-            for (U32 j = 0; j < face.mNumVertices; j++) {
-                vertices.push_back(face.mVertices[j].getPosition());
-                vertices.push_back(face.mVertices[j].getPosition() + face.mVertices[j].getNormal()*0.1f);
-                normals.push_back(LLVector3(0,0,1));
-                normals.push_back(LLVector3(0,0,1));
-                segments.push_back(vertices.size());
-#if DEBUG_SILHOUETTE_BINORMALS
-                vertices.push_back(face.mVertices[j].getPosition());
-                vertices.push_back(face.mVertices[j].getPosition() + face.mVertices[j].mTangent*0.1f);
-                normals.push_back(LLVector3(0,0,1));
-                normals.push_back(LLVector3(0,0,1));
-                segments.push_back(vertices.size());
-#endif
-            }
-
-            continue;
-#else
-            //==============================================
-            //DEBUG
-            //==============================================
-
-            static const U8 AWAY = 0x01,
-                            TOWARDS = 0x02;
-
-            //for each triangle
-            std::vector<U8> fFacing;
-            vector_append(fFacing, face.mNumIndices/3);
-
-            LLVector4a* v = (LLVector4a*) face.mPositions;
-            LLVector4a* n = (LLVector4a*) face.mNormals;
-
-            for (U32 j = 0; j < face.mNumIndices/3; j++)
-            {
-                //approximate normal
-                S32 v1 = face.mIndices[j*3+0];
-                S32 v2 = face.mIndices[j*3+1];
-                S32 v3 = face.mIndices[j*3+2];
-
-                LLVector4a c1,c2;
-                c1.setSub(v[v1], v[v2]);
-                c2.setSub(v[v2], v[v3]);
-
-                LLVector4a norm;
-
-                norm.setCross3(c1, c2);
-
-                if (norm.dot3(norm) < 0.00000001f)
-                {
-                    fFacing[j] = AWAY | TOWARDS;
-                }
-                else
-                {
-                    //get view vector
-                    LLVector4a view;
-                    view.setSub(obj_cam_vec, v[v1]);
-                    bool away = view.dot3(norm) > 0.0f;
-                    if (away)
-                    {
-                        fFacing[j] = AWAY;
-                    }
-                    else
-                    {
-                        fFacing[j] = TOWARDS;
-                    }
-                }
-            }
-
-            //for each triangle
-            for (U32 j = 0; j < face.mNumIndices/3; j++)
-            {
-                if (fFacing[j] == (AWAY | TOWARDS))
-                { //this is a degenerate triangle
-                    //take neighbor facing (degenerate faces get facing of one of their neighbors)
-                    // *FIX IF NEEDED:  this does not deal with neighboring degenerate faces
-                    for (S32 k = 0; k < 3; k++)
-                    {
-                        S32 index = face.mEdge[j*3+k];
-                        if (index != -1)
-                        {
-                            fFacing[j] = fFacing[index];
-                            break;
-                        }
-                    }
-                    continue; //skip degenerate face
-                }
-
-                //for each edge
-                for (S32 k = 0; k < 3; k++) {
-                    S32 index = face.mEdge[j*3+k];
-                    if (index != -1 && fFacing[index] == (AWAY | TOWARDS)) {
-                        //our neighbor is degenerate, make him face our direction
-                        fFacing[face.mEdge[j*3+k]] = fFacing[j];
-                        continue;
-                    }
-
-                    if (index == -1 ||      //edge has no neighbor, MUST be a silhouette edge
-                        (fFacing[index] & fFacing[j]) == 0) {   //we found a silhouette edge
-
-                        S32 v1 = face.mIndices[j*3+k];
-                        S32 v2 = face.mIndices[j*3+((k+1)%3)];
-
-                        LLVector4a t;
-                        mat.affineTransform(v[v1], t);
-                        vertices.emplace_back(t[0], t[1], t[2]);
-
-                        norm_mat.rotate(n[v1], t);
-
-                        t.normalize3fast();
-                        normals.emplace_back(t[0], t[1], t[2]);
-
-                        mat.affineTransform(v[v2], t);
-                        vertices.emplace_back(t[0], t[1], t[2]);
-
-                        norm_mat.rotate(n[v2], t);
-                        t.normalize3fast();
-                        normals.emplace_back(t[0], t[1], t[2]);
-                    }
-                }
-            }
-#endif
-        }
-    }
-}
-
 S32 LLVolume::lineSegmentIntersect(const LLVector4a& start, const LLVector4a& end,
-                                   S32 face_idx,
+                                   S32 face,
                                    LLVector4a* intersection,LLVector2* tex_coord, LLVector4a* normal, LLVector4a* tangent_out)
 {
     S32 hit_face = -1;
@@ -4046,15 +4322,15 @@ S32 LLVolume::lineSegmentIntersect(const LLVector4a& start, const LLVector4a& en
     S32 start_face;
     S32 end_face;
 
-    if (face_idx == -1)  // ALL_SIDES
+    if (face == -1) // ALL_SIDES
     {
         start_face = 0;
         end_face = getNumVolumeFaces() - 1;
     }
     else
     {
-        start_face = face_idx;
-        end_face   = face_idx;
+        start_face = face;
+        end_face = face;
     }
 
     LLVector4a dir;
@@ -4200,10 +4476,12 @@ public:
 };
 
 LLVertexIndexPair::LLVertexIndexPair(const LLVector3 &vertex, const S32 index)
-    : mVertex(vertex), mIndex(index)
-{ }
+{
+    mVertex = vertex;
+    mIndex = index;
+}
 
-const F32 VERTEX_SLOP = 0.00001f;
+constexpr F32 VERTEX_SLOP = 0.00001f;
 
 struct lessVertex
 {
@@ -4213,32 +4491,32 @@ struct lessVertex
 
         if (a->mVertex.mV[0] + slop < b->mVertex.mV[0])
         {
-            return TRUE;
+            return true;
         }
         else if (a->mVertex.mV[0] - slop > b->mVertex.mV[0])
         {
-            return FALSE;
+            return false;
         }
 
         if (a->mVertex.mV[1] + slop < b->mVertex.mV[1])
         {
-            return TRUE;
+            return true;
         }
         else if (a->mVertex.mV[1] - slop > b->mVertex.mV[1])
         {
-            return FALSE;
+            return false;
         }
 
         if (a->mVertex.mV[2] + slop < b->mVertex.mV[2])
         {
-            return TRUE;
+            return true;
         }
         else if (a->mVertex.mV[2] - slop > b->mVertex.mV[2])
         {
-            return FALSE;
+            return false;
         }
 
-        return FALSE;
+        return false;
     }
 };
 
@@ -4248,45 +4526,45 @@ struct lessTriangle
     {
         if (*a < *b)
         {
-            return TRUE;
+            return true;
         }
         else if (*a > *b)
         {
-            return FALSE;
+            return false;
         }
 
         if (*(a+1) < *(b+1))
         {
-            return TRUE;
+            return true;
         }
         else if (*(a+1) > *(b+1))
         {
-            return FALSE;
+            return false;
         }
 
         if (*(a+2) < *(b+2))
         {
-            return TRUE;
+            return true;
         }
         else if (*(a+2) > *(b+2))
         {
-            return FALSE;
+            return false;
         }
 
-        return FALSE;
+        return false;
     }
 };
 
-BOOL equalTriangle(const S32 *a, const S32 *b)
+bool equalTriangle(const S32 *a, const S32 *b)
 {
     if ((*a == *b) && (*(a+1) == *(b+1)) && (*(a+2) == *(b+2)))
     {
-        return TRUE;
+        return true;
     }
-    return FALSE;
+    return false;
 }
 
-BOOL LLVolumeParams::importFile(LLFILE *fp)
+bool LLVolumeParams::importFile(LLFILE *fp)
 {
     //LL_INFOS() << "importing volume" << LL_ENDL;
     const S32 BUFSIZE = 16384;
@@ -4326,21 +4604,21 @@ BOOL LLVolumeParams::importFile(LLFILE *fp)
         }
     }
 
-    return TRUE;
+    return true;
 }
 
-BOOL LLVolumeParams::exportFile(LLFILE *fp) const
+bool LLVolumeParams::exportFile(LLFILE *fp) const
 {
     fprintf(fp,"\tshape 0\n");
     fprintf(fp,"\t{\n");
     mPathParams.exportFile(fp);
     mProfileParams.exportFile(fp);
     fprintf(fp, "\t}\n");
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLVolumeParams::importLegacyStream(std::istream& input_stream)
+bool LLVolumeParams::importLegacyStream(std::istream& input_stream)
 {
     //LL_INFOS() << "importing volume" << LL_ENDL;
     const S32 BUFSIZE = 16384;
@@ -4376,17 +4654,17 @@ BOOL LLVolumeParams::importLegacyStream(std::istream& input_stream)
         }
     }
 
-    return TRUE;
+    return true;
 }
 
-BOOL LLVolumeParams::exportLegacyStream(std::ostream& output_stream) const
+bool LLVolumeParams::exportLegacyStream(std::ostream& output_stream) const
 {
     output_stream <<"\tshape 0\n";
     output_stream <<"\t{\n";
     mPathParams.exportLegacyStream(output_stream);
     mProfileParams.exportLegacyStream(output_stream);
     output_stream << "\t}\n";
-    return TRUE;
+    return true;
 }
 
 LLSD LLVolumeParams::sculptAsLLSD() const
@@ -4458,14 +4736,14 @@ void LLVolumeParams::reduceT(F32 begin, F32 end)
 const F32 MIN_CONCAVE_PROFILE_WEDGE = 0.125f;   // 1/8 unity
 const F32 MIN_CONCAVE_PATH_WEDGE = 0.111111f;   // 1/9 unity
 
-// returns TRUE if the shape can be approximated with a convex shape
+// returns true if the shape can be approximated with a convex shape
 // for collison purposes
-BOOL LLVolumeParams::isConvex() const
+bool LLVolumeParams::isConvex() const
 {
     if (!getSculptID().isNull())
     {
         // can't determine, be safe and say no:
-        return FALSE;
+        return false;
     }
 
     F32 path_length = mPathParams.getEnd() - mPathParams.getBegin();
@@ -4478,11 +4756,11 @@ BOOL LLVolumeParams::isConvex() const
                  && LL_PCODE_PATH_LINE != path_type) ) )
     {
         // twist along a "not too short" path is concave
-        return FALSE;
+        return false;
     }
 
     F32 profile_length = mProfileParams.getEnd() - mProfileParams.getBegin();
-    BOOL same_hole = hollow == 0.f
+    bool same_hole = hollow == 0.f
                      || (mProfileParams.getCurveType() & LL_PCODE_HOLE_MASK) == LL_PCODE_HOLE_SAME;
 
     F32 min_profile_wedge = MIN_CONCAVE_PROFILE_WEDGE;
@@ -4493,7 +4771,7 @@ BOOL LLVolumeParams::isConvex() const
         min_profile_wedge = 2.f * MIN_CONCAVE_PROFILE_WEDGE;
     }
 
-    BOOL convex_profile = ( ( profile_length == 1.f
+    bool convex_profile = ( ( profile_length == 1.f
                              || profile_length <= 0.5f )
                            && hollow == 0.f )                       // trivially convex
                           || ( profile_length <= min_profile_wedge
@@ -4502,36 +4780,36 @@ BOOL LLVolumeParams::isConvex() const
     if (!convex_profile)
     {
         // profile is concave
-        return FALSE;
+        return false;
     }
 
     if ( LL_PCODE_PATH_LINE == path_type )
     {
         // straight paths with convex profile
-        return TRUE;
+        return true;
     }
 
-    BOOL concave_path = (path_length < 1.0f) && (path_length > 0.5f);
+    bool concave_path = (path_length < 1.0f) && (path_length > 0.5f);
     if (concave_path)
     {
-        return FALSE;
+        return false;
     }
 
     // we're left with spheres, toroids and tubes
     if ( LL_PCODE_PROFILE_CIRCLE_HALF == profile_type )
     {
         // at this stage all spheres must be convex
-        return TRUE;
+        return true;
     }
 
     // it's a toroid or tube
     if ( path_length <= MIN_CONCAVE_PATH_WEDGE )
     {
         // effectively convex
-        return TRUE;
+        return true;
     }
 
-    return FALSE;
+    return false;
 }
 
 // debug
@@ -4609,10 +4887,10 @@ LLFaceID LLVolume::generateFaceMask()
     return new_mask;
 }
 
-BOOL LLVolume::isFaceMaskValid(LLFaceID face_mask)
+bool LLVolume::isFaceMaskValid(LLFaceID face_mask)
 {
     LLFaceID test_mask = 0;
-    for(S32 i = 0, i_end = getNumFaces(); i < i_end; i++)
+    for(S32 i = 0; i < getNumFaces(); i++)
     {
         test_mask |= mProfilep->mFaces[i].mFaceID;
     }
@@ -4620,9 +4898,9 @@ BOOL LLVolume::isFaceMaskValid(LLFaceID face_mask)
     return test_mask == face_mask;
 }
 
-BOOL LLVolume::isConvex() const
+bool LLVolume::isConvex() const
 {
-    // mParams.isConvex() may return FALSE even though the final
+    // mParams.isConvex() may return false even though the final
     // geometry is actually convex due to LOD approximations.
     // TODO -- provide LLPath and LLProfile with isConvex() methods
     // that correctly determine convexity. -- Leviathan
@@ -4724,10 +5002,14 @@ LLVolumeFace::LLVolumeFace() :
     mTexCoords(NULL),
     mIndices(NULL),
     mWeights(NULL),
-    mWeightsScrubbed(FALSE),
+#if USE_SEPARATE_JOINT_INDICES_AND_WEIGHTS
+    mJustWeights(NULL),
+    mJointIndices(NULL),
+#endif
+    mWeightsScrubbed(false),
     mOctree(NULL),
     mOctreeTriangles(NULL),
-    mOptimized(FALSE)
+    mOptimized(false)
 {
     mExtents = (LLVector4a*) ll_aligned_malloc_16(sizeof(LLVector4a)*3);
     mExtents[0].splat(-0.5f);
@@ -4751,14 +5033,25 @@ LLVolumeFace::LLVolumeFace(const LLVolumeFace& src)
     mTexCoords(NULL),
     mIndices(NULL),
     mWeights(NULL),
-    mWeightsScrubbed(FALSE),
+#if USE_SEPARATE_JOINT_INDICES_AND_WEIGHTS
+    mJustWeights(NULL),
+    mJointIndices(NULL),
+#endif
+    mWeightsScrubbed(false),
     mOctree(NULL),
-    mOctreeTriangles(NULL),
-    mOptimized(FALSE)
+    mOctreeTriangles(NULL)
 {
-    mExtents = (LLVector4a*) ll_aligned_malloc_16(sizeof(LLVector4a)*3);
-    mCenter = mExtents+2;
-    *this = src;
+    try
+    {
+        mExtents = (LLVector4a*)ll_aligned_malloc_16(sizeof(LLVector4a) * 3);
+        mCenter = mExtents + 2;
+        *this = src;
+    }
+    catch (std::bad_alloc&)
+    {
+        LLError::LLUserWarningMsg::showOutOfMemory();
+        LL_ERRS("LLVolume") << "Bad memory allocation in LLVolumeFace" << LL_ENDL;
+    }
 }
 
 LLVolumeFace& LLVolumeFace::operator=(const LLVolumeFace& src)
@@ -4774,6 +5067,11 @@ LLVolumeFace& LLVolumeFace::operator=(const LLVolumeFace& src)
     mBeginT = src.mBeginT;
     mNumS = src.mNumS;
     mNumT = src.mNumT;
+    mJoinsS = src.mJoinsS;
+    mJoinsT = src.mJoinsT;
+    mReversed = src.mReversed;
+    mFlexible = src.mFlexible;
+    std::copy(std::begin(src.mCapTangent), std::end(src.mCapTangent), mCapTangent);
 
     mExtents[0] = src.mExtents[0];
     mExtents[1] = src.mExtents[1];
@@ -4786,6 +5084,8 @@ LLVolumeFace& LLVolumeFace::operator=(const LLVolumeFace& src)
 
     resizeVertices(src.mNumVertices);
     resizeIndices(src.mNumIndices);
+    // after resizeVertices, which drops the planar normal with the vertices
+    std::copy(std::begin(src.mPlanarNormal), std::end(src.mPlanarNormal), mPlanarNormal);
 
     if (mNumVertices)
     {
@@ -4804,10 +5104,22 @@ LLVolumeFace& LLVolumeFace::operator=(const LLVolumeFace& src)
             LLVector4a::memcpyNonAliased16((F32*) mTexCoords, (F32*) src.mTexCoords, tc_size);
         }
 
+        // A source without normals or texture coordinates makes a face
+        // without them, not one whose are unwritten.
+        if (!src.mNormals)
+        {
+            mNormals = NULL;
+        }
+        if (!src.mTexCoords)
+        {
+            mTexCoords = NULL;
+        }
+
         if (src.mTangents)
         {
             allocateTangents(src.mNumVertices);
             LLVector4a::memcpyNonAliased16((F32*) mTangents, (F32*) src.mTangents, vert_size);
+            mTangentsStale = src.mTangentsStale;
         }
         else
         {
@@ -4826,7 +5138,7 @@ LLVolumeFace& LLVolumeFace::operator=(const LLVolumeFace& src)
         {
             ll_aligned_free_16(mWeights);
             mWeights = NULL;
-            mWeightsScrubbed = FALSE;
+            mWeightsScrubbed = false;
         }
 
     #if USE_SEPARATE_JOINT_INDICES_AND_WEIGHTS
@@ -4899,24 +5211,32 @@ void LLVolumeFace::freeData()
     destroyOctree();
 }
 
-BOOL LLVolumeFace::create(LLVolume* volume, BOOL partial_build)
+bool LLVolumeFace::create(LLVolume* volume, bool partial_build)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
 
     //tree for this face is no longer valid
     destroyOctree();
 
-    LL_CHECK_MEMORY
-    BOOL ret = FALSE ;
+    // A partial build moves the positions under the tangents and keeps their
+    // buffer; a full build frees it.
+    mTangentsStale = partial_build;
+    mFlexible = volume->getParams().getPathParams().getCurveType() == LL_PCODE_PATH_FLEXIBLE;
+    // A flexible prim's frames, its partial builds, keep the planar normal
+    // of its first build.
+    if (!partial_build)
+    {
+        mPlanarNormal[3] = 0.f;
+    }
+
+    bool ret = false ;
     if (mTypeMask & CAP_MASK)
     {
         ret = createCap(volume, partial_build);
-        LL_CHECK_MEMORY
     }
     else if ((mTypeMask & END_MASK) || (mTypeMask & SIDE_MASK))
     {
         ret = createSide(volume, partial_build);
-        LL_CHECK_MEMORY
     }
     else
     {
@@ -4924,28 +5244,6 @@ BOOL LLVolumeFace::create(LLVolume* volume, BOOL partial_build)
     }
 
     return ret ;
-}
-
-void LLVolumeFace::getVertexData(U16 index, LLVolumeFace::VertexData& cv)
-{
-    cv.setPosition(mPositions[index]);
-    if (mNormals)
-    {
-        cv.setNormal(mNormals[index]);
-    }
-    else
-    {
-        cv.getNormal().clear();
-    }
-
-    if (mTexCoords)
-    {
-        cv.mTexCoord = mTexCoords[index];
-    }
-    else
-    {
-        cv.mTexCoord.clear();
-    }
 }
 
 bool LLVolumeFace::VertexMapData::operator==(const LLVolumeFace::VertexData& rhs) const
@@ -4970,17 +5268,57 @@ bool LLVolumeFace::VertexMapData::ComparePosition::operator()(const LLVector3& a
     return a.mV[2] < b.mV[2];
 }
 
+// Uploads reach this, so the indices are untrusted: an index past the face's
+// vertices is taken as vertex 0, with a warning, before anything reads
+// through it.
 void LLVolumeFace::remap()
 {
-    // Generate a remap buffer
-    std::vector<unsigned int> remap(mNumVertices);
-    S32 remap_vertices_count = LLMeshOptimizer::generateRemapMultiU16(&remap[0],
-        mIndices,
-        mNumIndices,
-        mPositions,
-        mNormals,
-        mTexCoords,
-        mNumVertices);
+    ALScratchArena::Scope scratch;
+
+    // The indices at 32 bits, as meshoptimizer takes them, checked as they
+    // go. A face without indices is welded as unindexed geometry.
+    U32* indices = scratch.allocate<U32>(mNumIndices);
+    const U32* checked = nullptr;
+    if (mIndices)
+    {
+        S32 out_of_range_count = 0;
+        for (S32 i = 0; i < mNumIndices; ++i)
+        {
+            if (mIndices[i] < mNumVertices)
+            {
+                indices[i] = mIndices[i];
+            }
+            else
+            {
+                out_of_range_count++;
+                indices[i] = 0;
+            }
+        }
+
+        if (out_of_range_count)
+        {
+            LL_WARNS() << out_of_range_count << " indices are out of range." << LL_ENDL;
+        }
+        checked = indices;
+    }
+
+    // Each vertex's place among the vertices that differ in position, normal
+    // or texture coordinate, or ~0u where no index uses it. Normals and
+    // texture coordinates the face has none of take no part.
+    meshopt_Stream streams[3] = { { mPositions, sizeof(F32) * 3, sizeof(LLVector4a) } };
+    size_t stream_count = 1;
+    if (mNormals)
+    {
+        streams[stream_count++] = { mNormals, sizeof(F32) * 3, sizeof(LLVector4a) };
+    }
+    if (mTexCoords)
+    {
+        streams[stream_count++] = { mTexCoords, sizeof(LLVector2), sizeof(LLVector2) };
+    }
+    U32* remap = scratch.allocate<U32>(mNumVertices);
+    S32 remap_vertices_count = static_cast<S32>(meshopt_generateVertexRemapMulti(remap, checked, checked ? mNumIndices : mNumVertices,
+                                                                                 mNumVertices, streams, stream_count));
+    meshopt_remapIndexBuffer(indices, checked, mNumIndices, remap);
 
     // Allocate new buffers
     S32 size = ((mNumIndices * sizeof(U16)) + 0xF) & ~0xF;
@@ -4991,11 +5329,29 @@ void LLVolumeFace::remap()
     LLVector4a* remap_normals = remap_positions + remap_vertices_count;
     LLVector2* remap_tex_coords = (LLVector2*)(remap_normals + remap_vertices_count);
 
-    // Fill the buffers
-    LLMeshOptimizer::remapIndexBufferU16(remap_indices, mIndices, mNumIndices, &remap[0]);
-    LLMeshOptimizer::remapPositionsBuffer(remap_positions, mPositions, mNumVertices, &remap[0]);
-    LLMeshOptimizer::remapNormalsBuffer(remap_normals, mNormals, mNumVertices, &remap[0]);
-    LLMeshOptimizer::remapUVBuffer(remap_tex_coords, mTexCoords, mNumVertices, &remap[0]);
+    // Fill the buffers, the normals and texture coordinates only where the
+    // face has them
+    for (S32 i = 0; i < mNumIndices; ++i)
+    {
+        remap_indices[i] = static_cast<U16>(indices[i]);
+    }
+    meshopt_remapVertexBuffer(remap_positions, mPositions, mNumVertices, sizeof(LLVector4a), remap);
+    if (mNormals)
+    {
+        meshopt_remapVertexBuffer(remap_normals, mNormals, mNumVertices, sizeof(LLVector4a), remap);
+    }
+    else
+    {
+        remap_normals = nullptr;
+    }
+    if (mTexCoords)
+    {
+        meshopt_remapVertexBuffer(remap_tex_coords, mTexCoords, mNumVertices, sizeof(LLVector2), remap);
+    }
+    else
+    {
+        remap_tex_coords = nullptr;
+    }
 
     // Free unused buffers
     ll_aligned_free_16(mIndices);
@@ -5014,579 +5370,563 @@ void LLVolumeFace::remap()
     mNumAllocatedVertices = remap_vertices_count;
 }
 
-void LLVolumeFace::optimize(F32 angle_cutoff)
+namespace
 {
-    LLVolumeFace new_face;
+    LLVector4a plane_axis(const LLVector4a& normal);
 
-    //map of points to vector of vertices at that point
-    std::map<U64, std::vector<VertexMapData> > point_map;
-
-    LLVector4a range;
-    range.setSub(mExtents[1],mExtents[0]);
-
-    //remove redundant vertices
-    for (U32 i = 0; i < mNumIndices; ++i)
+    // v at unit length in x, y and z, or nothing where it has no length.
+    LL_FORCE_INLINE void unit3_or_zero(LLVector4a& v)
     {
-        U16 index = mIndices[i];
+        LLVector4a length2;
+        length2.setAllDot3(v, v);
+        LLVector4a unit = v;
+        unit.normalize3();
+        v.setSelectWithMask(length2.greaterThan(LLVector4a(FLT_MIN)), unit, LLVector4a::getZero());
+    }
 
-        if (index >= mNumVertices)
+    // meshoptimizer's vertex cache order scores again every triangle a vertex
+    // in its cache has left whenever it takes a triangle, so a vertex of n
+    // triangles costs it about n squared: one vertex under the most
+    // triangles a decoded face may have would take it minutes. Past this
+    // sum, over the vertices, of each one's triangles squared, some tens of
+    // milliseconds of scoring, a face keeps the order it has. An ordinary face of 65,535
+    // vertices, six triangles each, sums to under 2.4 million.
+    constexpr U64 CACHE_ORDER_BUDGET = 1ull << 26;
+
+    bool cache_order_affordable(const U32* indices, size_t index_count, size_t vertex_count)
+    {
+        ALScratchArena::Scope scratch;
+        U32* triangles = scratch.allocate<U32>(vertex_count);
+        std::fill_n(triangles, vertex_count, 0u);
+        for (size_t i = 0; i < index_count; ++i)
         {
-            // invalid index
-            // replace with a valid index to avoid crashes
-            index = mNumVertices - 1;
-            mIndices[i] = index;
+            ++triangles[indices[i]];
+        }
+        U64 cost = 0;
+        for (size_t v = 0; v < vertex_count; ++v)
+        {
+            cost += (U64)triangles[v] * triangles[v];
+            if (cost > CACHE_ORDER_BUDGET)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+} // namespace
 
-            // Needs better logging
-            LL_DEBUGS_ONCE("LLVOLUME") << "Invalid index, substituting" << LL_ENDL;
+// A decoded mesh LOD face made ready to draw: MikkTSpace's tangents, as
+// meshoptimizer's compatible mode computes them, and the vertices and
+// triangles in the order a vertex cache and a fetch take them best.
+//
+// The tangents are taken in the shape the mesh was authored in, its
+// positions scaled back out of the unit cube by mNormalizedScale and its
+// normals by the inverse, and they come back as directions in the face's
+// own frame, which the vertex matrix takes as it takes the positions, each
+// in its normal's plane. A vertex whose corners take different tangents, as
+// on a mirrored UV seam, becomes one vertex for each, and copies of a vertex
+// the same in every attribute become one. Every attribute is written once a
+// vertex, in its final place, from the face's own arrays, and all the
+// scratch is the thread's arena. A face that would need more vertices than
+// 16-bit indices reach keeps one of each vertex it has, each with its first
+// corner's tangent.
+bool LLVolumeFace::cacheOptimize(bool gen_tangents)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
+    llassert(!mOptimized);
+    mOptimized = true;
+
+    const bool tangents = gen_tangents && mNormals && mTexCoords;
+    if (!mPositions || !mIndices || mNumVertices <= 0 || mNumIndices <= 0)
+    {
+        if (!tangents)
+        {
+            // Nothing to order.
+            return true;
+        }
+        LL_WARNS_ONCE("LLVolume") << "Invalid volume face data for tangent generation: "
+            << "mPositions=" << (void*)mPositions
+            << ", mIndices=" << (void*)mIndices
+            << ", mNumVertices=" << mNumVertices
+            << ", mNumIndices=" << mNumIndices << LL_ENDL;
+        return false;
+    }
+
+    if (mNumIndices % 3 != 0)
+    {
+        LL_WARNS_ONCE("LLVolume") << "Non-triangulated mesh, mNumIndices=" << mNumIndices << LL_ENDL;
+        return false;
+    }
+
+    if (tangents && (mNormalizedScale.mV[0] == 0.0f || mNormalizedScale.mV[1] == 0.0f || mNormalizedScale.mV[2] == 0.0f))
+    {
+        LL_WARNS_ONCE("LLVolume") << "Invalid normalized scale: " << mNormalizedScale << LL_ENDL;
+        return false;
+    }
+
+    const size_t index_count = mNumIndices;
+    const size_t vertex_count = mNumVertices;
+
+    try
+    {
+        ALScratchArena::Scope scratch;
+
+        // The indices at 32 bits, as meshoptimizer takes them, checked as
+        // they go.
+        U32* indices = scratch.allocate<U32>(index_count);
+        U32 highest = 0;
+        for (size_t i = 0; i < index_count; ++i)
+        {
+            indices[i] = mIndices[i];
+            highest = llmax(highest, indices[i]);
+        }
+        if (highest >= vertex_count)
+        {
+            const U16* bad = std::find_if(mIndices, mIndices + index_count, [&](U16 index) { return index >= vertex_count; });
+            LL_WARNS_ONCE("LLVolume") << "Out of bounds index detected: mIndices[" << (bad - mIndices) << "]="
+                << *bad << " >= mNumVertices=" << mNumVertices << LL_ENDL;
+            return false;
         }
 
-        LLVolumeFace::VertexData cv;
-        getVertexData(index, cv);
+        const LLVector4a inv_scale(1.f / mNormalizedScale.mV[0], 1.f / mNormalizedScale.mV[1], 1.f / mNormalizedScale.mV[2], 1.f);
 
-        BOOL found = FALSE;
+        // Each corner's tangent, four floats a corner.
+        F32* corner_tangents = nullptr;
+        if (tangents)
+        {
+            LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("cacheOptimize - tangents");
+            corner_tangents = scratch.allocate<F32>(index_count * 4);
 
-        LLVector4a pos;
-        pos.setSub(mPositions[index], mExtents[0]);
-        pos.div(range);
+            const LLVector4a scale(mNormalizedScale.mV[0], mNormalizedScale.mV[1], mNormalizedScale.mV[2], 1.f);
+            LLVector4Logical xyz;
+            xyz.clear();
+            xyz.setElement<0>();
+            xyz.setElement<1>();
+            xyz.setElement<2>();
 
-        U64 pos64 = 0;
-
-        pos64 = (U16) (pos[0]*65535);
-        pos64 = pos64 | (((U64) (pos[1]*65535)) << 16);
-        pos64 = pos64 | (((U64) (pos[2]*65535)) << 32);
-
-        std::map<U64, std::vector<VertexMapData> >::iterator point_iter = point_map.find(pos64);
-
-        if (point_iter != point_map.end())
-        { //duplicate point might exist
-            for (U32 j = 0; j < point_iter->second.size(); ++j)
+            ALScratchArena::Scope inputs;
+            LLVector4a* positions = inputs.allocate<LLVector4a>(vertex_count);
+            LLVector4a* normals = inputs.allocate<LLVector4a>(vertex_count);
+            for (size_t v = 0; v < vertex_count; ++v)
             {
-                LLVolumeFace::VertexData& tv = (point_iter->second)[j];
-                if (tv.compareNormal(cv, angle_cutoff))
+                positions[v].setMul(mPositions[v], scale);
+                // The face keeps its normals at unit length.
+                LLVector4a normal;
+                normal.setSelectWithMask(xyz, mNormals[v], LLVector4a::getZero());
+                unit3_or_zero(normal);
+                mNormals[v] = normal;
+                normals[v].setMul(normal, inv_scale);
+                unit3_or_zero(normals[v]);
+            }
+            meshopt_generateTangents(corner_tangents, indices, index_count, positions[0].getF32ptr(), vertex_count, sizeof(LLVector4a),
+                                     normals[0].getF32ptr(), sizeof(LLVector4a), mTexCoords[0].mV, sizeof(LLVector2),
+                                     meshopt_TangentCompatible | meshopt_TangentZeroFallback);
+        }
+
+        if (tangents)
+        {
+            // Each corner's tangent as the face keeps it, before the weld
+            // compares them: back in the face's frame, in which a direction
+            // along the surface is the authored one over the scale, put in
+            // its normal's plane and normalized. Where the plane leaves it
+            // nothing, as at a corner of triangles with no area or whose
+            // tangents cancel or run along the normal, it is an axis in the
+            // plane, as the prims' take it. w stays the corner's.
+            for (size_t c = 0; c < index_count; ++c)
+            {
+                F32* stored = corner_tangents + c * 4;
+                const F32 w = stored[3];
+                LLVector4a tangent;
+                tangent.load4a(stored);
+                tangent.mul(inv_scale);
+                const LLVector4a& normal = mNormals[indices[c]];
+                LLVector4a along;
+                along.setAllDot3(normal, tangent);
+                along.mul(normal);
+                LLVector4a in_plane;
+                in_plane.setSub(tangent, along);
+                LLVector4a left, whole;
+                left.setAllDot3(in_plane, in_plane);
+                whole.setAllDot3(tangent, tangent);
+                if (left[0] > 1e-6f * whole[0])
                 {
-                    found = TRUE;
-                    new_face.pushIndex((point_iter->second)[j].mIndex);
-                    break;
+                    in_plane.normalize3();
                 }
+                else
+                {
+                    in_plane = plane_axis(normal);
+                }
+                in_plane.getF32ptr()[3] = w;
+                in_plane.store4a(stored);
             }
         }
 
-        if (!found)
+        // The vertices the triangles are to take, and for each the corner
+        // its tangent is taken from. With tangents they are welded from the
+        // corners, one for each of a vertex's tangents, in the order the
+        // corners first use them, or, where that would need more than
+        // 16-bit indices reach, one for each vertex; without, they are the
+        // face's own.
+        const U32* welded_indices = indices;
+        size_t welded_count = vertex_count;
+        U32* first_corner = nullptr;
+        if (tangents)
         {
-            new_face.pushVertex(cv);
-            U16 index = (U16) new_face.mNumVertices-1;
-            new_face.pushIndex(index);
+            LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("cacheOptimize - weld");
 
-            VertexMapData d;
-            d.setPosition(cv.getPosition());
-            d.mTexCoord = cv.mTexCoord;
-            d.setNormal(cv.getNormal());
-            d.mIndex = index;
-            if (point_iter != point_map.end())
+            // A vertex the face holds more than once, the same in every
+            // attribute, is one vertex: each corner names its vertex by a
+            // number all the copies share.
+            U32* canonical = scratch.allocate<U32>(vertex_count);
+            const meshopt_Stream attributes[] = {
+                { mPositions, sizeof(F32) * 3, sizeof(LLVector4a) },
+                { mNormals, sizeof(F32) * 3, sizeof(LLVector4a) },
+                { mTexCoords, sizeof(LLVector2), sizeof(LLVector2) },
+                { mWeights, sizeof(LLVector4a), sizeof(LLVector4a) },
+            };
+            const size_t distinct = meshopt_generateVertexRemapMulti(canonical, indices, index_count, vertex_count, attributes, mWeights ? 4 : 3);
+            U32* corner_vertices = scratch.allocate<U32>(index_count);
+            for (size_t c = 0; c < index_count; ++c)
             {
-                point_iter->second.push_back(d);
+                corner_vertices[c] = canonical[indices[c]];
+            }
+
+            U32* remap = scratch.allocate<U32>(index_count);
+            const meshopt_Stream streams[] = {
+                { corner_vertices, sizeof(U32), sizeof(U32) },
+                { corner_tangents, sizeof(F32) * 4, sizeof(F32) * 4 },
+            };
+            const size_t unique = meshopt_generateVertexRemapMulti(remap, nullptr, index_count, index_count, streams,
+                                                                   sizeof(streams) / sizeof(streams[0]));
+            if (unique < 65535)
+            {
+                welded_indices = remap;
+                welded_count = unique;
             }
             else
             {
-                point_map[pos64].push_back(d);
+                welded_indices = corner_vertices;
+                welded_count = distinct;
+            }
+            first_corner = scratch.allocate<U32>(welded_count);
+            for (size_t c = index_count; c-- > 0;)
+            {
+                first_corner[welded_indices[c]] = (U32)c;
             }
         }
+
+        U32* ordered = scratch.allocate<U32>(index_count);
+        {
+            LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("cacheOptimize - cache order");
+            if (cache_order_affordable(welded_indices, index_count, welded_count))
+            {
+                meshopt_optimizeVertexCache(ordered, welded_indices, index_count, welded_count);
+            }
+            else
+            {
+                std::copy_n(welded_indices, index_count, ordered);
+            }
+        }
+
+        // Each vertex's final place, in the order the reordered triangles
+        // first take it; one no triangle takes has none.
+        U32* place = scratch.allocate<U32>(welded_count);
+        size_t kept = 0;
+        {
+            LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("cacheOptimize - fetch order");
+            kept = meshopt_optimizeVertexFetchRemap(place, ordered, index_count, welded_count);
+        }
+
+        LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("cacheOptimize - write");
+        LLVector4a* old_positions = mPositions;
+        const LLVector4a* old_normals = mNormals;
+        const LLVector2* old_tex_coords = mTexCoords;
+        LLVector4a* old_weights = mWeights;
+        LLVector4a* old_tangents = tangents ? nullptr : mTangents;
+        mPositions = nullptr;
+        mWeights = nullptr;
+        if (old_tangents)
+        {
+            mTangents = nullptr;
+        }
+
+        resizeVertices((S32)kept);
+        if (mPositions && old_weights)
+        {
+            allocateWeights((S32)kept);
+        }
+        if (mPositions && (tangents || old_tangents))
+        {
+            allocateTangents((S32)kept);
+        }
+        if (!mPositions || (old_weights && !mWeights) || ((tangents || old_tangents) && !mTangents))
+        {
+            // The face has given up its buffers, and keeps none. This runs on
+            // the mesh threads, where a fatal error may not be raised.
+            ll_aligned_free<64>(old_positions);
+            ll_aligned_free_16(old_weights);
+            ll_aligned_free_16(old_tangents);
+            ll_aligned_free_16(mWeights);
+            mWeights = nullptr;
+            resizeVertices(0);
+            resizeIndices(0);
+            LL_WARNS("LLVolume") << "Failed to allocate memory for " << kept << " vertices in cacheOptimize" << LL_ENDL;
+            return false;
+        }
+
+        for (size_t u = 0; u < welded_count; ++u)
+        {
+            const U32 to = place[u];
+            if (to == U32_MAX)
+            {
+                continue;
+            }
+            const U32 corner = first_corner ? first_corner[u] : U32_MAX;
+            const U32 from = first_corner ? indices[corner] : (U32)u;
+
+            mPositions[to] = old_positions[from];
+            if (old_normals)
+            {
+                mNormals[to] = old_normals[from];
+            }
+            if (old_tex_coords)
+            {
+                mTexCoords[to] = old_tex_coords[from];
+            }
+            if (old_weights)
+            {
+                mWeights[to] = old_weights[from];
+            }
+
+            if (tangents)
+            {
+                mTangents[to].load4a(corner_tangents + (size_t)corner * 4);
+            }
+            else if (old_tangents)
+            {
+                mTangents[to] = old_tangents[from];
+            }
+        }
+
+        for (size_t i = 0; i < index_count; ++i)
+        {
+            mIndices[i] = (U16)place[ordered[i]];
+        }
+
+        // A face without normals or texture coordinates, as the DAE loader
+        // makes one, keeps none.
+        if (!old_normals)
+        {
+            mNormals = nullptr;
+        }
+        if (!old_tex_coords)
+        {
+            mTexCoords = nullptr;
+        }
+
+        ll_aligned_free<64>(old_positions);
+        ll_aligned_free_16(old_weights);
+        ll_aligned_free_16(old_tangents);
     }
-
-
-    if (angle_cutoff > 1.f && !mNormals)
+    catch (std::bad_alloc&)
     {
-        // Now alloc'd with positions
-        //ll_aligned_free_16(new_face.mNormals);
-        new_face.mNormals = NULL;
+        // Only the scratch and meshoptimizer's allocations throw, all made
+        // before the face's buffers are replaced, so the face keeps its
+        // buffers. This runs on the mesh threads, where a fatal error may
+        // not be raised.
+        LL_WARNS("LLVolume") << "Bad memory allocation in cacheOptimize, " << vertex_count << " vertices, " << index_count << " indices"
+                             << LL_ENDL;
+        return false;
     }
 
-    if (!mTexCoords)
-    {
-        // Now alloc'd with positions
-        //ll_aligned_free_16(new_face.mTexCoords);
-        new_face.mTexCoords = NULL;
-    }
-
-    // Only swap data if we've actually optimized the mesh
-    //
-    if (new_face.mNumVertices <= mNumVertices)
-    {
-        llassert(new_face.mNumIndices == mNumIndices);
-        swapData(new_face);
-    }
-
+    return true;
 }
 
-class LLVCacheTriangleData;
-
-class LLVCacheVertexData
+// meshoptimizer's normals, which join two triangles' corners across the edge
+// they share where their own normals are within the crease angle, weighting
+// each by its angle and the lengths of its two edges. They are made in the
+// shape the mesh was authored in, its positions scaled back out of the unit
+// cube by mNormalizedScale, so that the crease angle is the one a user sees,
+// and come back as the face's normals, the authored ones times the scale.
+// A corner of triangles with no area takes the normal of another corner of
+// its vertex, or the vertex's own where it has none, and then the axis
+// along z. A vertex whose corners take different normals becomes one vertex
+// for each, and vertices then the same in every attribute become one; every
+// vertex keeps its position, texture coordinate and weights. The tangents go,
+// as they no longer fit the normals.
+bool LLVolumeFace::generateNormals(F32 crease_angle, F32 smoothing)
 {
-public:
-    S32 mIdx;
-    S32 mCacheTag;
-    F64 mScore;
-    U32 mActiveTriangles;
-    std::vector<LLVCacheTriangleData*> mTriangles;
-
-    LLVCacheVertexData()
-    {
-        mCacheTag = -1;
-        mScore = 0.0;
-        mActiveTriangles = 0;
-        mIdx = -1;
-    }
-};
-
-class LLVCacheTriangleData
-{
-public:
-    bool mActive;
-    F64 mScore;
-    LLVCacheVertexData* mVertex[3];
-
-    LLVCacheTriangleData()
-    {
-        mActive = true;
-        mScore = 0.0;
-        mVertex[0] = mVertex[1] = mVertex[2] = NULL;
-    }
-
-    void complete()
-    {
-        mActive = false;
-        for (S32 i = 0; i < 3; ++i)
-        {
-            if (mVertex[i])
-            {
-                llassert(mVertex[i]->mActiveTriangles > 0);
-                mVertex[i]->mActiveTriangles--;
-            }
-        }
-    }
-
-    bool operator<(const LLVCacheTriangleData& rhs) const
-    { //highest score first
-        return rhs.mScore < mScore;
-    }
-};
-
-const F64 FindVertexScore_CacheDecayPower = 1.5;
-const F64 FindVertexScore_LastTriScore = 0.75;
-const F64 FindVertexScore_ValenceBoostScale = 2.0;
-const F64 FindVertexScore_ValenceBoostPower = 0.5;
-const U32 MaxSizeVertexCache = 32;
-const F64 FindVertexScore_Scaler = 1.0/(MaxSizeVertexCache-3);
-
-F64 find_vertex_score(LLVCacheVertexData& data)
-{
-    F64 score = -1.0;
-
-    score = 0.0;
-
-    S32 cache_idx = data.mCacheTag;
-
-    if (cache_idx < 0)
-    {
-        //not in cache
-    }
-    else
-    {
-        if (cache_idx < 3)
-        { //vertex was in the last triangle
-            score = FindVertexScore_LastTriScore;
-        }
-        else
-        { //more points for being higher in the cache
-                score = 1.0-((cache_idx-3)*FindVertexScore_Scaler);
-                score = pow(score, FindVertexScore_CacheDecayPower);
-        }
-    }
-
-    //bonus points for having low valence
-    F64 valence_boost = pow((F64)data.mActiveTriangles, -FindVertexScore_ValenceBoostPower);
-    score += FindVertexScore_ValenceBoostScale * valence_boost;
-
-    return score;
-}
-
-class LLVCacheFIFO
-{
-public:
-    LLVCacheVertexData* mCache[MaxSizeVertexCache];
-    U32 mMisses;
-
-    LLVCacheFIFO()
-    {
-        mMisses = 0;
-        for (U32 i = 0; i < MaxSizeVertexCache; ++i)
-        {
-            mCache[i] = NULL;
-        }
-    }
-
-    void addVertex(LLVCacheVertexData* data)
-    {
-        if (data->mCacheTag == -1)
-        {
-            mMisses++;
-
-            S32 end = MaxSizeVertexCache-1;
-
-            if (mCache[end])
-            {
-                mCache[end]->mCacheTag = -1;
-            }
-
-            for (S32 i = end; i > 0; --i)
-            {
-                mCache[i] = mCache[i-1];
-                if (mCache[i])
-                {
-                    mCache[i]->mCacheTag = i;
-                }
-            }
-
-            mCache[0] = data;
-            data->mCacheTag = 0;
-        }
-    }
-};
-
-class LLVCacheLRU
-{
-public:
-    LLVCacheVertexData* mCache[MaxSizeVertexCache+3];
-
-    LLVCacheTriangleData* mBestTriangle;
-
-    U32 mMisses;
-
-    LLVCacheLRU()
-    {
-        for (U32 i = 0; i < MaxSizeVertexCache+3; ++i)
-        {
-            mCache[i] = NULL;
-        }
-
-        mBestTriangle = NULL;
-        mMisses = 0;
-    }
-
-    void addVertex(LLVCacheVertexData* data)
-    {
-        S32 end = MaxSizeVertexCache+2;
-        if (data->mCacheTag != -1)
-        { //just moving a vertex to the front of the cache
-            end = data->mCacheTag;
-        }
-        else
-        {
-            mMisses++;
-            if (mCache[end])
-            { //adding a new vertex, vertex at end of cache falls off
-                mCache[end]->mCacheTag = -1;
-            }
-        }
-
-        for (S32 i = end; i > 0; --i)
-        { //adjust cache pointers and tags
-            mCache[i] = mCache[i-1];
-
-            if (mCache[i])
-            {
-                mCache[i]->mCacheTag = i;
-            }
-        }
-
-        mCache[0] = data;
-        mCache[0]->mCacheTag = 0;
-    }
-
-    void addTriangle(LLVCacheTriangleData* data)
-    {
-        addVertex(data->mVertex[0]);
-        addVertex(data->mVertex[1]);
-        addVertex(data->mVertex[2]);
-    }
-
-    void updateScores()
-    {
-        LLVCacheVertexData** data_iter = mCache+MaxSizeVertexCache;
-        LLVCacheVertexData** end_data = mCache+MaxSizeVertexCache+3;
-
-        while(data_iter != end_data)
-        {
-            LLVCacheVertexData* data = *data_iter++;
-            //trailing 3 vertices aren't actually in the cache for scoring purposes
-            if (data)
-            {
-                data->mCacheTag = -1;
-            }
-        }
-
-        data_iter = mCache;
-        end_data = mCache+MaxSizeVertexCache;
-
-        while (data_iter != end_data)
-        { //update scores of vertices in cache
-            LLVCacheVertexData* data = *data_iter++;
-            if (data)
-            {
-                data->mScore = find_vertex_score(*data);
-            }
-        }
-
-        mBestTriangle = NULL;
-        //update triangle scores
-        data_iter = mCache;
-        end_data = mCache+MaxSizeVertexCache+3;
-
-        while (data_iter != end_data)
-        {
-            LLVCacheVertexData* data = *data_iter++;
-            if (data)
-            {
-                for (std::vector<LLVCacheTriangleData*>::iterator iter = data->mTriangles.begin(), end_iter = data->mTriangles.end(); iter != end_iter; ++iter)
-                {
-                    LLVCacheTriangleData* tri = *iter;
-                    if (tri->mActive)
-                    {
-                        tri->mScore = tri->mVertex[0] ? tri->mVertex[0]->mScore : 0;
-                        tri->mScore += tri->mVertex[1] ? tri->mVertex[1]->mScore : 0;
-                        tri->mScore += tri->mVertex[2] ? tri->mVertex[2]->mScore : 0;
-
-                        if (!mBestTriangle || mBestTriangle->mScore < tri->mScore)
-                        {
-                            mBestTriangle = tri;
-                        }
-                    }
-                }
-            }
-        }
-
-        //knock trailing 3 vertices off the cache
-        data_iter = mCache+MaxSizeVertexCache;
-        end_data = mCache+MaxSizeVertexCache+3;
-        while (data_iter != end_data)
-        {
-            LLVCacheVertexData* data = *data_iter;
-            if (data)
-            {
-                llassert(data->mCacheTag == -1);
-                *data_iter = NULL;
-            }
-            ++data_iter;
-        }
-    }
-};
-
-// data structures for tangent generation
-
-struct MikktData
-{
-    LLVolumeFace* face;
-    std::vector<LLVector3> p;
-    std::vector<LLVector3> n;
-    std::vector<LLVector2> tc;
-    std::vector<LLVector4> w;
-    std::vector<LLVector4> t;
-
-    MikktData(LLVolumeFace* f)
-        : face(f)
-    {
-        U32 count = face->mNumIndices;
-
-        p.resize(count);
-        n.resize(count);
-        tc.resize(count);
-        t.resize(count);
-
-        if (face->mWeights)
-        {
-            w.resize(count);
-        }
-
-
-        LLVector3 inv_scale(1.f / face->mNormalizedScale.mV[0], 1.f / face->mNormalizedScale.mV[1], 1.f / face->mNormalizedScale.mV[2]);
-
-
-        for (int i = 0; i < face->mNumIndices; ++i)
-        {
-            U32 idx = face->mIndices[i];
-
-            p[i].set(face->mPositions[idx].getF32ptr());
-            p[i].scaleVec(face->mNormalizedScale); //put mesh in original coordinate frame when reconstructing tangents
-            n[i].set(face->mNormals[idx].getF32ptr());
-            n[i].scaleVec(inv_scale);
-            n[i].normalize();
-            tc[i].set(face->mTexCoords[idx]);
-
-            if (idx >= face->mNumVertices)
-            {
-                // invalid index
-                // replace with a valid index to avoid crashes
-                idx = face->mNumVertices - 1;
-                face->mIndices[i] = idx;
-
-                // Needs better logging
-                LL_DEBUGS_ONCE("LLVOLUME") << "Invalid index, substituting" << LL_ENDL;
-            }
-
-            if (face->mWeights)
-            {
-                w[i].set(face->mWeights[idx].getF32ptr());
-            }
-        }
-    }
-
-    uint32_t GetNumFaces()
-    {
-        return uint32_t(face->mNumIndices / 3);
-    }
-
-    uint32_t GetNumVerticesOfFace(const uint32_t face_num)
-    {
-        return 3;
-    }
-
-    mikk::float3 GetPosition(const uint32_t face_num, const uint32_t vert_num)
-    {
-        F32* v = p[face_num * 3 + vert_num].mV;
-        return mikk::float3(v);
-    }
-
-    mikk::float3 GetTexCoord(const uint32_t face_num, const uint32_t vert_num)
-    {
-        F32* uv = tc[face_num * 3 + vert_num].mV;
-        return mikk::float3(uv[0], uv[1], 1.0f);
-    }
-
-    mikk::float3 GetNormal(const uint32_t face_num, const uint32_t vert_num)
-    {
-        F32* normal = n[face_num * 3 + vert_num].mV;
-        return mikk::float3(normal);
-    }
-
-    void SetTangentSpace(const uint32_t face_num, const uint32_t vert_num, mikk::float3 T, bool orientation)
-    {
-        S32 i = face_num * 3 + vert_num;
-        t[i].set(T.x, T.y, T.z, orientation ? 1.0f : -1.0f);
-    }
-};
-bool LLVolumeFace::cacheOptimize(bool gen_tangents)
-{ //optimize for vertex cache according to Forsyth method:
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
-    llassert(!mOptimized);
-    mOptimized = TRUE;
 
-    if (gen_tangents && mNormals && mTexCoords)
-    { // generate mikkt space tangents before cache optimizing since the index buffer may change
-        // a bit of a hack to do this here, but this function gets called exactly once for the lifetime of a mesh
-        // and is executed on a background thread
-        MikktData data(this);
-        mikk::Mikktspace ctx(data);
-        ctx.genTangSpace();
+    if (!mPositions || !mIndices || mNumVertices <= 0 || mNumIndices < 3 || mNumIndices % 3 != 0)
+    {
+        return false;
+    }
 
-        //re-weld
-        meshopt_Stream mos[] =
+    const size_t index_count = mNumIndices;
+    const size_t vertex_count = mNumVertices;
+    std::vector<U32> indices(index_count);
+    for (size_t i = 0; i < index_count; ++i)
+    {
+        indices[i] = mIndices[i];
+        if (indices[i] >= vertex_count)
         {
-            { &data.p[0], sizeof(LLVector3), sizeof(LLVector3) },
-            { &data.n[0], sizeof(LLVector3), sizeof(LLVector3) },
-            { &data.t[0], sizeof(LLVector4), sizeof(LLVector4) },
-            { &data.tc[0], sizeof(LLVector2), sizeof(LLVector2) },
-            { data.w.empty() ? nullptr : &data.w[0], sizeof(LLVector4), sizeof(LLVector4) }
-        };
-
-        std::vector<U32> remap;
-        remap.resize(data.p.size());
-
-        U32 stream_count = data.w.empty() ? 4 : 5;
-
-        size_t vert_count = meshopt_generateVertexRemapMulti(&remap[0], nullptr, data.p.size(), data.p.size(), mos, stream_count);
-
-        if (vert_count < 65535 && vert_count != 0)
-        {
-            //copy results back into volume
-            resizeVertices(vert_count);
-
-            if (!data.w.empty())
-            {
-                allocateWeights(vert_count);
-            }
-
-            allocateTangents(mNumVertices);
-
-            for (int i = 0; i < mNumIndices; ++i)
-            {
-                U32 src_idx = i;
-                U32 dst_idx = remap[i];
-                if (dst_idx >= mNumVertices)
-                {
-                    dst_idx = mNumVertices - 1;
-                    // Shouldn't happen, figure out what gets returned in remap and why.
-                    llassert(false);
-                    LL_DEBUGS_ONCE("LLVOLUME") << "Invalid destination index, substituting" << LL_ENDL;
-                }
-                mIndices[i] = dst_idx;
-
-                mPositions[dst_idx].load3(data.p[src_idx].mV);
-                mNormals[dst_idx].load3(data.n[src_idx].mV);
-                mTexCoords[dst_idx] = data.tc[src_idx];
-
-                mTangents[dst_idx].loadua(data.t[src_idx].mV);
-
-                if (mWeights)
-                {
-                    mWeights[dst_idx].loadua(data.w[src_idx].mV);
-                }
-            }
-
-            // put back in normalized coordinate frame
-            LLVector4a inv_scale(1.f/mNormalizedScale.mV[0], 1.f / mNormalizedScale.mV[1], 1.f / mNormalizedScale.mV[2]);
-            LLVector4a scale;
-            scale.load3(mNormalizedScale.mV);
-            scale.getF32ptr()[3] = 1.f;
-
-            for (int i = 0; i < mNumVertices; ++i)
-            {
-                mPositions[i].mul(inv_scale);
-                mNormals[i].mul(scale);
-                mNormals[i].normalize3();
-                F32 w = mTangents[i].getF32ptr()[3];
-                mTangents[i].mul(scale);
-                mTangents[i].normalize3();
-                mTangents[i].getF32ptr()[3] = w;
-            }
-        }
-        else
-        {
-            if (vert_count == 0)
-            {
-                LL_WARNS_ONCE("LLVOLUME") << "meshopt_generateVertexRemapMulti failed to process a model or model was invalid" << LL_ENDL;
-            }
-            // blew past the max vertex size limit, use legacy tangent generation which never adds verts
-            createTangents();
+            LL_WARNS_ONCE("LLVolume") << "Out of bounds index detected: mIndices[" << i << "]=" << indices[i]
+                << " >= mNumVertices=" << mNumVertices << LL_ENDL;
+            return false;
         }
     }
 
-    // cache optimize index buffer
+    const LLVector4a scale(mNormalizedScale.mV[0] != 0.f ? mNormalizedScale.mV[0] : 1.f,
+                           mNormalizedScale.mV[1] != 0.f ? mNormalizedScale.mV[1] : 1.f,
+                           mNormalizedScale.mV[2] != 0.f ? mNormalizedScale.mV[2] : 1.f, 1.f);
+    std::vector<LLVector4a> positions(vertex_count);
+    for (size_t v = 0; v < vertex_count; ++v)
+    {
+        positions[v].setMul(mPositions[v], scale);
+    }
 
-    // meshopt needs scratch space, do some pointer shuffling to avoid an extra index buffer copy
-    U16* src_indices = mIndices;
-    mIndices = nullptr;
-    resizeIndices(mNumIndices);
+    std::vector<F32> generated(index_count * 3);
+    meshopt_generateNormals(generated.data(), indices.data(), index_count, positions[0].getF32ptr(), vertex_count, sizeof(LLVector4a),
+                            llclamp(crease_angle, 0.f, F_PI), llmax(smoothing, 0.f));
 
-    meshopt_optimizeVertexCache<U16>(mIndices, src_indices, mNumIndices, mNumVertices);
+    // Each corner's normal in the face's frame, and for each vertex the
+    // first of its corners to have one.
+    std::vector<LLVector4a> corner_normals(index_count);
+    std::vector<U32> first_corner(vertex_count, U32_MAX);
+    for (size_t c = 0; c < index_count; ++c)
+    {
+        LLVector4a& normal = corner_normals[c];
+        normal.set(generated[c * 3 + 0], generated[c * 3 + 1], generated[c * 3 + 2], 0.f);
+        normal.mul(scale);
+        unit3_or_zero(normal);
+        normal.getF32ptr()[3] = 0.f;
+        if (first_corner[indices[c]] == U32_MAX && normal.dot3(normal).getF32() > 0.f)
+        {
+            first_corner[indices[c]] = (U32)c;
+        }
+    }
+    for (size_t c = 0; c < index_count; ++c)
+    {
+        LLVector4a& normal = corner_normals[c];
+        if (normal.dot3(normal).getF32() > 0.f)
+        {
+            continue;
+        }
+        const U32 v = indices[c];
+        if (first_corner[v] != U32_MAX)
+        {
+            normal = corner_normals[first_corner[v]];
+            continue;
+        }
+        if (mNormals)
+        {
+            normal.set(mNormals[v][0], mNormals[v][1], mNormals[v][2], 0.f);
+            unit3_or_zero(normal);
+        }
+        if (normal.dot3(normal).getF32() == 0.f)
+        {
+            normal.set(0.f, 0.f, 1.f, 0.f);
+        }
+    }
 
-    ll_aligned_free_16(src_indices);
+    // A vertex the face holds more than once, the same in all but its
+    // normal, is one vertex; then each corner is that vertex with its own
+    // normal, and corners the same in both are one.
+    std::vector<U32> canonical(vertex_count);
+    const meshopt_Stream attributes[] = {
+        { mPositions, sizeof(F32) * 3, sizeof(LLVector4a) },
+        { mTexCoords, sizeof(LLVector2), sizeof(LLVector2) },
+        { mWeights, sizeof(LLVector4a), sizeof(LLVector4a) },
+    };
+    meshopt_Stream used[3];
+    size_t used_count = 0;
+    for (const meshopt_Stream& stream : attributes)
+    {
+        if (stream.data)
+        {
+            used[used_count++] = stream;
+        }
+    }
+    meshopt_generateVertexRemapMulti(canonical.data(), indices.data(), index_count, vertex_count, used, used_count);
+    std::vector<U32> corner_vertices(index_count);
+    for (size_t c = 0; c < index_count; ++c)
+    {
+        corner_vertices[c] = canonical[indices[c]];
+    }
+    std::vector<U32> remap(index_count);
+    const meshopt_Stream corners[] = {
+        { corner_vertices.data(), sizeof(U32), sizeof(U32) },
+        { corner_normals.data(), sizeof(F32) * 3, sizeof(LLVector4a) },
+    };
+    const size_t unique =
+        meshopt_generateVertexRemapMulti(remap.data(), nullptr, index_count, index_count, corners, sizeof(corners) / sizeof(corners[0]));
+    if (unique > U16_MAX)
+    {
+        LL_WARNS("LLVolume") << "Normals for a face of " << mNumVertices << " vertices and " << index_count / 3
+            << " triangles take more vertices than 16-bit indices reach; keeping its own" << LL_ENDL;
+        return false;
+    }
 
+    // Each new vertex from the first corner that names it.
+    std::vector<U32> from_corner(unique);
+    for (size_t c = index_count; c-- > 0;)
+    {
+        from_corner[remap[c]] = (U32)c;
+    }
+
+    LLVector4a* old_positions = mPositions;
+    const LLVector2* old_tex_coords = mTexCoords;
+    LLVector4a* old_weights = mWeights;
+    mPositions = nullptr;
+    mWeights = nullptr;
+    resizeVertices((S32)unique);
+    if (!mPositions)
+    {
+        LLError::LLUserWarningMsg::showOutOfMemory();
+        LL_ERRS("LLVolume") << "Failed to allocate memory for resizeVertices(" << unique << ")" << LL_ENDL;
+    }
+    if (old_weights)
+    {
+        allocateWeights((S32)unique);
+    }
+    for (size_t u = 0; u < unique; ++u)
+    {
+        const U32 corner = from_corner[u];
+        const U32 from = indices[corner];
+        mPositions[u] = old_positions[from];
+        mNormals[u] = corner_normals[corner];
+        if (old_tex_coords)
+        {
+            mTexCoords[u] = old_tex_coords[from];
+        }
+        else
+        {
+            mTexCoords[u].setZero();
+        }
+        if (old_weights)
+        {
+            mWeights[u] = old_weights[from];
+        }
+    }
+    for (size_t i = 0; i < index_count; ++i)
+    {
+        mIndices[i] = (U16)remap[i];
+    }
+    if (!old_tex_coords)
+    {
+        mTexCoords = nullptr;
+    }
+    mOptimized = false;
+
+    ll_aligned_free<64>(old_positions);
+    ll_aligned_free_16(old_weights);
     return true;
 }
 
 void LLVolumeFace::createOctree(F32 scaler, const LLVector4a& center, const LLVector4a& size)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
 
     if (getOctree())
     {
@@ -5673,16 +6013,1714 @@ const LLVolumeOctree* LLVolumeFace::getOctree() const
     return mOctree;
 }
 
-
-void LLVolumeFace::swapData(LLVolumeFace& rhs)
+LLVector4a LLVolumeFace::makePlanarNormal() const
 {
-    llswap(rhs.mPositions, mPositions);
-    llswap(rhs.mNormals, mNormals);
-    llswap(rhs.mTangents, mTangents);
-    llswap(rhs.mTexCoords, mTexCoords);
-    llswap(rhs.mIndices,mIndices);
-    llswap(rhs.mNumVertices, mNumVertices);
-    llswap(rhs.mNumIndices, mNumIndices);
+    LLVector4a planar(0.f, 0.f, 0.f, -1.f);
+    bool keep = true;
+    if (mPositions && mNormals && mNumVertices > 0)
+    {
+        // A triangle two of whose corners are one place has no area, which
+        // a fused multiply-add would leave as the rounding of its cross
+        // product.
+        auto same_place = [](const LLVector4a& p, const LLVector4a& q)
+        {
+            return std::memcmp(p.getF32ptr(), q.getF32ptr(), 3 * sizeof(F32)) == 0;
+        };
+        LLVector4a sum;
+        sum.clear();
+        for (S32 i = 0; i + 2 < mNumIndices; i += 3)
+        {
+            const LLVector4a& a = mPositions[mIndices[i]];
+            const LLVector4a& b = mPositions[mIndices[i + 1]];
+            const LLVector4a& c = mPositions[mIndices[i + 2]];
+            if (same_place(a, b) || same_place(b, c) || same_place(a, c))
+            {
+                continue;
+            }
+            LLVector4a ab, ac, area;
+            ab.setSub(b, a);
+            ac.setSub(c, a);
+            area.setCross3(ab, ac);
+            sum.add(area);
+        }
+        const F32 length2 = sum.dot3(sum).getF32();
+
+        // A face with no area keeps nothing, and is made again at the next
+        // call: a flexible prim's sides have none before its first pose, and
+        // the one normal they have then is no direction of theirs.
+        keep = length2 > 0.f && std::isfinite(length2);
+
+        auto same_normal = [&](S32 v) { return std::memcmp(mNormals[v].getF32ptr(), mNormals[0].getF32ptr(), 3 * sizeof(F32)) == 0; };
+        bool one_normal = true;
+        for (S32 v = 1; v < mNumVertices && one_normal; ++v)
+        {
+            one_normal = same_normal(v);
+        }
+
+        if (one_normal)
+        {
+            planar = mNormals[0];
+            planar.getF32ptr()[3] = 1.f;
+        }
+        else if (keep)
+        {
+            sum.mul(1.f / sqrtf(length2));
+            constexpr F32 cone = PLANAR_CONE_COS + PLANAR_CONE_TIE;
+            bool within = true;
+            for (S32 v = 0; v < mNumVertices && within; ++v)
+            {
+                const F32 along = mNormals[v].dot3(sum).getF32();
+                within = along > 0.f && along * along >= cone * cone * mNormals[v].dot3(mNormals[v]).getF32();
+            }
+            planar = sum;
+            planar.getF32ptr()[3] = within ? 1.f : -1.f;
+        }
+    }
+
+    if (keep)
+    {
+        std::memcpy(mPlanarNormal, planar.getF32ptr(), sizeof(mPlanarNormal));
+    }
+    return planar;
+}
+
+void LLVolumeFace::getPlanarBasis(const LLVector4a& normal, F32 switch_x, LLVector4a& binormal, LLVector4a& tangent)
+{
+    const F32 d = normal[0];
+    if (d >= switch_x || d <= -switch_x)
+    {
+        binormal.set(0.f, d < 0.f ? -1.f : 1.f, 0.f);
+    }
+    else
+    {
+        binormal.set(normal[1] > 0.f ? -1.f : 1.f, 0.f, 0.f);
+    }
+    tangent.setCross3(binormal, normal);
+}
+
+void LLVolumeFace::getPlanarTexCoords(const LLVector4a& scale, const alsimd::TexTransform* transform, F32* dst) const
+{
+    const LLVector4a planar = getPlanarNormal();
+    if (planar[3] > 0.f)
+    {
+        LLVector4a binormal, tangent;
+        getPlanarBasis(planar, PLANAR_SWITCH_X, binormal, tangent);
+        alsimd::planar_texcoords(mPositions, mNumVertices, scale, binormal, tangent, transform, dst);
+    }
+    else
+    {
+        alsimd::planar_texcoords(mPositions, mNormals, mNumVertices, scale, PLANAR_SWITCH_X - PLANAR_TIE, transform, dst);
+    }
+}
+
+LLVector2 LLVolumeFace::getPlanarTexCoord(const LLVector4a& position, const LLVector4a& normal, const alsimd::TexTransform* transform) const
+{
+    const LLVector4a planar = getPlanarNormal();
+    const LLVector4a unscaled(1.f);
+    LLVector2 tc;
+    if (planar[3] > 0.f)
+    {
+        LLVector4a binormal, tangent;
+        getPlanarBasis(planar, PLANAR_SWITCH_X, binormal, tangent);
+        alsimd::planar_texcoords(&position, 1, unscaled, binormal, tangent, transform, tc.mV);
+    }
+    else
+    {
+        alsimd::planar_texcoords(&position, &normal, 1, unscaled, PLANAR_SWITCH_X - PLANAR_TIE, transform, tc.mV);
+    }
+    return tc;
+}
+
+void LLVolumeFace::getPlanarTangents(const LLVector4a& scale, LLVector4a* dst) const
+{
+    const LLVector4a planar = getPlanarNormal();
+    if (planar[3] > 0.f)
+    {
+        LLVector4a binormal, tangent;
+        getPlanarBasis(planar, PLANAR_SWITCH_X, binormal, tangent);
+        alsimd::planar_tangents(mNormals, mNumVertices, scale, binormal, tangent, dst);
+    }
+    else
+    {
+        alsimd::planar_tangents(mNormals, mNumVertices, scale, PLANAR_SWITCH_X - PLANAR_TIE, dst);
+    }
+}
+
+LLVector4a LLVolumeFace::getPlanarTangent(const LLVector4a& normal, const LLVector4a& scale) const
+{
+    const LLVector4a planar = getPlanarNormal();
+    LLVector4a out;
+    if (planar[3] > 0.f)
+    {
+        LLVector4a binormal, tangent;
+        getPlanarBasis(planar, PLANAR_SWITCH_X, binormal, tangent);
+        alsimd::planar_tangents(&normal, 1, scale, binormal, tangent, &out);
+    }
+    else
+    {
+        alsimd::planar_tangents(&normal, 1, scale, PLANAR_SWITCH_X - PLANAR_TIE, &out);
+    }
+    return out;
+}
+
+namespace
+{
+    // Points closer than this are one place: far above the rounding that a
+    // closed loop carries from its first point around to its last, far below
+    // the step between any two points the generator means to be apart.
+    constexpr F32 SAME_PLACE = 1e-5f;
+
+    bool same_place(const LLVector4a& a, const LLVector4a& b)
+    {
+        LLVector4a d;
+        d.setSub(a, b);
+        return d.dot3(d).getF32() <= SAME_PLACE * SAME_PLACE;
+    }
+
+    // Whether every row of a grid has the same place in column a as in
+    // column b.
+    bool columns_meet(const LLVector4a* pos, S32 num_s, S32 num_t, S32 a, S32 b)
+    {
+        for (S32 t = 0; t < num_t; ++t)
+        {
+            if (!same_place(pos[num_s * t + a], pos[num_s * t + b]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether every column of a grid has the same place in row a as in row b.
+    bool rows_meet(const LLVector4a* pos, S32 num_s, S32 a, S32 b)
+    {
+        for (S32 s = 0; s < num_s; ++s)
+        {
+            if (!same_place(pos[num_s * a + s], pos[num_s * b + s]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Whether a column of a grid is one place in every row: a pole.
+    bool column_is_point(const LLVector4a* pos, S32 num_s, S32 num_t, S32 s)
+    {
+        for (S32 t = 1; t < num_t; ++t)
+        {
+            if (!same_place(pos[s], pos[num_s * t + s]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // An edge between two points that are one place but for rounding, as a
+    // closed profile's last point and its first, has no length.
+    inline void drop_rounding(LLVector4a& edge)
+    {
+        if (edge.equals3(LLVector4a::getZero(), SAME_PLACE))
+        {
+            edge.clear();
+        }
+    }
+
+    // Adds a grid quad, given by its edges, to its corners' normals. Its two
+    // triangles, (bl, br, tr) and (bl, tr, tl), share the diagonal from bl to
+    // tr: each gives its corner off the diagonal its cross product, twice its
+    // area along its normal, and each corner on the diagonal half of it. A
+    // parallelogram then gives its four corners one weight, so a vertex has
+    // as much from either side of it in every row, and no corner takes a
+    // normal from a triangle it is not in. Each cross product is taken at the
+    // corner off the diagonal: where a copied or collapsed row or column puts
+    // two of a triangle's corners in one place, an edge there has no length
+    // and the product is exactly zero, fused multiply-add or not. A quad
+    // between a copied row or column adds nothing, so the edge there stays
+    // hard. A quad whose diagonal has no length, as a sculpt can fold one,
+    // has no area on either side of it and adds nothing either: the edges
+    // at its corners off the diagonal are each other's reverse, whose
+    // product a fused multiply-add leaves as the rounding of one of its
+    // terms.
+    inline void add_quad_to_normals(LLVector4a* norm, S32 bl, S32 br, S32 tl, S32 tr, const LLVector4a& bottom, const LLVector4a& right,
+                                    const LLVector4a& top, const LLVector4a& left, const LLVector4a& diagonal)
+    {
+        if (diagonal.equals3(LLVector4a::getZero(), SAME_PLACE))
+        {
+            return;
+        }
+
+        LLVector4a lower, upper;
+        lower.setCross3(bottom, right);
+        upper.setCross3(top, left);
+
+        LLVector4a shared;
+        shared.setAdd(lower, upper);
+        shared.mul(0.5f);
+
+        norm[bl].add(shared);
+        norm[br].add(lower);
+        norm[tr].add(shared);
+        norm[tl].add(upper);
+    }
+
+    // Gives every vertex of a grid marked as having no normal of its own,
+    // (0, 0, 0, 1), a normal from one that has, whose w is 0. It takes the
+    // nearest one up or down its column; where its whole column has none,
+    // the nearest along its row; where its row has none either, as where a
+    // copied column crosses a copied row, one of the nearest around it, in
+    // rings of the grid. It takes only a normal a vertex has of its own, so
+    // that none is passed on twice. A grid with no normal at all faces +Z.
+    // Such a vertex keeps a w of 1 until it has one, and has 2 while it
+    // waits for the search around.
+    void fill_marked_normals(LLVector4a* norm, S32 num_s, S32 num_t)
+    {
+        const S32 count = num_s * num_t;
+        auto own = [](const LLVector4a& n) { return n[3] == 0.f; };
+        if (std::none_of(norm, norm + count, own))
+        {
+            for (S32 v = 0; v < count; ++v)
+            {
+                norm[v].set(0.f, 0.f, 1.f, 0.f);
+            }
+            return;
+        }
+
+        bool around = false;
+        for (S32 t = 0; t < num_t; ++t)
+        {
+            for (S32 s = 0; s < num_s; ++s)
+            {
+                LLVector4a& n = norm[s + num_s * t];
+                if (own(n))
+                {
+                    continue;
+                }
+                const LLVector4a* donor = nullptr;
+                for (S32 d = 1; d < num_t && !donor; ++d)
+                {
+                    for (S32 row : { t - d, t + d })
+                    {
+                        if (row >= 0 && row < num_t && own(norm[s + num_s * row]))
+                        {
+                            donor = &norm[s + num_s * row];
+                            break;
+                        }
+                    }
+                }
+                for (S32 d = 1; d < num_s && !donor; ++d)
+                {
+                    for (S32 column : { s - d, s + d })
+                    {
+                        if (column >= 0 && column < num_s && own(norm[column + num_s * t]))
+                        {
+                            donor = &norm[column + num_s * t];
+                            break;
+                        }
+                    }
+                }
+                if (donor)
+                {
+                    n = *donor;
+                    n.getF32ptr()[3] = 1.f;
+                }
+                else
+                {
+                    n.getF32ptr()[3] = 2.f;
+                    around = true;
+                }
+            }
+        }
+
+        if (around)
+        {
+            // Every vertex's nearest normal of its own in rings, found
+            // outward from all of them at once a ring at a time: a step to
+            // any of the eight vertices around one is one ring further.
+            ALScratchArena::Scope scratch;
+            U32* source = scratch.allocate<U32>(count);
+            U32* queue = scratch.allocate<U32>(count);
+            size_t head = 0;
+            size_t tail = 0;
+            for (S32 v = 0; v < count; ++v)
+            {
+                source[v] = U32_MAX;
+                if (own(norm[v]))
+                {
+                    source[v] = (U32)v;
+                    queue[tail++] = (U32)v;
+                }
+            }
+            while (head < tail)
+            {
+                const U32 v = queue[head++];
+                const S32 s = (S32)v % num_s;
+                const S32 t = (S32)v / num_s;
+                for (S32 row = llmax(t - 1, 0); row <= llmin(t + 1, num_t - 1); ++row)
+                {
+                    for (S32 column = llmax(s - 1, 0); column <= llmin(s + 1, num_s - 1); ++column)
+                    {
+                        const S32 u = column + num_s * row;
+                        if (source[u] == U32_MAX)
+                        {
+                            source[u] = source[v];
+                            queue[tail++] = (U32)u;
+                        }
+                    }
+                }
+            }
+
+            for (S32 v = 0; v < count; ++v)
+            {
+                if (norm[v][3] == 2.f)
+                {
+                    norm[v] = norm[source[v]];
+                    norm[v].getF32ptr()[3] = 1.f;
+                }
+            }
+        }
+
+        for (S32 v = 0; v < count; ++v)
+        {
+            norm[v].getF32ptr()[3] = 0.f;
+        }
+    }
+
+    // Brings every normal of a grid to unit length. A vertex whose quads all
+    // have no area, as a copy that closes a cut flat inner side or a row in
+    // the middle of a sculpt's pinch, has no normal of its own, and takes a
+    // neighbour's.
+    void normalize_grid_normals(LLVector4a* norm, S32 num_s, S32 num_t)
+    {
+        if (alsimd::normalize3_or_mark(norm, num_s * num_t))
+        {
+            fill_marked_normals(norm, num_s, num_t);
+        }
+    }
+
+    // A side's column: the profile point it is laid out from, and its s.
+    struct SideColumn
+    {
+        S32 mesh;
+        F32 s;
+    };
+
+    // How far into its face a side takes a row the path's scale narrows to a
+    // line or a point, in the path's t: far enough that the profile's
+    // direction it is narrowed across outweighs rounding, near enough to
+    // leave every other column's normal as it is to a hundredth of a degree.
+    constexpr F32 NARROWED_ROW_STEP = 1e-4f;
+
+    // A profile tangent's component this small a part of the tangent is the
+    // rounding of a point on an axis, as sin(2 pi) leaves one: nothing.
+    constexpr F32 TANGENT_ROUNDING = 1e-6f;
+
+    // A pole's step along the profile this small a part of what its terms
+    // could make is their rounding: the face lies along the axis.
+    constexpr F32 POLE_STEP_ROUNDING = 1e-4f;
+
+    // A prim side's normals from the surface it is cut from, its profile
+    // swept along its path: at each vertex, the surface's derivative along
+    // the profile, M p', crossed with its derivative along the path,
+    // M' p + v, where M takes the profile's x and y at the vertex's station,
+    // and M' and v are how fast M and the station's position change. A
+    // round side's columns take the profile's tangents, a cut point's at the
+    // cut, so they do not depend on the LOD; a flat side's take the direction
+    // of the straight edge each lies on, a corner's copy the next edge's.
+    // Both derivatives run the way the grid's indices do, so each normal
+    // faces the way its triangles do, an inner side's into the hole.
+    //
+    // Where the product vanishes, the side is taken a step into its face, as
+    // the limit there. A row the path's scale narrows to a line or a point,
+    // at an apex, is taken NARROWED_ROW_STEP along the path. A column whose
+    // point the path does not move, a sphere's pole, has no M' p + v, and
+    // takes the step along the profile, M' p', one way from its first
+    // column and the other from its last. A vertex that is both, one whose
+    // edge has no length, and one whose two derivatives lie along one line,
+    // as where a twist carries a point on the axis along the profile, takes
+    // a neighbour's normal.
+    void swept_side_normals(const LLVolume& volume, const SideColumn* columns, S32 num_s, S32 begin_t, S32 num_t, bool flat, const LLVector4a* pos,
+                            LLVector4a* norm)
+    {
+        LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
+
+        const LLProfile& outline = volume.getProfile();
+        const LLVector4a* const profile = outline.mProfile.data();
+        const LLPath& path = volume.getPath();
+        const LLPath::PathPt* const stations = path.mPath.data();
+
+        // The rows' frames, each in its station.
+        static_assert(sizeof(LLPath::PathFrame) == 5 * sizeof(LLVector4a), "a frame is five vectors");
+        static_assert(sizeof(LLPath::PathPt) % sizeof(LLVector4a) == 0, "stations are a whole number of vectors apart");
+        static_assert(offsetof(LLPath::PathPt, mFrame) % sizeof(LLVector4a) == 0, "a frame starts on a vector");
+        constexpr size_t STRIDE = sizeof(LLPath::PathPt) / sizeof(LLVector4a);
+        // A run of vectors over the stations, taken from the station rather
+        // than its frame's two rows, which the reads run past.
+        const LLVector4a* const frames =
+            reinterpret_cast<const LLVector4a*>(stations + begin_t) + offsetof(LLPath::PathPt, mFrame) / sizeof(LLVector4a);
+
+        // A first or last row the path's scale narrows to a line or a point
+        // takes its frame a step into the face.
+        LLVector4a stepped[2][5];
+        S32 narrowed[2];
+        S32 narrowed_count = 0;
+        const S32 last_station = (S32)path.mPath.size() - 1;
+        for (S32 t = 0; t < num_t; t = t == 0 && num_t > 1 ? num_t - 1 : num_t)
+        {
+            const S32 station = begin_t + t;
+            const LLVector4a& scale = stations[station].mScale;
+            if ((station == 0 || station == last_station) && (scale[0] == 0.f || scale[1] == 0.f))
+            {
+                LLVector4a* frame = stepped[narrowed_count];
+                std::copy(frames + STRIDE * t, frames + STRIDE * t + 5, frame);
+                const F32 step = station == 0 ? NARROWED_ROW_STEP : -NARROWED_ROW_STEP;
+                for (S32 i = 0; i < 2; ++i)
+                {
+                    LLVector4a along = frame[2 + i];
+                    along.mul(step);
+                    frame[i].add(along);
+                }
+                narrowed[narrowed_count++] = t;
+            }
+        }
+        auto narrowed_frame = [&](S32 t) -> const LLVector4a*
+        {
+            for (S32 r = 0; r < narrowed_count; ++r)
+            {
+                if (narrowed[r] == t)
+                {
+                    return stepped[r];
+                }
+            }
+            return nullptr;
+        };
+
+        // A tangent's component that is only the rounding of a point on an
+        // axis goes; an edge of no length has none.
+        auto clean = [](F32& x, F32& y)
+        {
+            const F32 size = llmax(fabsf(x), fabsf(y));
+            x = fabsf(x) <= TANGENT_ROUNDING * size ? 0.f : x;
+            y = fabsf(y) <= TANGENT_ROUNDING * size ? 0.f : y;
+        };
+        // A flat side's run of columns between a corner's copies lies on one
+        // edge, from its first column to its last.
+        auto edge_of = [&](S32 first, S32 last, F32& x, F32& y)
+        {
+            x = profile[columns[last].mesh][0] - profile[columns[first].mesh][0];
+            y = profile[columns[last].mesh][1] - profile[columns[first].mesh][1];
+            if (fabsf(x) <= SAME_PLACE && fabsf(y) <= SAME_PLACE)
+            {
+                x = y = 0.f;
+            }
+            clean(x, y);
+        };
+
+        // Where every row is the first turned as its station turns from the
+        // first's, as along a straight path that neither scales nor shears,
+        // so are its normals, n R0^T Rt; where none turns, they are copies.
+        const bool repeat = path.framesRepeat();
+        const bool turn = path.framesTurn() && narrowed_count == 0;
+        auto rows_from_first = [&](bool marked)
+        {
+            if (repeat)
+            {
+                for (S32 t = 1; t < num_t; ++t)
+                {
+                    std::memcpy(norm + num_s * t, norm, num_s * sizeof(LLVector4a));
+                }
+                return;
+            }
+            // Each column's first normal in the first station's own frame,
+            // then out through each other row's. Their w, as every row's,
+            // is 0, and a vertex marked in the first row is marked in all.
+            LLMatrix4a back = stations[begin_t].mRot;
+            back.transpose();
+            for (S32 k = 0; k < num_s; ++k)
+            {
+                LLVector4a own;
+                back.rotate(norm[k], own);
+                for (S32 t = 1; t < num_t; ++t)
+                {
+                    stations[begin_t + t].mRot.rotate(own, norm[k + num_s * t]);
+                }
+            }
+            for (S32 k = 0; k < num_s && marked; ++k)
+            {
+                if (norm[k][3] != 0.f)
+                {
+                    for (S32 t = 1; t < num_t; ++t)
+                    {
+                        norm[k + num_s * t] = norm[k];
+                    }
+                }
+            }
+        };
+
+        // A flat side there takes its first row a column at a time: its
+        // edges are few, and the columns along each fewer. Where nothing
+        // along the path turns or scales, an edge's columns are one normal.
+        if (flat && turn)
+        {
+            const LLVector4a& velocity = frames[4];
+            const F32 velocity2 = velocity.dot3(velocity).getF32();
+            const bool still = repeat && frames[2].dot3(frames[2]).getF32() == 0.f && frames[3].dot3(frames[3]).getF32() == 0.f;
+            bool marked = false;
+            S32 first = 0;
+            for (S32 k = 1; k <= num_s; ++k)
+            {
+                if (k < num_s && columns[k].mesh != columns[k - 1].mesh)
+                {
+                    continue;
+                }
+                F32 edge_x, edge_y;
+                edge_of(first, k - 1, edge_x, edge_y);
+                LLVector4a across = frames[0];
+                across.mul(edge_x);
+                LLVector4a second = frames[1];
+                second.mul(edge_y);
+                across.add(second);
+                const F32 across2 = across.dot3(across).getF32();
+                for (S32 j = first; j < (still ? first + 1 : k); ++j)
+                {
+                    LLVector4a along = velocity;
+                    F32 along2 = velocity2;
+                    if (!still)
+                    {
+                        const LLVector4a& point = profile[columns[j].mesh];
+                        LLVector4a rate = frames[2];
+                        rate.mul(point[0]);
+                        along.add(rate);
+                        rate = frames[3];
+                        rate.mul(point[1]);
+                        along.add(rate);
+                        along2 = along.dot3(along).getF32();
+                    }
+                    LLVector4a& n = norm[j];
+                    n.setCross3(across, along);
+                    const F32 length2 = n.dot3(n).getF32();
+                    if (length2 <= llmax(alsimd::SWEPT_PARALLEL * alsimd::SWEPT_PARALLEL * across2 * along2, FLT_MIN))
+                    {
+                        n.set(0.f, 0.f, 0.f, 1.f);
+                        marked = true;
+                    }
+                    else
+                    {
+                        n.normalize3();
+                    }
+                }
+                if (still)
+                {
+                    std::fill(norm + first + 1, norm + k, norm[first]);
+                }
+                first = k;
+            }
+            rows_from_first(marked);
+            if (marked)
+            {
+                fill_marked_normals(norm, num_s, num_t);
+            }
+            return;
+        }
+
+        // Each column's point, tangent and share of the station's velocity,
+        // as lanes padded to whole registers. A side of the size most are
+        // takes them from the stack.
+        constexpr size_t STACK_LANES = 64;
+        alignas(32) F32 stack_lanes[5 * STACK_LANES];
+        S32 stack_poles[STACK_LANES];
+        ALScratchArena::Scope scratch;
+        const size_t padded = ((size_t)num_s + 7) & ~(size_t)7;
+        F32* const lanes = padded <= STACK_LANES ? stack_lanes : scratch.allocate<F32>(5 * padded);
+        S32* const poles = padded <= STACK_LANES ? stack_poles : scratch.allocate<S32>(num_s);
+        F32* const px = lanes;
+        F32* const py = px + padded;
+        F32* const tx = py + padded;
+        F32* const ty = tx + padded;
+        F32* const moves = ty + padded;
+        for (S32 k = 0; k < num_s; ++k)
+        {
+            const LLVector4a& point = profile[columns[k].mesh];
+            px[k] = point[0];
+            py[k] = point[1];
+            moves[k] = 1.f;
+        }
+        for (F32* lane : { px, py, tx, ty, moves })
+        {
+            std::fill(lane + num_s, lane + padded, 0.f);
+        }
+        if (flat)
+        {
+            S32 first = 0;
+            for (S32 k = 1; k <= num_s; ++k)
+            {
+                if (k < num_s && columns[k].mesh != columns[k - 1].mesh)
+                {
+                    continue;
+                }
+                F32 edge_x, edge_y;
+                edge_of(first, k - 1, edge_x, edge_y);
+                std::fill(tx + first, tx + k, edge_x);
+                std::fill(ty + first, ty + k, edge_y);
+                first = k;
+            }
+        }
+        else
+        {
+            for (S32 k = 0; k < num_s; ++k)
+            {
+                const LLVector4a tangent = outline.getTangent(columns[k].mesh);
+                tx[k] = tangent[0];
+                ty[k] = tangent[1];
+                clean(tx[k], ty[k]);
+            }
+        }
+
+        // A line moves every point along it, and leaves none in place.
+        S32 pole_count = 0;
+        if (volume.getPathType() != LL_PCODE_PATH_LINE)
+        {
+            for (S32 k = 0; k < num_s; ++k)
+            {
+                if (column_is_point(pos, num_s, num_t, k))
+                {
+                    const F32 into = k + 1 < num_s ? 1.f : -1.f;
+                    px[k] = into * tx[k];
+                    py[k] = into * ty[k];
+                    moves[k] = 0.f;
+                    poles[pole_count++] = k;
+                }
+            }
+        }
+
+        const F32* const column_lanes[5] = { px, py, tx, ty, moves };
+        bool marked = false;
+        if (turn)
+        {
+            marked = alsimd::swept_normals(frames, STRIDE, 1, column_lanes, num_s, norm);
+            rows_from_first(marked);
+        }
+        else
+        {
+            // The rows between the narrowed ones in one run.
+            for (S32 t = 0; t < num_t;)
+            {
+                if (const LLVector4a* frame = narrowed_frame(t))
+                {
+                    marked = alsimd::swept_normals(frame, 5, 1, column_lanes, num_s, norm + num_s * t) || marked;
+                    ++t;
+                    continue;
+                }
+                S32 end = t + 1;
+                while (end < num_t && !narrowed_frame(end))
+                {
+                    ++end;
+                }
+                marked = alsimd::swept_normals(frames + STRIDE * t, STRIDE, end - t, column_lanes, num_s, norm + num_s * t) || marked;
+                t = end;
+            }
+        }
+
+        auto mark = [&](S32 k, S32 t)
+        {
+            norm[k + num_s * t].set(0.f, 0.f, 0.f, 1.f);
+            marked = true;
+        };
+        // A pole's step that leaves only the rounding of its terms finds no
+        // width there either: a flat face lies along the axis its pole is
+        // on. A round face's tangent at a pole is square to its radius, so
+        // the turn about the axis always moves it.
+        for (S32 t = 0; t < num_t && pole_count > 0 && flat; ++t)
+        {
+            const LLVector4a& rate0 = frames[STRIDE * t + 2];
+            const LLVector4a& rate1 = frames[STRIDE * t + 3];
+            const F32 rates2 = rate0.dot3(rate0).getF32() + rate1.dot3(rate1).getF32();
+            for (S32 c = 0; c < pole_count; ++c)
+            {
+                const S32 k = poles[c];
+                LLVector4a step = rate0;
+                step.mul(px[k]);
+                LLVector4a second = rate1;
+                second.mul(py[k]);
+                step.add(second);
+                const F32 terms = (px[k] * px[k] + py[k] * py[k]) * rates2;
+                if (step.dot3(step).getF32() <= POLE_STEP_ROUNDING * POLE_STEP_ROUNDING * terms)
+                {
+                    mark(k, t);
+                }
+            }
+        }
+        // Where a pole meets an apex, both derivatives are steps into the
+        // face, and the two steps are along one line.
+        for (S32 r = 0; r < narrowed_count; ++r)
+        {
+            for (S32 c = 0; c < pole_count; ++c)
+            {
+                mark(poles[c], narrowed[r]);
+            }
+        }
+        if (marked)
+        {
+            fill_marked_normals(norm, num_s, num_t);
+        }
+    }
+
+    // Twice the area, in profile units, within which a hollow cap's strip
+    // takes a triangle for one of no area where its hole touches its wall.
+    constexpr F32 CAP_ZERO_AREA = 1e-6f;
+
+    // Whether a hollow cap's strip takes (1, a, 2) next, a step along its
+    // outer chain, rather than (2, 1, b), a step along its inner one. A
+    // triangle that faces the wrong way will not do, nor one that contains
+    // the other chain's next point; of two that will, the one whose new edge
+    // is shorter, which outer_shorter says where it is asked. Areas within the
+    // tolerance count as none, and so, with a tolerance, a triangle of no
+    // area contains nothing.
+    template <class OuterShorter>
+    bool cap_strip_takes_outer(F32 area_1a2, F32 area_2ab, F32 area_21b, F32 area_1ba, OuterShorter outer_shorter, F32 tolerance)
+    {
+        bool tri_1a2 = !(area_1a2 < -tolerance);
+        bool tri_21b = !(area_21b < -tolerance);
+        if (area_2ab < -tolerance && !(tolerance > 0.f && area_1a2 <= tolerance))
+        {
+            tri_1a2 = false;
+        }
+        if (area_1ba < -tolerance && !(tolerance > 0.f && area_21b <= tolerance))
+        {
+            tri_21b = false;
+        }
+        if (!tri_1a2)
+        {
+            return false;
+        }
+        if (!tri_21b)
+        {
+            return true;
+        }
+        return outer_shorter();
+    }
+
+    // A side's rows and columns that its parameters take to one point at
+    // every station: the first or last row where the path tapers to nothing
+    // at an end it reaches, and the first or last column where a half circle
+    // ends on the axis a circle path turns it about and the path keeps it
+    // there, a sphere's poles. A half circle's ends lie on that axis where
+    // no cut moves them; a circle of no radius, a hole size of 1 in y, with
+    // no skew and no taper along the axis keeps them there, and a twist
+    // keeps them only by whole half turns. An inner side runs the other way
+    // along its profile.
+    struct Collapse
+    {
+        bool first_row = false;
+        bool last_row = false;
+        bool first_column = false;
+        bool last_column = false;
+    };
+
+    Collapse collapse_of(const LLVolume* volume, bool inner)
+    {
+        Collapse collapse;
+        const LLPathParams& path = volume->getParams().getPathParams();
+        const U8 curve = path.getCurveType();
+        if (curve == LL_PCODE_PATH_LINE)
+        {
+            // A line's scale of 2 narrows its beginning to nothing, as
+            // LLPathParams::getBeginScale has it, and one of 0 its end.
+            const F32 scale_x = path.getScaleX();
+            const F32 scale_y = path.getScaleY();
+            collapse.first_row = scale_x == 2.f && scale_y == 2.f && path.getBegin() == 0.f;
+            collapse.last_row = scale_x == 0.f && scale_y == 0.f && path.getEnd() == 1.f;
+            return collapse;
+        }
+        if (curve != LL_PCODE_PATH_CIRCLE && curve != LL_PCODE_PATH_CIRCLE2)
+        {
+            return collapse;
+        }
+
+        // LLPath::genNGon tapers the end by a positive taper and the
+        // beginning by a negative one.
+        collapse.first_row = path.getTaperX() == -1.f && path.getTaperY() == -1.f && path.getBegin() == 0.f;
+        collapse.last_row = path.getTaperX() == 1.f && path.getTaperY() == 1.f && path.getEnd() == 1.f;
+
+        const LLProfileParams& profile = volume->getParams().getProfileParams();
+        const F32 half_turns = 2.f * path.getTwist();
+        if (curve == LL_PCODE_PATH_CIRCLE && (profile.getCurveType() & LL_PCODE_PROFILE_MASK) == LL_PCODE_PROFILE_CIRCLE_HALF &&
+            path.getScaleY() == 1.f && path.getSkew() == 0.f && path.getTaperX() == 0.f && path.getTwistBegin() == path.getTwist() &&
+            half_turns == floorf(half_turns))
+        {
+            const bool begin_pole = profile.getBegin() == 0.f;
+            const bool end_pole = profile.getEnd() == 1.f;
+            collapse.first_column = inner ? end_pole : begin_pole;
+            collapse.last_column = inner ? begin_pole : end_pole;
+        }
+        return collapse;
+    }
+
+    // A side's quads go in an order a 16-entry vertex cache reuses. A grid
+    // of up to COLUMN_ROWS rows goes a column at a time, every row of a
+    // column before the next: a column's right edge is still cached when the
+    // next column takes it as its left. A taller grid of up to LONE_BAND_QUADS
+    // quads across goes row by row; a wider one in bands of at most
+    // BAND_QUADS quads across, as near equal as the quads divide, each band
+    // row by row, every other band from the last row back to the first: a
+    // band's row reuses the row before it, and a band starts where the band
+    // before it ended. That is on a first or last row, where a collapse or a
+    // pinch leaves triangles out and loads the row's vertices in another
+    // order; two rows of a band take 14 entries, so the band's next row still
+    // finds them. The order depends on the grid's layout alone, never on
+    // positions, so the indices a full build writes hold for the partial
+    // builds after it.
+    constexpr S32 COLUMN_ROWS = 7;
+    constexpr S32 LONE_BAND_QUADS = 7;
+    constexpr S32 BAND_QUADS = 6;
+
+    // What a side keeps of its quads' triangles: all of them; all but those
+    // a collapsed row or column leaves out, a collapsed column being the
+    // first quad's left or the last quad's right; or all but those flagged
+    // as having two corners in one place. whole(t) is whether every
+    // triangle of row t is kept. WHOLE_ROWS is whether rows are whole often
+    // enough to write a band's row at once: a sphere's collapsed poles
+    // leave a triangle out of every row. COLUMN_UNITS is whether a grid of
+    // a few rows writes a column at once.
+    struct KeepAll
+    {
+        static constexpr bool ALL = true;
+        static constexpr bool WHOLE_ROWS = true;
+        static constexpr bool COLUMN_UNITS = true;
+
+        bool upper(S32, S32) const { return true; }
+        bool lower(S32, S32) const { return true; }
+        bool whole(S32) const { return true; }
+    };
+
+    struct Kept
+    {
+        static constexpr bool ALL = false;
+        static constexpr bool WHOLE_ROWS = false;
+        static constexpr bool COLUMN_UNITS = false;
+
+        bool first_row;
+        bool last_row;
+        bool first_column;
+        bool last_column;
+        S32 last_quad_column;
+        S32 last_quad_row;
+
+        bool upper(S32 s, S32 t) const { return !((last_row && t == last_quad_row) || (first_column && s == 0)); }
+        bool lower(S32 s, S32 t) const { return !((first_row && t == 0) || (last_column && s == last_quad_column)); }
+        bool whole(S32 t) const { return !first_column && !last_column && !(first_row && t == 0) && !(last_row && t == last_quad_row); }
+    };
+
+    // Bit i of a set held in 64-bit words.
+    LL_FORCE_INLINE bool bit_set(const U64* set, U32 i)
+    {
+        return (set[i / 64] >> (i % 64)) & 1;
+    }
+
+    // A keep that names the rows that are not whole, rather than saying
+    // whole(t) of each: partial_from(t, rows) is the first from row t up,
+    // or rows, and partial_to(t) the last from row t down, or -1. column(s,
+    // rows) is what it keeps of column s, bit 2t for the first triangle of
+    // its quad at row t and 2t + 1 for the second, and column_change(s, end,
+    // rows) the first column from s on that keeps other triangles than the
+    // one before it, or end.
+    struct Unpinched
+    {
+        static constexpr bool ALL = false;
+        static constexpr bool WHOLE_ROWS = true;
+        static constexpr bool COLUMN_UNITS = true;
+
+        // Bit s of the words from t * words on for the quad at column s and
+        // row t, and bit t of flagged_rows for a row with any of them set.
+        const U64* upper_pinched;
+        const U64* lower_pinched;
+        const U64* flagged_rows;
+        U32 words;
+
+        bool upper(S32 s, S32 t) const { return !bit_set(upper_pinched + (U32)t * words, (U32)s); }
+        bool lower(S32 s, S32 t) const { return !bit_set(lower_pinched + (U32)t * words, (U32)s); }
+
+        S32 partial_from(S32 t, S32 rows) const
+        {
+            U32 w = (U32)t / 64;
+            U64 bits = flagged_rows[w] & (~U64(0) << ((U32)t % 64));
+            while (bits == 0)
+            {
+                if (++w * 64 >= (U32)rows)
+                {
+                    return rows;
+                }
+                bits = flagged_rows[w];
+            }
+            return (S32)(w * 64 + std::countr_zero(bits));
+        }
+
+        S32 partial_to(S32 t) const
+        {
+            S32 w = t / 64;
+            U64 bits = flagged_rows[w] & (~U64(0) >> (63 - t % 64));
+            while (bits == 0)
+            {
+                if (--w < 0)
+                {
+                    return -1;
+                }
+                bits = flagged_rows[w];
+            }
+            return w * 64 + 63 - std::countl_zero(bits);
+        }
+
+        U32 column(S32 s, S32 rows) const
+        {
+            const U32 w = (U32)s / 64;
+            const U32 b = (U32)s % 64;
+            U32 kept = 0;
+            for (S32 t = 0; t < rows; ++t)
+            {
+                kept |= (U32)(~(upper_pinched[t * words + w] >> b) & 1) << (2 * t);
+                kept |= (U32)(~(lower_pinched[t * words + w] >> b) & 1) << (2 * t + 1);
+            }
+            return kept;
+        }
+
+        // s is at least 1.
+        S32 column_change(S32 s, S32 end, S32 rows) const
+        {
+            for (U32 w = (U32)s / 64; w * 64 < (U32)end; ++w)
+            {
+                U64 changes = 0;
+                for (S32 t = 0; t < rows; ++t)
+                {
+                    const U64* up = upper_pinched + t * words;
+                    const U64* lo = lower_pinched + t * words;
+                    changes |= up[w] ^ ((up[w] << 1) | (w > 0 ? up[w - 1] >> 63 : 0));
+                    changes |= lo[w] ^ ((lo[w] << 1) | (w > 0 ? lo[w - 1] >> 63 : 0));
+                }
+                if (w == (U32)s / 64)
+                {
+                    changes &= ~U64(0) << ((U32)s % 64);
+                }
+                if (changes != 0)
+                {
+                    return llmin((S32)(w * 64 + std::countr_zero(changes)), end);
+                }
+            }
+            return end;
+        }
+    };
+
+    // The quad at column s and row t of a grid of vertices s + num_s * t, as
+    // its two triangles, bottom left, top right, top left and bottom left,
+    // bottom right, top right, but for those keep leaves out. Returns the end
+    // of what it wrote.
+    template <class KEEP>
+    LL_FORCE_INLINE U16* quad_indices(U16* out, S32 s, S32 t, S32 num_s, const KEEP& keep)
+    {
+        const S32 bottom = s + num_s * t;
+        const S32 top = bottom + num_s;
+        if (KEEP::ALL || keep.upper(s, t))
+        {
+            out[0] = (U16)bottom;       //bottom left
+            out[1] = (U16)(top + 1);    //top right
+            out[2] = (U16)top;          //top left
+            out += 3;
+        }
+        if (KEEP::ALL || keep.lower(s, t))
+        {
+            out[0] = (U16)bottom;       //bottom left
+            out[1] = (U16)(bottom + 1); //bottom right
+            out[2] = (U16)(top + 1);    //top right
+            out += 3;
+        }
+        return out;
+    }
+
+    // Whole quads written together, a band's row or a column: each quad's
+    // indices, the quad step vertices on from the one before, as offsets
+    // from the first quad's bottom left vertex, padded to whole vectors.
+    struct QuadUnit
+    {
+        static constexpr S32 VECTORS = 6;
+        static constexpr S32 MAX_QUADS = VECTORS * 8 / 6;
+
+        alignas(16) U16 offsets[VECTORS * 8];
+        S32 quads;
+        S32 length;
+        S32 vectors;
+
+        // quad_count is from 1 to MAX_QUADS.
+        QuadUnit(S32 quad_count, S32 step, S32 num_s)
+            : quads(quad_count), length(quad_count * 6), vectors((quad_count * 6 + 7) / 8)
+        {
+            for (S32 q = 0; q < quads; ++q)
+            {
+                const S32 bottom = q * step;
+                const S32 top = bottom + num_s;
+                U16* quad = offsets + 6 * q;
+                quad[0] = (U16)bottom;       //bottom left
+                quad[1] = (U16)(top + 1);    //top right
+                quad[2] = (U16)top;          //top left
+                quad[3] = (U16)bottom;       //bottom left
+                quad[4] = (U16)(bottom + 1); //bottom right
+                quad[5] = (U16)(top + 1);    //top right
+            }
+            std::fill(offsets + length, offsets + vectors * 8, (U16)0);
+        }
+
+        // The same quads but for the triangles kept leaves out: bit 2q
+        // keeps quad q's first triangle, and 2q + 1 its second. A unit
+        // that keeps none has no length.
+        QuadUnit(S32 quad_count, S32 step, S32 num_s, U32 kept)
+            : quads(quad_count), length(0)
+        {
+            for (S32 q = 0; q < quads; ++q)
+            {
+                const S32 bottom = q * step;
+                const S32 top = bottom + num_s;
+                if (kept & (1u << (2 * q)))
+                {
+                    offsets[length++] = (U16)bottom;       //bottom left
+                    offsets[length++] = (U16)(top + 1);    //top right
+                    offsets[length++] = (U16)top;          //top left
+                }
+                if (kept & (2u << (2 * q)))
+                {
+                    offsets[length++] = (U16)bottom;       //bottom left
+                    offsets[length++] = (U16)(bottom + 1); //bottom right
+                    offsets[length++] = (U16)(top + 1);    //top right
+                }
+            }
+            vectors = (length + 7) / 8;
+            std::fill(offsets + length, offsets + vectors * 8, (U16)0);
+        }
+    };
+
+    // A unit while it is written, its offsets held as values: a store of an
+    // index could otherwise be one to the offsets, and each would be loaded
+    // again after it.
+    struct UnitWriter
+    {
+        alsimd::u16x8 v0, v1, v2, v3, v4, v5;
+        const U16* offsets;
+        S32 length;
+        S32 vectors;
+
+        explicit UnitWriter(const QuadUnit& unit)
+            : v0(alsimd::loadu_u16(unit.offsets)), v1(alsimd::loadu_u16(unit.offsets + 8)), v2(alsimd::loadu_u16(unit.offsets + 16)),
+              v3(alsimd::loadu_u16(unit.offsets + 24)), v4(alsimd::loadu_u16(unit.offsets + 32)), v5(alsimd::loadu_u16(unit.offsets + 40)),
+              offsets(unit.offsets), length(unit.length), vectors(unit.vectors)
+        {
+        }
+
+        // The unit whose first quad's bottom left vertex is base, at out.
+        // Its whole vectors run past its length into what is written after
+        // it, and are written one index at a time where they would run past
+        // limit. Returns the end of the unit.
+        LL_FORCE_INLINE U16* write(U16* out, S32 base, const U16* limit) const
+        {
+            if (out + vectors * 8 > limit)
+            {
+                for (S32 k = 0; k < length; ++k)
+                {
+                    out[k] = (U16)(offsets[k] + base);
+                }
+                return out + length;
+            }
+            const alsimd::u16x8 b = alsimd::set1_u16((U16)base);
+            switch (vectors)
+            {
+                case 6: alsimd::storeu_u16(out + 40, alsimd::add_u16(v5, b)); [[fallthrough]];
+                case 5: alsimd::storeu_u16(out + 32, alsimd::add_u16(v4, b)); [[fallthrough]];
+                case 4: alsimd::storeu_u16(out + 24, alsimd::add_u16(v3, b)); [[fallthrough]];
+                case 3: alsimd::storeu_u16(out + 16, alsimd::add_u16(v2, b)); [[fallthrough]];
+                case 2: alsimd::storeu_u16(out + 8, alsimd::add_u16(v1, b)); [[fallthrough]];
+                default: alsimd::storeu_u16(out, alsimd::add_u16(v0, b));
+            }
+            return out + length;
+        }
+    };
+    static_assert(LONE_BAND_QUADS <= QuadUnit::MAX_QUADS && BAND_QUADS <= QuadUnit::MAX_QUADS && COLUMN_ROWS - 1 <= QuadUnit::MAX_QUADS);
+
+    // A unit pays for its offsets once it has this many quads and is written
+    // this many times.
+    constexpr S32 UNIT_QUADS = 4;
+    constexpr S32 UNIT_USES = 3;
+
+    // The index order is called, not inlined, so that createSide's own loops
+    // keep one layout however the order is written.
+#if LL_WINDOWS
+#define VOLUME_NOINLINE __declspec(noinline)
+#else
+#define VOLUME_NOINLINE __attribute__((noinline))
+#endif
+
+    // count columns of rows quads, the listed ones or the first count, a
+    // unit each. Nothing is written past limit. Returns the end of what it
+    // wrote.
+    template <bool LISTED>
+    VOLUME_NOINLINE U16* unit_columns(U16* out, const U16* limit, const S32* lefts, S32 count, S32 num_s, S32 rows)
+    {
+        const QuadUnit column(rows, num_s, num_s);
+        const UnitWriter writer(column);
+        for (S32 q = 0; q < count; ++q)
+        {
+            out = writer.write(out, LISTED ? lefts[q] : q, limit);
+        }
+        return out;
+    }
+
+    // The first count columns of rows quads, each a unit of what keep keeps
+    // of it: one unit for each run of columns that keep the same
+    // triangles. Nothing is written past limit. Returns the end of what it
+    // wrote.
+    template <class KEEP>
+    VOLUME_NOINLINE U16* kept_columns(U16* out, const U16* limit, S32 count, S32 num_s, S32 rows, const KEEP& keep)
+    {
+        for (S32 q = 0; q < count;)
+        {
+            const QuadUnit column(rows, num_s, num_s, keep.column(q, rows));
+            const UnitWriter writer(column);
+            const S32 end = keep.column_change(q + 1, count, rows);
+            if (column.length == 0)
+            {
+                q = end;
+            }
+            for (; q < end; ++q)
+            {
+                out = writer.write(out, q, limit);
+            }
+        }
+        return out;
+    }
+
+    // The quads from grid column begin on in bands, the first wide of them
+    // a quad wider than narrow, of rows quads up: each band row by row,
+    // every other band down, a unit a band's row where keep keeps the whole
+    // row and a quad at a time where it does not. Nothing is written past
+    // limit. Returns the end of what it wrote.
+    template <class KEEP>
+    VOLUME_NOINLINE U16* unit_bands(U16* out, const U16* limit, S32 begin, S32 bands, S32 narrow, S32 wide, S32 num_s, S32 rows, const KEEP& keep)
+    {
+        const QuadUnit narrow_row(narrow, 1, num_s);
+        const QuadUnit wide_row(wide > 0 ? narrow + 1 : narrow, 1, num_s);
+        S32 first = begin;
+        for (S32 band = 0; band < bands; ++band)
+        {
+            const S32 width = band < wide ? narrow + 1 : narrow;
+            const UnitWriter writer(band < wide ? wide_row : narrow_row);
+            const auto band_row = [&](U16* at, S32 t)
+            {
+                if (KEEP::ALL || keep.whole(t))
+                {
+                    return writer.write(at, first + num_s * t, limit);
+                }
+                for (S32 s = first; s < first + width; ++s)
+                {
+                    at = quad_indices<KEEP>(at, s, t, num_s, keep);
+                }
+                return at;
+            };
+            if (band & 1)
+            {
+                for (S32 t = rows - 1; t >= 0; --t)
+                {
+                    out = band_row(out, t);
+                }
+            }
+            else
+            {
+                for (S32 t = 0; t < rows; ++t)
+                {
+                    out = band_row(out, t);
+                }
+            }
+            first += width;
+        }
+        return out;
+    }
+
+    // The same bands for a keep that names the rows it leaves triangles out
+    // of: the whole rows between them a unit each, in a run.
+    template <class KEEP>
+    VOLUME_NOINLINE U16* kept_bands(U16* out, const U16* limit, S32 begin, S32 bands, S32 narrow, S32 wide, S32 num_s, S32 rows, const KEEP& keep)
+    {
+        const QuadUnit narrow_row(narrow, 1, num_s);
+        const QuadUnit wide_row(wide > 0 ? narrow + 1 : narrow, 1, num_s);
+        S32 first = begin;
+        for (S32 band = 0; band < bands; ++band)
+        {
+            const S32 width = band < wide ? narrow + 1 : narrow;
+            const UnitWriter writer(band < wide ? wide_row : narrow_row);
+            const auto partial_row = [&](U16* at, S32 t)
+            {
+                for (S32 s = first; s < first + width; ++s)
+                {
+                    at = quad_indices<KEEP>(at, s, t, num_s, keep);
+                }
+                return at;
+            };
+            if (band & 1)
+            {
+                for (S32 t = rows - 1; t >= 0;)
+                {
+                    for (const S32 partial = keep.partial_to(t); t > partial; --t)
+                    {
+                        out = writer.write(out, first + num_s * t, limit);
+                    }
+                    if (t >= 0)
+                    {
+                        out = partial_row(out, t--);
+                    }
+                }
+            }
+            else
+            {
+                for (S32 t = 0; t < rows;)
+                {
+                    for (const S32 partial = keep.partial_from(t, rows); t < partial; ++t)
+                    {
+                        out = writer.write(out, first + num_s * t, limit);
+                    }
+                    if (t < rows)
+                    {
+                        out = partial_row(out, t++);
+                    }
+                }
+            }
+            first += width;
+        }
+        return out;
+    }
+
+    // A grid of up to COLUMN_ROWS rows, a column of quads at a time: the
+    // count columns listed, or the first count. Nothing is written past
+    // limit. Returns the end of what it wrote.
+    template <bool LISTED, class KEEP>
+    U16* grid_columns(U16* out, const U16* limit, const S32* lefts, S32 count, S32 num_s, S32 rows, const KEEP& keep)
+    {
+        if (KEEP::ALL && rows >= UNIT_QUADS && count >= UNIT_USES)
+        {
+            return unit_columns<LISTED>(out, limit, lefts, count, num_s, rows);
+        }
+        if constexpr (!KEEP::ALL && KEEP::COLUMN_UNITS && !LISTED)
+        {
+            if (rows >= UNIT_QUADS && count >= UNIT_USES)
+            {
+                return kept_columns<KEEP>(out, limit, count, num_s, rows, keep);
+            }
+        }
+        if (rows == 1)
+        {
+            for (S32 q = 0; q < count; ++q)
+            {
+                out = quad_indices<KEEP>(out, LISTED ? lefts[q] : q, 0, num_s, keep);
+            }
+            return out;
+        }
+        for (S32 q = 0; q < count; ++q)
+        {
+            const S32 s = LISTED ? lefts[q] : q;
+            for (S32 t = 0; t < rows; ++t)
+            {
+                out = quad_indices<KEEP>(out, s, t, num_s, keep);
+            }
+        }
+        return out;
+    }
+
+    // The count quads from grid column begin on, each sharing its left edge
+    // with the one before it, in bands of rows quads up: each band row by
+    // row, every other band down. Nothing is written past limit. Returns the
+    // end of what it wrote.
+    template <class KEEP>
+    U16* grid_bands(U16* out, const U16* limit, S32 begin, S32 count, S32 num_s, S32 rows, const KEEP& keep)
+    {
+        const S32 bands = count <= LONE_BAND_QUADS ? 1 : (count + BAND_QUADS - 1) / BAND_QUADS;
+        const S32 narrow = bands == 1 ? count : count / bands;
+        const S32 wide = bands == 1 ? 0 : count % bands;
+        if constexpr (KEEP::WHOLE_ROWS)
+        {
+            if (narrow >= UNIT_QUADS)
+            {
+                if constexpr (KEEP::ALL)
+                {
+                    return unit_bands<KEEP>(out, limit, begin, bands, narrow, wide, num_s, rows, keep);
+                }
+                else
+                {
+                    return kept_bands<KEEP>(out, limit, begin, bands, narrow, wide, num_s, rows, keep);
+                }
+            }
+        }
+        if (bands == 1)
+        {
+            for (S32 t = 0; t < rows; ++t)
+            {
+                for (S32 s = begin; s < begin + count; ++s)
+                {
+                    out = quad_indices<KEEP>(out, s, t, num_s, keep);
+                }
+            }
+            return out;
+        }
+        S32 first = begin;
+        for (S32 band = 0; band < bands; ++band)
+        {
+            const S32 end = first + narrow + (band < wide ? 1 : 0);
+            const bool down = band & 1;
+            for (S32 row = 0; row < rows; ++row)
+            {
+                const S32 t = down ? rows - 1 - row : row;
+                for (S32 s = first; s < end; ++s)
+                {
+                    out = quad_indices<KEEP>(out, s, t, num_s, keep);
+                }
+            }
+            first = end;
+        }
+        return out;
+    }
+
+    // A side's triangles, from the quads of its grid whose left columns are
+    // listed, or from every quad, but for those keep leaves out, in the order
+    // above. Writes nothing past limit. Returns the end of what it wrote.
+    template <bool LISTED, class KEEP>
+    VOLUME_NOINLINE U16* grid_indices(U16* out, const U16* limit, S32 num_s, S32 num_t, const S32* lefts, S32 quads, const KEEP& keep)
+    {
+        const S32 rows = num_t - 1;
+        if (num_t <= COLUMN_ROWS)
+        {
+            return grid_columns<LISTED, KEEP>(out, limit, lefts, quads, num_s, rows, keep);
+        }
+        if (!LISTED)
+        {
+            return grid_bands<KEEP>(out, limit, 0, quads, num_s, rows, keep);
+        }
+        // A flat inner side's quads run between its corners, and two runs
+        // share no vertex, so each is a grid of its own.
+        S32 begin = 0;
+        for (S32 q = 1; q <= quads; ++q)
+        {
+            if (q == quads || lefts[q] != lefts[q - 1] + 1)
+            {
+                out = grid_bands<KEEP>(out, limit, lefts[begin], q - begin, num_s, rows, keep);
+                begin = q;
+            }
+        }
+        return out;
+    }
+
+    bool same_point(const LLVector4a& a, const LLVector4a& b)
+    {
+        return a.equal(b).areAllSet(LLVector4Logical::MASK_XYZ);
+    }
+
+    // Leaves set only the flags of triangles two of whose corners are the
+    // same point, of those grid_coincident_triangles found two corners of
+    // one code in, and returns how many are left set.
+    S32 confirm_pinches(const LLVector4a* pos, S32 num_s, S32 num_t, U64* upper, U64* lower, S32 words)
+    {
+        S32 pinched = 0;
+        // other is the corner off the triangle's diagonal, as a step from
+        // its bottom left one.
+        const auto confirm = [&](U64& flags, S32 first, S32 other)
+        {
+            U64 left = flags;
+            while (left)
+            {
+                const S32 bit = std::countr_zero(left);
+                left &= left - 1;
+                const S32 bl = first + bit;
+                const S32 tr = bl + num_s + 1;
+                if (same_point(pos[bl], pos[tr]) || same_point(pos[bl], pos[bl + other]) || same_point(pos[bl + other], pos[tr]))
+                {
+                    ++pinched;
+                }
+                else
+                {
+                    flags &= ~(U64(1) << bit);
+                }
+            }
+        };
+        for (S32 t = 0; t < num_t - 1; ++t)
+        {
+            for (S32 w = 0; w < words; ++w)
+            {
+                confirm(upper[t * words + w], num_s * t + w * 64, num_s);
+                confirm(lower[t * words + w], num_s * t + w * 64, 1);
+            }
+        }
+        return pinched;
+    }
+
+    // Sets bit t of flagged, and clears the rest of its words, for each of
+    // rows rows of words words whose upper or lower flags have any set.
+    void flag_rows(const U64* upper, const U64* lower, S32 words, S32 rows, U64* flagged)
+    {
+        std::fill(flagged, flagged + (rows + 63) / 64, U64(0));
+        for (S32 t = 0; t < rows; ++t)
+        {
+            U64 any = 0;
+            for (S32 w = 0; w < words; ++w)
+            {
+                any |= upper[t * words + w] | lower[t * words + w];
+            }
+            flagged[t / 64] |= U64(any != 0) << (t % 64);
+        }
+    }
+
+    // Whether a sculpt's points are its map's samples, each axis one of the
+    // 256 values a byte takes it to, mirrored or not. unit_cube_codes gives
+    // such points a code each, so two are one point exactly where their
+    // codes are one code. A shared sculpt's faces are built as
+    // LLVolume::sculpt ends, from the map or from a placeholder, whose
+    // points are not samples.
+    bool points_are_samples(const LLVolume& volume)
+    {
+        return volume.getSculptPixels() > 0 && !volume.isSculptSpherePlaceholder();
+    }
+
+    // A sculpt side's triangles, from its num_s by num_t grid of points, in
+    // the order above, but for those two of whose corners are one point:
+    // they have no area. The points' codes find them, and where the points
+    // are not the map's samples the points confirm them. A side keeps at
+    // least one triangle, of the triangles it has. Nothing is written past
+    // limit. The work space is room where it fits, as it does a small
+    // grid's, and the scratch arena where it does not. Returns the end of
+    // what it wrote.
+    LL_FORCE_INLINE U16* sculpt_indices(U16* out, const U16* limit, const LLVolume& volume, const LLVector4a* pos, S32 num_s, S32 num_t, S32 triangles,
+                                        std::byte* room, size_t room_bytes)
+    {
+        const S32 quads = num_s - 1;
+        const S32 rows = num_t - 1;
+        const S32 num_vertices = num_s * num_t;
+        const S32 words = (quads + 63) / 64;
+        const size_t flag_words = (size_t)words * rows;
+        // The codes, and the eight past them the kernel reads, in whole
+        // words, then the flags and the rows that have any.
+        const size_t code_words = ((size_t)num_vertices + 9) / 2;
+        const size_t block_words = code_words + 2 * flag_words + (rows + 63) / 64;
+        ALScratchArena::Scope scratch;
+        U64* block = block_words * sizeof(U64) <= room_bytes ? reinterpret_cast<U64*>(room) : scratch.allocate<U64>(block_words);
+        U32* codes = reinterpret_cast<U32*>(block);
+        U64* upper = block + code_words;
+        U64* lower = upper + flag_words;
+        U64* flagged_rows = lower + flag_words;
+        alsimd::unit_cube_codes(pos, num_vertices, codes);
+        std::fill(codes + num_vertices, codes + num_vertices + 8, 0u);
+        S32 pinched = (S32)alsimd::grid_coincident_triangles(codes, num_s, num_t, upper, lower, words, flagged_rows);
+        if (pinched > 0 && !points_are_samples(volume))
+        {
+            pinched = confirm_pinches(pos, num_s, num_t, upper, lower, words);
+            flag_rows(upper, lower, words, rows, flagged_rows);
+        }
+        if (pinched > 0 && pinched < triangles)
+        {
+            return grid_indices<false>(out, limit, num_s, num_t, nullptr, quads, Unpinched{ upper, lower, flagged_rows, (U32)words });
+        }
+        return grid_indices<false>(out, limit, num_s, num_t, nullptr, quads, KeepAll());
+    }
+
+    // The path station a cap closes: the last for a top cap, the first for a
+    // bottom one.
+    S32 cap_station(const LLVolume* volume, bool top)
+    {
+        return top ? (S32)volume->getPath().mPath.size() - 1 : 0;
+    }
+
+    // A cap's normal: the normal of its station's profile plane, the third
+    // row of the station's rotation, which a taper to a point or a line
+    // cannot make degenerate as it does a cross product of the cap's own
+    // edges. A top cap's profile winds to face along that row and a bottom
+    // cap's against it. Where the ring of the station next to the cap lies
+    // on the side the winding faces, the cap faces the other way, and
+    // reversed is set: the end of a twisted sphere turns its half disc to
+    // the other side of the axis it sweeps about, and the sphere leaves the
+    // cap the other way. decide is false on a partial build, which keeps
+    // reversed as the full build left it.
+    LLVector4a cap_normal(const LLVolume* volume, bool top, bool decide, bool& reversed)
+    {
+        const LLAlignedArray<LLPath::PathPt, 64>& path = volume->getPath().mPath;
+        const S32 own = cap_station(volume, top);
+        LLVector4a normal = path[own].mRot.getRow<2>();
+        normal.normalize3();
+        if (!top)
+        {
+            normal.negate();
+        }
+
+        if (decide)
+        {
+            reversed = false;
+            // A line's or a flexible path's end faces along the path, away
+            // from the ring beside it, whatever the shear, taper or twist:
+            // only a circle's end can turn past the axis it sweeps about.
+            const U8 curve = volume->getParams().getPathParams().getCurveType();
+            const S32 count = (S32)path.size();
+            if (count > 1 && curve != LL_PCODE_PATH_LINE && curve != LL_PCODE_PATH_FLEXIBLE)
+            {
+                const S32 next = top ? own - 1 : own + 1;
+                const S32 ring = volume->getProfile().getTotal();
+                const LLAlignedArray<LLVector4a, 64>& mesh = volume->getMesh();
+                LLVector4a toward;
+                toward.clear();
+                for (S32 i = 0; i < ring; ++i)
+                {
+                    LLVector4a d;
+                    d.setSub(mesh[next * ring + i], mesh[own * ring + i]);
+                    toward.add(d);
+                }
+                reversed = toward.dot3(normal).getF32() > SAME_PLACE * ring;
+            }
+        }
+
+        if (reversed)
+        {
+            normal.negate();
+        }
+        return normal;
+    }
+
+    // +x in the plane of a normal, or +y where the normal is within 45
+    // degrees of x: a tangent where nothing gives one a direction, unit
+    // length and orthogonal to the normal. w is 1.
+    LLVector4a plane_axis(const LLVector4a& normal)
+    {
+        LLVector4a axis;
+        if (normal[0] * normal[0] > 0.5f)
+        {
+            axis.set(0.f, 1.f, 0.f);
+        }
+        else
+        {
+            axis.set(1.f, 0.f, 0.f);
+        }
+        LLVector4a along = normal;
+        along.mul(axis.dot3(normal).getF32());
+        axis.sub(along);
+        axis.normalize3fast();
+        axis.getF32ptr()[3] = 1.f;
+        return axis;
+    }
+
+    // A flexible cap's tangent: dP/du of its end station's frame, u running
+    // along the profile's x as the cap's UVs map it, put in the plane of the
+    // cap's normal, and w the side of the normal x dP/du that dP/dv lies on,
+    // v running along the profile's y on a top cap and against it on a
+    // bottom one. Where the station scales x to nothing, an axis in the
+    // plane.
+    LLVector4a cap_tangent(const LLVolume* volume, bool top, const LLVector4a& normal)
+    {
+        const LLPath::PathPt& station = volume->getPath().mPath[cap_station(volume, top)];
+        const F32* scale = station.mScale.getF32ptr();
+        LLVector4a du = station.mRot.getRow<0>();
+        du.mul(scale[0]);
+        LLVector4a dv = station.mRot.getRow<1>();
+        dv.mul(top ? scale[1] : -scale[1]);
+
+        LLVector4a tangent = du;
+        LLVector4a along = normal;
+        along.mul(du.dot3(normal).getF32());
+        tangent.sub(along);
+        if (tangent.dot3(tangent).getF32() <= SAME_PLACE * SAME_PLACE)
+        {
+            return plane_axis(normal);
+        }
+        tangent.normalize3fast();
+        LLVector4a turned;
+        turned.setCross3(normal, tangent);
+        tangent.getF32ptr()[3] = turned.dot3(dv).getF32() < 0.f ? -1.f : 1.f;
+        return tangent;
+    }
+
+    // Gives each vertex of a grid whose tangent has no direction, marked by
+    // a w of 0, the nearest own tangent up or down its column, else along
+    // its row, else around it, put in the plane of its normal, or an axis
+    // in that plane where none serves; w becomes w. A donor is a tangent of
+    // the grid's own, never one given, so that none is passed on twice.
+    void fill_grid_tangents(LLVector4a* tangents, const LLVector4a* normals, S32 num_s, S32 num_t, F32 w)
+    {
+        const auto own = [](const LLVector4a& t) { return t[3] == 1.f || t[3] == -1.f; };
+        for (S32 t = 0; t < num_t; ++t)
+        {
+            for (S32 s = 0; s < num_s; ++s)
+            {
+                LLVector4a& tangent = tangents[s + num_s * t];
+                if (own(tangent))
+                {
+                    continue;
+                }
+                const LLVector4a* donor = nullptr;
+                for (S32 d = 1; d < num_t && !donor; ++d)
+                {
+                    for (S32 row : { t - d, t + d })
+                    {
+                        if (row >= 0 && row < num_t && own(tangents[s + num_s * row]))
+                        {
+                            donor = &tangents[s + num_s * row];
+                            break;
+                        }
+                    }
+                }
+                for (S32 d = 1; d < num_s && !donor; ++d)
+                {
+                    for (S32 column : { s - d, s + d })
+                    {
+                        if (column >= 0 && column < num_s && own(tangents[column + num_s * t]))
+                        {
+                            donor = &tangents[column + num_s * t];
+                            break;
+                        }
+                    }
+                }
+                for (S32 d = 1; d < llmax(num_s, num_t) && !donor; ++d)
+                {
+                    for (S32 row = llmax(t - d, 0); row <= llmin(t + d, num_t - 1) && !donor; ++row)
+                    {
+                        for (S32 column = llmax(s - d, 0); column <= llmin(s + d, num_s - 1); ++column)
+                        {
+                            if (own(tangents[column + num_s * row]))
+                            {
+                                donor = &tangents[column + num_s * row];
+                                break;
+                            }
+                        }
+                    }
+                }
+                const LLVector4a& normal = normals[s + num_s * t];
+                LLVector4a given = plane_axis(normal);
+                if (donor)
+                {
+                    LLVector4a in_plane = *donor;
+                    LLVector4a along = normal;
+                    along.mul(in_plane.dot3(normal).getF32());
+                    in_plane.sub(along);
+                    if (in_plane.dot3(in_plane).getF32() > SAME_PLACE * SAME_PLACE)
+                    {
+                        in_plane.normalize3fast();
+                        given = in_plane;
+                    }
+                }
+                // Marked as given, so that it is no donor.
+                given.getF32ptr()[3] = 2.f * w;
+                tangent = given;
+            }
+        }
+        for (S32 v = 0; v < num_s * num_t; ++v)
+        {
+            tangents[v].getF32ptr()[3] = w;
+        }
+    }
+
+    // Turns every triangle of an index list over.
+    void reverse_winding(U16* indices, S32 count)
+    {
+        for (S32 i = 0; i + 2 < count; i += 3)
+        {
+            std::swap(indices[i + 1], indices[i + 2]);
+        }
+    }
 }
 
 void    LerpPlanarVertex(LLVolumeFace::VertexData& v0,
@@ -5709,10 +7747,8 @@ void    LerpPlanarVertex(LLVolumeFace::VertexData& v0,
     vout.setNormal(v0.getNormal());
 }
 
-BOOL LLVolumeFace::createUnCutCubeCap(LLVolume* volume, BOOL partial_build)
+bool LLVolumeFace::createUnCutCubeCap(LLVolume* volume, bool partial_build)
 {
-    LL_CHECK_MEMORY
-
     const LLAlignedArray<LLVector4a,64>& mesh = volume->getMesh();
     const LLAlignedArray<LLVector4a,64>& profile = volume->getProfile().mProfile;
     S32 max_s = volume->getProfile().getTotal();
@@ -5744,20 +7780,9 @@ BOOL LLVolumeFace::createUnCutCubeCap(LLVolume* volume, BOOL partial_build)
             corners[t].mTexCoord.mV[1] = 0.5f - profile[grid_size*t][1];
         }
 
-        {
-            LLVector4a lhs;
-            lhs.setSub(corners[1].getPosition(), corners[0].getPosition());
-            LLVector4a rhs;
-            rhs.setSub(corners[2].getPosition(), corners[1].getPosition());
-            baseVert.getNormal().setCross3(lhs, rhs);
-            baseVert.getNormal().normalize3fast();
-        }
+        baseVert.setNormal(cap_normal(volume, mTypeMask & TOP_MASK, !partial_build, mReversed));
 
-        if(!(mTypeMask & TOP_MASK))
-        {
-            baseVert.getNormal().mul(-1.0f);
-        }
-        else
+        if (mTypeMask & TOP_MASK)
         {
             //Swap the UVs on the U(X) axis for top face
             LLVector2 swap;
@@ -5769,8 +7794,10 @@ BOOL LLVolumeFace::createUnCutCubeCap(LLVolume* volume, BOOL partial_build)
             corners[2].mTexCoord=swap;
         }
 
-        S32 size = (grid_size+1)*(grid_size+1);
-        resizeVertices(size);
+        if (!partial_build)
+        {
+            resizeVertices((grid_size+1)*(grid_size+1));
+        }
 
         LLVector4a* pos = (LLVector4a*) mPositions;
         LLVector4a* norm = (LLVector4a*) mNormals;
@@ -5812,30 +7839,16 @@ BOOL LLVolumeFace::createUnCutCubeCap(LLVolume* volume, BOOL partial_build)
 
     if (!partial_build)
     {
+        LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("llvfcuccm - generate indices");
+
         resizeIndices(grid_size*grid_size*6);
-        if (!volume->isMeshAssetLoaded())
-        {
-            S32 size = grid_size * grid_size * 6;
-            try
-            {
-                mEdge.resize(size);
-            }
-            catch (std::bad_alloc&)
-            {
-                LL_WARNS("LLVOLUME") << "Resize of mEdge to " << size << " failed" << LL_ENDL;
-                return false;
-            }
-        }
 
         U16* out = mIndices;
 
         S32 idxs[] = {0,1,(grid_size+1)+1,(grid_size+1)+1,(grid_size+1),0};
 
-        int cur_edge = 0;
-
         for(S32 gx = 0;gx<grid_size;gx++)
         {
-
             for(S32 gy = 0;gy<grid_size;gy++)
             {
                 if (mTypeMask & TOP_MASK)
@@ -5845,47 +7858,6 @@ BOOL LLVolumeFace::createUnCutCubeCap(LLVolume* volume, BOOL partial_build)
                         *out++ = ((gy*(grid_size+1))+gx+idxs[i]);
                     }
 
-                    S32 edge_value = grid_size * 2 * gy + gx * 2;
-
-                    if (gx > 0)
-                    {
-                        mEdge[cur_edge++] = edge_value;
-                    }
-                    else
-                    {
-                        mEdge[cur_edge++] = -1; // Mark face to higlight it
-                    }
-
-                    if (gy < grid_size - 1)
-                    {
-                        mEdge[cur_edge++] = edge_value;
-                    }
-                    else
-                    {
-                        mEdge[cur_edge++] = -1;
-                    }
-
-                    mEdge[cur_edge++] = edge_value;
-
-                    if (gx < grid_size - 1)
-                    {
-                        mEdge[cur_edge++] = edge_value;
-                    }
-                    else
-                    {
-                        mEdge[cur_edge++] = -1;
-                    }
-
-                    if (gy > 0)
-                    {
-                        mEdge[cur_edge++] = edge_value;
-                    }
-                    else
-                    {
-                        mEdge[cur_edge++] = -1;
-                    }
-
-                    mEdge[cur_edge++] = edge_value;
                 }
                 else
                 {
@@ -5893,67 +7865,28 @@ BOOL LLVolumeFace::createUnCutCubeCap(LLVolume* volume, BOOL partial_build)
                     {
                         *out++ = ((gy*(grid_size+1))+gx+idxs[i]);
                     }
-
-                    S32 edge_value = grid_size * 2 * gy + gx * 2;
-
-                    if (gy > 0)
-                    {
-                        mEdge[cur_edge++] = edge_value;
-                    }
-                    else
-                    {
-                        mEdge[cur_edge++] = -1;
-                    }
-
-                    if (gx < grid_size - 1)
-                    {
-                        mEdge[cur_edge++] = edge_value;
-                    }
-                    else
-                    {
-                        mEdge[cur_edge++] = -1;
-                    }
-
-                    mEdge[cur_edge++] = edge_value;
-
-                    if (gy < grid_size - 1)
-                    {
-                        mEdge[cur_edge++] = edge_value;
-                    }
-                    else
-                    {
-                        mEdge[cur_edge++] = -1;
-                    }
-
-                    if (gx > 0)
-                    {
-                        mEdge[cur_edge++] = edge_value;
-                    }
-                    else
-                    {
-                        mEdge[cur_edge++] = -1;
-                    }
-
-                    mEdge[cur_edge++] = edge_value;
                 }
             }
         }
+
+        if (mReversed)
+        {
+            reverse_winding(mIndices, mNumIndices);
+        }
     }
 
-    LL_CHECK_MEMORY
-    return TRUE;
+    return true;
 }
 
 
-BOOL LLVolumeFace::createCap(LLVolume* volume, BOOL partial_build)
+bool LLVolumeFace::createCap(LLVolume* volume, bool partial_build)
 {
-    const LLPathParams& path_params = volume->getParams().getPathParams();
     if (!(mTypeMask & HOLLOW_MASK) &&
         !(mTypeMask & OPEN_MASK) &&
-        ((path_params.getBegin()==0.0f)&&
-        (path_params.getEnd()==1.0f))&&
+        ((volume->getParams().getPathParams().getBegin()==0.0f)&&
+        (volume->getParams().getPathParams().getEnd()==1.0f))&&
         (volume->getParams().getProfileParams().getCurveType()==LL_PCODE_PROFILE_SQUARE &&
-         path_params.getCurveType()==LL_PCODE_PATH_LINE)
+         volume->getParams().getPathParams().getCurveType()==LL_PCODE_PATH_LINE)
         ){
         return createUnCutCubeCap(volume, partial_build);
     }
@@ -5967,25 +7900,19 @@ BOOL LLVolumeFace::createCap(LLVolume* volume, BOOL partial_build)
     num_vertices = profile.size();
     num_indices = (profile.size() - 2)*3;
 
-    if (!(mTypeMask & HOLLOW_MASK) && !(mTypeMask & OPEN_MASK))
+    if (!partial_build)
     {
-        resizeVertices(num_vertices+1);
-
-        //if (!partial_build)
+        if (!(mTypeMask & HOLLOW_MASK) && !(mTypeMask & OPEN_MASK))
         {
+            resizeVertices(num_vertices+1);
             resizeIndices(num_indices+3);
         }
-    }
-    else
-    {
-        resizeVertices(num_vertices);
-        //if (!partial_build)
+        else
         {
+            resizeVertices(num_vertices);
             resizeIndices(num_indices);
         }
     }
-
-    LL_CHECK_MEMORY;
 
     S32 max_s = volume->getProfile().getTotal();
     S32 max_t = volume->getPath().mPath.size();
@@ -6001,9 +7928,6 @@ BOOL LLVolumeFace::createCap(LLVolume* volume, BOOL partial_build)
     {
         offset = mBeginS;
     }
-
-    // Figure out the normal, assume all caps are flat faces.
-    // Cross product to get normals.
 
     LLVector2 cuv;
     LLVector2 min_uv, max_uv;
@@ -6080,34 +8004,86 @@ BOOL LLVolumeFace::createCap(LLVolume* volume, BOOL partial_build)
         }
     }
 
-    LL_CHECK_MEMORY
-
     mCenter->setAdd(min, max);
     mCenter->mul(0.5f);
 
-    cuv = (min_uv + max_uv)*0.5f;
-
-
-    VertexData vd;
-    vd.setPosition(*mCenter);
-    vd.mTexCoord = cuv;
-
     if (!(mTypeMask & HOLLOW_MASK) && !(mTypeMask & OPEN_MASK))
     {
+        // The centre vertex takes the UV of its own position: the profile
+        // point its station's scale and rotation carry there. A twist turns
+        // the cap, and the middle of its positions' box is then not where
+        // the middle of its UVs' box maps. Along an axis the station scales
+        // to nothing, every point of the cap is one place, and the middle of
+        // the UVs serves.
+        cuv = (min_uv + max_uv)*0.5f;
+
+        const LLPath::PathPt& station = volume->getPath().mPath[cap_station(volume, mTypeMask & TOP_MASK)];
+        LLVector4a origin = station.mPos;
+        if (!origin.isFinite3())
+        {
+            origin.clear();
+        }
+        LLVector4a from_origin;
+        from_origin.setSub(*mCenter, origin);
+        const F32* scale = station.mScale.getF32ptr();
+        if (scale[0] > SAME_PLACE)
+        {
+            cuv.mV[0] = from_origin.dot3(station.mRot.getRow<0>()).getF32() / scale[0] + 0.5f;
+        }
+        if (scale[1] > SAME_PLACE)
+        {
+            const F32 y = from_origin.dot3(station.mRot.getRow<1>()).getF32() / scale[1];
+            cuv.mV[1] = (mTypeMask & TOP_MASK) ? y + 0.5f : 0.5f - y;
+        }
+
         *pos++ = *mCenter;
         *tc++ = cuv;
         num_vertices++;
     }
 
-    LL_CHECK_MEMORY
+    const LLVector4a normal = cap_normal(volume, mTypeMask & TOP_MASK, !partial_build, mReversed);
+    if (mReversed)
+    {
+        // Seen from the side it faces, a reversed cap is the other cap seen
+        // from its front, and takes that cap's mapping, mirrored in v, so
+        // that its texture reads the right way round as a bottom cap's does.
+        for (S32 i = 0; i < num_vertices; ++i)
+        {
+            mTexCoords[i].mV[1] = 1.f - mTexCoords[i].mV[1];
+        }
+    }
+    if (mFlexible)
+    {
+        // mCapTangent is plain floats, not aligned as a vector stores.
+        const LLVector4a tangent = cap_tangent(volume, mTypeMask & TOP_MASK, normal);
+        std::copy_n(tangent.getF32ptr(), 4, mCapTangent);
+    }
 
-    //if (partial_build)
-    //{
-    //  return TRUE;
-    //}
+    llassert(llfinite(normal.getF32ptr()[0]));
+    llassert(llfinite(normal.getF32ptr()[1]));
+    llassert(llfinite(normal.getF32ptr()[2]));
+
+    llassert(!llisnan(normal.getF32ptr()[0]));
+    llassert(!llisnan(normal.getF32ptr()[1]));
+    llassert(!llisnan(normal.getF32ptr()[2]));
+
+    for (S32 i = 0; i < num_vertices; i++)
+    {
+        norm[i].load4a(normal.getF32ptr());
+    }
+
+    // A partial build keeps the indices it has.
+    if (partial_build)
+    {
+        return true;
+    }
 
     if (mTypeMask & HOLLOW_MASK)
     {
+        // Where the hole touches the wall, the strip's triangles have no area
+        // but what rounding leaves, of either sign.
+        const F32 zero_area = volume->getProfile().holeTouchesWall() ? CAP_ZERO_AREA : 0.f;
+
         if (mTypeMask & TOP_MASK)
         {
             // HOLLOW TOP
@@ -6152,54 +8128,15 @@ BOOL LLVolumeFace::createCap(LLVolume* volume, BOOL partial_build)
                             (paV[0]*pbV[1] - pbV[0]*paV[1]) +
                             (pbV[0]*p2V[1] - p2V[0]*pbV[1]);
 
-                BOOL use_tri1a2 = TRUE;
-                BOOL tri_1a2 = TRUE;
-                BOOL tri_21b = TRUE;
-
-                if (area_1a2 < 0)
-                {
-                    tri_1a2 = FALSE;
-                }
-                if (area_2ab < 0)
-                {
-                    // Can't use, because it contains point b
-                    tri_1a2 = FALSE;
-                }
-                if (area_21b < 0)
-                {
-                    tri_21b = FALSE;
-                }
-                if (area_1ba < 0)
-                {
-                    // Can't use, because it contains point b
-                    tri_21b = FALSE;
-                }
-
-                if (!tri_1a2)
-                {
-                    use_tri1a2 = FALSE;
-                }
-                else if (!tri_21b)
-                {
-                    use_tri1a2 = TRUE;
-                }
-                else
+                const auto outer_shorter = [&]()
                 {
                     LLVector4a d1;
                     d1.setSub(p1, pa);
-
                     LLVector4a d2;
                     d2.setSub(p2, pb);
-
-                    if (d1.dot3(d1) < d2.dot3(d2))
-                    {
-                        use_tri1a2 = TRUE;
-                    }
-                    else
-                    {
-                        use_tri1a2 = FALSE;
-                    }
-                }
+                    return d1.dot3(d1) < d2.dot3(d2);
+                };
+                const bool use_tri1a2 = cap_strip_takes_outer(area_1a2, area_2ab, area_21b, area_1ba, outer_shorter, zero_area);
 
                 if (use_tri1a2)
                 {
@@ -6258,53 +8195,15 @@ BOOL LLVolumeFace::createCap(LLVolume* volume, BOOL partial_build)
                             (paV[0]*pbV[1] - pbV[0]*paV[1]) +
                             (pbV[0]*p2V[1] - p2V[0]*pbV[1]);
 
-                BOOL use_tri1a2 = TRUE;
-                BOOL tri_1a2 = TRUE;
-                BOOL tri_21b = TRUE;
-
-                if (area_1a2 < 0)
-                {
-                    tri_1a2 = FALSE;
-                }
-                if (area_2ab < 0)
-                {
-                    // Can't use, because it contains point b
-                    tri_1a2 = FALSE;
-                }
-                if (area_21b < 0)
-                {
-                    tri_21b = FALSE;
-                }
-                if (area_1ba < 0)
-                {
-                    // Can't use, because it contains point b
-                    tri_21b = FALSE;
-                }
-
-                if (!tri_1a2)
-                {
-                    use_tri1a2 = FALSE;
-                }
-                else if (!tri_21b)
-                {
-                    use_tri1a2 = TRUE;
-                }
-                else
+                const auto outer_shorter = [&]()
                 {
                     LLVector4a d1;
-                    d1.setSub(p1,pa);
+                    d1.setSub(p1, pa);
                     LLVector4a d2;
-                    d2.setSub(p2,pb);
-
-                    if (d1.dot3(d1) < d2.dot3(d2))
-                    {
-                        use_tri1a2 = TRUE;
-                    }
-                    else
-                    {
-                        use_tri1a2 = FALSE;
-                    }
-                }
+                    d2.setSub(p2, pb);
+                    return d1.dot3(d1) < d2.dot3(d2);
+                };
+                const bool use_tri1a2 = cap_strip_takes_outer(area_1a2, area_2ab, area_21b, area_1ba, outer_shorter, zero_area);
 
                 // Flipped backfacing from top
                 if (use_tri1a2)
@@ -6346,84 +8245,86 @@ BOOL LLVolumeFace::createCap(LLVolume* volume, BOOL partial_build)
 
     }
 
-    LLVector4a d0,d1;
-    LL_CHECK_MEMORY
-
-
-    d0.setSub(mPositions[mIndices[1]], mPositions[mIndices[0]]);
-    d1.setSub(mPositions[mIndices[2]], mPositions[mIndices[0]]);
-
-    LLVector4a normal;
-    normal.setCross3(d0,d1);
-
-    if (normal.dot3(normal).getF32() > F_APPROXIMATELY_ZERO)
+    if (mReversed)
     {
-        normal.normalize3fast();
-    }
-    else
-    { //degenerate, make up a value
-        if(normal.getF32ptr()[2] >= 0)
-            normal.set(0.f,0.f,1.f);
-        else
-            normal.set(0.f,0.f,-1.f);
+        reverse_winding(mIndices, mNumIndices);
     }
 
-    llassert(llfinite(normal.getF32ptr()[0]));
-    llassert(llfinite(normal.getF32ptr()[1]));
-    llassert(llfinite(normal.getF32ptr()[2]));
-
-    llassert(!llisnan(normal.getF32ptr()[0]));
-    llassert(!llisnan(normal.getF32ptr()[1]));
-    llassert(!llisnan(normal.getF32ptr()[2]));
-
-    for (S32 i = 0; i < num_vertices; i++)
-    {
-        norm[i].load4a(normal.getF32ptr());
-    }
-
-    return TRUE;
+    return true;
 }
 
 void LLVolumeFace::createTangents()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
 
-    if (!mTangents)
+    if (!mTangents || mTangentsStale)
     {
-        allocateTangents(mNumVertices);
-
-        //generate tangents
-        LLVector4a* ptr = (LLVector4a*)mTangents;
-
-        LLVector4a* end = mTangents + mNumVertices;
-        while (ptr < end)
+        if (!mTangents)
         {
-            (*ptr++).clear();
+            allocateTangents(mNumVertices);
         }
+        mTangentsStale = false;
 
-        LLCalculateTangentArray(mNumVertices, mPositions, mNormals, mTexCoords, mNumIndices / 3, mIndices, mTangents);
-
-        //normalize normals
-        for (U32 i = 0; i < mNumVertices; i++)
+        if (mFlexible && (mTypeMask & CAP_MASK))
         {
-            //bump map/planar projection code requires normals to be normalized
-            mNormals[i].normalize3fast();
+            LLVector4a tangent;
+            tangent.loadua(mCapTangent);
+            std::fill(mTangents, mTangents + mNumVertices, tangent);
+        }
+        else if (!(mTypeMask & CAP_MASK) && mNumS > 0 && mNumT > 0 && mNumS * mNumT == mNumVertices &&
+                 mNumIndices <= (mNumS - 1) * (mNumT - 1) * 6)
+        {
+            // A side is createSide's grid. The quads and triangles its indices
+            // leave out have no area, and add nothing to a tangent.
+            if (mFlexible)
+            {
+                // Along the rows, the way u runs across the face, and w as
+                // the face's UVs wind: u runs along a row and v down a
+                // column, each the one way over the grid, but for a closing
+                // copy whose u starts the profile over: the way most of a
+                // row's steps run.
+                S32 rising = 0;
+                for (S32 s = 0; s + 1 < mNumS; ++s)
+                {
+                    const F32 step = mTexCoords[s + 1].mV[0] - mTexCoords[s].mV[0];
+                    rising += step > 0.f ? 1 : (step < 0.f ? -1 : 0);
+                }
+                const F32 dv = mTexCoords[mNumS * (mNumT - 1)].mV[1] - mTexCoords[0].mV[1];
+                const F32 sign = rising < 0 ? -1.f : 1.f;
+                const F32 w = (rising < 0) == (dv < 0.f) ? 1.f : -1.f;
+                if (alsimd::grid_tangents_central(mPositions, mNormals, mNumS, mNumT, mJoinsS, SAME_PLACE, sign, w, mTangents))
+                {
+                    fill_grid_tangents(mTangents, mNormals, mNumS, mNumT, w);
+                }
+            }
+            else
+            {
+                alsimd::grid_tangents(mPositions, mNormals, mTexCoords, mNumS, mNumT, mTangents);
+            }
+        }
+        else
+        {
+            alsimd::indexed_tangents(mPositions, mNormals, mTexCoords, mNumVertices, mIndices, mNumIndices, mTangents);
         }
     }
-
 }
 
 void LLVolumeFace::resizeVertices(S32 num_verts)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
+
     ll_aligned_free<64>(mPositions);
     //DO NOT free mNormals and mTexCoords as they are part of mPositions buffer
     ll_aligned_free_16(mTangents);
 
     mTangents = NULL;
+    mPlanarNormal[3] = 0.f;
 
     if (num_verts)
     {
-        //pad texture coordinate block end to allow for QWORD reads
+        // the texture coordinate block is a whole number of 16-byte vectors:
+        // the copies move it that way and the texcoord kernel reads it two
+        // coordinates at a time, the last vector included
         S32 tc_size = ((num_verts*sizeof(LLVector2)) + 0xF) & ~0xF;
 
         mPositions = (LLVector4a*) ll_aligned_malloc<64>(sizeof(LLVector4a)*2*num_verts+tc_size);
@@ -6456,61 +8357,6 @@ void LLVolumeFace::resizeVertices(S32 num_verts)
     mJointRiggingInfoTab.clear();
 }
 
-void LLVolumeFace::pushVertex(const LLVolumeFace::VertexData& cv)
-{
-    pushVertex(cv.getPosition(), cv.getNormal(), cv.mTexCoord);
-}
-
-void LLVolumeFace::pushVertex(const LLVector4a& pos, const LLVector4a& norm, const LLVector2& tc)
-{
-    S32 new_verts = mNumVertices+1;
-
-    if (new_verts > mNumAllocatedVertices)
-    {
-        // double buffer size on expansion
-        new_verts *= 2;
-
-        S32 new_tc_size = ((new_verts*8)+0xF) & ~0xF;
-        S32 old_tc_size = ((mNumVertices*8)+0xF) & ~0xF;
-
-        S32 old_vsize = mNumVertices*16;
-
-        S32 new_size = new_verts*16*2+new_tc_size;
-
-        LLVector4a* old_buf = mPositions;
-
-        mPositions = (LLVector4a*) ll_aligned_malloc<64>(new_size);
-        mNormals = mPositions+new_verts;
-        mTexCoords = (LLVector2*) (mNormals+new_verts);
-
-        if (old_buf != NULL)
-        {
-            // copy old positions into new buffer
-            LLVector4a::memcpyNonAliased16((F32*)mPositions, (F32*)old_buf, old_vsize);
-
-            // normals
-            LLVector4a::memcpyNonAliased16((F32*)mNormals, (F32*)(old_buf + mNumVertices), old_vsize);
-
-            // tex coords
-            LLVector4a::memcpyNonAliased16((F32*)mTexCoords, (F32*)(old_buf + mNumVertices * 2), old_tc_size);
-        }
-
-        // just clear tangents
-        ll_aligned_free_16(mTangents);
-        mTangents = NULL;
-        ll_aligned_free<64>(old_buf);
-
-        mNumAllocatedVertices = new_verts;
-
-    }
-
-    mPositions[mNumVertices] = pos;
-    mNormals[mNumVertices] = norm;
-    mTexCoords[mNumVertices] = tc;
-
-    mNumVertices++;
-}
-
 void LLVolumeFace::allocateTangents(S32 num_verts)
 {
     ll_aligned_free_16(mTangents);
@@ -6537,12 +8383,15 @@ void LLVolumeFace::allocateJointIndices(S32 num_verts)
 
 void LLVolumeFace::resizeIndices(S32 num_indices)
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
+
     ll_aligned_free_16(mIndices);
     llassert(num_indices % 3 == 0);
 
     if (num_indices)
     {
-        //pad index block end to allow for QWORD reads
+        // the index block is a whole number of 16-byte vectors, which is
+        // how the copies move it
         S32 size = ((num_indices*sizeof(U16)) + 0xF) & ~0xF;
 
         mIndices = (U16*) ll_aligned_malloc_16(size);
@@ -6563,25 +8412,10 @@ void LLVolumeFace::resizeIndices(S32 num_indices)
     }
 }
 
-void LLVolumeFace::pushIndex(const U16& idx)
-{
-    S32 new_count = mNumIndices + 1;
-    S32 new_size = ((new_count*2)+0xF) & ~0xF;
-
-    S32 old_size = ((mNumIndices*2)+0xF) & ~0xF;
-    if (new_size != old_size)
-    {
-        mIndices = (U16*) ll_aligned_realloc_16(mIndices, new_size, old_size);
-        ll_assert_aligned(mIndices,16);
-    }
-
-    mIndices[mNumIndices++] = idx;
-}
-
 void LLVolumeFace::fillFromLegacyData(std::vector<LLVolumeFace::VertexData>& v, std::vector<U16>& idx)
 {
-    resizeVertices(v.size());
-    resizeIndices(idx.size());
+    resizeVertices(static_cast<S32>(v.size()));
+    resizeIndices(static_cast<S32>(idx.size()));
 
     for (U32 i = 0; i < v.size(); ++i)
     {
@@ -6596,18 +8430,44 @@ void LLVolumeFace::fillFromLegacyData(std::vector<LLVolumeFace::VertexData>& v, 
     }
 }
 
-BOOL LLVolumeFace::createSide(LLVolume* volume, BOOL partial_build)
+//static
+size_t LLVolumeFace::weldVertices(VertexData* destination_vertices, U32* destination_indices,
+                                  const VertexData* vertices, size_t vertex_count,
+                                  const U32* indices, size_t index_count)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME
+    static_assert(std::is_trivially_copyable_v<VertexData>, "meshopt_remapVertexBuffer copies vertices byte for byte");
 
-    LL_CHECK_MEMORY
-    BOOL flat = mTypeMask & FLAT_MASK;
+    const meshopt_Stream streams[] = {
+        { vertices[0].getPosition().getF32ptr(), sizeof(F32) * 3, sizeof(VertexData) },
+        { vertices[0].getNormal().getF32ptr(), sizeof(F32) * 3, sizeof(VertexData) },
+        { vertices[0].mTexCoord.mV, sizeof(F32) * 2, sizeof(VertexData) },
+    };
+
+    // remap[old] is the vertex's new index, or ~0u where no index uses it
+    std::vector<unsigned int> remap(vertex_count);
+    size_t unique = meshopt_generateVertexRemapMulti(&remap[0], indices, index_count, vertex_count, streams, sizeof(streams) / sizeof(streams[0]));
+
+    meshopt_remapVertexBuffer(destination_vertices, vertices, vertex_count, sizeof(VertexData), &remap[0]);
+    meshopt_remapIndexBuffer<unsigned int>(destination_indices, indices, index_count, &remap[0]);
+
+    return unique;
+}
+
+bool LLVolumeFace::createSide(LLVolume* volume, bool partial_build)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME;
+
+    bool flat = mTypeMask & FLAT_MASK;
 
     U8 sculpt_type = volume->getParams().getSculptType();
     U8 sculpt_stitching = sculpt_type & LL_SCULPT_TYPE_MASK;
-    BOOL sculpt_invert = sculpt_type & LL_SCULPT_FLAG_INVERT;
-    BOOL sculpt_mirror = sculpt_type & LL_SCULPT_FLAG_MIRROR;
-    BOOL sculpt_reverse_horizontal = (sculpt_invert ? !sculpt_mirror : sculpt_mirror);  // XOR
+    bool sculpt_invert = sculpt_type & LL_SCULPT_FLAG_INVERT;
+    bool sculpt_mirror = sculpt_type & LL_SCULPT_FLAG_MIRROR;
+    bool sculpt_reverse_horizontal = (sculpt_invert ? !sculpt_mirror : sculpt_mirror);  // XOR
+    if (volume->isSculptSpherePlaceholder())
+    {
+        sculpt_stitching = LL_SCULPT_TYPE_SPHERE;
+    }
 
     S32 num_vertices, num_indices;
 
@@ -6617,130 +8477,163 @@ BOOL LLVolumeFace::createSide(LLVolume* volume, BOOL partial_build)
 
     S32 max_s = volume->getProfile().getTotal();
 
-    S32 s, t, i;
+    S32 s, t;
     F32 ss, tt;
 
-    num_vertices = mNumS*mNumT;
-    num_indices = (mNumS-1)*(mNumT-1)*6;
+    // A flat inner side copies each of its hole's corners, so that its
+    // normals turn there: the quad between a corner and its copy has no
+    // width, and has no triangles.
+    const bool doubled = (mTypeMask & INNER_MASK) && (mTypeMask & FLAT_MASK) && mNumS > 2;
+    const LLProfile::Face* outline = doubled ? &volume->getProfile().mFaces[mID] : nullptr;
+    const S32 num_s = doubled ? outline->mCount : mNumS;
 
-    partial_build = (num_vertices > mNumVertices || num_indices > mNumIndices) ? FALSE : partial_build;
+    F32 begin_stex = floorf(profile[mBeginS][2]);
+
+    // Every row takes the same columns of its mesh row with the same s
+    // texture coordinates, and the path's t for its own: the columns and
+    // their s are worked out once, so the rows are copies.
+    using Column = SideColumn;
+    constexpr S32 STACK_COLUMNS = 256;
+    Column stack_columns[STACK_COLUMNS];
+    std::vector<Column> heap_columns;
+    Column* columns = stack_columns;
+    // A flat inner side's quads with area, by their left columns. A
+    // sculpt's side, which copies no corners, takes the room for its pinch
+    // test instead.
+    alignas(16) std::byte stack_room[STACK_COLUMNS * sizeof(S32)];
+    std::vector<S32> heap_lefts;
+    S32* lefts = reinterpret_cast<S32*>(stack_room);
+    if (mNumS > STACK_COLUMNS)
+    {
+        heap_columns.resize(mNumS);
+        columns = heap_columns.data();
+        if (doubled)
+        {
+            heap_lefts.resize(mNumS);
+            lefts = heap_lefts.data();
+        }
+    }
+    S32 column_count = 0;
+    S32 quads = doubled ? 0 : mNumS - 1;
+    for (s = 0; s < num_s; s++)
+    {
+        if (mTypeMask & END_MASK)
+        {
+            if (s)
+            {
+                ss = 1.f;
+            }
+            else
+            {
+                ss = 0.f;
+            }
+        }
+        else
+        {
+            // Get s value for tex-coord.
+            S32 index = mBeginS + s;
+            if (index >= (S32)profile.size())
+            {
+                // edge?
+                ss = flat ? 1.f - begin_stex : 1.f;
+            }
+            else if (!flat)
+            {
+                ss = profile[index][2];
+            }
+            else
+            {
+                ss = profile[index][2] - begin_stex;
+            }
+        }
+
+        if (sculpt_reverse_horizontal)
+        {
+            ss = 1.f - ss;
+        }
+
+        // A column past the profile's end wraps to its start.
+        const S32 column = mBeginS + s >= max_s ? mBeginS + s - max_s : mBeginS + s;
+        if (doubled && s > 0)
+        {
+            lefts[quads++] = column_count - 1;
+        }
+        columns[column_count++] = { column, ss };
+        if (doubled && outline->isCorner(s))
+        {
+            columns[column_count++] = { column, ss };
+        }
+    }
+    llassert(column_count == mNumS);
+
+    const S32 rows = mNumT - 1;
+
+    // On a shared volume, a row or column its parameters take to one point
+    // keeps its vertices, each with its own UV and normal, and has no
+    // triangles: those with two corners there have no area. Of a grid
+    // quad's two triangles, bottom left, top right, top left has two corners
+    // on its left column and on its top row, and bottom left, bottom right,
+    // top right on its right column and its bottom row. A face that would be
+    // left with none keeps them all. A sculpt of no stitching is built from
+    // its map, whatever its parameters would make.
+    Collapse collapse;
+    if (!volume->isUnique() && sculpt_stitching == LL_SCULPT_TYPE_NONE && volume->getParams().getSculptID().isNull())
+    {
+        collapse = collapse_of(volume, mTypeMask & INNER_MASK);
+        if (mTypeMask & END_MASK)
+        {
+            collapse.first_column = false;
+            collapse.last_column = false;
+        }
+    }
+    const S32 upper_left_out = (collapse.first_column ? rows : 0) + (collapse.last_row ? quads : 0) - (collapse.first_column && collapse.last_row ? 1 : 0);
+    const S32 lower_left_out = (collapse.last_column ? rows : 0) + (collapse.first_row ? quads : 0) - (collapse.last_column && collapse.first_row ? 1 : 0);
+    S32 triangles = 2 * quads * rows - upper_left_out - lower_left_out;
+    if (triangles <= 0)
+    {
+        collapse = Collapse();
+        triangles = 2 * quads * rows;
+    }
+    const bool collapsed = collapse.first_row || collapse.last_row || collapse.first_column || collapse.last_column;
+
+    num_vertices = mNumS*mNumT;
+    num_indices = triangles*3;
+
+    // createVolumeFaces builds partially only where the layout, and so the
+    // counts, are the last build's.
+    llassert(!partial_build || (num_vertices == mNumVertices && num_indices == mNumIndices));
+    if (num_vertices != mNumVertices || num_indices != mNumIndices)
+    {
+        partial_build = false;
+    }
 
     if (!partial_build)
     {
         resizeVertices(num_vertices);
         resizeIndices(num_indices);
-
-        if (!volume->isMeshAssetLoaded())
-        {
-            try
-            {
-                mEdge.resize(num_indices);
-            }
-            catch (std::bad_alloc&)
-            {
-                LL_WARNS("LLVOLUME") << "Resize of mEdge to " << num_indices << " failed" << LL_ENDL;
-                return false;
-            }
-        }
     }
-
-    LL_CHECK_MEMORY
 
     LLVector4a* pos = (LLVector4a*) mPositions;
     LLVector2* tc = (LLVector2*) mTexCoords;
-    F32 begin_stex = floorf(profile[mBeginS][2]);
-    S32 num_s = ((mTypeMask & INNER_MASK) && (mTypeMask & FLAT_MASK) && mNumS > 2) ? mNumS/2 : mNumS;
 
     S32 cur_vertex = 0;
     S32 end_t = mBeginT+mNumT;
-    bool test = (mTypeMask & INNER_MASK) && (mTypeMask & FLAT_MASK) && mNumS > 2;
 
-    // Copy the vertices into the array
+    // Copy the vertices into the array.
+    { LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("llvfcs - copy verts");
+    const LLVector4a* mesh_points = mesh.data();
     for (t = mBeginT; t < end_t; t++)
     {
+        const LLVector4a* row = mesh_points + max_s * t;
         tt = path_data[t].mTexT;
-        for (s = 0; s < num_s; s++)
+        for (S32 k = 0; k < column_count; ++k)
         {
-            if (mTypeMask & END_MASK)
-            {
-                if (s)
-                {
-                    ss = 1.f;
-                }
-                else
-                {
-                    ss = 0.f;
-                }
-            }
-            else
-            {
-                // Get s value for tex-coord.
-                S32 index = mBeginS + s;
-                if (index >= profile.size())
-                {
-                    // edge?
-                    ss = flat ? 1.f - begin_stex : 1.f;
-                }
-                else if (!flat)
-                {
-                    ss = profile[index][2];
-                }
-                else
-                {
-                    ss = profile[index][2] - begin_stex;
-                }
-            }
-
-            if (sculpt_reverse_horizontal)
-            {
-                ss = 1.f - ss;
-            }
-
-            // Check to see if this triangle wraps around the array.
-            if (mBeginS + s >= max_s)
-            {
-                // We're wrapping
-                i = mBeginS + s + max_s*(t-1);
-            }
-            else
-            {
-                i = mBeginS + s + max_s*t;
-            }
-
-            mesh[i].store4a((F32*)(pos+cur_vertex));
-            tc[cur_vertex].set(ss,tt);
-
-            cur_vertex++;
-
-            if (test && s > 0)
-            {
-                mesh[i].store4a((F32*)(pos+cur_vertex));
-                tc[cur_vertex].set(ss,tt);
-                cur_vertex++;
-            }
-        }
-
-        if ((mTypeMask & INNER_MASK) && (mTypeMask & FLAT_MASK) && mNumS > 2)
-        {
-            if (mTypeMask & OPEN_MASK)
-            {
-                s = num_s-1;
-            }
-            else
-            {
-                s = 0;
-            }
-
-            i = mBeginS + s + max_s*t;
-            ss = profile[mBeginS + s][2] - begin_stex;
-
-            mesh[i].store4a((F32*)(pos+cur_vertex));
-            tc[cur_vertex].set(ss,tt);
-
+            pos[cur_vertex] = row[columns[k].mesh];
+            tc[cur_vertex].set(columns[k].s, tt);
             cur_vertex++;
         }
     }
-    LL_CHECK_MEMORY
+    }
 
     mCenter->clear();
 
@@ -6751,12 +8644,8 @@ BOOL LLVolumeFace::createSide(LLVolume* volume, BOOL partial_build)
     LLVector4a face_min;
     LLVector4a face_max;
 
-    face_min = face_max = *cur_pos++;
-
-    while (cur_pos < end_pos)
-    {
-        update_min_max(face_min, face_max, *cur_pos++);
-    }
+    face_min = face_max = *cur_pos;
+    alsimd::extents(cur_pos, end_pos - cur_pos, face_min, face_max);
     // VFExtents change
     mExtents[0] = face_min;
     mExtents[1] = face_max;
@@ -6768,18 +8657,11 @@ BOOL LLVolumeFace::createSide(LLVolume* volume, BOOL partial_build)
         mTexCoords[mNumVertices] = mTexCoords[mNumVertices-1];
     }
 
-    LLVector4a* cur_tc = (LLVector4a*) mTexCoords;
-    LLVector4a* end_tc = (LLVector4a*) (mTexCoords+tc_count);
-
+    // mTexCoords is LLVector2* into a 16-byte-aligned slab, two to a
+    // vector; the kernel reads it as floats.
     LLVector4a tc_min;
     LLVector4a tc_max;
-
-    tc_min = tc_max = *cur_tc++;
-
-    while (cur_tc < end_tc)
-    {
-        update_min_max(tc_min, tc_max, *cur_tc++);
-    }
+    alsimd::extents(reinterpret_cast<const LLVector4a*>(mTexCoords), tc_count / 2, tc_min, tc_max);
 
     F32* minp = tc_min.getF32ptr();
     F32* maxp = tc_max.getF32ptr();
@@ -6793,426 +8675,167 @@ BOOL LLVolumeFace::createSide(LLVolume* volume, BOOL partial_build)
     mCenter->mul(0.5f);
 
     S32 cur_index = 0;
-    S32 cur_edge = 0;
-    BOOL flat_face = mTypeMask & FLAT_MASK;
 
     if (!partial_build)
     {
-        // Now we generate the indices.
-        for (t = 0; t < (mNumT-1); t++)
+        LL_PROFILE_ZONE_NAMED_CATEGORY_VOLUME("llvfcs - generate indices");
+
+        // Now we generate the indices, into resizeIndices' whole 16-byte
+        // vectors.
+        const U16* limit = mIndices + ((mNumIndices + 7) & ~7);
+        U16* end_index = mIndices;
+        if (collapsed)
         {
-            for (s = 0; s < (mNumS-1); s++)
-            {
-                mIndices[cur_index++] = s   + mNumS*t;          //bottom left
-                mIndices[cur_index++] = s+1 + mNumS*(t+1);      //top right
-                mIndices[cur_index++] = s   + mNumS*(t+1);      //top left
-                mIndices[cur_index++] = s   + mNumS*t;          //bottom left
-                mIndices[cur_index++] = s+1 + mNumS*t;          //bottom right
-                mIndices[cur_index++] = s+1 + mNumS*(t+1);      //top right
-
-                mEdge[cur_edge++] = (mNumS-1)*2*t+s*2+1;                        //bottom left/top right neighbor face
-                if (t < mNumT-2) {                                              //top right/top left neighbor face
-                    mEdge[cur_edge++] = (mNumS-1)*2*(t+1)+s*2+1;
-                }
-                else if (mNumT <= 3 || volume->getPath().isOpen() == TRUE) { //no neighbor
-                    mEdge[cur_edge++] = -1;
-                }
-                else { //wrap on T
-                    mEdge[cur_edge++] = s*2+1;
-                }
-                if (s > 0) {                                                    //top left/bottom left neighbor face
-                    mEdge[cur_edge++] = (mNumS-1)*2*t+s*2-1;
-                }
-                else if (flat_face ||  volume->getProfile().isOpen() == TRUE) { //no neighbor
-                    mEdge[cur_edge++] = -1;
-                }
-                else {  //wrap on S
-                    mEdge[cur_edge++] = (mNumS-1)*2*t+(mNumS-2)*2+1;
-                }
-
-                if (t > 0) {                                                    //bottom left/bottom right neighbor face
-                    mEdge[cur_edge++] = (mNumS-1)*2*(t-1)+s*2;
-                }
-                else if (mNumT <= 3 || volume->getPath().isOpen() == TRUE) { //no neighbor
-                    mEdge[cur_edge++] = -1;
-                }
-                else { //wrap on T
-                    mEdge[cur_edge++] = (mNumS-1)*2*(mNumT-2)+s*2;
-                }
-                if (s < mNumS-2) {                                              //bottom right/top right neighbor face
-                    mEdge[cur_edge++] = (mNumS-1)*2*t+(s+1)*2;
-                }
-                else if (flat_face || volume->getProfile().isOpen() == TRUE) { //no neighbor
-                    mEdge[cur_edge++] = -1;
-                }
-                else { //wrap on S
-                    mEdge[cur_edge++] = (mNumS-1)*2*t;
-                }
-                mEdge[cur_edge++] = (mNumS-1)*2*t+s*2;                          //top right/bottom left neighbor face
-            }
+            const Kept kept = { collapse.first_row, collapse.last_row, collapse.first_column, collapse.last_column, mNumS - 2, mNumT - 2 };
+            end_index = doubled ? grid_indices<true>(mIndices, limit, mNumS, mNumT, lefts, quads, kept)
+                                : grid_indices<false>(mIndices, limit, mNumS, mNumT, lefts, quads, kept);
         }
+        else if (sculpt_stitching != LL_SCULPT_TYPE_NONE && !volume->isUnique() && !doubled && quads > 0 && rows > 0)
+        {
+            // A flexible sculpt's points move after its full build, and it
+            // keeps every triangle. The flat inner side of a sculpt whose
+            // parameters carry a square or triangle hole has its corners
+            // doubled, and keeps all of its quads.
+            end_index = sculpt_indices(mIndices, limit, *volume, pos, mNumS, mNumT, triangles, stack_room, sizeof(stack_room));
+        }
+        else
+        {
+            end_index = doubled ? grid_indices<true>(mIndices, limit, mNumS, mNumT, lefts, quads, KeepAll())
+                                : grid_indices<false>(mIndices, limit, mNumS, mNumT, lefts, quads, KeepAll());
+        }
+        cur_index = (S32)(end_index - mIndices);
+        llassert(cur_index <= mNumIndices);
+        mNumIndices = cur_index;
     }
-
-    LL_CHECK_MEMORY
-
-    //clear normals
-    F32* dst = (F32*) mNormals;
-    F32* end = (F32*) (mNormals+mNumVertices);
-    LLVector4a zero = LLVector4a::getZero();
-
-    while (dst < end)
-    {
-        zero.store4a(dst);
-        dst += 4;
-    }
-
-    LL_CHECK_MEMORY
-
-    //generate normals
-    U32 count = mNumIndices/3;
 
     LLVector4a* norm = mNormals;
 
-    static thread_local LLAlignedArray<LLVector4a, 64> triangle_normals;
-    try
+    // A prim on a path that is a function of t has the surface its side is
+    // cut from, and takes that surface's normals. Its seams join nothing:
+    // the surface is the same on either side of them.
+    const LLPath& path = volume->getPath();
+    if (sculpt_stitching == LL_SCULPT_TYPE_NONE && path.hasFrames())
     {
-        triangle_normals.resize(count);
-    }
-    catch (std::bad_alloc&)
-    {
-        LL_WARNS("LLVOLUME") << "Resize of triangle_normals to " << count << " failed" << LL_ENDL;
-        return false;
-    }
-    LLVector4a* output = triangle_normals.mArray;
-    LLVector4a* end_output = output+count;
-
-    U16* idx = mIndices;
-
-    while (output < end_output)
-    {
-        LLVector4a b,v1,v2;
-        b.load4a((F32*) (pos+idx[0]));
-        v1.load4a((F32*) (pos+idx[1]));
-        v2.load4a((F32*) (pos+idx[2]));
-
-        //calculate triangle normal
-        LLVector4a a;
-
-        a.setSub(b, v1);
-        b.sub(v2);
-
-
-        LLQuad& vector1 = *((LLQuad*) &v1);
-        LLQuad& vector2 = *((LLQuad*) &v2);
-
-        LLQuad& amQ = *((LLQuad*) &a);
-        LLQuad& bmQ = *((LLQuad*) &b);
-
-        //v1.setCross3(t,v0);
-        //setCross3(const LLVector4a& a, const LLVector4a& b)
-        // Vectors are stored in memory in w, z, y, x order from high to low
-        // Set vector1 = { a[W], a[X], a[Z], a[Y] }
-        vector1 = _mm_shuffle_ps( amQ, amQ, _MM_SHUFFLE( 3, 0, 2, 1 ));
-        // Set vector2 = { b[W], b[Y], b[X], b[Z] }
-        vector2 = _mm_shuffle_ps( bmQ, bmQ, _MM_SHUFFLE( 3, 1, 0, 2 ));
-        // mQ = { a[W]*b[W], a[X]*b[Y], a[Z]*b[X], a[Y]*b[Z] }
-        vector2 = _mm_mul_ps( vector1, vector2 );
-        // vector3 = { a[W], a[Y], a[X], a[Z] }
-        amQ = _mm_shuffle_ps( amQ, amQ, _MM_SHUFFLE( 3, 1, 0, 2 ));
-        // vector4 = { b[W], b[X], b[Z], b[Y] }
-        bmQ = _mm_shuffle_ps( bmQ, bmQ, _MM_SHUFFLE( 3, 0, 2, 1 ));
-        // mQ = { 0, a[X]*b[Y] - a[Y]*b[X], a[Z]*b[X] - a[X]*b[Z], a[Y]*b[Z] - a[Z]*b[Y] }
-        vector1 = _mm_sub_ps( vector2, _mm_mul_ps( amQ, bmQ ));
-
-        llassert(v1.isFinite3());
-
-        v1.store4a((F32*) output);
-
-
-        output++;
-        idx += 3;
+        mJoinsS = false;
+        mJoinsT = false;
+        swept_side_normals(*volume, columns, mNumS, mBeginT, mNumT, flat, pos, norm);
+        return true;
     }
 
-    idx = mIndices;
-
-    LLVector4a* src = triangle_normals.mArray;
-
-    for (U32 i = 0; i < count; i++) //for each triangle
+    // A flexible prim's path and a sculpt's map are points, and a circle2
+    // path's stations alternate sides. Their normals come from the grid's
+    // quads, not from the triangles the indices make of them, so they do not
+    // depend on the diagonals or on the order of the triangles.
+    //
+    // Such a side's normals join across its first and last columns where
+    // they are one seam, and across its first and last rows: a prim's where
+    // they are one place in every row or column, as its own positions say; a
+    // sculpt's where its stitching samples them from one column or row of the
+    // map. A flat inner side's seam is one of its corners. A flexible prim's
+    // path is open, and its first build, which its partial builds keep the
+    // joins of, lays every row at one place before it has a pose.
+    if (!partial_build)
     {
-        LLVector4a c;
-        c.load4a((F32*) (src++));
-
-        LLVector4a* n0p = norm+idx[0];
-        LLVector4a* n1p = norm+idx[1];
-        LLVector4a* n2p = norm+idx[2];
-
-        idx += 3;
-
-        LLVector4a n0,n1,n2;
-        n0.load4a((F32*) n0p);
-        n1.load4a((F32*) n1p);
-        n2.load4a((F32*) n2p);
-
-        n0.add(c);
-        n1.add(c);
-        n2.add(c);
-
-        llassert(c.isFinite3());
-
-        //even out quad contributions
-        switch (i%2+1)
+        if (sculpt_stitching == LL_SCULPT_TYPE_NONE)
         {
-            case 0: n0.add(c); break;
-            case 1: n1.add(c); break;
-            case 2: n2.add(c); break;
-        };
-
-        n0.store4a((F32*) n0p);
-        n1.store4a((F32*) n1p);
-        n2.store4a((F32*) n2p);
-    }
-
-    LL_CHECK_MEMORY
-
-    // adjust normals based on wrapping and stitching
-
-    LLVector4a top;
-    top.setSub(pos[0], pos[mNumS*(mNumT-2)]);
-    BOOL s_bottom_converges = (top.dot3(top) < 0.000001f);
-
-    top.setSub(pos[mNumS-1], pos[mNumS*(mNumT-2)+mNumS-1]);
-    BOOL s_top_converges = (top.dot3(top) < 0.000001f);
-
-    if (sculpt_stitching == LL_SCULPT_TYPE_NONE)  // logic for non-sculpt volumes
-    {
-        if (volume->getPath().isOpen() == FALSE)
-        { //wrap normals on T
-            for (S32 i = 0; i < mNumS; i++)
-            {
-                LLVector4a n;
-                n.setAdd(norm[i], norm[mNumS*(mNumT-1)+i]);
-                norm[i] = n;
-                norm[mNumS*(mNumT-1)+i] = n;
-            }
-        }
-
-        if ((volume->getProfile().isOpen() == FALSE) && !(s_bottom_converges))
-        { //wrap normals on S
-            for (S32 i = 0; i < mNumT; i++)
-            {
-                LLVector4a n;
-                n.setAdd(norm[mNumS*i], norm[mNumS*i+mNumS-1]);
-                norm[mNumS * i] = n;
-                norm[mNumS * i+mNumS-1] = n;
-            }
-        }
-
-        if (volume->getPathType() == LL_PCODE_PATH_CIRCLE &&
-            ((volume->getProfileType() & LL_PCODE_PROFILE_MASK) == LL_PCODE_PROFILE_CIRCLE_HALF))
-        {
-            if (s_bottom_converges)
-            { //all lower S have same normal
-                for (S32 i = 0; i < mNumT; i++)
-                {
-                    norm[mNumS*i].set(1,0,0);
-                }
-            }
-
-            if (s_top_converges)
-            { //all upper S have same normal
-                for (S32 i = 0; i < mNumT; i++)
-                {
-                    norm[mNumS*i+mNumS-1].set(-1,0,0);
-                }
-            }
-        }
-    }
-    else  // logic for sculpt volumes
-    {
-        BOOL average_poles = FALSE;
-        BOOL wrap_s = FALSE;
-        BOOL wrap_t = FALSE;
-
-        if (sculpt_stitching == LL_SCULPT_TYPE_SPHERE)
-            average_poles = TRUE;
-
-        if ((sculpt_stitching == LL_SCULPT_TYPE_SPHERE) ||
-            (sculpt_stitching == LL_SCULPT_TYPE_TORUS) ||
-            (sculpt_stitching == LL_SCULPT_TYPE_CYLINDER))
-            wrap_s = TRUE;
-
-        if (sculpt_stitching == LL_SCULPT_TYPE_TORUS)
-            wrap_t = TRUE;
-
-
-        if (average_poles)
-        {
-            // average normals for north pole
-
-            LLVector4a average;
-            average.clear();
-
-            for (S32 i = 0; i < mNumS; i++)
-            {
-                average.add(norm[i]);
-            }
-
-            // set average
-            for (S32 i = 0; i < mNumS; i++)
-            {
-                norm[i] = average;
-            }
-
-            // average normals for south pole
-
-            average.clear();
-
-            for (S32 i = 0; i < mNumS; i++)
-            {
-                average.add(norm[i + mNumS * (mNumT - 1)]);
-            }
-
-            // set average
-            for (S32 i = 0; i < mNumS; i++)
-            {
-                norm[i + mNumS * (mNumT - 1)] = average;
-            }
-
-        }
-
-
-        if (wrap_s)
-        {
-            for (S32 i = 0; i < mNumT; i++)
-            {
-                LLVector4a n;
-                n.setAdd(norm[mNumS*i], norm[mNumS*i+mNumS-1]);
-                norm[mNumS * i] = n;
-                norm[mNumS * i+mNumS-1] = n;
-            }
-        }
-
-        if (wrap_t)
-        {
-            for (S32 i = 0; i < mNumS; i++)
-            {
-                LLVector4a n;
-                n.setAdd(norm[i], norm[mNumS*(mNumT-1)+i]);
-                norm[i] = n;
-                norm[mNumS*(mNumT-1)+i] = n;
-            }
-        }
-
-    }
-
-    LL_CHECK_MEMORY
-
-    return TRUE;
-}
-
-//adapted from Lengyel, Eric. "Computing Tangent Space Basis Vectors for an Arbitrary Mesh". Terathon Software 3D Graphics Library, 2001. http://www.terathon.com/code/tangent.html
-void LLCalculateTangentArray(U32 vertexCount, const LLVector4a *vertex, const LLVector4a *normal,
-        const LLVector2 *texcoord, U32 triangleCount, const U16* index_array, LLVector4a *tangent)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_VOLUME
-
-    //LLVector4a *tan1 = new LLVector4a[vertexCount * 2];
-    LLVector4a* tan1 = (LLVector4a*) ll_aligned_malloc_16(vertexCount*2*sizeof(LLVector4a));
-    // new(tan1) LLVector4a;
-
-    LLVector4a* tan2 = tan1 + vertexCount;
-
-    U32 count = vertexCount * 2;
-    for (U32 i = 0; i < count; i++)
-    {
-        tan1[i].clear();
-    }
-
-    for (U32 a = 0; a < triangleCount; a++)
-    {
-        U32 i1 = *index_array++;
-        U32 i2 = *index_array++;
-        U32 i3 = *index_array++;
-
-        const LLVector4a& v1 = vertex[i1];
-        const LLVector4a& v2 = vertex[i2];
-        const LLVector4a& v3 = vertex[i3];
-
-        const LLVector2& w1 = texcoord[i1];
-        const LLVector2& w2 = texcoord[i2];
-        const LLVector2& w3 = texcoord[i3];
-
-        const F32* v1ptr = v1.getF32ptr();
-        const F32* v2ptr = v2.getF32ptr();
-        const F32* v3ptr = v3.getF32ptr();
-
-        float x1 = v2ptr[0] - v1ptr[0];
-        float x2 = v3ptr[0] - v1ptr[0];
-        float y1 = v2ptr[1] - v1ptr[1];
-        float y2 = v3ptr[1] - v1ptr[1];
-        float z1 = v2ptr[2] - v1ptr[2];
-        float z2 = v3ptr[2] - v1ptr[2];
-
-        float s1 = w2.mV[0] - w1.mV[0];
-        float s2 = w3.mV[0] - w1.mV[0];
-        float t1 = w2.mV[1] - w1.mV[1];
-        float t2 = w3.mV[1] - w1.mV[1];
-
-        F32 rd = s1*t2-s2*t1;
-
-        float r = ((rd*rd) > FLT_EPSILON) ? (1.0f / rd)
-                                                     : ((rd > 0.0f) ? 1024.f : -1024.f); //some made up large ratio for division by zero
-
-        llassert(llfinite(r));
-        llassert(!llisnan(r));
-
-        LLVector4a sdir((t2 * x1 - t1 * x2) * r, (t2 * y1 - t1 * y2) * r,
-                (t2 * z1 - t1 * z2) * r);
-        LLVector4a tdir((s1 * x2 - s2 * x1) * r, (s1 * y2 - s2 * y1) * r,
-                (s1 * z2 - s2 * z1) * r);
-
-        tan1[i1].add(sdir);
-        tan1[i2].add(sdir);
-        tan1[i3].add(sdir);
-
-        tan2[i1].add(tdir);
-        tan2[i2].add(tdir);
-        tan2[i3].add(tdir);
-    }
-
-    for (U32 a = 0; a < vertexCount; a++)
-    {
-        LLVector4a n = normal[a];
-
-        const LLVector4a& t = tan1[a];
-
-        LLVector4a ncrosst;
-        ncrosst.setCross3(n,t);
-
-        // Gram-Schmidt orthogonalize
-        n.mul(n.dot3(t).getF32());
-
-        LLVector4a tsubn;
-        tsubn.setSub(t,n);
-
-        if (tsubn.dot3(tsubn).getF32() > F_APPROXIMATELY_ZERO)
-        {
-            tsubn.normalize3fast();
-
-            // Calculate handedness
-            F32 handedness = ncrosst.dot3(tan2[a]).getF32() < 0.f ? -1.f : 1.f;
-
-            tsubn.getF32ptr()[3] = handedness;
-
-            tangent[a] = tsubn;
+            mJoinsS = !doubled && columns_meet(pos, mNumS, mNumT, 0, mNumS - 1);
+            mJoinsT = !mFlexible && rows_meet(pos, mNumS, 0, mNumT - 1);
         }
         else
-        { //degenerate, make up a value
-            tangent[a].set(0,0,1,1);
+        {
+            mJoinsS = sculpt_stitching == LL_SCULPT_TYPE_SPHERE || sculpt_stitching == LL_SCULPT_TYPE_TORUS ||
+                      sculpt_stitching == LL_SCULPT_TYPE_CYLINDER;
+            mJoinsT = sculpt_stitching == LL_SCULPT_TYPE_TORUS;
         }
     }
 
-    ll_aligned_free_16(tan1);
+    for (S32 v = 0; v < mNumVertices; ++v)
+    {
+        norm[v].clear();
+    }
+
+    for (t = 0; t < mNumT - 1; ++t)
+    {
+        const S32 row = mNumS * t;
+        LLVector4a left;
+        left.setSub(pos[row + mNumS], pos[row]);
+        drop_rounding(left);
+        for (s = 0; s < mNumS - 1; ++s)
+        {
+            const S32 bl = row + s;
+            const S32 tl = bl + mNumS;
+            LLVector4a bottom, right, top, diagonal;
+            bottom.setSub(pos[bl + 1], pos[bl]);
+            right.setSub(pos[tl + 1], pos[bl + 1]);
+            top.setSub(pos[tl + 1], pos[tl]);
+            diagonal.setSub(pos[tl + 1], pos[bl]);
+            drop_rounding(bottom);
+            drop_rounding(right);
+            drop_rounding(top);
+            add_quad_to_normals(norm, bl, bl + 1, tl, tl + 1, bottom, right, top, left, diagonal);
+            left = right;
+        }
+    }
+
+    if (sculpt_stitching == LL_SCULPT_TYPE_SPHERE)
+    {
+        // average normals for north pole
+
+        LLVector4a average;
+        average.clear();
+
+        for (S32 i = 0; i < mNumS; i++)
+        {
+            average.add(norm[i]);
+        }
+
+        // set average
+        for (S32 i = 0; i < mNumS; i++)
+        {
+            norm[i] = average;
+        }
+
+        // average normals for south pole
+
+        average.clear();
+
+        for (S32 i = 0; i < mNumS; i++)
+        {
+            average.add(norm[i + mNumS * (mNumT - 1)]);
+        }
+
+        // set average
+        for (S32 i = 0; i < mNumS; i++)
+        {
+            norm[i + mNumS * (mNumT - 1)] = average;
+        }
+    }
+
+    if (mJoinsS)
+    {
+        for (S32 i = 0; i < mNumT; i++)
+        {
+            LLVector4a n;
+            n.setAdd(norm[mNumS*i], norm[mNumS*i+mNumS-1]);
+            norm[mNumS * i] = n;
+            norm[mNumS * i+mNumS-1] = n;
+        }
+    }
+
+    if (mJoinsT)
+    {
+        for (S32 i = 0; i < mNumS; i++)
+        {
+            LLVector4a n;
+            n.setAdd(norm[i], norm[mNumS*(mNumT-1)+i]);
+            norm[i] = n;
+            norm[mNumS*(mNumT-1)+i] = n;
+        }
+    }
+
+    normalize_grid_normals(norm, mNumS, mNumT);
+
+    return true;
 }
 
 

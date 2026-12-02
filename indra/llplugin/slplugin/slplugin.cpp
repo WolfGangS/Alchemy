@@ -33,6 +33,7 @@
 
 #include "llpluginprocesschild.h"
 #include "llpluginmessage.h"
+#include "llplugininstance.h"
 #include "llerrorcontrol.h"
 #include "llapr.h"
 #include "llstring.h"
@@ -40,6 +41,29 @@
 #include <iostream>
 #include <fstream>
 using namespace std;
+
+// Returns the statically-linked plugin init entry point for this host. Each
+// per-plugin host executable links exactly one definition: slplugin_static.cpp
+// for a plain plugin, or slplugin_cef.cpp for the CEF host - both return
+// &LLPluginInitEntryPoint (there is no dlopen path any more).
+LLPluginInstance::pluginInitFunction ll_get_static_plugin_init();
+
+// The host driver: register the statically-linked plugin, then pump the
+// plugin<->parent message loop until the plugin is done. Factored out of the
+// platform entry points so the CEF bootstrap host (slplugin_cef_bootstrap.cpp)
+// can reuse it after setting up the sandbox. Defined below.
+int slplugin_run(U32 port);
+
+// Host-provided entry the platform main() hands control to. Serves connection
+// `port`; if `daemon_rendezvous` is non-empty the host runs as the shared
+// multi-tab CEF daemon (publishing its control port to that path), otherwise it
+// serves the single connection. The plain hosts' definition (slplugin_static.cpp)
+// just calls slplugin_run(); the CEF host's (slplugin_cef.cpp) adds the
+// persistent-runtime / daemon behaviour, keeping dullahan out of the other
+// hosts. The Windows CEF DLL uses its own bootstrap entry
+// (slplugin_cef_bootstrap.cpp) instead of this. Mirrors the per-host
+// ll_get_static_plugin_init() hook above.
+int ll_run_slplugin_host(U32 port, const std::string& daemon_rendezvous);
 
 
 #if LL_DARWIN
@@ -88,22 +112,6 @@ LONG WINAPI myWin32ExceptionHandler( struct _EXCEPTION_POINTERS* exception_infop
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-// Taken from : http://blog.kalmbach-software.de/2013/05/23/improvedpreventsetunhandledexceptionfilter/
-// The MSVC 2005 and above CRT forces the call of the default-debugger (normally Dr.Watson)
-// even with the other exception handling code. This (terrifying) piece of code
-// patches things so that doesn't happen.
-LPTOP_LEVEL_EXCEPTION_FILTER WINAPI MyDummySetUnhandledExceptionFilter(
-    LPTOP_LEVEL_EXCEPTION_FILTER lpTopLevelExceptionFilter )
-{
-    return NULL;
-}
-
-BOOL PreventSetUnhandledExceptionFilter()
-{
-    // remove the scary stuff that also isn't supported on 64 bit Windows
-    return TRUE;
-}
-
 ////////////////////////////////////////////////////////////////////////////////
 //  Hook our exception handler and replace the system one
 void initExceptionHandler()
@@ -112,7 +120,6 @@ void initExceptionHandler()
 
     // save old exception handler in case we need to restore it at the end
     prev_filter = SetUnhandledExceptionFilter( myWin32ExceptionHandler );
-    PreventSetUnhandledExceptionFilter();
 }
 
 bool checkExceptionHandler()
@@ -121,18 +128,16 @@ bool checkExceptionHandler()
     LPTOP_LEVEL_EXCEPTION_FILTER prev_filter;
     prev_filter = SetUnhandledExceptionFilter(myWin32ExceptionHandler);
 
-    PreventSetUnhandledExceptionFilter();
-
     if (prev_filter != myWin32ExceptionHandler)
     {
         LL_WARNS("AppInit") << "Our exception handler (" << (void *)myWin32ExceptionHandler << ") replaced with " << prev_filter << "!" << LL_ENDL;
         ok = false;
     }
 
-    if (prev_filter == NULL)
+    if (prev_filter == nullptr)
     {
-        ok = FALSE;
-        if (NULL == myWin32ExceptionHandler)
+        ok = false;
+        if (nullptr == myWin32ExceptionHandler)
         {
             LL_WARNS("AppInit") << "Exception handler uninitialized." << LL_ENDL;
         }
@@ -166,10 +171,15 @@ int main(int argc, char **argv)
 //      LLError::logToFile("slplugin.log");
     }
 
+    // Non-empty only for a CEF daemon launch (parsed from argv below); empty for
+    // the generic host and on Windows (where the bootstrap entry handles daemon
+    // mode instead).
+    std::string daemon_rendezvous;
+
 #if LL_WINDOWS
     if( strlen( lpCmdLine ) == 0 )
     {
-        LL_ERRS("slplugin") << "usage: " << "ALPlugin" << " launcher_port" << LL_ENDL;
+        LL_ERRS("slplugin") << "usage: " << "SLPlugin" << " launcher_port" << LL_ENDL;
     };
 
     U32 port = 0;
@@ -194,6 +204,18 @@ int main(int argc, char **argv)
         LL_ERRS("slplugin") << "port number must be numeric" << LL_ENDL;
     }
 
+    // Optional "--daemon <rendezvous-path>" tells a CEF host to run as the shared
+    // multi-tab daemon (on Windows this is handled by the bootstrap entry). The
+    // rendezvous path is taken as a single argument.
+    for (int i = 2; i + 1 < argc; ++i)
+    {
+        if (std::string(argv[i]) == "--daemon")
+        {
+            daemon_rendezvous = argv[i + 1];
+            break;
+        }
+    }
+
     // Catch signals that most kinds of crashes will generate, and exit cleanly so the system crash dialog isn't shown.
     signal(SIGILL, &crash_handler);     // illegal instruction
     signal(SIGFPE, &crash_handler);     // floating-point exception
@@ -203,14 +225,37 @@ int main(int argc, char **argv)
 #endif
 # if LL_DARWIN
     signal(SIGEMT, &crash_handler);     // emulate instruction executed
+#endif //LL_DARWIN
 
+    // Hand off to the per-host entry (generic: single connection; CEF: persistent
+    // runtime, and the shared daemon when a rendezvous path was supplied).
+    int rc = ll_run_slplugin_host(port, daemon_rendezvous);
+
+    ll_cleanup_apr();
+
+    return rc;
+}
+
+int slplugin_run(U32 port)
+{
+#if LL_DARWIN
     LLCocoaPlugin cocoa_interface;
     cocoa_interface.setupCocoa();
+    cocoa_interface.createAutoReleasePool();
 #endif //LL_DARWIN
+
+    // If this is a dedicated single-plugin host (e.g. SLPluginCEF), register the
+    // statically-linked plugin entry point so LLPluginInstance::load() calls it
+    // directly instead of dlopen()ing a plugin library.
+    LLPluginInstance::setStaticInitFunction(ll_get_static_plugin_init());
 
     LLPluginProcessChild *plugin = new LLPluginProcessChild();
 
     plugin->init(port);
+
+#if LL_DARWIN
+    cocoa_interface.deleteAutoReleasePool();
+#endif
 
     LLTimer timer;
     timer.start();
@@ -227,6 +272,9 @@ int main(int argc, char **argv)
 #endif
     while(!plugin->isDone())
     {
+#if LL_DARWIN
+        cocoa_interface.createAutoReleasePool();
+#endif
         timer.reset();
         plugin->idle();
 #if LL_DARWIN
@@ -265,11 +313,12 @@ int main(int argc, char **argv)
     // exception handler such as QuickTime.
     //checkExceptionHandler();
 #endif
+
+#if LL_DARWIN
+        cocoa_interface.deleteAutoReleasePool();
+#endif
     }
     delete plugin;
-
-    ll_cleanup_apr();
-
 
     return 0;
 }

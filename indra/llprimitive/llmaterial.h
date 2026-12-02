@@ -33,7 +33,7 @@
 #include "llpointer.h"
 #include "llrefcount.h"
 
-class LLMaterial final : public LLRefCount
+class LLMaterial : public LLRefCount
 {
 public:
 
@@ -105,7 +105,7 @@ public:
     F32         getSpecularRotation() const;
     void        setSpecularRotation(F32 rot);
 
-    const LLColor4U& getSpecularLightColor() const;
+    const LLColor4U getSpecularLightColor() const;
     void        setSpecularLightColor(const LLColor4U& color);
     U8          getSpecularLightExponent() const;
     void        setSpecularLightExponent(U8 exponent);
@@ -122,8 +122,19 @@ public:
     bool        operator == (const LLMaterial& rhs) const;
     bool        operator != (const LLMaterial& rhs) const;
 
-    U32         getShaderMask(U32 alpha_mode, BOOL is_alpha);
-    LLUUID      getHash() const;
+    U32         getShaderMask(U32 alpha_mode, bool is_alpha);
+
+    // Fast path inlined here so the cache hit reduces to a load + branch
+    // + 16-byte struct return. The recompute is called per-face in
+    // llvovolume's draw-pool rebuild, so the cache is the hot path.
+    LLUUID getHash() const
+    {
+        if (mHashDirty)
+        {
+            recomputeHash();
+        }
+        return mHashCache;
+    }
 
 protected:
     LLUUID      mNormalID;
@@ -145,6 +156,12 @@ protected:
     U8          mEnvironmentIntensity;
     U8          mDiffuseAlphaMode;
     U8          mAlphaMaskCutoff;
+
+private:
+    void recomputeHash() const;
+
+    mutable LLUUID mHashCache;
+    mutable bool   mHashDirty = true;
 };
 
 typedef LLPointer<LLMaterial> LLMaterialPtr;

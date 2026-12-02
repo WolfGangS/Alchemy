@@ -147,7 +147,7 @@ public:
     void setMaxCameraDistantFromSubject ( F32 m ); // this should be determined by llAgent
     bool isZoomedToMinimumDistance();
     LLVector3   getUpVector();
-    void zoom( S32 );
+    void zoom( F32 );
 
     // overrides for setters and getters
     virtual void setPitch( F32 );
@@ -188,12 +188,12 @@ protected:
     //------------------------------------------
 protected:
         void    calculatePitchSineAndCosine();
-        BOOL    updateBehindnessConstraint(LLVector3 focus, LLVector3& cam_position);
+        bool    updateBehindnessConstraint(LLVector3 focus, LLVector3& cam_position);
 
 };// end of FollowCam class
 
 
-class LLFollowCamMgr final : public LLSingleton<LLFollowCamMgr>
+class LLFollowCamMgr : public LLSingleton<LLFollowCamMgr>
 {
     LLSINGLETON(LLFollowCamMgr);
     ~LLFollowCamMgr();
@@ -217,6 +217,7 @@ public:
     LLFollowCamParams* getActiveFollowCamParams();
     LLFollowCamParams* getParamsForID(const LLUUID& source);
     void removeFollowCamParams(const LLUUID& source);
+    void clearActiveFollowCamParams();
     bool isScriptedCameraSource(const LLUUID& source);
     void dump();
 

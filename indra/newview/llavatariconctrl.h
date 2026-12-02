@@ -34,7 +34,7 @@
 
 class LLAvatarName;
 
-class LLAvatarIconIDCache final : public LLSingleton<LLAvatarIconIDCache>
+class LLAvatarIconIDCache: public LLSingleton<LLAvatarIconIDCache>
 {
     LLSINGLETON(LLAvatarIconIDCache);
 
@@ -58,7 +58,7 @@ protected:
 
 
     std::string mFilename;
-    boost::unordered_flat_map<LLUUID,LLAvatarIconIDCacheItem> mCache;//we cache only LLUID and time
+    std::map<LLUUID,LLAvatarIconIDCacheItem> mCache;//we cache only LLUID and time
 };
 
 inline
@@ -91,6 +91,8 @@ class LLAvatarIconCtrl
 : public LLIconCtrl, public LLAvatarPropertiesObserver
 {
 public:
+    AL_VIEW_TYPE(LLAvatarIconCtrl, LLIconCtrl);
+
     struct Params : public LLInitParam::Block<Params, LLIconCtrl::Params>
     {
         Optional<LLUUID>        avatar_id;
@@ -112,13 +114,13 @@ public:
     virtual ~LLAvatarIconCtrl();
 
 // [SL:KB] - Checked: 2010-11-01 (RLVa-1.2.2a) | Added: RLVa-1.2.2a
-    /*virtual*/ BOOL handleToolTip(S32 x, S32 y, MASK mask);
+    /*virtual*/ bool handleToolTip(S32 x, S32 y, MASK mask) override;
 // [/SL:KB]
 
-    virtual void setValue(const LLSD& value);
+    virtual void setValue(const LLSD& value) override;
 
     // LLAvatarPropertiesProcessor observer trigger
-    virtual void processProperties(void* data, EAvatarProcessorType type);
+    virtual void processProperties(void* data, EAvatarProcessorType type) override;
 
     const LLUUID&       getAvatarId() const { return mAvatarId; }
     const std::string&  getFullName() const { return mFullName; }

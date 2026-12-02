@@ -42,9 +42,11 @@ class LLLineEditor;
 // its parent.
 //~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-class LLProfileDropTarget : public LLView
+class LLProfileDropTarget final : public LLView
 {
 public:
+    AL_VIEW_TYPE(LLProfileDropTarget, LLView);
+
     struct Params : public LLInitParam::Block<Params, LLView::Params>
     {
         Optional<LLUUID> agent_id;
@@ -59,15 +61,13 @@ public:
     LLProfileDropTarget(const Params&);
     ~LLProfileDropTarget() {}
 
-    void doDrop(EDragAndDropType cargo_type, void* cargo_data);
-
     //
     // LLView functionality
-    virtual BOOL handleDragAndDrop(S32 x, S32 y, MASK mask, BOOL drop,
+    virtual bool handleDragAndDrop(S32 x, S32 y, MASK mask, bool drop,
                                    EDragAndDropType cargo_type,
                                    void* cargo_data,
                                    EAcceptance* accept,
-                                   std::string& tooltip_msg);
+                                   std::string& tooltip_msg) override;
 
     void setAgentID(const LLUUID &agent_id)     { mAgentID = agent_id; }
 
@@ -83,6 +83,7 @@ class LLPanelProfileTab
     : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelProfileTab, LLPanel);
 
     /**
      * Sets avatar ID, sets panel as observer of avatar related info replies from server.
@@ -97,7 +98,7 @@ public:
     /**
      * Sends update data request to server.
      */
-    virtual void updateData(){};
+    virtual void updateData() {};
 
     /**
      * Clears panel data if viewing avatar info for first time and sends update data request.
@@ -157,6 +158,8 @@ class LLPanelProfilePropertiesProcessorTab
     , public LLAvatarPropertiesObserver
 {
 public:
+    AL_VIEW_TYPE(LLPanelProfilePropertiesProcessorTab, LLPanelProfileTab);
+
     LLPanelProfilePropertiesProcessorTab();
     ~LLPanelProfilePropertiesProcessorTab();
 

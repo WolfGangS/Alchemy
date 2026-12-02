@@ -45,11 +45,13 @@ class LLSearchComboBox;
  * *TODO: move to llui?
  */
 
-class LLPullButton: public LLButton
+class LLPullButton final: public LLButton
 {
     LOG_CLASS(LLPullButton);
 
 public:
+    AL_VIEW_TYPE(LLPullButton, LLButton);
+
     struct Params: public LLInitParam::Block<Params, LLButton::Params>
     {
         Optional<std::string> direction; // left, right, down, up
@@ -60,11 +62,11 @@ public:
         }
     };
 
-    /*virtual*/ BOOL handleMouseDown(S32 x, S32 y, MASK mask);
+    /*virtual*/ bool handleMouseDown(S32 x, S32 y, MASK mask) override;
 
-    /*virtual*/ BOOL handleMouseUp(S32 x, S32 y, MASK mask);
+    /*virtual*/ bool handleMouseUp(S32 x, S32 y, MASK mask) override;
 
-    /*virtual*/ void onMouseLeave(S32 x, S32 y, MASK mask);
+    /*virtual*/ void onMouseLeave(S32 x, S32 y, MASK mask) override;
 
     boost::signals2::connection setClickDraggingCallback(const commit_signal_t::slot_type& cb);
 
@@ -91,11 +93,12 @@ class LLNavigationBar final
     friend class LLDestroyClass<LLNavigationBar>;
 
 public:
+    AL_VIEW_TYPE(LLNavigationBar, LLPanel);
 
     /*virtual*/ void    draw() override;
-    /*virtual*/ BOOL handleRightMouseDown(S32 x, S32 y, MASK mask) override;
-    /*virtual*/ BOOL    postBuild() override;
-    /*virtual*/ void    setVisible(BOOL visible) override;
+    /*virtual*/ bool handleRightMouseDown(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ bool    postBuild() override;
+    /*virtual*/ void    setVisible(bool visible) override;
 
     void handleLoginComplete();
     void clearHistoryCache();
@@ -109,6 +112,9 @@ public:
     void refreshLocationCtrl();
 // [/RLVa:KB]
 private:
+    // the distance between navigation panel and favorites panel in pixels
+    const static S32 FAVBAR_TOP_PADDING = 10;
+
     void rebuildTeleportHistoryMenu();
     void showTeleportHistoryMenu(LLUICtrl* btn_ctrl);
     void invokeSearch(std::string search_text);
@@ -138,7 +144,7 @@ private:
     {
         if (LLNavigationBar::instanceExists())
         {
-            LLNavigationBar::getInstance()->setEnabled(FALSE);
+            LLNavigationBar::getInstance()->setEnabled(false);
         }
     }
 

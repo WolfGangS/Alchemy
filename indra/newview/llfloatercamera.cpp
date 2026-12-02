@@ -65,18 +65,20 @@ bool LLFloaterCamera::sFreeCamera = false;
 bool LLFloaterCamera::sAppearanceEditing = false;
 
 // Zoom the camera in and out
-class LLPanelCameraZoom
+class LLPanelCameraZoom final
 :   public LLPanel
 {
     LOG_CLASS(LLPanelCameraZoom);
 
 public:
+    AL_VIEW_TYPE(LLPanelCameraZoom, LLPanel);
+
     struct Params : public LLInitParam::Block<Params, LLPanel::Params> {};
 
     LLPanelCameraZoom() { onCreate(); }
 
-    /* virtual */ BOOL  postBuild();
-    /* virtual */ void  draw();
+    /* virtual */ bool  postBuild() override;
+    /* virtual */ void  draw() override;
 
 protected:
     LLPanelCameraZoom(const Params& p) { onCreate(); }
@@ -145,13 +147,13 @@ void set_view_visible(LLView* parent, const std::string& name, bool visible)
     parent->getChildView(name)->setVisible(visible);
 }
 
-BOOL LLPanelCameraItem::postBuild()
+bool LLPanelCameraItem::postBuild()
 {
     setMouseEnterCallback(boost::bind(set_view_visible, this, "hovered_icon", true));
     setMouseLeaveCallback(boost::bind(set_view_visible, this, "hovered_icon", false));
     setMouseDownCallback(boost::bind(&LLPanelCameraItem::onAnyMouseClick, this));
     setRightMouseDownCallback(boost::bind(&LLPanelCameraItem::onAnyMouseClick, this));
-    return TRUE;
+    return true;
 }
 
 void LLPanelCameraItem::onAnyMouseClick()
@@ -185,7 +187,7 @@ void LLPanelCameraZoom::onCreate()
     mCommitCallbackRegistrar.add("Camera.roll_right", boost::bind(&LLPanelCameraZoom::onRollRightHeldDown, this));
 }
 
-BOOL LLPanelCameraZoom::postBuild()
+bool LLPanelCameraZoom::postBuild()
 {
     mPlusBtn  = getChild<LLButton>("zoom_plus_btn");
     mMinusBtn = getChild<LLButton>("zoom_minus_btn");
@@ -271,9 +273,10 @@ void activate_camera_tool()
     LLToolMgr::getInstance()->setTransientTool(LLToolCamera::getInstance());
 };
 
-class LLCameraInfoPanel : public LLPanel
+class LLCameraInfoPanel final : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLCameraInfoPanel, LLPanel);
     typedef std::function<LLVector3()> get_vector_t;
 
     LLCameraInfoPanel(
@@ -451,7 +454,7 @@ void LLFloaterCamera::onOpen(const LLSD& key)
         updateState();
     else
         toPrevMode();
-    mClosed = FALSE;
+    mClosed = false;
 
     populatePresetCombo();
 
@@ -474,25 +477,25 @@ void LLFloaterCamera::onClose(bool app_quitting)
         mPrevMode = CAMERA_CTRL_MODE_PAN;
 
     switchMode(CAMERA_CTRL_MODE_PAN);
-    mClosed = TRUE;
+    mClosed = true;
 
-    gAgent.setMovementLocked(FALSE);
+    gAgent.setMovementLocked(false);
 }
 
 LLFloaterCamera::LLFloaterCamera(const LLSD& val)
 :   LLFloater(val),
-    mClosed(FALSE),
+    mClosed(false),
     mCurrMode(CAMERA_CTRL_MODE_PAN),
     mPrevMode(CAMERA_CTRL_MODE_PAN)
 {
     LLHints::getInstance()->registerHintTarget("view_popup", getHandle());
     mCommitCallbackRegistrar.add("CameraPresets.ChangeView", boost::bind(&LLFloaterCamera::onClickCameraItem, _2));
     mCommitCallbackRegistrar.add("CameraPresets.Save", boost::bind(&LLFloaterCamera::onSavePreset));
-    mCommitCallbackRegistrar.add("CameraPresets.ShowPresetsList", boost::bind(&LLFloaterReg::showInstance, "camera_presets", LLSD(), FALSE));
+    mCommitCallbackRegistrar.add("CameraPresets.ShowPresetsList", boost::bind(&LLFloaterReg::showInstance, "camera_presets", LLSD(), false));
 }
 
 // virtual
-BOOL LLFloaterCamera::postBuild()
+bool LLFloaterCamera::postBuild()
 {
     updateTransparency(TT_ACTIVE); // force using active floater transparency (STORM-730)
 
@@ -507,7 +510,7 @@ BOOL LLFloaterCamera::postBuild()
 
 //  mPreciseCtrls->setShowCursorHand(false);
 //  mPreciseCtrls->setSoundFlags(LLView::MOUSE_UP);
-//  mPreciseCtrls->setClickedCallback(boost::bind(&LLFloaterReg::showInstance, "prefs_view_advanced", LLSD(), FALSE));
+//  mPreciseCtrls->setClickedCallback(boost::bind(&LLFloaterReg::showInstance, "prefs_view_advanced", LLSD(), false));
 
     mPresetCombo->setCommitCallback(boost::bind(&LLFloaterCamera::onCustomPresetSelected, this));
     LLPresetsManager::getInstance()->setPresetListChangeCameraCallback(boost::bind(&LLFloaterCamera::populatePresetCombo, this));
@@ -543,7 +546,7 @@ void LLFloaterCamera::fillFlatlistFromPanel (LLFlatListView* list, LLPanel* pane
     for ( ; iter != end; ++iter)
     {
         LLView* view = *iter;
-        LLPanel* item = dynamic_cast<LLPanel*>(view);
+        LLPanel* item = view->as<LLPanel>();
         if (panel)
             list->addItem(item);
     }
@@ -614,7 +617,7 @@ void LLFloaterCamera::switchMode(ECameraControlMode mode)
 
     default:
         //normally we won't occur here
-        llassert_always(FALSE);
+        llassert_always(false);
     }
 }
 
@@ -714,7 +717,7 @@ void LLFloaterCamera::switchToPreset(const std::string& name)
 
     if (isAgentAvatarValid() && gAgentAvatarp->getParent())
     {
-        LLQuaternion sit_rot(gSavedSettings.getQuaternion("AvatarSitRotation"));
+        LLQuaternion sit_rot(gSavedSettings.getLLSD("AvatarSitRotation"));
         if (sit_rot != LLQuaternion())
         {
             gAgent.rotate(~gAgent.getFrameAgent().getQuaternion());
@@ -776,15 +779,15 @@ void LLFloaterCamera::onCustomPresetSelected()
 
 void LLFloaterCamera::toggleCollapse()
 {
-    BOOL setting = !gSavedSettings.getBOOL("AlchemyCameraExpanded");
-    gSavedSettings.setBOOL("AlchemyCameraExpanded", setting);
+    bool setting = !gSavedSettings.getBOOL("AlchemyCameraFloaterExpanded");
+    gSavedSettings.setBOOL("AlchemyCameraFloaterExpanded", setting);
     collapse();
 }
 
 void LLFloaterCamera::collapse()
 {
-    BOOL collapse = gSavedSettings.getBOOL("AlchemyCameraExpanded");
+    bool collapse = gSavedSettings.getBOOL("AlchemyCameraFloaterExpanded");
     mBtnCollapse->setImageOverlay(collapse ? "Conv_toolbar_collapse" : "Conv_toolbar_expand");
     getChild<LLPanel>("buttons_panel")->setVisible(collapse);
-    reshape(collapse ? 370 : 210, getRect().getHeight(), FALSE);
+    reshape(collapse ? 370 : 210, getRect().getHeight(), false);
 }

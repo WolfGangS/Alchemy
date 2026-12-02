@@ -28,13 +28,12 @@
 
 #include "lldrawpoolterrain.h"
 
-#include "llfasttimer.h"
+#include "alhexlattice.h"
+#include "alterrainsurfacemaps.h"
 
-#include "llagent.h"
 #include "llviewercontrol.h"
 #include "lldrawable.h"
 #include "llface.h"
-#include "llsky.h"
 #include "llsurface.h"
 #include "llsurfacepatch.h"
 #include "llviewerregion.h"
@@ -50,13 +49,56 @@
 #include "llrender.h"
 #include "llenvironment.h"
 #include "llsettingsvo.h"
+#include "llappviewer.h"
+
+extern bool gCubeSnapshot;
 
 const F32 DETAIL_SCALE = 1.f/16.f;
 int DebugDetailMap = 0;
 
+// Tessellation level = edge length * density / distance: at the default 64 a
+// 16 m patch edge reaches the 64-level cap inside 16 m and one segment at
+// 1024 m. The triangle count grows with the square of the density, so the
+// setting is held to a range where the low end still tessellates the near
+// field and the high end still finishes the frame.
+constexpr F32 TESS_DENSITY_MIN = 8.f;
+constexpr F32 TESS_DENSITY_MAX = 256.f;
+
+// How far the main camera moves before a spot light's kept shadow map takes the terrain's levels from it again. A map
+// drawn for a camera in the same metre keeps the levels it was drawn with, which are off from the receiver's by no more
+// than a metre's move changes them.
+constexpr F32 SPOT_SHADOW_CAMERA_STEP = 1.f;
+
+namespace
+{
+    // How the terrain programs tessellate, as bindSurface hands it to them: the density the distance's levels come
+    // from, 0 where the programs were built to pin the levels to the grid's, and the texels or pixels of a shadow map's
+    // or capture's raster a segment may span, 0 for no cap.
+    struct TessLevels
+    {
+        F32 mDensity;
+        F32 mSegment;
+    };
+
+    TessLevels tess_levels()
+    {
+        // Pinned (density 0, which terrainTC reads as the grid's level) exactly when the programs were built with the
+        // spacing that cuts the grid's level into its segments (TERRAIN_TESS_PINNED), from the same latched input, and
+        // above 0 otherwise whatever a debug RenderTerrainLODFactor says.
+        static LLCachedControl<F32> tess_density(gSavedSettings, "AlchemyRenderTerrainTessDensity", 48.f);
+        static LLCachedControl<F32> raster_segment(gSavedSettings, "AlchemyRenderTerrainTessRasterSegment", 8.f);
+        const F32 density = gPipeline.shaderInputs().mLocal.mTerrainTessPinned
+            ? 0.f
+            : llmax(llclamp((F32)tess_density, TESS_DENSITY_MIN, TESS_DENSITY_MAX) * LLDrawPoolTerrain::sLODFactor,
+                    F_APPROXIMATELY_ZERO);
+        return { density, (F32)raster_segment };
+    }
+}
+
 S32 LLDrawPoolTerrain::sPBRDetailMode = 0;
 F32 LLDrawPoolTerrain::sDetailScale = DETAIL_SCALE;
 F32 LLDrawPoolTerrain::sPBRDetailScale = DETAIL_SCALE;
+F32 LLDrawPoolTerrain::sLODFactor = 1.f;
 static LLGLSLShader* sShader = NULL;
 
 LLDrawPoolTerrain::LLDrawPoolTerrain(LLViewerTexture *texturep) :
@@ -66,20 +108,18 @@ LLDrawPoolTerrain::LLDrawPoolTerrain(LLViewerTexture *texturep) :
     // Hack!
     sDetailScale = 1.f/gSavedSettings.getF32("RenderTerrainScale");
     sPBRDetailScale = 1.f/gSavedSettings.getF32("RenderTerrainPBRScale");
-    sPBRDetailMode = gSavedSettings.getS32("RenderTerrainPBRDetail");
+    sPBRDetailMode = gPipeline.shaderInputs().mGlobal.mTerrainPBRDetail;
     mAlphaRampImagep = LLViewerTextureManager::getFetchedTexture(IMG_ALPHA_GRAD);
 
-    //gGL.getTexUnit(0)->bind(mAlphaRampImagep.get());
-    mAlphaRampImagep->setAddressMode(LLTexUnit::TAM_CLAMP);
+    //gGL.getTextureSlot(0)->bind(mAlphaRampImagep.get());
 
     m2DAlphaRampImagep = LLViewerTextureManager::getFetchedTexture(IMG_ALPHA_GRAD_2D);
 
-    //gGL.getTexUnit(0)->bind(m2DAlphaRampImagep.get());
-    m2DAlphaRampImagep->setAddressMode(LLTexUnit::TAM_CLAMP);
+    //gGL.getTextureSlot(0)->bind(m2DAlphaRampImagep.get());
 
     mTexturep->setBoostLevel(LLGLTexture::BOOST_TERRAIN);
 
-    //gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    //gGL.getTextureSlot(0)->unbind();
 }
 
 LLDrawPoolTerrain::~LLDrawPoolTerrain()
@@ -89,23 +129,13 @@ LLDrawPoolTerrain::~LLDrawPoolTerrain()
 
 U32 LLDrawPoolTerrain::getVertexDataMask()
 {
-    if (LLPipeline::sShadowRender)
-    {
-        return LLVertexBuffer::MAP_VERTEX;
-    }
-    else if (LLGLSLShader::sCurBoundShaderPtr)
-    {
-        return VERTEX_DATA_MASK & ~(LLVertexBuffer::MAP_TEXCOORD2 | LLVertexBuffer::MAP_TEXCOORD3);
-    }
-    else
-    {
-        return VERTEX_DATA_MASK;
-    }
+    return VERTEX_DATA_MASK;
 }
 
 void LLDrawPoolTerrain::prerender()
 {
-    sPBRDetailMode = gSavedSettings.getS32("RenderTerrainPBRDetail");
+    // The detail the terrain programs were built for, so the maps bound match the samplers they declare.
+    sPBRDetailMode = gPipeline.shaderInputs().mGlobal.mTerrainPBRDetail;
 }
 
 void LLDrawPoolTerrain::boostTerrainDetailTextures()
@@ -116,22 +146,105 @@ void LLDrawPoolTerrain::boostTerrainDetailTextures()
     compp->boost();
 }
 
+void LLDrawPoolTerrain::bindSurface(LLGLSLShader* shader)
+{
+    // Each terrain pool draws one region; its faces all know which.
+    LLViewerRegion *regionp = mDrawFace[0]->getDrawable()->getVObj()->getRegion();
+    LLSurface& land = regionp->getLand();
+    ALTerrainSurfaceMaps& maps = land.getSurfaceMaps();
+    maps.ensureUploaded();
+    maps.bind(shader->enableTexture(LLShaderMgr::TERRAIN_HEIGHT_MAP),
+              shader->enableTexture(LLShaderMgr::TERRAIN_COMPOSITION_MAP));
+
+    // Levels come from the distance to this camera in every pass, so where
+    // nothing else holds them the shadow pass places the same vertices the lit
+    // pass does. During a cube snapshot the singleton is the probe; that
+    // tessellates around the probe, which is what a probe wants.
+    const LLVector3& camera_origin = LLViewerCamera::getInstance()->getOrigin();
+    const LLVector3 origin = camera_origin - regionp->getOriginAgent();
+    shader->uniform3fv(LLShaderMgr::TERRAIN_TESS_ORIGIN, 1, origin.mV);
+    const TessLevels levels = tess_levels();
+    const F32        density = levels.mDensity;
+    shader->uniform1f(LLShaderMgr::TERRAIN_TESS_DENSITY, density);
+
+    // A shadow map or a capture also holds each edge to the segments its own raster resolves (terrainTC.glsl), from
+    // the pass's projection and view, taken from the origin, and half its target's size over the texels or pixels a
+    // segment spans. The main view's levels are the distance's alone, and so are pinned ones, and so are those of the
+    // main view's nearest sun cascade: the terrain it casts lies under the camera, where a caster that strays from the
+    // lit surface shows most, and only a small shadow map would give the cap anything to cut there. A capture's nearest
+    // cascade keeps the cap, or it would tessellate around the probe finer than the capture itself.
+    const F32 segment = levels.mSegment;
+    const bool near_cascade = !gCubeSnapshot && LLViewerCamera::sCurCameraID == LLViewerCamera::CAMERA_SUN_SHADOW0;
+    if ((LLPipeline::sShadowRender || gCubeSnapshot) && !near_cascade && segment > 0.f && density > 0.f)
+    {
+        const LLCamera& pass = LLViewerCamera::getCurrent();
+        LLMatrix4a clip;
+        clip.setMul(pass.getModelview(), pass.getProjection());
+        LLVector4a clip_origin;
+        clip.transform4(LLVector4a(camera_origin.mV[VX], camera_origin.mV[VY], camera_origin.mV[VZ], 1.f), clip_origin);
+        shader->uniformMatrix4fv(LLShaderMgr::TERRAIN_TESS_CLIP, 1, GL_FALSE, clip.getF32ptr());
+        shader->uniform4fv(LLShaderMgr::TERRAIN_TESS_CLIP_ORIGIN, 1, clip_origin.getF32ptr());
+        shader->uniform2f(LLShaderMgr::TERRAIN_TESS_RASTER, 0.5f * (F32)LLRenderTarget::sCurResX / segment,
+                          0.5f * (F32)LLRenderTarget::sCurResY / segment);
+    }
+    else
+    {
+        shader->uniform2f(LLShaderMgr::TERRAIN_TESS_RASTER, 0.f, 0.f);
+    }
+    shader->uniform1f(LLShaderMgr::TERRAIN_GRID_SCALE, land.getMetersPerGrid());
+    shader->uniform1i(LLShaderMgr::TERRAIN_SMOOTHING, LLSurface::isSmoothing() ? 1 : 0);
+    shader->uniform1f(LLShaderMgr::REGION_SCALE, regionp->getWidth());
+
+    // The sharpness of the triplanar weights the detail of either lit program blends through (pbrterrainUtilF.glsl);
+    // the shadow program has none.
+    static LLCachedControl<F32> triplanar_blend(gSavedSettings, "RenderTerrainPBRTriplanarBlendFactor", 8.f);
+    shader->uniform1f(LLShaderMgr::TERRAIN_TRIPLANAR_BLEND, triplanar_blend);
+}
+
+void LLDrawPoolTerrain::unbindSurface(LLGLSLShader* shader)
+{
+    shader->disableTexture(LLShaderMgr::TERRAIN_HEIGHT_MAP);
+    shader->disableTexture(LLShaderMgr::TERRAIN_COMPOSITION_MAP);
+    shader->disableTexture(LLShaderMgr::TERRAIN_PARCEL_OVERLAY);
+}
+
+void LLDrawPoolTerrain::bindParcelOverlay(LLGLSLShader* shader)
+{
+    static const LLCachedControl<bool> show_parcel_owners(gSavedSettings, "ShowParcelOwners");
+    LLViewerTexture* overlay = nullptr;
+    if (show_parcel_owners)
+    {
+        LLViewerRegion* regionp = mDrawFace[0]->getDrawable()->getVObj()->getRegion();
+        LLViewerParcelOverlay* overlayp = regionp->getParcelOverlay();
+        overlay = overlayp ? overlayp->getTexture() : nullptr;
+    }
+    if (overlay)
+    {
+        // The parcel overlay is built TAM_CLAMP + TFO_POINT; see LLViewerParcelOverlay.
+        S32 slot = shader->enableTexture(LLShaderMgr::TERRAIN_PARCEL_OVERLAY);
+        gGL.getTextureSlot(slot)->bindSampled(overlay, ALSamplers::PointClamp);
+    }
+    shader->uniform1i(LLShaderMgr::TERRAIN_SHOW_PARCEL_OWNERS, overlay ? 1 : 0);
+}
+
 void LLDrawPoolTerrain::beginDeferredPass(S32 pass)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL; //LL_RECORD_BLOCK_TIME(FTM_RENDER_TERRAIN);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
     LLFacePool::beginRenderPass(pass);
+    gGL.setPatchVertices(LLVOSurfacePatch::PATCH_CORNERS);
 }
 
 void LLDrawPoolTerrain::endDeferredPass(S32 pass)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL; //LL_RECORD_BLOCK_TIME(FTM_RENDER_TERRAIN);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
     LLFacePool::endRenderPass(pass);
     sShader->unbind();
 }
 
 void LLDrawPoolTerrain::renderDeferred(S32 pass)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL; //LL_RECORD_BLOCK_TIME(FTM_RENDER_TERRAIN);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
+    LL_PROFILE_GPU_ZONE("terrain deferred");
     if (mDrawFace.empty())
     {
         return;
@@ -139,94 +252,172 @@ void LLDrawPoolTerrain::renderDeferred(S32 pass)
 
     boostTerrainDetailTextures();
 
-    renderFullShader();
-
-    // Special-case for land ownership feedback
-    static const LLCachedControl<bool> show_parcel_owners(gSavedSettings, "ShowParcelOwners");
-    if (show_parcel_owners)
+    // Probe and hero faces render through this pass too; only the main view counts.
+    const bool count_primitives = gPipeline.mRT == &gPipeline.mMainRT;
+    if (count_primitives)
     {
-        hilightParcelOwners();
+        gPipeline.mTerrainPrimitives.begin();
     }
-
+    renderFullShader();
+    if (count_primitives)
+    {
+        gPipeline.mTerrainPrimitives.end();
+    }
 }
 
 void LLDrawPoolTerrain::beginShadowPass(S32 pass)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL; //LL_RECORD_BLOCK_TIME(FTM_SHADOW_TERRAIN);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
     LLFacePool::beginRenderPass(pass);
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-    gDeferredShadowProgram.bind();
-
-    LLEnvironment& environment = LLEnvironment::instance();
-    gDeferredShadowProgram.uniform1i(LLShaderMgr::SUN_UP_FACTOR, environment.getIsSunUp() ? 1 : 0);
+    gGL.getTextureSlot(0)->unbind();
+    gDeferredTerrainShadowProgram.bind();
+    gGL.setPatchVertices(LLVOSurfacePatch::PATCH_CORNERS);
 }
 
 void LLDrawPoolTerrain::endShadowPass(S32 pass)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL; //LL_RECORD_BLOCK_TIME(FTM_SHADOW_TERRAIN);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
     LLFacePool::endRenderPass(pass);
-    gDeferredShadowProgram.unbind();
+    gDeferredTerrainShadowProgram.unbind();
 }
 
 void LLDrawPoolTerrain::renderShadow(S32 pass)
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL; //LL_RECORD_BLOCK_TIME(FTM_SHADOW_TERRAIN);
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_DRAWPOOL;
+    LL_PROFILE_GPU_ZONE("terrain shadow");
     if (mDrawFace.empty())
     {
         return;
     }
-    //LLGLEnable offset(GL_POLYGON_OFFSET);
-    //glCullFace(GL_FRONT);
+    bindSurface(&gDeferredTerrainShadowProgram);
     drawLoop();
-    //glCullFace(GL_BACK);
+    unbindSurface(&gDeferredTerrainShadowProgram);
 }
 
 
+// virtual
+void LLDrawPoolTerrain::addShadowCasters(ALSpotShadowCache::Casters& casters)
+{
+    if (mDrawFace.empty())
+    {
+        return;
+    }
+
+    // What bindSurface hands the shadow program: the region's heights and placement, and levels from the distance to
+    // the main camera, so the patches tessellate again as it moves a metre.
+    LLViewerRegion*  regionp = mDrawFace[0]->getDrawable()->getVObj()->getRegion();
+    LLSurface&       land    = regionp->getLand();
+    const TessLevels levels  = tess_levels();
+    const LLVector3& camera  = LLViewerCamera::getInstance()->getOrigin();
+    ALSpotShadowCache::Hash surface;
+    surface.add((U64)land.getSurfaceMaps().getVersion()).add((U64)land.hasZData());
+    surface.add(regionp->mRenderMatrix);
+    for (U32 axis = 0; axis < 3; ++axis)
+    {
+        surface.add((U64)(U32)llfloor(camera.mV[axis] / SPOT_SHADOW_CAMERA_STEP));
+    }
+    surface.add(levels.mDensity).add(levels.mSegment).add((U64)LLSurface::isSmoothing());
+    surface.add(land.getMetersPerGrid()).add(regionp->getWidth());
+    casters.add(surface);
+
+    for (LLFace* facep : mDrawFace)
+    {
+        ALSpotShadowCache::Hash draw;
+        ALSpotShadowCache::foldGeometry(draw, facep->getVertexBuffer(), facep->getGeomIndex(),
+                                        facep->getGeomIndex() + facep->getGeomCount() - 1, facep->getIndicesCount(),
+                                        facep->getIndicesStart(), 0);
+        casters.add(draw);
+    }
+}
+
 void LLDrawPoolTerrain::drawLoop()
 {
+    // A patch is drawn through the bound program's tessellation stages. A terrain program that did not build binds the
+    // stand-in, which has none, and a patch drawn through that is a GL error rather than a draw of nothing.
+    const LLGLSLShader* program = LLGLSLShader::sCurBoundShaderPtr;
+    if (!program || !program->isComplete())
+    {
+        return;
+    }
     if (!mDrawFace.empty())
     {
-        for (LLFace* facep : mDrawFace)
+        for (std::vector<LLFace*>::iterator iter = mDrawFace.begin();
+             iter != mDrawFace.end(); iter++)
         {
-
-            if (!facep || !facep->getDrawable() || !facep->getDrawable()->getRegion())
-                continue;
+            LLFace *facep = *iter;
 
             llassert(gGL.getMatrixMode() == LLRender::MM_MODELVIEW);
-            LLMatrix4a* model_matrix = &(facep->getDrawable()->getRegion()->mRenderMatrix);
-            if (model_matrix && model_matrix->isIdentity())
-            {
-                model_matrix = NULL;
-            }
-            LLRenderPass::applyModelMatrix(model_matrix);
+            LLRenderPass::applyModelMatrix(&facep->getDrawable()->getRegion()->mRenderMatrix);
 
-            facep->renderIndexed();
+            facep->renderIndexed(LLRender::PATCHES);
         }
     }
 }
 
 void LLDrawPoolTerrain::renderFullShader()
 {
-    const BOOL use_local_materials = gLocalTerrainMaterials.materialsReady(true, false);
+    const bool use_local_materials = gLocalTerrainMaterials.makeMaterialsReady(true, false);
     // Hack! Get the region that this draw pool is rendering from!
     LLViewerRegion *regionp = mDrawFace[0]->getDrawable()->getVObj()->getRegion();
     LLVLComposition *compp = regionp->getComposition();
-    const BOOL use_textures = !use_local_materials && (compp->getMaterialType() == LLTerrainMaterials::Type::TEXTURE);
+    const bool use_textures = !use_local_materials && (compp->getMaterialType() == LLTerrainMaterials::Type::TEXTURE);
 
     if (use_textures)
     {
+        // The detail samplers decode and the deferred pass's hoisted GL_FRAMEBUFFER_SRGB
+        // (renderGeomDeferred) re-encodes on store, so the four-way detail blend happens in
+        // linear space. That blend is the same argument as texture filtering -- lerping
+        // sRGB-encoded colours darkens the middle of every transition.
+
         // Use textures
-        sShader = &gDeferredTerrainProgram;
+        sShader = gDeferredTerrainProgram.selectVariant();
         sShader->bind();
+        bindSurface(sShader);
+        bindParcelOverlay(sShader);
         renderFullShaderTextures();
     }
     else
     {
         // Use materials
-        sShader = &gDeferredPBRTerrainProgram;
+        U32 paint_type = use_local_materials ? gLocalTerrainMaterials.getPaintType() : compp->getPaintType();
+        paint_type = llclamp(paint_type, 0, TERRAIN_PAINT_TYPE_COUNT - 1);
+        // Only a masked material sets a cutoff a pixel can fall below (renderFullShaderPBR), so only then is the
+        // program that can discard bound; the other keeps its depth writes ahead of shading.
+        const LLPointer<LLFetchedGLTFMaterial> (&materials)[LLVLComposition::ASSET_COUNT] =
+            use_local_materials ? gLocalTerrainMaterials.mDetailRenderMaterials : compp->mDetailRenderMaterials;
+        bool alpha_mask = false;
+        for (const LLPointer<LLFetchedGLTFMaterial>& material : materials)
+        {
+            alpha_mask = alpha_mask || (material.notNull() && material->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK);
+        }
+        LLGLSLShader* programs = alpha_mask ? gDeferredPBRTerrainAlphaMaskProgram : gDeferredPBRTerrainProgram;
+        sShader = programs[paint_type].selectVariant();
         sShader->bind();
+        bindSurface(sShader);
+        bindParcelOverlay(sShader);
         renderFullShaderPBR(use_local_materials);
     }
+    unbindSurface(sShader);
+}
+
+// static
+void LLDrawPoolTerrain::uploadHexPlaces(LLGLSLShader* shader, const F64 (*delta)[2], U32 materials)
+{
+    // The hex lattice's density in uv (pbrterrainUtilF's TERRAIN_HEX_GRID_SCALE), as the shader holds it
+    constexpr F64 HEX_GRID = (F64)3.4641016f;
+    // Two elements to a material: the top's place and the x slice's, then the y slice's
+    F32 frac[LLVLComposition::ASSET_COUNT * 2][4] = {};
+    S32 base[LLVLComposition::ASSET_COUNT * 2][4] = {};
+    for (U32 i = 0; i < materials * 3; ++i)
+    {
+        const U32 m = i / 3;
+        const U32 p = i % 3;
+        const U32 e = 2 * m + (p >> 1);
+        const U32 half = (p & 1) * 2;
+        ALHexLattice::place(HEX_GRID, delta[i][0], delta[i][1], &base[e][half], &frac[e][half]);
+    }
+    shader->uniform4fv(LLShaderMgr::TERRAIN_HEX_FRAC, materials * 2, (F32*)frac);
+    shader->uniform4iv(LLShaderMgr::TERRAIN_HEX_BASE, materials * 2, (S32*)base);
 }
 
 void LLDrawPoolTerrain::renderFullShaderTextures()
@@ -234,7 +425,6 @@ void LLDrawPoolTerrain::renderFullShaderTextures()
     // Hack! Get the region that this draw pool is rendering from!
     LLViewerRegion *regionp = mDrawFace[0]->getDrawable()->getVObj()->getRegion();
     LLVLComposition *compp = regionp->getComposition();
-
 // [SL:KB] - Patch: Render-TextureToggle (Catznip-4.0)
     LLViewerTexture *detail_texture0p = (LLPipeline::sRenderTextures) ? compp->mDetailTextures[0] : LLViewerFetchedTexture::sDefaultDiffuseImagep;
     LLViewerTexture *detail_texture1p = (LLPipeline::sRenderTextures) ? compp->mDetailTextures[1] : LLViewerFetchedTexture::sDefaultDiffuseImagep;
@@ -246,8 +436,11 @@ void LLDrawPoolTerrain::renderFullShaderTextures()
 //  LLViewerTexture *detail_texture2p = compp->mDetailTextures[2];
 //  LLViewerTexture *detail_texture3p = compp->mDetailTextures[3];
 
-
-    LLVector3d region_origin_global = gAgent.getRegion()->getOriginGlobal();
+    // The detail tiling is planar in world space; the vertices are region-local,
+    // so the phase of this region's origin within a tile is added back. It has
+    // to be this pool's region: a 256 m region is not a whole number of 12 m
+    // tiles, so the agent's region's phase seams every neighbour.
+    LLVector3d region_origin_global = regionp->getOriginGlobal();
     F32 offset_x = (F32)fmod(region_origin_global.mdV[VX], 1.0/(F64)sDetailScale)*sDetailScale;
     F32 offset_y = (F32)fmod(region_origin_global.mdV[VY], 1.0/(F64)sDetailScale)*sDetailScale;
 
@@ -260,9 +453,7 @@ void LLDrawPoolTerrain::renderFullShaderTextures()
     // detail texture 0
     //
     S32 detail0 = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_DETAIL0);
-    gGL.getTexUnit(detail0)->bind(detail_texture0p);
-    gGL.getTexUnit(detail0)->setTextureAddressMode(LLTexUnit::TAM_WRAP);
-    gGL.getTexUnit(detail0)->activate();
+    gGL.getTextureSlot(detail0)->bindSampled(detail_texture0p, ALSamplers::AnisoWrapSRGB);
 
     LLGLSLShader* shader = LLGLSLShader::sCurBoundShaderPtr;
     llassert(shader);
@@ -270,37 +461,41 @@ void LLDrawPoolTerrain::renderFullShaderTextures()
     shader->uniform4fv(LLShaderMgr::OBJECT_PLANE_S, 1, tp0.mV);
     shader->uniform4fv(LLShaderMgr::OBJECT_PLANE_T, 1, tp1.mV);
 
+    if (shader->hasUniform(LLShaderMgr::TERRAIN_HEX_FRAC))
+    {
+        // The world's uv less this region's, the same everywhere in the region: the origin's uv in the world's plane
+        // less its phase here. The top's, then the x and y slices', whose v is height and the same in every region.
+        const F64 scale = sDetailScale;
+        const F64 du = scale * region_origin_global.mdV[VX] - (F64)offset_x;
+        const F64 dv = scale * region_origin_global.mdV[VY] - (F64)offset_y;
+        const F64 delta[3][2] = { { du, dv }, { dv, 0.0 }, { du, 0.0 } };
+        uploadHexPlaces(shader, delta, 1);
+    }
+
     LLSettingsWater::ptr_t pwater = LLEnvironment::instance().getCurrentWater();
 
     //
     // detail texture 1
     //
     S32 detail1 = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_DETAIL1);
-    gGL.getTexUnit(detail1)->bind(detail_texture1p);
-    gGL.getTexUnit(detail1)->setTextureAddressMode(LLTexUnit::TAM_WRAP);
-    gGL.getTexUnit(detail1)->activate();
+    gGL.getTextureSlot(detail1)->bindSampled(detail_texture1p, ALSamplers::AnisoWrapSRGB);
 
     // detail texture 2
     //
     S32 detail2 = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_DETAIL2);
-    gGL.getTexUnit(detail2)->bind(detail_texture2p);
-    gGL.getTexUnit(detail2)->setTextureAddressMode(LLTexUnit::TAM_WRAP);
-    gGL.getTexUnit(detail2)->activate();
+    gGL.getTextureSlot(detail2)->bindSampled(detail_texture2p, ALSamplers::AnisoWrapSRGB);
 
 
     // detail texture 3
     //
     S32 detail3 = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_DETAIL3);
-    gGL.getTexUnit(detail3)->bind(detail_texture3p);
-    gGL.getTexUnit(detail3)->setTextureAddressMode(LLTexUnit::TAM_WRAP);
-    gGL.getTexUnit(detail3)->activate();
+    gGL.getTextureSlot(detail3)->bindSampled(detail_texture3p, ALSamplers::AnisoWrapSRGB);
 
     //
     // Alpha Ramp
     //
     S32 alpha_ramp = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_ALPHARAMP);
-    gGL.getTexUnit(alpha_ramp)->bind(m2DAlphaRampImagep);
-    gGL.getTexUnit(alpha_ramp)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
+    gGL.getTextureSlot(alpha_ramp)->bindSampled(m2DAlphaRampImagep, ALSamplers::AnisoClamp);
 
     // GL_BLEND disabled by default
     drawLoop();
@@ -312,37 +507,27 @@ void LLDrawPoolTerrain::renderFullShaderTextures()
     sShader->disableTexture(LLViewerShaderMgr::TERRAIN_DETAIL2);
     sShader->disableTexture(LLViewerShaderMgr::TERRAIN_DETAIL3);
 
-    gGL.getTexUnit(alpha_ramp)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(alpha_ramp)->disable();
-    gGL.getTexUnit(alpha_ramp)->activate();
+    gGL.getTextureSlot(alpha_ramp)->unbind();
 
-    gGL.getTexUnit(detail3)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(detail3)->disable();
-    gGL.getTexUnit(detail3)->activate();
+    gGL.getTextureSlot(detail3)->unbind();
 
-    gGL.getTexUnit(detail2)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(detail2)->disable();
-    gGL.getTexUnit(detail2)->activate();
+    gGL.getTextureSlot(detail2)->unbind();
 
-    gGL.getTexUnit(detail1)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(detail1)->disable();
-    gGL.getTexUnit(detail1)->activate();
+    gGL.getTextureSlot(detail1)->unbind();
 
     //----------------------------------------------------------------------------
     // Restore Texture Unit 0 defaults
 
-    gGL.getTexUnit(detail0)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(detail0)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(detail0)->activate();
+    gGL.getTextureSlot(detail0)->unbind();
 }
 
 // *TODO: Investigate use of bindFast for PBR terrain textures
-void LLDrawPoolTerrain::renderFullShaderPBR(BOOL local_materials)
+void LLDrawPoolTerrain::renderFullShaderPBR(bool use_local_materials)
 {
     // Hack! Get the region that this draw pool is rendering from!
     LLViewerRegion *regionp = mDrawFace[0]->getDrawable()->getVObj()->getRegion();
     LLVLComposition *compp = regionp->getComposition();
-    LLPointer<LLFetchedGLTFMaterial> (*fetched_materials)[LLVLComposition::ASSET_COUNT] = &compp->mDetailMaterials;
+    LLPointer<LLFetchedGLTFMaterial> (*fetched_materials)[LLVLComposition::ASSET_COUNT] = &compp->mDetailRenderMaterials;
 
     constexpr U32 terrain_material_count = LLVLComposition::ASSET_COUNT;
 #ifdef SHOW_ASSERT
@@ -350,10 +535,10 @@ void LLDrawPoolTerrain::renderFullShaderPBR(BOOL local_materials)
     llassert(shader_material_count == terrain_material_count);
 #endif
 
-    if (local_materials)
+    if (use_local_materials)
     {
         // Override region terrain with the global local override terrain
-        fetched_materials = &gLocalTerrainMaterials.mDetailMaterials;
+        fetched_materials = &gLocalTerrainMaterials.mDetailRenderMaterials;
     }
     const LLGLTFMaterial* materials[terrain_material_count];
     for (U32 i = 0; i < terrain_material_count; ++i)
@@ -361,6 +546,9 @@ void LLDrawPoolTerrain::renderFullShaderPBR(BOOL local_materials)
         materials[i] = (*fetched_materials)[i].get();
         if (!materials[i]) { materials[i] = &LLGLTFMaterial::sDefault; }
     }
+
+    U32 paint_type = use_local_materials ? gLocalTerrainMaterials.getPaintType() : compp->getPaintType();
+    paint_type = llclamp(paint_type, 0, TERRAIN_PAINT_TYPE_COUNT - 1);
 
     S32 detail_basecolor[terrain_material_count];
     S32 detail_normal[terrain_material_count];
@@ -383,84 +571,166 @@ void LLDrawPoolTerrain::renderFullShaderPBR(BOOL local_materials)
             detail_emissive_texturep = fetched_material->mEmissiveTexture;
         }
 
+        // Colour decodes, data does not -- the same split LLFetchedGLTFMaterial::bind makes,
+        // which is what these textures came from. The matching encode on store is the
+        // deferred pass's hoisted GL_FRAMEBUFFER_SRGB (renderGeomDeferred).
         detail_basecolor[i] = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_DETAIL0_BASE_COLOR + i);
-        if (detail_basecolor_texturep)
-        {
-            gGL.getTexUnit(detail_basecolor[i])->bind(detail_basecolor_texturep);
-        }
-        else
-        {
-            gGL.getTexUnit(detail_basecolor[i])->bind(LLViewerFetchedTexture::sWhiteImagep);
-        }
-        gGL.getTexUnit(detail_basecolor[i])->setTextureAddressMode(LLTexUnit::TAM_WRAP);
-        gGL.getTexUnit(detail_basecolor[i])->activate();
+        gGL.getTextureSlot(detail_basecolor[i])->bindSampled(detail_basecolor_texturep ? detail_basecolor_texturep
+                                                      : LLViewerFetchedTexture::sWhiteImagep.get(),
+                                                  ALSamplers::AnisoWrapSRGB);
 
         if (sPBRDetailMode >= TERRAIN_PBR_DETAIL_NORMAL)
         {
             detail_normal[i] = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_DETAIL0_NORMAL + i);
-            if (detail_normal_texturep)
-            {
-                gGL.getTexUnit(detail_normal[i])->bind(detail_normal_texturep);
-            }
-            else
-            {
-                gGL.getTexUnit(detail_normal[i])->bind(LLViewerFetchedTexture::sFlatNormalImagep);
-            }
-            gGL.getTexUnit(detail_normal[i])->setTextureAddressMode(LLTexUnit::TAM_WRAP);
-            gGL.getTexUnit(detail_normal[i])->activate();
+            gGL.getTextureSlot(detail_normal[i])->bindSampled(detail_normal_texturep ? detail_normal_texturep
+                                                          : LLViewerFetchedTexture::sFlatNormalImagep.get(),
+                                                      ALSamplers::AnisoWrap);
         }
 
         if (sPBRDetailMode >= TERRAIN_PBR_DETAIL_METALLIC_ROUGHNESS)
         {
             detail_metalrough[i] = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_DETAIL0_METALLIC_ROUGHNESS + i);
-            if (detail_metalrough_texturep)
-            {
-                gGL.getTexUnit(detail_metalrough[i])->bind(detail_metalrough_texturep);
-            }
-            else
-            {
-                gGL.getTexUnit(detail_metalrough[i])->bind(LLViewerFetchedTexture::sWhiteImagep);
-            }
-            gGL.getTexUnit(detail_metalrough[i])->setTextureAddressMode(LLTexUnit::TAM_WRAP);
-            gGL.getTexUnit(detail_metalrough[i])->activate();
+            gGL.getTextureSlot(detail_metalrough[i])->bindSampled(detail_metalrough_texturep ? detail_metalrough_texturep
+                                                          : LLViewerFetchedTexture::sWhiteImagep.get(),
+                                                      ALSamplers::AnisoWrap);
         }
 
         if (sPBRDetailMode >= TERRAIN_PBR_DETAIL_EMISSIVE)
         {
             detail_emissive[i] = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_DETAIL0_EMISSIVE + i);
-            if (detail_emissive_texturep)
-            {
-                gGL.getTexUnit(detail_emissive[i])->bind(detail_emissive_texturep);
-            }
-            else
-            {
-                gGL.getTexUnit(detail_emissive[i])->bind(LLViewerFetchedTexture::sWhiteImagep);
-            }
-            gGL.getTexUnit(detail_emissive[i])->setTextureAddressMode(LLTexUnit::TAM_WRAP);
-            gGL.getTexUnit(detail_emissive[i])->activate();
+            gGL.getTextureSlot(detail_emissive[i])->bindSampled(detail_emissive_texturep ? detail_emissive_texturep
+                                                          : LLViewerFetchedTexture::sWhiteImagep.get(),
+                                                      ALSamplers::AnisoWrapSRGB);
         }
     }
 
     LLGLSLShader* shader = LLGLSLShader::sCurBoundShaderPtr;
     llassert(shader);
 
-    LLGLTFMaterial::TextureTransform base_color_transform;
-    base_color_transform.mScale = LLVector2(sPBRDetailScale, sPBRDetailScale);
-    // *TODO: mOffset and mRotation left at defaults for now. (per-material texture transforms are implemented in another branch)
-    F32 base_color_packed[8];
-    base_color_transform.getPacked(base_color_packed);
-    // *HACK: Use the same texture repeats for all PBR terrain textures for now
-    // (not compliant with KHR texture transform spec)
-    shader->uniform4fv(LLShaderMgr::TEXTURE_BASE_COLOR_TRANSFORM, 2, (F32*)base_color_packed);
+    // Like for PBR materials, PBR terrain texture transforms are defined by
+    // the KHR_texture_transform spec, but with the following notable
+    // differences:
+    //   1) The PBR UV origin is defined as the Southwest corner of the region,
+    //      with positive U facing East and positive V facing South.
+    //   2) There is an additional scaling factor RenderTerrainPBRScale. If
+    //      we've done our math right, RenderTerrainPBRScale should not affect the
+    //      overall behavior of KHR_texture_transform
+    //   3) There is only one texture transform per material, whereas
+    //      KHR_texture_transform supports one texture transform per texture info.
+    //      i.e. this isn't fully compliant with KHR_texture_transform, but is
+    //      compliant when all texture infos used by a material have the same
+    //      texture transform.
+    //
+    // The fragment shader applies each material's transform to a projection's
+    // 2D point of the fragment's region position, so it goes up as the affine
+    // map it is: uv = A p + b, with the v flip either side of the KHR transform
+    // (the PBR terrain uv is v-down) folded into A and b. Being linear, A alone
+    // takes the position's screen derivatives to the uv's.
+    F32 uv_transform[terrain_material_count][4];
+    F32 uv_offset[terrain_material_count][2];
+    F32 normal_axes[terrain_material_count][4];
+    for (U32 i = 0; i < terrain_material_count; ++i)
+    {
+        const LLFetchedGLTFMaterial* fetched_material = (*fetched_materials)[i].get();
+        LLGLTFMaterial::TextureTransform transform;
+        if (fetched_material)
+        {
+            transform = fetched_material->mTextureTransform[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR];
+#ifdef SHOW_ASSERT
+            // Assert condition where the contents of the texture transforms
+            // differ per texture info - we currently don't support this case.
+            for (U32 ti = 1; ti < LLGLTFMaterial::GLTF_TEXTURE_INFO_COUNT; ++ti)
+            {
+                llassert(fetched_material->mTextureTransform[0] == fetched_material->mTextureTransform[ti]);
+            }
+#endif
+        }
+        // *NOTE: Notice here we are combining the scale from
+        // RenderTerrainPBRScale into the KHR_texture_transform. This only
+        // works if the scale is uniform and no other transforms are
+        // applied to the terrain UVs.
+        const F32 scale_u = transform.mScale.mV[VX] * sPBRDetailScale;
+        const F32 scale_v = transform.mScale.mV[VY] * sPBRDetailScale;
+        const F32 c = cosf(transform.mRotation);
+        const F32 s = sinf(transform.mRotation);
+
+        // Column-major: (c su, s su) then (-s sv, c sv).
+        uv_transform[i][0] = c * scale_u;
+        uv_transform[i][1] = s * scale_u;
+        uv_transform[i][2] = -s * scale_v;
+        uv_transform[i][3] = c * scale_v;
+        uv_offset[i][0] = transform.mOffset.mV[VX];
+        uv_offset[i][1] = -transform.mOffset.mV[VY];
+
+        // The normal texture's xy are slopes in its own uv space; the shader composes them in the
+        // projection plane. Per material, the plane-space direction of the texture's u and v axes
+        // as one column-major 2x2: the transform's rotation and scale sign, inverted. Magnitude is
+        // left out -- denser tiling does not steepen a bump -- so RenderTerrainPBRScale does not
+        // reach here.
+        const F32 sign_u = scale_u < 0.f ? -1.f : 1.f;
+        const F32 sign_v = scale_v < 0.f ? -1.f : 1.f;
+        normal_axes[i][0] = sign_u * c;
+        normal_axes[i][1] = -sign_v * s;
+        normal_axes[i][2] = sign_u * s;
+        normal_axes[i][3] = sign_v * c;
+    }
+    shader->uniformMatrix2fv(LLShaderMgr::TERRAIN_UV_TRANSFORM, terrain_material_count, GL_FALSE, (F32*)uv_transform);
+    shader->uniform2fv(LLShaderMgr::TERRAIN_UV_OFFSET, terrain_material_count, (F32*)uv_offset);
+
+    if (shader->hasUniform(LLShaderMgr::TERRAIN_HEX_FRAC))
+    {
+        // A material's uv in the world less its uv in this region: its map of the region's origin, the offset
+        // cancelling. The x and y slices are (sx y, z) and (-sy x, z) for the side that does not turn them, and height
+        // is the same in every region, so theirs are the map's first column times the origin's y and its x.
+        const LLVector3d& origin = regionp->getOriginGlobal();
+        F64 delta[terrain_material_count * 3][2];
+        for (U32 i = 0; i < terrain_material_count; ++i)
+        {
+            const F64 a = uv_transform[i][0], b = uv_transform[i][1], c = uv_transform[i][2], d = uv_transform[i][3];
+            const F64 x = origin.mdV[VX];
+            const F64 y = origin.mdV[VY];
+            F64* top = delta[3 * i];
+            F64* yz = delta[3 * i + 1];
+            F64* xz = delta[3 * i + 2];
+            top[0] = a * x + c * y;
+            top[1] = b * x + d * y;
+            yz[0] = a * y;
+            yz[1] = b * y;
+            xz[0] = a * x;
+            xz[1] = b * x;
+        }
+        uploadHexPlaces(shader, delta, terrain_material_count);
+    }
+
+    if (sPBRDetailMode >= TERRAIN_PBR_DETAIL_NORMAL)
+    {
+        shader->uniformMatrix2fv(LLShaderMgr::TERRAIN_NORMAL_AXES, terrain_material_count, GL_FALSE, (F32*)normal_axes);
+    }
 
     LLSettingsWater::ptr_t pwater = LLEnvironment::instance().getCurrentWater();
 
     //
-    // Alpha Ramp
+    // Alpha Ramp or paint map
     //
-    S32 alpha_ramp = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_ALPHARAMP);
-    gGL.getTexUnit(alpha_ramp)->bind(m2DAlphaRampImagep);
-    gGL.getTexUnit(alpha_ramp)->setTextureAddressMode(LLTexUnit::TAM_CLAMP);
+    S32 alpha_ramp = -1;
+    S32 paint_map = -1;
+    if (paint_type == TERRAIN_PAINT_TYPE_HEIGHTMAP_WITH_NOISE)
+    {
+        alpha_ramp = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_ALPHARAMP);
+        gGL.getTextureSlot(alpha_ramp)->bindSampled(m2DAlphaRampImagep, ALSamplers::AnisoClamp);
+    }
+    else if (paint_type == TERRAIN_PAINT_TYPE_PBR_PAINTMAP)
+    {
+        paint_map = sShader->enableTexture(LLViewerShaderMgr::TERRAIN_PAINTMAP);
+        LLViewerTexture* tex_paint_map = use_local_materials ? gLocalTerrainMaterials.getPaintMap() : compp->getPaintMap();
+        // If no paintmap is available, fall back to rendering just material slot 1 (by binding the appropriate image)
+        if (!tex_paint_map) { tex_paint_map = LLViewerTexture::sBlackImagep.get(); }
+        // This is a paint map for four materials, but we save a channel by
+        // storing the paintmap as the "difference" between slot 1 and the
+        // other 3 slots.
+        llassert(tex_paint_map->getComponents() == 3);
+        gGL.getTextureSlot(paint_map)->bindSampled(tex_paint_map, ALSamplers::AnisoClamp);
+    }
 
     //
     // GLTF uniforms
@@ -480,19 +750,15 @@ void LLDrawPoolTerrain::renderFullShaderPBR(BOOL local_materials)
         roughness_factors[i] = material->mRoughnessFactor;
         emissive_colors[i] = material->mEmissiveColor;
         // glTF 2.0 Specification 3.9.4. Alpha Coverage
-        // mAlphaCutoff is only valid for LLGLTFMaterial::ALPHA_MODE_MASK
-        // Use 0 here due to GLTF terrain blending (LLGLTFMaterial::bind uses
-        // -1 for easier debugging)
-        F32 min_alpha = -0.0f;
-        if (material->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK)
-        {
-            // dividing the alpha cutoff by transparency here allows the shader to compare against
-            // the alpha value of the texture without needing the transparency value
-            min_alpha = material->mAlphaCutoff/material->mBaseColor.mV[3];
-        }
-        minimum_alphas[i] = min_alpha;
+        // mAlphaCutoff is only valid for LLGLTFMaterial::ALPHA_MODE_MASK. The shader compares
+        // it with the alpha its base colour factor has already scaled, as pbropaqueF does for
+        // a prim, and reads a negative cutoff as a material whose alpha does not count.
+        minimum_alphas[i] = (material->mAlphaMode == LLGLTFMaterial::ALPHA_MODE_MASK) ? material->mAlphaCutoff : -1.f;
     }
-    shader->uniform4fv(LLShaderMgr::TERRAIN_BASE_COLOR_FACTORS, terrain_material_count, (F32*)base_color_factors);
+    // Go through .mV (a real F32[4] member) instead of casting the LLColor4
+    // array to F32* directly -- the latter trips -Wstrict-aliasing=2 even
+    // though LLColor4 is just a wrapper around F32[4].
+    shader->uniform4fv(LLShaderMgr::TERRAIN_BASE_COLOR_FACTORS, terrain_material_count, base_color_factors[0].mV);
     if (sPBRDetailMode >= TERRAIN_PBR_DETAIL_METALLIC_ROUGHNESS)
     {
         shader->uniform4f(LLShaderMgr::TERRAIN_METALLIC_FACTORS, metallic_factors[0], metallic_factors[1], metallic_factors[2], metallic_factors[3]);
@@ -500,7 +766,7 @@ void LLDrawPoolTerrain::renderFullShaderPBR(BOOL local_materials)
     }
     if (sPBRDetailMode >= TERRAIN_PBR_DETAIL_EMISSIVE)
     {
-        shader->uniform3fv(LLShaderMgr::TERRAIN_EMISSIVE_COLORS, terrain_material_count, (F32*)emissive_colors);
+        shader->uniform3fv(LLShaderMgr::TERRAIN_EMISSIVE_COLORS, terrain_material_count, emissive_colors[0].mV);
     }
     shader->uniform4f(LLShaderMgr::TERRAIN_MINIMUM_ALPHAS, minimum_alphas[0], minimum_alphas[1], minimum_alphas[2], minimum_alphas[3]);
 
@@ -509,11 +775,18 @@ void LLDrawPoolTerrain::renderFullShaderPBR(BOOL local_materials)
 
     // Disable multitexture
 
-    sShader->disableTexture(LLViewerShaderMgr::TERRAIN_ALPHARAMP);
+    if (paint_type == TERRAIN_PAINT_TYPE_HEIGHTMAP_WITH_NOISE)
+    {
+        sShader->disableTexture(LLViewerShaderMgr::TERRAIN_ALPHARAMP);
 
-    gGL.getTexUnit(alpha_ramp)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(alpha_ramp)->disable();
-    gGL.getTexUnit(alpha_ramp)->activate();
+        gGL.getTextureSlot(alpha_ramp)->unbind();
+    }
+    else if (paint_type == TERRAIN_PAINT_TYPE_PBR_PAINTMAP)
+    {
+        sShader->disableTexture(LLViewerShaderMgr::TERRAIN_PAINTMAP);
+
+        gGL.getTextureSlot(paint_map)->unbind();
+    }
 
     for (U32 i = 0; i < terrain_material_count; ++i)
     {
@@ -531,465 +804,24 @@ void LLDrawPoolTerrain::renderFullShaderPBR(BOOL local_materials)
             sShader->disableTexture(LLViewerShaderMgr::TERRAIN_DETAIL0_EMISSIVE + i);
         }
 
-        gGL.getTexUnit(detail_basecolor[i])->unbind(LLTexUnit::TT_TEXTURE);
-        gGL.getTexUnit(detail_basecolor[i])->disable();
-        gGL.getTexUnit(detail_basecolor[i])->activate();
+        gGL.getTextureSlot(detail_basecolor[i])->unbind();
 
         if (sPBRDetailMode >= TERRAIN_PBR_DETAIL_NORMAL)
         {
-            gGL.getTexUnit(detail_normal[i])->unbind(LLTexUnit::TT_TEXTURE);
-            gGL.getTexUnit(detail_normal[i])->disable();
-            gGL.getTexUnit(detail_normal[i])->activate();
+            gGL.getTextureSlot(detail_normal[i])->unbind();
         }
 
         if (sPBRDetailMode >= TERRAIN_PBR_DETAIL_METALLIC_ROUGHNESS)
         {
-            gGL.getTexUnit(detail_metalrough[i])->unbind(LLTexUnit::TT_TEXTURE);
-            gGL.getTexUnit(detail_metalrough[i])->disable();
-            gGL.getTexUnit(detail_metalrough[i])->activate();
+            gGL.getTextureSlot(detail_metalrough[i])->unbind();
         }
 
         if (sPBRDetailMode >= TERRAIN_PBR_DETAIL_EMISSIVE)
         {
-            gGL.getTexUnit(detail_emissive[i])->unbind(LLTexUnit::TT_TEXTURE);
-            gGL.getTexUnit(detail_emissive[i])->disable();
-            gGL.getTexUnit(detail_emissive[i])->activate();
+            gGL.getTextureSlot(detail_emissive[i])->unbind();
         }
     }
 }
-
-void LLDrawPoolTerrain::hilightParcelOwners()
-{
-    { //use fullbright shader for highlighting
-        LLGLSLShader* old_shader = sShader;
-        sShader->unbind();
-        sShader = &gDeferredHighlightProgram;
-        sShader->bind();
-        gGL.diffuseColor4f(1, 1, 1, 1);
-        LLGLEnable polyOffset(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(-1.0f, -1.0f);
-        renderOwnership();
-        sShader = old_shader;
-        sShader->bind();
-    }
-
-}
-
-void LLDrawPoolTerrain::renderFull4TU()
-{
-    // Hack! Get the region that this draw pool is rendering from!
-    LLViewerRegion *regionp = mDrawFace[0]->getDrawable()->getVObj()->getRegion();
-    LLVLComposition *compp = regionp->getComposition();
-    LLViewerTexture *detail_texture0p = compp->mDetailTextures[0];
-    LLViewerTexture *detail_texture1p = compp->mDetailTextures[1];
-    LLViewerTexture *detail_texture2p = compp->mDetailTextures[2];
-    LLViewerTexture *detail_texture3p = compp->mDetailTextures[3];
-
-    LLVector3d region_origin_global = gAgent.getRegion()->getOriginGlobal();
-    F32 offset_x = (F32)fmod(region_origin_global.mdV[VX], 1.0/(F64)sDetailScale)*sDetailScale;
-    F32 offset_y = (F32)fmod(region_origin_global.mdV[VY], 1.0/(F64)sDetailScale)*sDetailScale;
-
-    LLVector4 tp0, tp1;
-
-    tp0.setVec(sDetailScale, 0.0f, 0.0f, offset_x);
-    tp1.setVec(0.0f, sDetailScale, 0.0f, offset_y);
-
-    gGL.blendFunc(LLRender::BF_ONE_MINUS_SOURCE_ALPHA, LLRender::BF_SOURCE_ALPHA);
-
-    //----------------------------------------------------------------------------
-    // Pass 1/1
-
-    //
-    // Stage 0: detail texture 0
-    //
-    gGL.getTexUnit(0)->activate();
-    gGL.getTexUnit(0)->bind(detail_texture0p);
-
-    glEnable(GL_TEXTURE_GEN_S);
-    glEnable(GL_TEXTURE_GEN_T);
-    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-
-    glTexGenfv(GL_S, GL_OBJECT_PLANE, tp0.mV);
-    glTexGenfv(GL_T, GL_OBJECT_PLANE, tp1.mV);
-
-    //
-    // Stage 1: Generate alpha ramp for detail0/detail1 transition
-    //
-
-    gGL.getTexUnit(1)->bind(m2DAlphaRampImagep.get());
-    gGL.getTexUnit(1)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(1)->activate();
-
-    //
-    // Stage 2: Interpolate detail1 with existing based on ramp
-    //
-    gGL.getTexUnit(2)->bind(detail_texture1p);
-    gGL.getTexUnit(2)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(2)->activate();
-
-    glEnable(GL_TEXTURE_GEN_S);
-    glEnable(GL_TEXTURE_GEN_T);
-    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGenfv(GL_S, GL_OBJECT_PLANE, tp0.mV);
-    glTexGenfv(GL_T, GL_OBJECT_PLANE, tp1.mV);
-
-    //
-    // Stage 3: Modulate with primary (vertex) color for lighting
-    //
-    gGL.getTexUnit(3)->bind(detail_texture1p);
-    gGL.getTexUnit(3)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(3)->activate();
-
-    gGL.getTexUnit(0)->activate();
-
-    // GL_BLEND disabled by default
-    drawLoop();
-
-    //----------------------------------------------------------------------------
-    // Second pass
-
-    // Stage 0: Write detail3 into base
-    //
-    gGL.getTexUnit(0)->activate();
-    gGL.getTexUnit(0)->bind(detail_texture3p);
-
-    glEnable(GL_TEXTURE_GEN_S);
-    glEnable(GL_TEXTURE_GEN_T);
-    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGenfv(GL_S, GL_OBJECT_PLANE, tp0.mV);
-    glTexGenfv(GL_T, GL_OBJECT_PLANE, tp1.mV);
-
-    //
-    // Stage 1: Generate alpha ramp for detail2/detail3 transition
-    //
-    gGL.getTexUnit(1)->bind(m2DAlphaRampImagep);
-    gGL.getTexUnit(1)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(1)->activate();
-
-    // Set the texture matrix
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.loadIdentity();
-    gGL.translatef(-2.f, 0.f, 0.f);
-
-    //
-    // Stage 2: Interpolate detail2 with existing based on ramp
-    //
-    gGL.getTexUnit(2)->bind(detail_texture2p);
-    gGL.getTexUnit(2)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(2)->activate();
-
-    glEnable(GL_TEXTURE_GEN_S);
-    glEnable(GL_TEXTURE_GEN_T);
-    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGenfv(GL_S, GL_OBJECT_PLANE, tp0.mV);
-    glTexGenfv(GL_T, GL_OBJECT_PLANE, tp1.mV);
-
-    //
-    // Stage 3: Generate alpha ramp for detail1/detail2 transition
-    //
-    gGL.getTexUnit(3)->bind(m2DAlphaRampImagep);
-    gGL.getTexUnit(3)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(3)->activate();
-
-    // Set the texture matrix
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.loadIdentity();
-    gGL.translatef(-1.f, 0.f, 0.f);
-    gGL.matrixMode(LLRender::MM_MODELVIEW);
-
-    gGL.getTexUnit(0)->activate();
-    {
-        LLGLEnable blend(GL_BLEND);
-        drawLoop();
-    }
-
-    LLVertexBuffer::unbind();
-    // Disable multitexture
-    gGL.getTexUnit(3)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(3)->disable();
-    gGL.getTexUnit(3)->activate();
-
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.loadIdentity();
-    gGL.matrixMode(LLRender::MM_MODELVIEW);
-
-    gGL.getTexUnit(2)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(2)->disable();
-    gGL.getTexUnit(2)->activate();
-
-    glDisable(GL_TEXTURE_GEN_S);
-    glDisable(GL_TEXTURE_GEN_T);
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.loadIdentity();
-    gGL.matrixMode(LLRender::MM_MODELVIEW);
-
-    gGL.getTexUnit(1)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(1)->disable();
-    gGL.getTexUnit(1)->activate();
-
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.loadIdentity();
-    gGL.matrixMode(LLRender::MM_MODELVIEW);
-
-    // Restore blend state
-    gGL.setSceneBlendType(LLRender::BT_ALPHA);
-
-    //----------------------------------------------------------------------------
-    // Restore Texture Unit 0 defaults
-
-    gGL.getTexUnit(0)->activate();
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-
-
-    glDisable(GL_TEXTURE_GEN_S);
-    glDisable(GL_TEXTURE_GEN_T);
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.loadIdentity();
-    gGL.matrixMode(LLRender::MM_MODELVIEW);
-}
-
-void LLDrawPoolTerrain::renderFull2TU()
-{
-    // Hack! Get the region that this draw pool is rendering from!
-    LLViewerRegion *regionp = mDrawFace[0]->getDrawable()->getVObj()->getRegion();
-    LLVLComposition *compp = regionp->getComposition();
-    LLViewerTexture *detail_texture0p = compp->mDetailTextures[0];
-    LLViewerTexture *detail_texture1p = compp->mDetailTextures[1];
-    LLViewerTexture *detail_texture2p = compp->mDetailTextures[2];
-    LLViewerTexture *detail_texture3p = compp->mDetailTextures[3];
-
-    LLVector3d region_origin_global = gAgent.getRegion()->getOriginGlobal();
-    F32 offset_x = (F32)fmod(region_origin_global.mdV[VX], 1.0/(F64)sDetailScale)*sDetailScale;
-    F32 offset_y = (F32)fmod(region_origin_global.mdV[VY], 1.0/(F64)sDetailScale)*sDetailScale;
-
-    LLVector4 tp0, tp1;
-
-    tp0.setVec(sDetailScale, 0.0f, 0.0f, offset_x);
-    tp1.setVec(0.0f, sDetailScale, 0.0f, offset_y);
-
-    gGL.blendFunc(LLRender::BF_ONE_MINUS_SOURCE_ALPHA, LLRender::BF_SOURCE_ALPHA);
-
-    //----------------------------------------------------------------------------
-    // Pass 1/4
-
-    //
-    // Stage 0: Render detail 0 into base
-    //
-    gGL.getTexUnit(0)->bind(detail_texture0p);
-    glEnable(GL_TEXTURE_GEN_S);
-    glEnable(GL_TEXTURE_GEN_T);
-    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-
-    glTexGenfv(GL_S, GL_OBJECT_PLANE, tp0.mV);
-    glTexGenfv(GL_T, GL_OBJECT_PLANE, tp1.mV);
-
-    drawLoop();
-
-    //----------------------------------------------------------------------------
-    // Pass 2/4
-
-    //
-    // Stage 0: Generate alpha ramp for detail0/detail1 transition
-    //
-    gGL.getTexUnit(0)->bind(m2DAlphaRampImagep);
-
-    glDisable(GL_TEXTURE_GEN_S);
-    glDisable(GL_TEXTURE_GEN_T);
-
-    //
-    // Stage 1: Write detail1
-    //
-    gGL.getTexUnit(1)->bind(detail_texture1p);
-    gGL.getTexUnit(1)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(1)->activate();
-
-    glEnable(GL_TEXTURE_GEN_S);
-    glEnable(GL_TEXTURE_GEN_T);
-    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGenfv(GL_S, GL_OBJECT_PLANE, tp0.mV);
-    glTexGenfv(GL_T, GL_OBJECT_PLANE, tp1.mV);
-
-    gGL.getTexUnit(0)->activate();
-    {
-        LLGLEnable blend(GL_BLEND);
-        drawLoop();
-    }
-    //----------------------------------------------------------------------------
-    // Pass 3/4
-
-    //
-    // Stage 0: Generate alpha ramp for detail1/detail2 transition
-    //
-    gGL.getTexUnit(0)->bind(m2DAlphaRampImagep);
-
-    // Set the texture matrix
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.loadIdentity();
-    gGL.translatef(-1.f, 0.f, 0.f);
-    gGL.matrixMode(LLRender::MM_MODELVIEW);
-
-    //
-    // Stage 1: Write detail2
-    //
-    gGL.getTexUnit(1)->bind(detail_texture2p);
-    gGL.getTexUnit(1)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(1)->activate();
-
-    glEnable(GL_TEXTURE_GEN_S);
-    glEnable(GL_TEXTURE_GEN_T);
-    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGenfv(GL_S, GL_OBJECT_PLANE, tp0.mV);
-    glTexGenfv(GL_T, GL_OBJECT_PLANE, tp1.mV);
-
-    {
-        LLGLEnable blend(GL_BLEND);
-        drawLoop();
-    }
-
-    //----------------------------------------------------------------------------
-    // Pass 4/4
-
-    //
-    // Stage 0: Generate alpha ramp for detail2/detail3 transition
-    //
-    gGL.getTexUnit(0)->activate();
-    gGL.getTexUnit(0)->bind(m2DAlphaRampImagep);
-    // Set the texture matrix
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.loadIdentity();
-    gGL.translatef(-2.f, 0.f, 0.f);
-    gGL.matrixMode(LLRender::MM_MODELVIEW);
-
-    // Stage 1: Write detail3
-    gGL.getTexUnit(1)->bind(detail_texture3p);
-    gGL.getTexUnit(1)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(1)->activate();
-
-    glEnable(GL_TEXTURE_GEN_S);
-    glEnable(GL_TEXTURE_GEN_T);
-    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGenfv(GL_S, GL_OBJECT_PLANE, tp0.mV);
-    glTexGenfv(GL_T, GL_OBJECT_PLANE, tp1.mV);
-
-    gGL.getTexUnit(0)->activate();
-    {
-        LLGLEnable blend(GL_BLEND);
-        drawLoop();
-    }
-
-    // Restore blend state
-    gGL.setSceneBlendType(LLRender::BT_ALPHA);
-
-    // Disable multitexture
-
-    gGL.getTexUnit(1)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(1)->disable();
-    gGL.getTexUnit(1)->activate();
-
-    glDisable(GL_TEXTURE_GEN_S);
-    glDisable(GL_TEXTURE_GEN_T);
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.loadIdentity();
-    gGL.matrixMode(LLRender::MM_MODELVIEW);
-
-    //----------------------------------------------------------------------------
-    // Restore Texture Unit 0 defaults
-
-    gGL.getTexUnit(0)->activate();
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-
-    glDisable(GL_TEXTURE_GEN_S);
-    glDisable(GL_TEXTURE_GEN_T);
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.loadIdentity();
-    gGL.matrixMode(LLRender::MM_MODELVIEW);
-}
-
-
-void LLDrawPoolTerrain::renderSimple()
-{
-    LLVector4 tp0, tp1;
-
-    //----------------------------------------------------------------------------
-    // Pass 1/1
-
-    // Stage 0: Base terrain texture pass
-    mTexturep->addTextureStats(1024.f*1024.f);
-
-    gGL.getTexUnit(0)->activate();
-    gGL.getTexUnit(0)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(0)->bind(mTexturep);
-
-    LLVector3 origin_agent = mDrawFace[0]->getDrawable()->getVObj()->getRegion()->getOriginAgent();
-    F32 tscale = 1.f/256.f;
-    tp0.setVec(tscale, 0.f, 0.0f, -1.f*(origin_agent.mV[0]/256.f));
-    tp1.setVec(0.f, tscale, 0.0f, -1.f*(origin_agent.mV[1]/256.f));
-
-    sShader->uniform4fv(LLShaderMgr::OBJECT_PLANE_S, 1, tp0.mV);
-    sShader->uniform4fv(LLShaderMgr::OBJECT_PLANE_T, 1, tp1.mV);
-
-    drawLoop();
-
-    //----------------------------------------------------------------------------
-    // Restore Texture Unit 0 defaults
-
-    gGL.getTexUnit(0)->activate();
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.loadIdentity();
-    gGL.matrixMode(LLRender::MM_MODELVIEW);
-}
-
-//============================================================================
-
-void LLDrawPoolTerrain::renderOwnership()
-{
-    LLGLSPipelineAlpha gls_pipeline_alpha;
-
-    llassert(!mDrawFace.empty());
-
-    // Each terrain pool is associated with a single region.
-    // We need to peek back into the viewer's data to find out
-    // which ownership overlay texture to use.
-    LLFace                  *facep              = mDrawFace[0];
-    LLDrawable              *drawablep          = facep->getDrawable();
-    const LLViewerObject    *objectp                = drawablep->getVObj();
-    const LLVOSurfacePatch  *vo_surface_patchp  = (LLVOSurfacePatch *)objectp;
-    LLSurfacePatch          *surface_patchp     = vo_surface_patchp->getPatch();
-    LLSurface               *surfacep           = surface_patchp->getSurface();
-    LLViewerRegion          *regionp            = surfacep->getRegion();
-    LLViewerParcelOverlay   *overlayp           = regionp->getParcelOverlay();
-    LLViewerTexture         *texturep           = overlayp->getTexture();
-
-    gGL.getTexUnit(0)->bind(texturep);
-
-    // *NOTE: Because the region is 256 meters wide, but has 257 pixels, the
-    // texture coordinates for pixel 256x256 is not 1,1. This makes the
-    // ownership map not line up with the selection. We address this with
-    // a texture matrix multiply.
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.pushMatrix();
-
-    const F32 TEXTURE_FUDGE = 257.f / 256.f;
-    gGL.scalef( TEXTURE_FUDGE, TEXTURE_FUDGE, 1.f );
-    for (LLFace* facep : mDrawFace)
-    {
-        facep->renderIndexed();
-    }
-
-    gGL.matrixMode(LLRender::MM_TEXTURE);
-    gGL.popMatrix();
-    gGL.matrixMode(LLRender::MM_MODELVIEW);
-}
-
 
 void LLDrawPoolTerrain::dirtyTextures(const std::set<LLViewerFetchedTexture*>& textures)
 {
@@ -997,8 +829,10 @@ void LLDrawPoolTerrain::dirtyTextures(const std::set<LLViewerFetchedTexture*>& t
     LLViewerFetchedTexture* tex = LLViewerTextureManager::staticCastToFetchedTexture(mTexturep) ;
     if (tex && textures.find(tex) != textures.end())
     {
-        for (LLFace* facep : mReferences)
+        for (std::vector<LLFace*>::iterator iter = mReferences.begin();
+             iter != mReferences.end(); iter++)
         {
+            LLFace *facep = *iter;
             gPipeline.markTextured(facep->getDrawable());
         }
     }

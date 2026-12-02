@@ -28,14 +28,8 @@
 #include "lltracerecording.h"
 
 #include "lltrace.h"
-#include "llfasttimer.h"
 #include "lltracethreadrecorder.h"
 #include "llthread.h"
-
-inline F64 al_lerp(F64 a, F64 b, F64 u)
-{
-    return a + ((b - a) * u);
-}
 
 namespace LLTrace
 {
@@ -122,6 +116,17 @@ void Recording::handleReset()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_STATS;
 #if LL_TRACE_ENABLED
+    // A running recording that is the newest on its thread gathers in a
+    // buffer of its own, which update() leaves where it is, and every read
+    // adds in. Brought up to date first -- what it holds handed down to the
+    // recordings beneath this one, and into this one's own, which the reset
+    // then clears -- or a reset while running would keep it.
+    if (isStarted() && mActiveBuffers && LLTrace::get_thread_recorder())
+    {
+        AccumulatorBufferGroup* buffers = mBuffers.write();
+        LLTrace::get_thread_recorder()->deactivate(buffers);
+        mActiveBuffers = LLTrace::get_thread_recorder()->activate(buffers);
+    }
     mBuffers.write()->reset();
 
     mElapsedSeconds = F64Seconds(0.0);
@@ -169,67 +174,6 @@ void Recording::appendRecording( Recording& other )
     mBuffers.write()->append(*other.mBuffers);
     mElapsedSeconds += other.mElapsedSeconds;
 #endif
-}
-
-bool Recording::hasValue(const StatType<TimeBlockAccumulator>& stat)
-{
-    update();
-    const TimeBlockAccumulator& accumulator = mBuffers->mStackTimers[stat.getIndex()];
-    const TimeBlockAccumulator* active_accumulator = mActiveBuffers ? &mActiveBuffers->mStackTimers[stat.getIndex()] : NULL;
-    return accumulator.hasValue() || (active_accumulator && active_accumulator->hasValue());
-}
-
-F64Seconds Recording::getSum(const StatType<TimeBlockAccumulator>& stat)
-{
-    update();
-    const TimeBlockAccumulator& accumulator = mBuffers->mStackTimers[stat.getIndex()];
-    const TimeBlockAccumulator* active_accumulator = mActiveBuffers ? &mActiveBuffers->mStackTimers[stat.getIndex()] : NULL;
-    return F64Seconds((F64)(accumulator.mTotalTimeCounter) + (F64)(active_accumulator ? active_accumulator->mTotalTimeCounter : 0))
-                / (F64)LLTrace::BlockTimer::countsPerSecond();
-}
-
-F64Seconds Recording::getSum(const StatType<TimeBlockAccumulator::SelfTimeFacet>& stat)
-{
-    update();
-    const TimeBlockAccumulator& accumulator = mBuffers->mStackTimers[stat.getIndex()];
-    const TimeBlockAccumulator* active_accumulator = mActiveBuffers ? &mActiveBuffers->mStackTimers[stat.getIndex()] : NULL;
-    return F64Seconds(((F64)(accumulator.mSelfTimeCounter) + (F64)(active_accumulator ? active_accumulator->mSelfTimeCounter : 0)) / (F64)LLTrace::BlockTimer::countsPerSecond());
-}
-
-S32 Recording::getSum(const StatType<TimeBlockAccumulator::CallCountFacet>& stat)
-{
-    update();
-    const TimeBlockAccumulator& accumulator = mBuffers->mStackTimers[stat.getIndex()];
-    const TimeBlockAccumulator* active_accumulator = mActiveBuffers ? &mActiveBuffers->mStackTimers[stat.getIndex()] : NULL;
-    return accumulator.mCalls + (active_accumulator ? active_accumulator->mCalls : 0);
-}
-
-F64Seconds Recording::getPerSec(const StatType<TimeBlockAccumulator>& stat)
-{
-    update();
-    const TimeBlockAccumulator& accumulator = mBuffers->mStackTimers[stat.getIndex()];
-    const TimeBlockAccumulator* active_accumulator = mActiveBuffers ? &mActiveBuffers->mStackTimers[stat.getIndex()] : NULL;
-
-    return F64Seconds((F64)(accumulator.mTotalTimeCounter + (active_accumulator ? active_accumulator->mTotalTimeCounter : 0))
-                / ((F64)LLTrace::BlockTimer::countsPerSecond() * mElapsedSeconds.value()));
-}
-
-F64Seconds Recording::getPerSec(const StatType<TimeBlockAccumulator::SelfTimeFacet>& stat)
-{
-    update();
-    const TimeBlockAccumulator& accumulator = mBuffers->mStackTimers[stat.getIndex()];
-    const TimeBlockAccumulator* active_accumulator = mActiveBuffers ? &mActiveBuffers->mStackTimers[stat.getIndex()] : NULL;
-
-    return F64Seconds((F64)(accumulator.mSelfTimeCounter + (active_accumulator ? active_accumulator->mSelfTimeCounter : 0))
-            / ((F64)LLTrace::BlockTimer::countsPerSecond() * mElapsedSeconds.value()));
-}
-
-F32 Recording::getPerSec(const StatType<TimeBlockAccumulator::CallCountFacet>& stat)
-{
-    update();
-    const TimeBlockAccumulator& accumulator = mBuffers->mStackTimers[stat.getIndex()];
-    const TimeBlockAccumulator* active_accumulator = mActiveBuffers ? &mActiveBuffers->mStackTimers[stat.getIndex()] : NULL;
-    return (F32)(accumulator.mCalls + (active_accumulator ? active_accumulator->mCalls : 0)) / mElapsedSeconds.value();
 }
 
 bool Recording::hasValue(const StatType<CountAccumulator>& stat)
@@ -296,13 +240,13 @@ F64 Recording::getMean( const StatType<SampleAccumulator>& stat )
     const SampleAccumulator* active_accumulator = mActiveBuffers ? &mActiveBuffers->mSamples[stat.getIndex()] : NULL;
     if (active_accumulator && active_accumulator->hasValue())
     {
-        F32 t = 0.0f;
+        F64 t = 0.0;
         S32 div = accumulator.getSampleCount() + active_accumulator->getSampleCount();
         if (div > 0)
         {
-            t = active_accumulator->getSampleCount() / div;
+            t = (F64)active_accumulator->getSampleCount() / (F64)div;
         }
-        return al_lerp(accumulator.getMean(), active_accumulator->getMean(), t);
+        return std::lerp(accumulator.getMean(), active_accumulator->getMean(), t);
     }
     else
     {
@@ -319,7 +263,7 @@ F64 Recording::getStandardDeviation( const StatType<SampleAccumulator>& stat )
     if (active_accumulator && active_accumulator->hasValue())
     {
         F64 sum_of_squares = SampleAccumulator::mergeSumsOfSquares(accumulator, *active_accumulator);
-        return sqrtf(sum_of_squares / (accumulator.getSamplingTime() + active_accumulator->getSamplingTime()));
+        return sqrt(sum_of_squares / (F64)(accumulator.getSamplingTime() + active_accumulator->getSamplingTime()));
     }
     else
     {
@@ -382,13 +326,13 @@ F64 Recording::getMean( const StatType<EventAccumulator>& stat )
     const EventAccumulator* active_accumulator = mActiveBuffers ? &mActiveBuffers->mEvents[stat.getIndex()] : NULL;
     if (active_accumulator && active_accumulator->hasValue())
     {
-        F32 t = 0.0f;
+        F64 t = 0.0;
         S32 div = accumulator.getSampleCount() + active_accumulator->getSampleCount();
         if (div > 0)
         {
-            t = active_accumulator->getSampleCount() / div;
+            t = (F64)active_accumulator->getSampleCount() / (F64)div;
         }
-        return al_lerp(accumulator.getMean(), active_accumulator->getMean(), t);
+        return std::lerp(accumulator.getMean(), active_accumulator->getMean(), t);
     }
     else
     {
@@ -405,7 +349,7 @@ F64 Recording::getStandardDeviation( const StatType<EventAccumulator>& stat )
     if (active_accumulator && active_accumulator->hasValue())
     {
         F64 sum_of_squares = EventAccumulator::mergeSumsOfSquares(accumulator, *active_accumulator);
-        return sqrtf(sum_of_squares / (accumulator.getSampleCount() + active_accumulator->getSampleCount()));
+        return sqrt(sum_of_squares / (F64)(accumulator.getSampleCount() + active_accumulator->getSampleCount()));
     }
     else
     {

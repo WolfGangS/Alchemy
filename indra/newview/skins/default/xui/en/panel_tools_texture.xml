@@ -31,7 +31,7 @@
             <button
              follows="top|left"
              layout="topleft"
-             height="19" 
+             height="19"
              left="258"
              tab_stop="false"
              image_overlay="Clipboard_Copy"
@@ -57,7 +57,7 @@
              mouse_opaque="true"
              tab_stop="false"
              image_selected="eye_button_active.tga"
-             image_unselected="eye_button_inactive.tga" 
+             image_unselected="eye_button_inactive.tga"
              name="pipette_color_btn"
              tool_tip="Paste Color Parameters using the Pipette tool"
              width="20" />
@@ -143,6 +143,14 @@
              name="checkbox fullbright"
              top_pad="4"
              width="81" />
+            <check_box
+             height="19"
+             label="Hide water"
+             layout="topleft"
+             left="172"
+             top_delta="0"
+             name="checkbox_hide_water"
+             width="81" />
             <view_border
              bevel_style="none"
              follows="top|left"
@@ -173,7 +181,7 @@
              top_pad="5"
              width="90">
                 <combo_box.item
-                 label="Legacy Materials"
+                 label="Textures"
                  name="Materials"
                  value="Materials" />
                 <combo_box.item
@@ -196,15 +204,15 @@
                 <radio_item
                 label="Texture (diffuse)"
                 name="Texture (diffuse)"
-                top="0" 
+                top="0"
                 layout="topleft"
-                height="16" 
+                height="16"
                 value="0"/>
                 <radio_item
                 label="Bumpiness (normal)"
                 layout="topleft"
-                top_pad="1" 
-                height="16" 
+                top_pad="1"
+                height="16"
                 name="Bumpiness (normal)"
                 value="1"/>
                 <radio_item
@@ -234,8 +242,8 @@
                 label="Base color"
                 name="Base color"
                 layout="topleft"
-                top_pad="1" 
-                height="16" 
+                top_pad="1"
+                height="16"
                 value="1"/>
                 <radio_item
                 label="Metallic/roughness"
@@ -248,21 +256,21 @@
                 label="Emissive"
                 name="Emissive"
                 layout="topleft"
-                top_pad="1" 
-                height="16" 
+                top_pad="1"
+                height="16"
                 value="3"/>
                 <radio_item
                 label="Normal"
                 layout="topleft"
-                top_pad="1" 
-                height="16" 
+                top_pad="1"
+                height="16"
                 name="Normal"
                 value="4"/>
             </radio_group>
             <button
              follows="top|left"
              layout="topleft"
-             height="19" 
+             height="19"
              left="258"
              top_delta="0"
              tab_stop="false"
@@ -289,7 +297,7 @@
              mouse_opaque="true"
              tab_stop="false"
              image_selected="eye_button_active.tga"
-             image_unselected="eye_button_inactive.tga" 
+             image_unselected="eye_button_inactive.tga"
              name="pipette_texture_btn"
              tool_tip="Paste Texture Parameters using the Pipette tool"
              width="20" />
@@ -299,20 +307,20 @@
              allow_no_texture="true"
              follows="left|top"
              height="80"
-             label="PBR Material"
+             label="Material"
              layout="topleft"
              left="10"
              name="pbr_control"
              tool_tip="Click to choose a pbr material"
-             top_pad="25"
+             top_pad="5"
              width="64" />
             <button
-            visible="false"
+            visible="true"
              follows="left|top"
              height="23"
              layout="topleft"
              left_pad="10"
-             top_delta="0"
+             top_delta="22"
              name="pbr_from_inventory"
              label="Choose from inventory"
              width="140"/>
@@ -331,7 +339,7 @@
                 Loading contents...
             </text>
             <button
-            visible="false"
+            visible="true"
              follows="left|top"
              height="23"
              layout="topleft"
@@ -341,7 +349,7 @@
              label="Edit Selected"
              width="140"/>
             <button
-            visible="false"
+            visible="true"
              follows="left|top"
              height="23"
              layout="topleft"
@@ -356,12 +364,12 @@
              fallback_image="materials_ui_x_24.png"
              follows="left|top"
              height="80"
-             label="Diffuse"
+             label="Texture       "
              layout="topleft"
              left="10"
              name="texture control"
              tool_tip="Click to choose a picture"
-             top_delta="-54"
+             top_delta="-76"
              width="64" />
             <text
             visible="false"
@@ -438,7 +446,7 @@
              fallback_image="materials_ui_x_24.png"
              follows="left|top"
              height="80"
-             label="Normal"
+             label="Texture       "
              layout="topleft"
              left="10"
              name="bumpytexture control"
@@ -555,7 +563,7 @@
              fallback_image="materials_ui_x_24.png"
              follows="left|top"
              height="80"
-             label="Specular"
+             label="Texture       "
              layout="topleft"
              left="10"
              name="shinytexture control"
@@ -698,7 +706,7 @@
 			 URL of chosen media, if any, goes here
 			 </text>
 			<button
-          visible="false"
+			 visible="false"
 			 follows="top|left"
 			 height="18"
 			 layout="topleft"
@@ -709,7 +717,7 @@
 			 label="Choose..."
 			 width="85"/>
 			<button
-          visible="false"
+			 visible="false"
 			 follows="top|left"
 			 height="18"
 			 layout="topleft"
@@ -720,7 +728,7 @@
 			 label="Remove"
 			 width="85"/>
             <button
-          visible="false"
+			 visible="false"
 			 follows="left|top"
 			 height="18"
 			 label="Align"
@@ -740,7 +748,7 @@
              left="10"
              name="tex gen"
              text_readonly_color="LabelDisabledColor"
-             top_pad="51"
+             top_pad="56"
              width="196">
                 Mapping
             </text>
@@ -766,11 +774,12 @@
              height="19"
              initial_value="0"
              label="Horizontal scale"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
-             min_val="-100"
-             max_val="100"
+             min_val="-10000"
+             max_val="10000"
+             decimal_digits="5"
              name="TexScaleU"
              top_pad="1"
              width="271" />
@@ -779,11 +788,12 @@
              height="19"
              initial_value="0"
              label="Vertical scale"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
-             min_val="-100"
-             max_val="100"
+             min_val="-10000"
+             max_val="10000"
+             decimal_digits="5"
              name="TexScaleV"
              width="271" />
             <spinner
@@ -791,9 +801,9 @@
              follows="left|top"
              height="19"
              initial_value=""
-			 label="Repeats per meter"
+             label="Repeats per meter"
              layout="topleft"
-			 label_width="200"
+             label_width="195"
              left="10"
              max_val="100"
              min_val="-100"
@@ -805,9 +815,9 @@
              height="19"
              increment="1"
              initial_value="0"
-			 label="Rotation degrees"
+             label="Rotation degrees"
              layout="topleft"
-			 label_width="200"
+             label_width="195"
              left="10"
              max_val="360"
              min_val="-360"
@@ -818,11 +828,12 @@
              height="19"
              initial_value="0"
              label="Horizontal offset"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
              min_val="-1"
              max_val="1"
+             decimal_digits="5"
              name="TexOffsetU"
              width="271" />
             <spinner
@@ -830,11 +841,12 @@
              height="19"
              initial_value="0"
              label="Vertical offset"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
              min_val="-1"
              max_val="1"
+             decimal_digits="5"
              name="TexOffsetV"
              width="271" />
             <spinner
@@ -842,11 +854,12 @@
              height="19"
              initial_value="0"
              label="Horizontal scale"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
-             min_val="-100"
-             max_val="100"
+             min_val="-10000"
+             max_val="10000"
+             decimal_digits="5"
              name="bumpyScaleU"
              top_delta="-115"
              width="271" />
@@ -855,11 +868,12 @@
              height="19"
              initial_value="0"
              label="Vertical scale"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
-             min_val="-100"
-             max_val="100"
+             min_val="-10000"
+             max_val="10000"
+             decimal_digits="5"
              name="bumpyScaleV"
              width="271" />
            <spinner
@@ -871,7 +885,7 @@
              initial_value="0"
 			 label="Rotation degrees"
              layout="topleft"
-			 label_width="200"
+             label_width="195"
              left="10"
              max_val="360"
              min_val="-360"
@@ -882,11 +896,12 @@
              height="19"
              initial_value="0"
              label="Horizontal offset"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
              min_val="-1"
              max_val="1"
+             decimal_digits="5"
              name="bumpyOffsetU"
              width="271" />
             <spinner
@@ -894,11 +909,12 @@
              height="19"
              initial_value="0"
              label="Vertical offset"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
              min_val="-1"
              max_val="1"
+             decimal_digits="5"
              name="bumpyOffsetV"
              width="271" />
             <spinner
@@ -906,11 +922,12 @@
              height="19"
              initial_value="0"
              label="Horizontal scale"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
-             min_val="-100"
-             max_val="100"
+             min_val="-10000"
+             max_val="10000"
+             decimal_digits="5"
              name="shinyScaleU"
              top_delta="-115"
              width="271" />
@@ -919,11 +936,12 @@
              height="19"
              initial_value="0"
              label="Vertical scale"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
-             min_val="-100"
-             max_val="100"
+             min_val="-10000"
+             max_val="10000"
+             decimal_digits="5"
              name="shinyScaleV"
              width="271" />
            <spinner
@@ -935,7 +953,7 @@
              initial_value="0"
 			 label="Rotation degrees"
              layout="topleft"
-			 label_width="200"
+             label_width="195"
              left="10"
              max_val="360"
              min_val="-360"
@@ -946,11 +964,12 @@
              height="19"
              initial_value="0"
              label="Horizontal offset"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
              min_val="-1"
              max_val="1"
+             decimal_digits="5"
              name="shinyOffsetU"
              width="271" />
             <spinner
@@ -958,11 +977,12 @@
              height="19"
              initial_value="0"
              label="Vertical offset"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
              min_val="-1"
              max_val="1"
+             decimal_digits="5"
              name="shinyOffsetV"
              width="271" />
             <!-- BEGIN PBR Material texture transform parameters -->
@@ -971,11 +991,12 @@
              height="19"
              initial_value="1"
              label="Scale u"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
-             min_val="-100"
-             max_val="100"
+             min_val="-10000"
+             max_val="10000"
+             decimal_digits="5"
              name="gltfTextureScaleU"
              top_delta="-115"
              width="271" />
@@ -984,23 +1005,38 @@
              height="19"
              initial_value="1"
              label="Scale v"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
-             min_val="-100"
-             max_val="100"
+             min_val="-10000"
+             max_val="10000"
+             decimal_digits="5"
              name="gltfTextureScaleV"
+             width="271" />
+            <spinner
+             decimal_digits="1"
+             follows="left|top"
+             height="19"
+             initial_value=""
+             label="Repeats per meter"
+             layout="topleft"
+             label_width="195"
+             left="10"
+             max_val="100"
+             min_val="-100"
+             name="gltfRptctrl"
              width="271" />
             <spinner
              follows="left|top"
              height="19"
              initial_value="0"
              label="Rotation"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
              min_val="-360"
              max_val="360"
+             decimal_digits="2"
              name="gltfTextureRotation"
              width="271" />
             <spinner
@@ -1008,11 +1044,12 @@
              height="19"
              initial_value="0"
              label="Offset u"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
              min_val="-999"
              max_val="999"
+             decimal_digits="5"
              name="gltfTextureOffsetU"
              width="271" />
             <spinner
@@ -1020,11 +1057,12 @@
              height="19"
              initial_value="0"
              label="Offset v"
-             label_width="200"
+             label_width="195"
              layout="topleft"
              left="10"
              min_val="-999"
              max_val="999"
+             decimal_digits="5"
              name="gltfTextureOffsetV"
              width="271" />
             <!-- END PBR Material texture transform parameters -->
@@ -1037,7 +1075,7 @@
              left="7"
              name="checkbox planar align"
              tool_tip="Align textures on all selected faces with the last selected face. Requires Planar texture mapping."
-             top_pad="29"
+             top_pad="15"
              width="203" />
             <check_box
              control_name="SyncMaterialSettings"
@@ -1058,6 +1096,7 @@
              left_pad="5"
              top_delta="-18"
              label="Align"
+             label_selected="Align current texture layers"
              name="button align textures"
              tool_tip="Align current texture layers"
              width="69" />
@@ -1079,7 +1118,7 @@
              follows="left|top"
              height="23"
              left="10"
-             top="232"
+             top="212"
              label="Find All"
              name="btn_select_same_diff"
              tool_tip="Select all faces with the same diffuse texture as this one"

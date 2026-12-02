@@ -30,6 +30,8 @@
 #include <vector>
 #include <map>
 
+#include <boost/unordered/unordered_flat_map.hpp>
+
 #include "lldir.h"
 #include "llimage.h"
 #include "lluuid.h"
@@ -49,11 +51,10 @@ class LLImageDecodeThread;
 class LLHost;
 class LLViewerAssetStats;
 class LLTextureCache;
-class LLTextureFetchTester;
 
 // Interface class
 
-class LLTextureFetch final : public LLWorkerThread
+class LLTextureFetch : public LLWorkerThread
 {
     friend class LLTextureFetchWorker;
 
@@ -66,7 +67,7 @@ public:
     class TFRequest;
 
     // Threads:  Tmain
-    /*virtual*/ size_t update(F32 max_time_ms) override;
+    /*virtual*/ size_t update(F32 max_time_ms);
 
     // called in the main thread after the TextureCacheThread shuts down.
     // Threads:  Tmain
@@ -76,9 +77,34 @@ public:
     // Threads:  Tmain
     void shutDownImageDecodeThread();
 
+    enum e_crete_request_errors
+    {
+        CREATE_REQUEST_ERROR_DEFAULT = -1,
+        CREATE_REQUEST_ERROR_MHOSTS = -2,
+        CREATE_REQUEST_ERROR_ABORTED = -3,
+        CREATE_REQUEST_ERROR_TRANSITION = -4,
+    };
+
+    // What a texture reads from its running request: the worker's state and
+    // the progress figures the texture console shows. createRequest fills it
+    // for the request it made and getRequestFinished for a request that is
+    // not finished, each under the worker lock it already holds, so the
+    // caller does not come back for it with a second lookup.
+    struct FetchStatus
+    {
+        S32  mState = 0;                    // LLTextureFetchWorker::INVALID
+        F32  mDataProgress = 0.f;
+        F32  mRequestedPriority = 0.f;
+        U32  mFetchPriority = 0;
+        F32  mFetchDeltaTime = 999999.f;
+        F32  mRequestDeltaTime = 999999.f;
+        bool mCanUseHTTP = false;           // written only when the worker has work
+    };
+
     // Threads:  T* (but Tmain mostly)
+    // returns discard on success, fail code otherwise; status is filled on success
     S32 createRequest(FTType f_type, const std::string& url, const LLUUID& id, const LLHost& host, F32 priority,
-                       S32 w, S32 h, S32 c, S32 discard, bool needs_aux, bool can_use_http);
+                      S32 w, S32 h, S32 c, S32 discard, bool needs_aux, bool can_use_http, FetchStatus& status);
 
     // Requests that a fetch operation be deleted from the queue.
     // If @cancel is true, also stops any I/O operations pending.
@@ -95,9 +121,10 @@ public:
 
     // Threads:  T*
     // keep in mind that if fetcher isn't done, it still might need original raw image
-    bool getRequestFinished(const LLUUID& id, S32& discard_level,
+    // status is filled when the request is not finished
+    bool getRequestFinished(const LLUUID& id, S32& discard_level, S32& worker_state,
                             LLPointer<LLImageRaw>& raw, LLPointer<LLImageRaw>& aux,
-                            LLCore::HttpStatus& last_http_get_status);
+                            LLCore::HttpStatus& last_http_get_status, FetchStatus& status);
 
     // Threads:  T*
     bool updateRequestPriority(const LLUUID& id, F32 priority);
@@ -109,16 +136,15 @@ public:
     F32 getTextureBandwidth() { return mTextureBandwidth; }
 
     // Threads:  T*
-    BOOL isFromLocalCache(const LLUUID& id);
+    bool isFromLocalCache(const LLUUID& id);
 
-    // get the current fetch state, if any, from the given UUID
-    S32 getFetchState(const LLUUID& id);
-
-    // @return  Fetch state of given image and associates statistics
-    //          See also getStateString
+    // @return  Fetch last state of given image
     // Threads:  T*
-    S32 getFetchState(const LLUUID& id, F32& decode_progress_p, F32& requested_priority_p,
-                      U32& fetch_priority_p, F32& fetch_dtime_p, F32& request_dtime_p, bool& can_use_http);
+    S32 getLastFetchState(const LLUUID& id, S32& requested_discard, S32 &decoded_discard, bool &decoded);
+
+    // @return  Fetch last raw image
+    // Threads:  T*
+    S32 getLastRawImage(const LLUUID& id, LLPointer<LLImageRaw>& raw, LLPointer<LLImageRaw>& aux);
 
     // Debug utility - generally not safe
     void dump();
@@ -133,7 +159,7 @@ public:
     U32 getTotalNumHTTPRequests();
 
     // Threads:  T*
-    size_t getPending() override;
+    size_t getPending();
 
     // Threads:  T*
     void lockQueue() { mQueueMutex.lock(); }
@@ -236,19 +262,18 @@ protected:
     // Threads:  T*
     void removeRequest(LLTextureFetchWorker* worker, bool cancel);
 
-    // Overrides from the LLThread tree
-    // Locks:  Ct
-    bool runCondition() override;
-
 private:
     // Threads:  Ttf
-    /*virtual*/ void startThread(void) override;
+    /*virtual*/ void startThread(void);
 
     // Threads:  Ttf
-    /*virtual*/ void endThread(void) override;
+    /*virtual*/ void endThread(void);
 
     // Threads:  Ttf
-    /*virtual*/ void threadedUpdate(void) override;
+    /*virtual*/ void threadedUpdate(void);
+
+    // Threads:  T*
+    /*virtual*/ bool hasThreadedUpdate() const { return true; }
 
     // Threads:  Ttf
     void commonUpdate();
@@ -292,9 +317,7 @@ private:
 public:
     LLUUID mDebugID;
     S32 mDebugCount;
-    BOOL mDebugPause;
-    S32 mPacketCount;
-    S32 mBadPacketCount;
+    bool mDebugPause;
 
     static LLTrace::CountStatHandle<F64>        sCacheHit;
     static LLTrace::CountStatHandle<F64>        sCacheAttempt;
@@ -310,8 +333,11 @@ private:
 
     LLTextureCache* mTextureCache;
 
-    // Map of all requests by UUID
-    typedef boost::unordered_map<LLUUID,LLTextureFetchWorker*> map_t;
+    // All requests by UUID. An open-addressing flat map, reserved at
+    // construction: a lookup under the lock is one probe whatever the size.
+    // A rehash moves every entry, so nothing holds a pointer or iterator
+    // into it across an unlock.
+    typedef boost::unordered_flat_map<LLUUID, LLTextureFetchWorker*> map_t;
     map_t mRequestMap;                                                  // Mfq
 
     // Set of requests that require network data
@@ -319,14 +345,12 @@ private:
     queue_t mHTTPTextureQueue;                                          // Mfnq
     typedef std::map<LLHost,std::set<LLUUID> > cancel_queue_t;
     F32 mTextureBandwidth;                                              // <none>
-    std::atomic<F32> mMaxBandwidth;
-#ifndef LL_RELEASE_FOR_DOWNLOAD
+    F32 mMaxBandwidth;                                                  // Mfnq
     LLTextureInfo mTextureInfo;
     LLTextureInfo mTextureInfoMainThread;
-#endif
 
     // XXX possible delete
-    std::atomic<U32Bits> mHTTPTextureBits;
+    U32Bits mHTTPTextureBits;                                               // Mfnq
 
     // XXX possible delete
     //debug use
@@ -338,7 +362,6 @@ private:
     // same locks.
     typedef std::deque<TFRequest *> command_queue_t;
     command_queue_t mCommands;                                          // Mfq
-    std::atomic<S32> mCommandsSize;
 
     // If true, modifies some behaviors that help with QA tasks.
     const bool mQAMode;
@@ -393,8 +416,6 @@ public:
         INVALID_SOURCE
     };
 
-    static LLTextureFetchTester* sTesterp;
-
 private:
     e_tex_source mFetchSource;
     e_tex_source mOriginFetchSource;
@@ -408,27 +429,5 @@ public:
     bool canLoadFromCache() { return mFetchSource != FROM_HTTP_ONLY;}
 };
 
-//debug use
-class LLViewerFetchedTexture;
-
-class LLTextureFetchTester : public LLMetricPerformanceTesterBasic
-{
-public:
-    LLTextureFetchTester();
-    ~LLTextureFetchTester();
-
-    void updateStats(const std::map<S32, F32> states_timers, const F32 fetch_time, const F32 other_states_time, const S32 file_size);
-
-protected:
-    /*virtual*/ void outputTestRecord(LLSD* sd);
-
-private:
-
-    F32 mTextureFetchTime;
-    F32 mSkippedStatesTime;
-    S32 mFileSize;
-
-    std::map<S32, F32> mStateTimersMap;
-};
 #endif // LL_LLTEXTUREFETCH_H
 

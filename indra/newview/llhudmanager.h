@@ -34,13 +34,13 @@
 class LLHUDEffect;
 class LLMessageSystem;
 
-class LLHUDManager final : public LLSingleton<LLHUDManager>
+class LLHUDManager : public LLSingleton<LLHUDManager>
 {
     LLSINGLETON(LLHUDManager);
     ~LLHUDManager();
 
 public:
-    LLHUDEffect *createViewerEffect(const U8 type, BOOL send_to_sim = TRUE, BOOL originated_here = TRUE);
+    LLHUDEffect *createViewerEffect(const U8 type, bool send_to_sim = true, bool originated_here = true);
 
     void updateEffects();
     void sendEffects();
@@ -49,9 +49,6 @@ public:
     static void shutdownClass();
 
     static void processViewerEffect(LLMessageSystem *mesgsys, void **user_data);
-
-    static LLColor4 sParentColor;
-    static LLColor4 sChildColor;
 
 protected:
     std::vector<LLPointer<LLHUDEffect> > mHUDEffects;

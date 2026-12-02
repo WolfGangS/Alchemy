@@ -25,6 +25,7 @@
 
 #include "linden_common.h"
 
+#include "llmutex.h"
 #include "llvolumemgr.h"
 #include "llvolume.h"
 
@@ -59,21 +60,21 @@ LLVolumeMgr::~LLVolumeMgr()
     mDataMutex = NULL;
 }
 
-BOOL LLVolumeMgr::cleanup()
+bool LLVolumeMgr::cleanup()
 {
-    BOOL no_refs = TRUE;
+    bool no_refs = true;
     if (mDataMutex)
     {
         mDataMutex->lock();
     }
     for (volume_lod_group_map_t::iterator iter = mVolumeLODGroups.begin(),
              end = mVolumeLODGroups.end();
-         iter != end; ++iter)
+         iter != end; iter++)
     {
         LLVolumeLODGroup *volgroupp = iter->second;
-        if (volgroupp->cleanupRefs() == false)
+        if (!volgroupp->cleanupRefs())
         {
-            no_refs = FALSE;
+            no_refs = false;
         }
         delete volgroupp;
     }
@@ -196,7 +197,7 @@ void LLVolumeMgr::dump()
     }
     for (volume_lod_group_map_t::iterator iter = mVolumeLODGroups.begin(),
              end = mVolumeLODGroups.end();
-         iter != end; ++iter)
+         iter != end; iter++)
     {
         LLVolumeLODGroup *volgroupp = iter->second;
         avg += volgroupp->dump();
@@ -247,6 +248,7 @@ std::ostream& operator<<(std::ostream& s, const LLVolumeMgr& volume_mgr)
 
 LLVolumeLODGroup::LLVolumeLODGroup(const LLVolumeParams &params)
     : mVolumeParams(params),
+      mLODInvariant(LLVolume::isLODInvariant(params)),
       mRefs(0)
 {
     for (S32 i = 0; i < NUM_LODS; i++)
@@ -292,16 +294,18 @@ LLVolume* LLVolumeLODGroup::refLOD(const S32 lod)
     llassert(lod >=0 && lod < NUM_LODS);
     mAccessCount[lod]++;
 
+    const S32 slot = mLODInvariant ? NUM_LODS - 1 : lod;
     mRefs++;
-    if (mVolumeLODs[lod].isNull())
+    if (mVolumeLODs[slot].isNull())
     {
-        mVolumeLODs[lod] = new LLVolume(mVolumeParams, mDetailScales[lod]);
+        mVolumeLODs[slot] = new LLVolume(mVolumeParams, mDetailScales[slot]);
+        llassert(mVolumeLODs[slot]->isLODInvariant() == mLODInvariant);
     }
-    mLODRefs[lod]++;
-    return mVolumeLODs[lod];
+    mLODRefs[slot]++;
+    return mVolumeLODs[slot];
 }
 
-BOOL LLVolumeLODGroup::derefLOD(LLVolume *volumep)
+bool LLVolumeLODGroup::derefLOD(LLVolume *volumep)
 {
     llassert_always(mRefs > 0);
     mRefs--;
@@ -317,11 +321,11 @@ BOOL LLVolumeLODGroup::derefLOD(LLVolume *volumep)
                 mVolumeLODs[i] = NULL;
             }
 #endif
-            return TRUE;
+            return true;
         }
     }
     LL_ERRS() << "Deref of non-matching LOD in volume LOD group" << LL_ENDL;
-    return FALSE;
+    return false;
 }
 
 S32 LLVolumeLODGroup::getDetailFromTan(const F32 tan_angle)

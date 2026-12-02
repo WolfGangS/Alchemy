@@ -28,38 +28,30 @@
 
 #include "llsurface.h"
 
-#include "llrender.h"
-
-#include "llviewertexturelist.h"
-#include "llpatchvertexarray.h"
+#include "alterrainsurfacemaps.h"
 #include "patch_dct.h"
 #include "patch_code.h"
 #include "llbitpack.h"
 #include "llviewerobjectlist.h"
 #include "llregionhandle.h"
 #include "llagent.h"
-#include "llagentcamera.h"
-#include "llappviewer.h"
 #include "llworld.h"
 #include "llviewercontrol.h"
 #include "llviewertexture.h"
 #include "llsurfacepatch.h"
-#include "llvosurfacepatch.h"
-#include "llvowater.h"
 #include "pipeline.h"
 #include "llviewerregion.h"
-#include "llvlcomposition.h"
-#include "noise.h"
-#include "llviewercamera.h"
-#include "llglheaders.h"
 #include "lldrawpoolterrain.h"
-#include "lldrawable.h"
+#include "llworldmipmap.h"
 
 extern LLPipeline gPipeline;
-extern bool gShiftFrame;
+
+namespace
+{
+    static constexpr float MIN_TEXTURE_REQUEST_INTERVAL = 5.0f;
+}
 
 LLColor4U MAX_WATER_COLOR(0, 48, 96, 240);
-
 
 S32 LLSurface::sTextureSize = 256;
 
@@ -73,36 +65,29 @@ LLSurface::LLSurface(U32 type, LLViewerRegion *regionp) :
     mType(type),
     mDetailTextureScale(0.f),
     mOriginGlobal(0.0, 0.0, 0.0),
-    mSTexturep(NULL),
-    mWaterTexturep(NULL),
+    mSTexturep(nullptr),
     mGridsPerPatchEdge(0),
     mMetersPerGrid(1.0f),
     mMetersPerEdge(1.0f),
     mRegionp(regionp)
 {
     // Surface data
-    mSurfaceZ = NULL;
-    mNorm = NULL;
+    mSurfaceZ = nullptr;
 
     // Patch data
-    mPatchList = NULL;
+    mPatchList = nullptr;
 
-    // One of each for each camera
-    mVisiblePatchCount = 0;
-
-    mHasZData = FALSE;
+    mHasZData = false;
     // "uninitialized" min/max z
     mMinZ = 10000.f;
     mMaxZ = -10000.f;
-
-    mWaterObjp = NULL;
 
     // In here temporarily.
     mSurfacePatchUpdateCount = 0;
 
     for (S32 i = 0; i < 8; i++)
     {
-        mNeighbors[i] = NULL;
+        mNeighbors[i] = nullptr;
     }
 }
 
@@ -110,9 +95,7 @@ LLSurface::LLSurface(U32 type, LLViewerRegion *regionp) :
 LLSurface::~LLSurface()
 {
     delete [] mSurfaceZ;
-    mSurfaceZ = NULL;
-
-    delete [] mNorm;
+    mSurfaceZ = nullptr;
 
     mGridsPerEdge = 0;
     mGridsPerPatchEdge = 0;
@@ -129,14 +112,7 @@ LLSurface::~LLSurface()
     {
         gPipeline.removePool(poolp);
         // Don't enable this until we blitz the draw pool for it as well.  -- djs
-        if (mSTexturep)
-        {
-            mSTexturep = NULL;
-        }
-        if (mWaterTexturep)
-        {
-            mWaterTexturep = NULL;
-        }
+        mSTexturep = nullptr;
     }
     else
     {
@@ -151,7 +127,6 @@ void LLSurface::initClasses()
 void LLSurface::setRegion(LLViewerRegion *regionp)
 {
     mRegionp = regionp;
-    mWaterObjp = NULL; // depends on regionp, needs recreating
 }
 
 // Assumes that arguments are powers of 2, and that
@@ -169,11 +144,8 @@ void LLSurface::create(const S32 grids_per_edge,
     mNumberOfPatches = mPatchesPerEdge * mPatchesPerEdge;
     mMetersPerGrid = width / ((F32)(mGridsPerEdge - 1));
     mMetersPerEdge = mMetersPerGrid * (mGridsPerEdge - 1);
-    sTextureSize = width;
 
     mOriginGlobal.setVec(origin_global);
-
-    mPVArray.create(mGridsPerEdge, mGridsPerPatchEdge, LLWorld::getInstance()->getRegionScale());
 
     S32 number_of_grids = mGridsPerEdge * mGridsPerEdge;
 
@@ -182,19 +154,13 @@ void LLSurface::create(const S32 grids_per_edge,
     // Initialize data arrays for surface
     ///
     mSurfaceZ = new F32[number_of_grids];
-    mNorm = new LLVector3[number_of_grids];
 
     // Reset the surface to be a flat square grid
     for(S32 i=0; i < number_of_grids; i++)
     {
         // Surface is flat and zero
-        // Normals all point up
         mSurfaceZ[i] = 0.0f;
-        mNorm[i].setVec(0.f, 0.f, 1.f);
     }
-
-
-    mVisiblePatchCount = 0;
 
 
     ///////////////////////
@@ -206,6 +172,8 @@ void LLSurface::create(const S32 grids_per_edge,
 
     // Has to be done after texture initialization
     createPatchData();
+
+    mSurfaceMaps = std::make_unique<ALTerrainSurfaceMaps>(*this);
 }
 
 LLViewerTexture* LLSurface::getSTexture()
@@ -217,63 +185,31 @@ LLViewerTexture* LLSurface::getSTexture()
     return mSTexturep;
 }
 
-LLViewerTexture* LLSurface::getWaterTexture()
-{
-    if (mWaterTexturep.notNull() && !mWaterTexturep->hasGLTexture())
-    {
-        createWaterTexture();
-    }
-    return mWaterTexturep;
-}
-
 void LLSurface::createSTexture()
 {
-    if (!mSTexturep)
+    if (mSTexturep.isNull())
     {
-        // Fill with dummy gray data.
-        // GL NOT ACTIVE HERE
-        LLPointer<LLImageRaw> raw = new LLImageRaw(sTextureSize, sTextureSize, 3);
-        U8 *default_texture = raw->getData();
-        for (S32 i = 0; i < sTextureSize; i++)
-        {
-            for (S32 j = 0; j < sTextureSize; j++)
-            {
-                *(default_texture + (i*sTextureSize + j)*3) = 128;
-                *(default_texture + (i*sTextureSize + j)*3 + 1) = 128;
-                *(default_texture + (i*sTextureSize + j)*3 + 2) = 128;
-            }
-        }
-
-        mSTexturep = LLViewerTextureManager::getLocalTexture(raw.get(), FALSE);
-        mSTexturep->dontDiscard();
-        gGL.getTexUnit(0)->bind(mSTexturep);
-        mSTexturep->setAddressMode(LLTexUnit::TAM_CLAMP);
+        mTimer.setTimerExpirySec(MIN_TEXTURE_REQUEST_INTERVAL);
     }
-}
-
-void LLSurface::createWaterTexture()
-{
-    if (!mWaterTexturep)
+    else if (mSTexturep->hasGLTexture())
     {
-        // Create the water texture
-        LLPointer<LLImageRaw> raw = new LLImageRaw(sTextureSize/2, sTextureSize/2, 4);
-        U8 *default_texture = raw->getData();
-        for (S32 i = 0; i < sTextureSize/2; i++)
-        {
-            for (S32 j = 0; j < sTextureSize/2; j++)
-            {
-                *(default_texture + (i*sTextureSize/2 + j)*4) = MAX_WATER_COLOR.mV[0];
-                *(default_texture + (i*sTextureSize/2 + j)*4 + 1) = MAX_WATER_COLOR.mV[1];
-                *(default_texture + (i*sTextureSize/2 + j)*4 + 2) = MAX_WATER_COLOR.mV[2];
-                *(default_texture + (i*sTextureSize/2 + j)*4 + 3) = MAX_WATER_COLOR.mV[3];
-            }
-        }
-
-        mWaterTexturep = LLViewerTextureManager::getLocalTexture(raw.get(), FALSE);
-        mWaterTexturep->dontDiscard();
-        gGL.getTexUnit(0)->bind(mWaterTexturep);
-        mWaterTexturep->setAddressMode(LLTexUnit::TAM_CLAMP);
+        // Unexpected: createSTexture() called when a valid texture already exists.
+        // This may indicate a logic error in the caller, as textures should not be recreated unnecessarily.
+        LL_WARNS() << "Called LLSurface::createSTexture() while we already have a valid texture!" << LL_ENDL;
+        return;
     }
+    else if (!mTimer.checkExpirationAndReset(MIN_TEXTURE_REQUEST_INTERVAL))
+    {
+        // We haven't gotten a valid texture yet, but throttle the number of requests to avoid server flooding
+        return;
+    }
+
+    U64 handle = mRegionp->getHandle();
+    U32 grid_x, grid_y;
+
+    grid_from_region_handle(handle, &grid_x, &grid_y);
+
+    mSTexturep = LLWorldMipmap::loadObjectsTile(grid_x, grid_y, 1);
 }
 
 void LLSurface::initTextures()
@@ -283,20 +219,6 @@ void LLSurface::initTextures()
     // Main surface texture
     //
     createSTexture();
-
-    ///////////////////////
-    //
-    // Water texture
-    //
-    if (gSavedSettings.getBOOL("RenderWater") )
-    {
-        createWaterTexture();
-        mWaterObjp = (LLVOWater *)gObjectList.createObjectViewer(LLViewerObject::LL_VO_WATER, mRegionp);
-        gPipeline.createObject(mWaterObjp);
-        LLVector3d water_pos_global = from_region_handle(mRegionp->getHandle());
-        water_pos_global += LLVector3d(mRegionp->getWidth()/2.0, mRegionp->getWidth()/2.0, DEFAULT_WATER_HEIGHT);
-        mWaterObjp->setPositionGlobal(water_pos_global);
-    }
 }
 
 
@@ -320,18 +242,6 @@ void LLSurface::setOriginGlobal(const LLVector3d &origin_global)
             patchp->setOriginGlobal(new_origin_global);
         }
     }
-
-    // Hack!
-    if (mWaterObjp.notNull() && mWaterObjp->mDrawable.notNull())
-    {
-        const F64 x = origin_global.mdV[VX] + (F64)mRegionp->getWidth() / 2.0;
-        const F64 y = origin_global.mdV[VY] + (F64)mRegionp->getWidth() / 2.0;
-        const F64 z = mWaterObjp->getPositionGlobal().mdV[VZ];
-
-        LLVector3d water_origin_global(x, y, z);
-
-        mWaterObjp->setPositionGlobal(water_origin_global);
-    }
 }
 
 void LLSurface::getNeighboringRegions( std::vector<LLViewerRegion*>& uniqueRegions )
@@ -339,7 +249,7 @@ void LLSurface::getNeighboringRegions( std::vector<LLViewerRegion*>& uniqueRegio
     S32 i;
     for (i = 0; i < 8; i++)
     {
-        if ( mNeighbors[i] != NULL )
+        if (mNeighbors[i] != nullptr)
         {
             uniqueRegions.push_back( mNeighbors[i]->getRegion() );
         }
@@ -352,7 +262,7 @@ void LLSurface::getNeighboringRegionsStatus( std::vector<S32>& regions )
     S32 i;
     for (i = 0; i < 8; i++)
     {
-        if ( mNeighbors[i] != NULL )
+        if (mNeighbors[i] != nullptr)
         {
             regions.push_back( i );
         }
@@ -363,48 +273,21 @@ void LLSurface::connectNeighbor(LLSurface *neighborp, U32 direction)
 {
     S32 i;
     LLSurfacePatch *patchp, *neighbor_patchp;
-    S32 neighborPatchesPerEdge = neighborp->mPatchesPerEdge;
 
+    // The patch walk below pairs our edge patches with the neighbour's by index, and the
+    // surface maps' apron reads the neighbour's grid as a continuation of ours: both need the
+    // same grid spacing with the neighbour's grid 0 on our last column. LLWorld connects
+    // regions only at exact handle offsets, which gives the alignment; the spacing is checked.
+    llassert(neighborp->mMetersPerGrid == mMetersPerGrid);
     mNeighbors[direction] = neighborp;
     neighborp->mNeighbors[gDirOpposite[direction]] = this;
+    dirtySurfaceMaps();
 
-    S32 ppe[2];
-    S32 own_offset[2] = {0, 0};
-    S32 neighbor_offset[2] = {0, 0};
-    U32 own_xpos, own_ypos, neighbor_xpos, neighbor_ypos;
-
-    ppe[0] = (mPatchesPerEdge < neighborPatchesPerEdge) ? mPatchesPerEdge : neighborPatchesPerEdge; // used for x
-    ppe[1] = ppe[0]; // used for y
-
-    from_region_handle(mRegionp->getHandle(), &own_xpos, &own_ypos);
-    from_region_handle(neighborp->getRegion()->getHandle(), &neighbor_xpos, &neighbor_ypos);
-
-    if(own_ypos >= neighbor_ypos)
-    {
-        neighbor_offset[1] = (own_ypos - neighbor_ypos) / mGridsPerPatchEdge;
-        ppe[1] = llmin(mPatchesPerEdge, neighborPatchesPerEdge-neighbor_offset[1]);
-    }
-    else
-    {
-        own_offset[1] = (neighbor_ypos - own_ypos) / mGridsPerPatchEdge;
-        ppe[1] = llmin(mPatchesPerEdge-own_offset[1], neighborPatchesPerEdge);
-    }
-
-    if(own_xpos >= neighbor_xpos)
-    {
-        neighbor_offset[0] = (own_xpos - neighbor_xpos) / mGridsPerPatchEdge;
-        ppe[0] = llmin(mPatchesPerEdge, neighborPatchesPerEdge-neighbor_offset[0]);
-    }
-    else
-    {
-        own_offset[0] = (neighbor_xpos - own_xpos) / mGridsPerPatchEdge;
-        ppe[0] = llmin(mPatchesPerEdge-own_offset[0], neighborPatchesPerEdge);
-    }
     // Connect patches
     if (NORTHEAST == direction)
     {
         patchp = getPatch(mPatchesPerEdge - 1, mPatchesPerEdge - 1);
-        neighbor_patchp = neighborp->getPatch(neighbor_offset[0], neighbor_offset[1]);
+        neighbor_patchp = neighborp->getPatch(0, 0);
 
         patchp->connectNeighbor(neighbor_patchp, direction);
         neighbor_patchp->connectNeighbor(patchp, gDirOpposite[direction]);
@@ -414,14 +297,8 @@ void LLSurface::connectNeighbor(LLSurface *neighborp, U32 direction)
     }
     else if (NORTHWEST == direction)
     {
-        S32 off = mPatchesPerEdge + neighbor_offset[1] - own_offset[1];
         patchp = getPatch(0, mPatchesPerEdge - 1);
-        neighbor_patchp = neighborp->getPatch(neighbor_offset[0] - 1, off); //neighborPatchesPerEdge - 1
-        if (!neighbor_patchp)
-        {
-            mNeighbors[direction] = NULL;
-            return;
-        }
+        neighbor_patchp = neighborp->getPatch(mPatchesPerEdge - 1, 0);
 
         patchp->connectNeighbor(neighbor_patchp, direction);
         neighbor_patchp->connectNeighbor(patchp, gDirOpposite[direction]);
@@ -429,29 +306,18 @@ void LLSurface::connectNeighbor(LLSurface *neighborp, U32 direction)
     else if (SOUTHWEST == direction)
     {
         patchp = getPatch(0, 0);
-        neighbor_patchp = neighborp->getPatch(neighbor_offset[0] - 1, neighbor_offset[1] - 1);
-        if (!neighbor_patchp)
-        {
-            mNeighbors[direction] = NULL;
-            return;
-        }
+        neighbor_patchp = neighborp->getPatch(mPatchesPerEdge - 1, mPatchesPerEdge - 1);
 
         patchp->connectNeighbor(neighbor_patchp, direction);
         neighbor_patchp->connectNeighbor(patchp, gDirOpposite[direction]);
 
-        neighbor_patchp->updateEastEdge(); // Only update one of north or east.
+        neighbor_patchp->updateNorthEdge(); // Only update one of north or east.
         neighbor_patchp->dirtyZ();
     }
     else if (SOUTHEAST == direction)
     {
-        S32 off = mPatchesPerEdge + neighbor_offset[0] - own_offset[0];
         patchp = getPatch(mPatchesPerEdge - 1, 0);
-        neighbor_patchp = neighborp->getPatch(off, neighbor_offset[1] - 1); //0
-        if (!neighbor_patchp)
-        {
-            mNeighbors[direction] = NULL;
-            return;
-        }
+        neighbor_patchp = neighborp->getPatch(0, mPatchesPerEdge - 1);
 
         patchp->connectNeighbor(neighbor_patchp, direction);
         neighbor_patchp->connectNeighbor(patchp, gDirOpposite[direction]);
@@ -459,10 +325,10 @@ void LLSurface::connectNeighbor(LLSurface *neighborp, U32 direction)
     else if (EAST == direction)
     {
         // Do east/west connections, first
-        for (i = 0; i < ppe[1]; i++)
+        for (i = 0; i < (S32)mPatchesPerEdge; i++)
         {
-            patchp = getPatch(mPatchesPerEdge - 1, i + own_offset[1]);
-            neighbor_patchp = neighborp->getPatch(0, i + neighbor_offset[1]);
+            patchp = getPatch(mPatchesPerEdge - 1, i);
+            neighbor_patchp = neighborp->getPatch(0, i);
 
             patchp->connectNeighbor(neighbor_patchp, direction);
             neighbor_patchp->connectNeighbor(patchp, gDirOpposite[direction]);
@@ -472,19 +338,19 @@ void LLSurface::connectNeighbor(LLSurface *neighborp, U32 direction)
         }
 
         // Now do northeast/southwest connections
-        for (i = 0; i < ppe[1] - 1; i++)
+        for (i = 0; i < (S32)mPatchesPerEdge - 1; i++)
         {
-            patchp = getPatch(mPatchesPerEdge - 1, i + own_offset[1]);
-            neighbor_patchp = neighborp->getPatch(0, i+1 + neighbor_offset[1]);
+            patchp = getPatch(mPatchesPerEdge - 1, i);
+            neighbor_patchp = neighborp->getPatch(0, i+1);
 
             patchp->connectNeighbor(neighbor_patchp, NORTHEAST);
             neighbor_patchp->connectNeighbor(patchp, SOUTHWEST);
         }
         // Now do southeast/northwest connections
-        for (i = 1; i < ppe[1]; i++)
+        for (i = 1; i < (S32)mPatchesPerEdge; i++)
         {
-            patchp = getPatch(mPatchesPerEdge - 1, i + own_offset[1]);
-            neighbor_patchp = neighborp->getPatch(0, i-1 + neighbor_offset[1]);
+            patchp = getPatch(mPatchesPerEdge - 1, i);
+            neighbor_patchp = neighborp->getPatch(0, i-1);
 
             patchp->connectNeighbor(neighbor_patchp, SOUTHEAST);
             neighbor_patchp->connectNeighbor(patchp, NORTHWEST);
@@ -493,10 +359,10 @@ void LLSurface::connectNeighbor(LLSurface *neighborp, U32 direction)
     else if (NORTH == direction)
     {
         // Do north/south connections, first
-        for (i = 0; i < ppe[0]; i++)
+        for (i = 0; i < (S32)mPatchesPerEdge; i++)
         {
-            patchp = getPatch(i + own_offset[0], mPatchesPerEdge - 1);
-            neighbor_patchp = neighborp->getPatch(i + neighbor_offset[0], 0);
+            patchp = getPatch(i, mPatchesPerEdge - 1);
+            neighbor_patchp = neighborp->getPatch(i, 0);
 
             patchp->connectNeighbor(neighbor_patchp, direction);
             neighbor_patchp->connectNeighbor(patchp, gDirOpposite[direction]);
@@ -506,19 +372,19 @@ void LLSurface::connectNeighbor(LLSurface *neighborp, U32 direction)
         }
 
         // Do northeast/southwest connections
-        for (i = 0; i < ppe[0] - 1; i++)
+        for (i = 0; i < (S32)mPatchesPerEdge - 1; i++)
         {
-            patchp = getPatch(i + own_offset[0], mPatchesPerEdge - 1);
-            neighbor_patchp = neighborp->getPatch(i+1 + neighbor_offset[0], 0);
+            patchp = getPatch(i, mPatchesPerEdge - 1);
+            neighbor_patchp = neighborp->getPatch(i+1, 0);
 
             patchp->connectNeighbor(neighbor_patchp, NORTHEAST);
             neighbor_patchp->connectNeighbor(patchp, SOUTHWEST);
         }
         // Do southeast/northwest connections
-        for (i = 1; i < ppe[0]; i++)
+        for (i = 1; i < (S32)mPatchesPerEdge; i++)
         {
-            patchp = getPatch(i + own_offset[0], mPatchesPerEdge - 1);
-            neighbor_patchp = neighborp->getPatch(i-1 + neighbor_offset[0], 0);
+            patchp = getPatch(i, mPatchesPerEdge - 1);
+            neighbor_patchp = neighborp->getPatch(i-1, 0);
 
             patchp->connectNeighbor(neighbor_patchp, NORTHWEST);
             neighbor_patchp->connectNeighbor(patchp, SOUTHEAST);
@@ -527,11 +393,10 @@ void LLSurface::connectNeighbor(LLSurface *neighborp, U32 direction)
     else if (WEST == direction)
     {
         // Do east/west connections, first
-        for (i = 0; i < ppe[1]; i++)
+        for (i = 0; i < mPatchesPerEdge; i++)
         {
-            patchp = getPatch(0, i + own_offset[1]);
-            neighbor_patchp = neighborp->getPatch(neighborPatchesPerEdge - 1, i + neighbor_offset[1]);
-            if (!neighbor_patchp) continue;
+            patchp = getPatch(0, i);
+            neighbor_patchp = neighborp->getPatch(mPatchesPerEdge - 1, i);
 
             patchp->connectNeighbor(neighbor_patchp, direction);
             neighbor_patchp->connectNeighbor(patchp, gDirOpposite[direction]);
@@ -541,22 +406,20 @@ void LLSurface::connectNeighbor(LLSurface *neighborp, U32 direction)
         }
 
         // Now do northeast/southwest connections
-        for (i = 1; i < ppe[1]; i++)
+        for (i = 1; i < mPatchesPerEdge; i++)
         {
-            patchp = getPatch(0, i + own_offset[1]);
-            neighbor_patchp = neighborp->getPatch(neighborPatchesPerEdge - 1, i - 1 + neighbor_offset[1]);
-            if (!neighbor_patchp) continue;
+            patchp = getPatch(0, i);
+            neighbor_patchp = neighborp->getPatch(mPatchesPerEdge - 1, i - 1);
 
             patchp->connectNeighbor(neighbor_patchp, SOUTHWEST);
             neighbor_patchp->connectNeighbor(patchp, NORTHEAST);
         }
 
         // Now do northwest/southeast connections
-        for (i = 0; i < ppe[1] - 1; i++)
+        for (i = 0; i < mPatchesPerEdge - 1; i++)
         {
-            patchp = getPatch(0, i + own_offset[1]);
-            neighbor_patchp = neighborp->getPatch(neighborPatchesPerEdge - 1, i + 1 + neighbor_offset[1]);
-            if (!neighbor_patchp) continue;
+            patchp = getPatch(0, i);
+            neighbor_patchp = neighborp->getPatch(mPatchesPerEdge - 1, i + 1);
 
             patchp->connectNeighbor(neighbor_patchp, NORTHWEST);
             neighbor_patchp->connectNeighbor(patchp, SOUTHEAST);
@@ -565,11 +428,10 @@ void LLSurface::connectNeighbor(LLSurface *neighborp, U32 direction)
     else if (SOUTH == direction)
     {
         // Do north/south connections, first
-        for (i = 0; i < ppe[0]; i++)
+        for (i = 0; i < mPatchesPerEdge; i++)
         {
-            patchp = getPatch(i + own_offset[0], 0);
-            neighbor_patchp = neighborp->getPatch(i + neighbor_offset[0], neighborPatchesPerEdge - 1);
-            if (!neighbor_patchp) continue;
+            patchp = getPatch(i, 0);
+            neighbor_patchp = neighborp->getPatch(i, mPatchesPerEdge - 1);
 
             patchp->connectNeighbor(neighbor_patchp, direction);
             neighbor_patchp->connectNeighbor(patchp, gDirOpposite[direction]);
@@ -579,19 +441,19 @@ void LLSurface::connectNeighbor(LLSurface *neighborp, U32 direction)
         }
 
         // Now do northeast/southwest connections
-        for (i = 1; i < ppe[0]; i++)
+        for (i = 1; i < mPatchesPerEdge; i++)
         {
-            patchp = getPatch(i + own_offset[0], 0);
-            neighbor_patchp = neighborp->getPatch(i - 1 + neighbor_offset[0], neighborPatchesPerEdge - 1);
+            patchp = getPatch(i, 0);
+            neighbor_patchp = neighborp->getPatch(i - 1, mPatchesPerEdge - 1);
 
             patchp->connectNeighbor(neighbor_patchp, SOUTHWEST);
             neighbor_patchp->connectNeighbor(patchp, NORTHEAST);
         }
         // Now do northeast/southwest connections
-        for (i = 0; i < ppe[0] - 1; i++)
+        for (i = 0; i < mPatchesPerEdge - 1; i++)
         {
-            patchp = getPatch(i + own_offset[0], 0);
-            neighbor_patchp = neighborp->getPatch(i + 1 + neighbor_offset[0], neighborPatchesPerEdge - 1);
+            patchp = getPatch(i, 0);
+            neighbor_patchp = neighborp->getPatch(i + 1, mPatchesPerEdge - 1);
 
             patchp->connectNeighbor(neighbor_patchp, SOUTHEAST);
             neighbor_patchp->connectNeighbor(patchp, NORTHWEST);
@@ -606,7 +468,7 @@ void LLSurface::disconnectNeighbor(LLSurface *surfacep)
     {
         if (surfacep == mNeighbors[i])
         {
-            mNeighbors[i] = NULL;
+            mNeighbors[i] = nullptr;
         }
     }
 
@@ -615,6 +477,9 @@ void LLSurface::disconnectNeighbor(LLSurface *surfacep)
     {
         (mPatchList + i)->disconnectNeighbor(surfacep);
     }
+
+    // The apron that read the departed surface now repeats our own edge.
+    dirtySurfaceMaps();
 }
 
 
@@ -626,7 +491,7 @@ void LLSurface::disconnectAllNeighbors()
         if (mNeighbors[i])
         {
             mNeighbors[i]->disconnectNeighbor(this);
-            mNeighbors[i] = NULL;
+            mNeighbors[i] = nullptr;
         }
     }
 }
@@ -673,32 +538,6 @@ void LLSurface::moveZ(const S32 x, const S32 y, const F32 delta)
 }
 
 
-void LLSurface::updatePatchVisibilities(LLAgent &agent)
-{
-    if (gShiftFrame)
-    {
-        return;
-    }
-
-    LLVector3 pos_region = mRegionp->getPosRegionFromGlobal(gAgentCamera.getCameraPositionGlobal());
-
-    LLSurfacePatch *patchp;
-
-    mVisiblePatchCount = 0;
-    for (S32 i=0; i<mNumberOfPatches; i++)
-    {
-        patchp = mPatchList + i;
-
-        patchp->updateVisibility();
-        if (patchp->getVisible())
-        {
-            mVisiblePatchCount++;
-            patchp->updateCameraDistanceRegion(pos_region);
-        }
-    }
-}
-
-template<bool PBR>
 bool LLSurface::idleUpdate(F32 max_update_time)
 {
     if (!gPipeline.hasRenderType(LLPipeline::RENDER_TYPE_TERRAIN))
@@ -713,19 +552,22 @@ bool LLSurface::idleUpdate(F32 max_update_time)
 
     // If the Z height data has changed, we need to rebuild our
     // property line vertex arrays.
-    if (!mDirtyPatchList.empty())
+    if (mDirtyPatchList.size() > 0)
     {
         getRegion()->dirtyHeights();
     }
 
-    // Always call updateNormals() / updateVerticalStats()
+    // Always fill the corner and update the vertical stats
     //  every frame to avoid artifacts
     for(std::set<LLSurfacePatch *>::iterator iter = mDirtyPatchList.begin();
         iter != mDirtyPatchList.end(); )
     {
         std::set<LLSurfacePatch *>::iterator curiter = iter++;
         LLSurfacePatch *patchp = *curiter;
-        patchp->updateNormals<PBR>();
+        if (patchp->updateNorthEastCorner())
+        {
+            dirtySurfaceMaps(*patchp);
+        }
         patchp->updateVerticalStats();
         if (max_update_time == 0.f || update_timer.getElapsedTimeF32() < max_update_time)
         {
@@ -734,23 +576,20 @@ bool LLSurface::idleUpdate(F32 max_update_time)
                 did_update = true;
                 patchp->clearDirty();
                 mDirtyPatchList.erase(curiter);
+                // The patch's composition regenerated; the neighbours' border column reads it.
+                dirtySurfaceMaps(*patchp);
             }
         }
     }
 
-    if (did_update)
-    {
-        // some patches changed, update region reflection probes
-        mRegionp->updateReflectionProbes();
-    }
+    // some patches changed, update region reflection probes
+    mRegionp->updateReflectionProbes(did_update);
 
     return did_update;
 }
 
-template bool LLSurface::idleUpdate</*PBR=*/false>(F32 max_update_time);
-template bool LLSurface::idleUpdate</*PBR=*/true>(F32 max_update_time);
 
-void LLSurface::decompressDCTPatch(LLBitPack &bitpack, LLGroupHeader *gopp, BOOL b_large_patch)
+void LLSurface::decompressDCTPatch(LLBitPack &bitpack, LLGroupHeader *gopp, bool b_large_patch)
 {
 
     LLPatchHeader  ph;
@@ -762,24 +601,13 @@ void LLSurface::decompressDCTPatch(LLBitPack &bitpack, LLGroupHeader *gopp, BOOL
     gopp->stride = mGridsPerEdge;
     set_group_of_patch_header(gopp);
 
-    while (1)
+    // Up to the layer's end code or the end of its data, whichever comes first.
+    // The patches before a patch cut short stay, as they do before a patch
+    // outside the region.
+    while (decode_expected_patch(bitpack, &ph, patch))
     {
-        decode_patch_header(bitpack, &ph, b_large_patch);
-        if (ph.quant_wbits == END_OF_PATCHES)
-        {
-            break;
-        }
-
-        if (b_large_patch)
-        {
-            i = ph.patchids >> 16; //x
-            j = ph.patchids & 0xFFFF; //y
-        }
-        else
-        {
-            i = ph.patchids >> 5; //x
-            j = ph.patchids & 0x1F; //y
-        }
+        i = ph.patchids >> 5;
+        j = ph.patchids & 0x1F;
 
         if ((i >= mPatchesPerEdge) || (j >= mPatchesPerEdge))
         {
@@ -797,8 +625,6 @@ void LLSurface::decompressDCTPatch(LLBitPack &bitpack, LLGroupHeader *gopp, BOOL
 
         patchp = &mPatchList[j*mPatchesPerEdge + i];
 
-
-        decode_patch(bitpack, patch);
         decompress_patch(patchp->getDataZ(), patch, &ph);
 
         // Update edges for neighbors.  Need to guarantee that this gets done before we generate vertical stats.
@@ -821,20 +647,21 @@ void LLSurface::decompressDCTPatch(LLBitPack &bitpack, LLGroupHeader *gopp, BOOL
         // Dirty patch statistics, and flag that the patch has data.
         patchp->dirtyZ();
         patchp->setHasReceivedData();
+        dirtySurfaceMaps(*patchp);
     }
 }
 
 
-// Retrurns TRUE if "position" is within the bounds of surface.
+// Retrurns true if "position" is within the bounds of surface.
 // "position" is region-local
-BOOL LLSurface::containsPosition(const LLVector3 &position)
+bool LLSurface::containsPosition(const LLVector3 &position)
 {
     if (position.mV[VX] < 0.0f  ||  position.mV[VX] > mMetersPerEdge ||
         position.mV[VY] < 0.0f  ||  position.mV[VY] > mMetersPerEdge)
     {
-        return FALSE;
+        return false;
     }
-    return TRUE;
+    return true;
 }
 
 
@@ -852,6 +679,11 @@ F32 LLSurface::resolveHeightRegion(const F32 x, const F32 y) const
         y >= 0.f  &&
         y <= mMetersPerEdge)
     {
+        if (isSmoothing())
+        {
+            return smoothHeight(x, y, nullptr, nullptr);
+        }
+
         const S32 left   = llfloor(x * oometerspergrid);
         const S32 bottom = llfloor(y * oometerspergrid);
 
@@ -931,6 +763,16 @@ LLVector3 LLSurface::resolveNormalGlobal(const LLVector3d& pos_global) const
         pos_global.mdV[VY] >= mOriginGlobal.mdV[VY]  &&
         pos_global.mdV[VY] < mOriginGlobal.mdV[VY] + mMetersPerEdge)
     {
+        if (isSmoothing())
+        {
+            F32 dzdx, dzdy;
+            smoothHeight((F32)(pos_global.mdV[VX] - mOriginGlobal.mdV[VX]),
+                       (F32)(pos_global.mdV[VY] - mOriginGlobal.mdV[VY]), &dzdx, &dzdy);
+            normal.setVec(-dzdx, -dzdy, 1.f);
+            normal.normVec();
+            return normal;
+        }
+
         U32 i, j, k;
         F32 dx, dy;
         i = (U32) ((pos_global.mdV[VX] - mOriginGlobal.mdV[VX]) * oometerspergrid);
@@ -1029,7 +871,7 @@ LLSurfacePatch *LLSurface::resolvePatchRegion(const F32 x, const F32 y) const
         if(0 == mNumberOfPatches)
         {
             LL_WARNS() << "No patches for current region!" << LL_ENDL;
-            return NULL;
+            return nullptr;
         }
         S32 old_index = index;
         index = llclamp(old_index, 0, (mNumberOfPatches - 1));
@@ -1062,7 +904,6 @@ std::ostream& operator<<(std::ostream &s, const LLSurface &S)
     s << "  mPatchesPerEdge = " << S.mPatchesPerEdge << "\n";
     s << "  mOriginGlobal = " << S.mOriginGlobal << "\n";
     s << "  mMetersPerGrid = " << S.mMetersPerGrid << "\n";
-    s << "  mVisiblePatchCount = " << S.mVisiblePatchCount << "\n";
     s << "}";
     return s;
 }
@@ -1080,9 +921,6 @@ void LLSurface::createPatchData()
     // Allocate memory
     mPatchList = new LLSurfacePatch[mNumberOfPatches];
 
-    // One of each for each camera
-    mVisiblePatchCount = mNumberOfPatches;
-
     for (j=0; j<mPatchesPerEdge; j++)
     {
         for (i=0; i<mPatchesPerEdge; i++)
@@ -1097,13 +935,12 @@ void LLSurface::createPatchData()
         for (i=0; i<mPatchesPerEdge; i++)
         {
             patchp = getPatch(i, j);
-            patchp->mHasReceivedData = FALSE;
-            patchp->mSTexUpdate = TRUE;
+            patchp->mHasReceivedData = false;
+            patchp->mSTexUpdate = true;
 
             S32 data_offset = i * mGridsPerPatchEdge + j * mGridsPerPatchEdge * mGridsPerEdge;
 
             patchp->setDataZ(mSurfaceZ + data_offset);
-            patchp->setDataNorm(mNorm + data_offset);
 
 
             // We make each patch point to its neighbors so we can do resolution checking
@@ -1115,7 +952,7 @@ void LLSurface::createPatchData()
             }
             else
             {
-                patchp->setNeighborPatch(EAST, NULL);
+                patchp->setNeighborPatch(EAST, nullptr);
             }
 
             if (j < mPatchesPerEdge-1)
@@ -1124,7 +961,7 @@ void LLSurface::createPatchData()
             }
             else
             {
-                patchp->setNeighborPatch(NORTH, NULL);
+                patchp->setNeighborPatch(NORTH, nullptr);
             }
 
             if (i > 0)
@@ -1133,7 +970,7 @@ void LLSurface::createPatchData()
             }
             else
             {
-                patchp->setNeighborPatch(WEST, NULL);
+                patchp->setNeighborPatch(WEST, nullptr);
             }
 
             if (j > 0)
@@ -1142,7 +979,7 @@ void LLSurface::createPatchData()
             }
             else
             {
-                patchp->setNeighborPatch(SOUTH, NULL);
+                patchp->setNeighborPatch(SOUTH, nullptr);
             }
 
             if (i < (mPatchesPerEdge-1)  &&  j < (mPatchesPerEdge-1))
@@ -1151,7 +988,7 @@ void LLSurface::createPatchData()
             }
             else
             {
-                patchp->setNeighborPatch(NORTHEAST, NULL);
+                patchp->setNeighborPatch(NORTHEAST, nullptr);
             }
 
             if (i > 0  &&  j < (mPatchesPerEdge-1))
@@ -1160,7 +997,7 @@ void LLSurface::createPatchData()
             }
             else
             {
-                patchp->setNeighborPatch(NORTHWEST, NULL);
+                patchp->setNeighborPatch(NORTHWEST, nullptr);
             }
 
             if (i > 0  &&  j > 0)
@@ -1169,7 +1006,7 @@ void LLSurface::createPatchData()
             }
             else
             {
-                patchp->setNeighborPatch(SOUTHWEST, NULL);
+                patchp->setNeighborPatch(SOUTHWEST, nullptr);
             }
 
             if (i < (mPatchesPerEdge-1)  &&  j > 0)
@@ -1178,7 +1015,7 @@ void LLSurface::createPatchData()
             }
             else
             {
-                patchp->setNeighborPatch(SOUTHEAST, NULL);
+                patchp->setNeighborPatch(SOUTHEAST, nullptr);
             }
 
             LLVector3d origin_global;
@@ -1196,8 +1033,7 @@ void LLSurface::destroyPatchData()
     // Delete all of the cached patch data for these patches.
 
     delete [] mPatchList;
-    mPatchList = NULL;
-    mVisiblePatchCount = 0;
+    mPatchList = nullptr;
 }
 
 
@@ -1207,29 +1043,17 @@ void LLSurface::setTextureSize(const S32 texture_size)
 }
 
 
-U32 LLSurface::getRenderLevel(const U32 render_stride) const
-{
-    return mPVArray.mRenderLevelp[render_stride];
-}
-
-
-U32 LLSurface::getRenderStride(const U32 render_level) const
-{
-    return mPVArray.mRenderStridep[render_level];
-}
-
-
 LLSurfacePatch *LLSurface::getPatch(const S32 x, const S32 y) const
 {
     if ((x < 0) || (x >= mPatchesPerEdge))
     {
-        LL_WARNS() << "Asking for patch out of bounds" << LL_ENDL;
-        return NULL;
+        LL_ERRS() << "Asking for patch out of bounds" << LL_ENDL;
+        return nullptr;
     }
     if ((y < 0) || (y >= mPatchesPerEdge))
     {
-        LL_WARNS() << "Asking for patch out of bounds" << LL_ENDL;
-        return NULL;
+        LL_ERRS() << "Asking for patch out of bounds" << LL_ENDL;
+        return nullptr;
     }
 
     return mPatchList + x + y*mPatchesPerEdge;
@@ -1251,131 +1075,95 @@ void LLSurface::dirtySurfacePatch(LLSurfacePatch *patchp)
     mDirtyPatchList.insert(patchp);
 }
 
+F32 LLSurface::sampleZ(S32 gx, S32 gy) const
+{
+    bool has_neighbor[8];
+    for (U32 dir = 0; dir < 8; ++dir)
+    {
+        has_neighbor[dir] = mNeighbors[dir] != nullptr;
+    }
+    return sampleZ(gx, gy, has_neighbor);
+}
+
+F32 LLSurface::sampleZ(S32 gx, S32 gy, const bool (&has_neighbor)[8]) const
+{
+    const U32 dir = ALTerrainSurfaceMaps::resolve(gx, gy, mGridsPerEdge, has_neighbor);
+    const LLSurface* owner = dir == MIDDLE ? this : mNeighbors[dir];
+    // A neighbour with fewer rows than this surface is read at its edge, not past it.
+    const S32 last = owner->mGridsPerEdge - 1;
+    return owner->getZ(llclamp(gx, 0, last), llclamp(gy, 0, last));
+}
+
+// static
+bool LLSurface::isSmoothing()
+{
+    static LLCachedControl<bool> smoothing(gSavedSettings, "AlchemyRenderTerrainSmoothing", true);
+    return smoothing;
+}
+
+F32 LLSurface::smoothHeight(F32 x, F32 y, F32* dzdx, F32* dzdy) const
+{
+    bool has_neighbor[8];
+    for (U32 dir = 0; dir < 8; ++dir)
+    {
+        has_neighbor[dir] = mNeighbors[dir] != nullptr;
+    }
+    const F32 oometerspergrid = 1.f / mMetersPerGrid;
+    const F32 h = ALTerrainSurfaceMaps::smoothHeight(x * oometerspergrid, y * oometerspergrid,
+        [&](S32 gx, S32 gy) { return sampleZ(gx, gy, has_neighbor); }, dzdx, dzdy);
+    if (dzdx) *dzdx *= oometerspergrid;
+    if (dzdy) *dzdy *= oometerspergrid;
+    return h;
+}
+
+void LLSurface::dirtySurfaceMaps()
+{
+    if (mSurfaceMaps)
+    {
+        mSurfaceMaps->markDirty();
+    }
+    for (LLSurface* neighbor : mNeighbors)
+    {
+        if (neighbor && neighbor->mSurfaceMaps)
+        {
+            neighbor->mSurfaceMaps->markDirty();
+        }
+    }
+}
+
+void LLSurface::dirtySurfaceMaps(S32 gx0, S32 gy0, S32 gx1, S32 gy1)
+{
+    const ALTerrainSurfaceMaps::Rect rect{ gx0, gy0, gx1, gy1 };
+    if (mSurfaceMaps)
+    {
+        mSurfaceMaps->markDirty(rect);
+    }
+    // A neighbour's apron holds a strip of ours at most; the rest of the rectangle lies off its maps.
+    for (U32 dir = 0; dir < 8; ++dir)
+    {
+        LLSurface* neighbor = mNeighbors[dir];
+        if (neighbor && neighbor->mSurfaceMaps)
+        {
+            neighbor->mSurfaceMaps->markDirty(ALTerrainSurfaceMaps::toNeighbor(rect, dir, mGridsPerEdge));
+        }
+    }
+}
+
+void LLSurface::dirtySurfaceMaps(const LLSurfacePatch& patch)
+{
+    // The patch's samples, the edge and corner it shares with the patches north and east of it included, and
+    // the composition, which is read between samples, so a grid of it either side changes what a texel holds.
+    constexpr S32 MARGIN = 2;
+    const S32 gx = ll_round(patch.getOriginRegion().mV[VX] / mMetersPerGrid);
+    const S32 gy = ll_round(patch.getOriginRegion().mV[VY] / mMetersPerGrid);
+    const S32 edge = (S32)mGridsPerPatchEdge;
+    dirtySurfaceMaps(gx - MARGIN, gy - MARGIN, gx + edge + MARGIN, gy + edge + MARGIN);
+}
+
 
 void LLSurface::setWaterHeight(F32 height)
 {
-    if (!mWaterObjp.isNull())
-    {
-        LLVector3 water_pos_region = mWaterObjp->getPositionRegion();
-        bool changed = water_pos_region.mV[VZ] != height;
-        water_pos_region.mV[VZ] = height;
-        mWaterObjp->setPositionRegion(water_pos_region);
-        if (changed)
-        {
-            LLWorld::getInstance()->updateWaterObjects();
-        }
-    }
-    else
-    {
-        LL_WARNS() << "LLSurface::setWaterHeight with no water object!" << LL_ENDL;
-    }
-}
-
-F32 LLSurface::getWaterHeight() const
-{
-    if (!mWaterObjp.isNull())
-    {
-        // we have a water object, the usual case
-        return mWaterObjp->getPositionRegion().mV[VZ];
-    }
-    else
-    {
-        return DEFAULT_WATER_HEIGHT;
-    }
+    mWaterHeight = height;
 }
 
 
-BOOL LLSurface::generateWaterTexture(const F32 x, const F32 y,
-                                     const F32 width, const F32 height)
-{
-    LL_PROFILE_ZONE_SCOPED
-    if (!getWaterTexture())
-    {
-        return FALSE;
-    }
-
-    S32 tex_width = mWaterTexturep->getWidth();
-    S32 tex_height = mWaterTexturep->getHeight();
-    S32 tex_comps = mWaterTexturep->getComponents();
-    S32 tex_stride = tex_width * tex_comps;
-    LLPointer<LLImageRaw> raw = new LLImageRaw(tex_width, tex_height, tex_comps);
-    U8 *rawp = raw->getData();
-
-    F32 scale = getRegion()->getWidth() * getMetersPerGrid() / (F32)tex_width;
-    F32 scale_inv = 1.f / scale;
-
-    S32 x_begin, y_begin, x_end, y_end;
-
-    x_begin = ll_round(x * scale_inv);
-    y_begin = ll_round(y * scale_inv);
-    x_end = ll_round((x + width) * scale_inv);
-    y_end = ll_round((y + width) * scale_inv);
-
-    if (x_end > tex_width)
-    {
-        x_end = tex_width;
-    }
-    if (y_end > tex_width)
-    {
-        y_end = tex_width;
-    }
-
-    // OK, for now, just have the composition value equal the height at the point.
-    LLVector3 location;
-    LLColor4U coloru;
-
-    const F32 WATER_HEIGHT = getWaterHeight();
-
-    S32 i, j, offset;
-    for (j = y_begin; j < y_end; j++)
-    {
-        for (i = x_begin; i < x_end; i++)
-        {
-            //F32 nv[2];
-            //nv[0] = i/256.f;
-            //nv[1] = j/256.f;
-            // const S32 modulation = noise2(nv)*40;
-            offset = j*tex_stride + i*tex_comps;
-            location.mV[VX] = i*scale;
-            location.mV[VY] = j*scale;
-
-            // Sample multiple points
-            const F32 height = resolveHeightRegion(location);
-
-            if (height > WATER_HEIGHT)
-            {
-                // Above water...
-                coloru = MAX_WATER_COLOR;
-                coloru.mV[3] = ABOVE_WATERLINE_ALPHA;
-                *(rawp + offset++) = coloru.mV[0];
-                *(rawp + offset++) = coloru.mV[1];
-                *(rawp + offset++) = coloru.mV[2];
-                *(rawp + offset++) = coloru.mV[3];
-            }
-            else
-            {
-                // Want non-linear curve for transparency gradient
-                coloru = MAX_WATER_COLOR;
-                const F32 frac = 1.f - 2.f/(2.f - (height - WATER_HEIGHT));
-                S32 alpha = 64 + ll_round((255-64)*frac);
-
-                alpha = llmin(ll_round((F32)MAX_WATER_COLOR.mV[3]), alpha);
-                alpha = llmax(64, alpha);
-
-                coloru.mV[3] = alpha;
-                *(rawp + offset++) = coloru.mV[0];
-                *(rawp + offset++) = coloru.mV[1];
-                *(rawp + offset++) = coloru.mV[2];
-                *(rawp + offset++) = coloru.mV[3];
-            }
-        }
-    }
-
-    if (!mWaterTexturep->hasGLTexture())
-    {
-        mWaterTexturep->createGLTexture(0, raw);
-    }
-
-    mWaterTexturep->setSubImage(raw, x_begin, y_begin, x_end - x_begin, y_end - y_begin);
-    return TRUE;
-}

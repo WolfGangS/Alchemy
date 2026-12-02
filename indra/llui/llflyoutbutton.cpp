@@ -35,12 +35,17 @@
 
 LLFlyoutButton::LLFlyoutButton(const Params& p)
 :   LLComboBox(p),
-    mToggleState(FALSE),
+    mToggleState(false),
     mActionButton(NULL)
 {
 // [SL:KB] - Patch: Control-FlyoutButton | Checked: Catznip-6.4
     mButton->setLabel(LLStringUtil::null);
 // [/SL:KB]
+
+    LLRect rect = getLocalRect();
+    mButton->setRect(LLRect(rect.mRight - p.arrow_button_width,
+        rect.mTop, rect.mRight, rect.mBottom));
+    mButton->setFollows(FOLLOWS_BOTTOM | FOLLOWS_TOP | FOLLOWS_RIGHT);
 
     // Always use text box
     // Text label button
@@ -53,6 +58,10 @@ LLFlyoutButton::LLFlyoutButton(const Params& p)
 // [/SL:KB]
     bp.click_callback.function(boost::bind(&LLFlyoutButton::onActionButtonClick, this, _2));
     bp.follows.flags(FOLLOWS_ALL);
+    if (p.font.isProvided())
+    {
+        bp.font(p.font);
+    }
 
     mActionButton = LLUICtrlFactory::create<LLButton>(bp);
     addChild(mActionButton);
@@ -76,6 +85,11 @@ void LLFlyoutButton::draw()
     LLComboBox::draw();
 }
 
+bool LLFlyoutButton::handleScrollWheel(S32 x, S32 y, LLScrollDelta delta)
+{
+    return LLUICtrl::handleScrollWheel(x, y, delta);
+}
+
 // [SL:KB] - Patch: Control-FlyoutButton | Checked: Catznip-6.4
 // override
 void LLFlyoutButton::setLabel(const LLStringExplicit& name)
@@ -91,9 +105,7 @@ void LLFlyoutButton::updateLabel()
 }
 // [/SL:KB]
 
-void LLFlyoutButton::setToggleState(BOOL state)
+void LLFlyoutButton::setToggleState(bool state)
 {
     mToggleState = state;
 }
-
-

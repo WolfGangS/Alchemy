@@ -66,6 +66,7 @@ public:
                   LLMediaCtrl* web,
                   const std::string& nav_type,
                   bool trusted_browser);
+    bool isSensitive(const std::string& cmd) const;
 
 private:
     void notifySlurlBlocked();
@@ -140,6 +141,16 @@ bool LLCommandHandlerRegistry::dispatch(const std::string& cmd,
             {
                 return true;
             }
+            // So too a link another instance hands over before login: these
+            // commands open in-world floaters, which need an agent (the world
+            // map draws a region that isn't there), and a cold launch drops
+            // its link the same way.
+            if (nav_type == LLCommandHandler::NAV_TYPE_EXTERNAL
+                && LLStartUp::getStartupState() < STATE_STARTED)
+            {
+                LL_INFOS("SLURL") << "Skipped SLURL command " << cmd << " from outside before login" << LL_ENDL;
+                return true;
+            }
             if (!info.mHandler->canHandleUntrusted(params, query_map, web, nav_type))
             {
                 LL_WARNS_ONCE("SLURL") << "Blocked SLURL command from untrusted browser" << LL_ENDL;
@@ -153,7 +164,7 @@ bool LLCommandHandlerRegistry::dispatch(const std::string& cmd,
             {
                 break;
             }
-            cur_time = LLTimer::getElapsedSeconds();
+            cur_time = LLTimer::getUptimeSeconds();
             if (cur_time < last_throttle_time + THROTTLE_PERIOD)
             {
                 // block request from external browser if it happened
@@ -168,6 +179,13 @@ bool LLCommandHandlerRegistry::dispatch(const std::string& cmd,
     }
     if (!info.mHandler) return false;
     return info.mHandler->handle(params, query_map, grid, web);
+}
+
+bool LLCommandHandlerRegistry::isSensitive(const std::string& cmd) const
+{
+    std::map<std::string, LLCommandHandlerInfo>::const_iterator it = mMap.find(cmd);
+    if (it == mMap.end() || !it->second.mHandler) return false;
+    return it->second.mHandler->isSensitive();
 }
 
 void LLCommandHandlerRegistry::notifySlurlBlocked()
@@ -229,6 +247,12 @@ bool LLCommandDispatcher::dispatch(const std::string& cmd,
 {
     return LLCommandHandlerRegistry::instance().dispatch(
         cmd, params, query_map, grid, web, nav_type, trusted_browser);
+}
+
+// static
+bool LLCommandDispatcher::isSensitive(const std::string& cmd)
+{
+    return LLCommandHandlerRegistry::instance().isSensitive(cmd);
 }
 
 static std::string lookup(LLCommandHandler::EUntrustedAccess value);

@@ -34,9 +34,11 @@
 #include <dxdiag.h>
 #undef INITGUID
 
-#include <dxgi.h>
 #include <wbemidl.h>
 #include <comdef.h>
+#include <dxgi1_4.h>
+#include <d3d11_1.h>   // shared D3D11 <-> GL interop device
+#pragma comment(lib, "d3d11")
 
 #include <boost/tokenizer.hpp>
 
@@ -44,11 +46,12 @@
 
 #include "llerror.h"
 
+#include "llgl.h"
 #include "llstring.h"
 #include "llstl.h"
+#include "llsys.h"
 #include "lltimer.h"
 
-void (*gWriteDebug)(const char* msg) = nullptr;
 LLDXHardware gDXHardware;
 
 //-----------------------------------------------------------------------------
@@ -61,6 +64,7 @@ LLDXHardware gDXHardware;
 typedef BOOL ( WINAPI* PfnCoSetProxyBlanket )( IUnknown* pProxy, DWORD dwAuthnSvc, DWORD dwAuthzSvc,
                                                OLECHAR* pServerPrincName, DWORD dwAuthnLevel, DWORD dwImpLevel,
                                                RPC_AUTH_IDENTITY_HANDLE pAuthInfo, DWORD dwCapabilities );
+
 
 //Getting the version of graphics controller driver via WMI
 std::string LLDXHardware::getDriverVersionWMI(EGPUVendor vendor)
@@ -179,7 +183,7 @@ std::string LLDXHardware::getDriverVersionWMI(EGPUVendor vendor)
 
             //convert BSTR to std::string
             std::wstring ws(caption, SysStringLen(caption));
-            std::string caption_str(ws.begin(), ws.end());
+            std::string caption_str = ll_convert_wide_to_string(ws);
             LLStringUtil::toLower(caption_str);
 
             bool found = false;
@@ -231,7 +235,7 @@ std::string LLDXHardware::getDriverVersionWMI(EGPUVendor vendor)
 
         //convert BSTR to std::string
         std::wstring ws(driverVersion, SysStringLen(driverVersion));
-        std::string str(ws.begin(), ws.end());
+        std::string str = ll_convert_wide_to_string(ws);
         LL_INFOS("AppInit") << " DriverVersion : " << str << LL_ENDL;
 
         if (mDriverVersion.empty())
@@ -277,7 +281,7 @@ std::string LLDXHardware::getDriverVersionWMI(EGPUVendor vendor)
     return mDriverVersion;
 }
 
-void get_wstring(IDxDiagContainer* containerp, const WCHAR* wszPropName, wchar_t* wszPropValue, int outputSize)
+void get_wstring(IDxDiagContainer* containerp, const WCHAR* wszPropName, WCHAR* wszPropValue, int outputSize)
 {
     HRESULT hr;
     VARIANT var;
@@ -290,16 +294,16 @@ void get_wstring(IDxDiagContainer* containerp, const WCHAR* wszPropName, wchar_t
         switch( var.vt )
         {
             case VT_UI4:
-                swprintf(wszPropValue, outputSize, L"%lu", var.ulVal);  /* Flawfinder: ignore */
+                swprintf( wszPropValue, outputSize, L"%d", var.ulVal ); /* Flawfinder: ignore */
                 break;
             case VT_I4:
-                swprintf(wszPropValue, outputSize, L"%li", var.lVal);   /* Flawfinder: ignore */
+                swprintf( wszPropValue, outputSize, L"%d", var.lVal );  /* Flawfinder: ignore */
                 break;
             case VT_BOOL:
-                wcscpy_s( wszPropValue, outputSize, (var.boolVal) ? L"true" : L"false");    /* Flawfinder: ignore */
+                wcscpy( wszPropValue, (var.boolVal) ? L"true" : L"false" ); /* Flawfinder: ignore */
                 break;
             case VT_BSTR:
-                wcsncpy_s( wszPropValue, outputSize, var.bstrVal, outputSize-1 );   /* Flawfinder: ignore */
+                wcsncpy( wszPropValue, var.bstrVal, outputSize-1 ); /* Flawfinder: ignore */
                 wszPropValue[outputSize-1] = 0;
                 break;
         }
@@ -310,211 +314,18 @@ void get_wstring(IDxDiagContainer* containerp, const WCHAR* wszPropName, wchar_t
 
 std::string get_string(IDxDiagContainer *containerp, const WCHAR *wszPropName)
 {
-    wchar_t wszPropValue[256];
-    get_wstring(containerp, wszPropName, wszPropValue, _countof(wszPropValue));
+    WCHAR wszPropValue[256];
+    get_wstring(containerp, wszPropName, wszPropValue, 256);
 
-    return ll_convert_wide_to_string(wszPropValue);
-}
-
-
-LLVersion::LLVersion()
-{
-    mValid = FALSE;
-    S32 i;
-    for (i = 0; i < 4; i++)
-    {
-        mFields[i] = 0;
-    }
-}
-
-BOOL LLVersion::set(const std::string &version_string)
-{
-    S32 i;
-    for (i = 0; i < 4; i++)
-    {
-        mFields[i] = 0;
-    }
-    // Split the version string.
-    typedef boost::tokenizer<boost::char_separator<char> > tokenizer;
-    boost::char_separator<char> sep(".", "", boost::keep_empty_tokens);
-    tokenizer tokens(version_string, sep);
-
-
-    S32 count = 0;
-    for (auto iter = tokens.begin(); iter != tokens.end() && count < 4; ++iter)
-    {
-        mFields[count] = atoi(iter->c_str());
-        count++;
-    }
-    if (count < 4)
-    {
-        //LL_WARNS() << "Potentially bogus version string!" << version_string << LL_ENDL;
-        for (i = 0; i < 4; i++)
-        {
-            mFields[i] = 0;
-        }
-        mValid = FALSE;
-    }
-    else
-    {
-        mValid = TRUE;
-    }
-    return mValid;
-}
-
-S32 LLVersion::getField(const S32 field_num)
-{
-    if (!mValid)
-    {
-        return -1;
-    }
-    else
-    {
-        return mFields[field_num];
-    }
-}
-
-std::string LLDXDriverFile::dump()
-{
-    if (gWriteDebug)
-    {
-        gWriteDebug("Filename:");
-        gWriteDebug(mName.c_str());
-        gWriteDebug("\n");
-        gWriteDebug("Ver:");
-        gWriteDebug(mVersionString.c_str());
-        gWriteDebug("\n");
-        gWriteDebug("Date:");
-        gWriteDebug(mDateString.c_str());
-        gWriteDebug("\n");
-    }
-    LL_INFOS() << mFilepath << LL_ENDL;
-    LL_INFOS() << mName << LL_ENDL;
-    LL_INFOS() << mVersionString << LL_ENDL;
-    LL_INFOS() << mDateString << LL_ENDL;
-
-    return "";
-}
-
-LLDXDevice::~LLDXDevice()
-{
-    for_each(mDriverFiles.begin(), mDriverFiles.end(), DeletePairedPointer());
-    mDriverFiles.clear();
-}
-
-std::string LLDXDevice::dump()
-{
-    if (gWriteDebug)
-    {
-        gWriteDebug("StartDevice\n");
-        gWriteDebug("DeviceName:");
-        gWriteDebug(mName.c_str());
-        gWriteDebug("\n");
-        gWriteDebug("PCIString:");
-        gWriteDebug(mPCIString.c_str());
-        gWriteDebug("\n");
-    }
-    LL_INFOS() << LL_ENDL;
-    LL_INFOS() << "DeviceName:" << mName << LL_ENDL;
-    LL_INFOS() << "PCIString:" << mPCIString << LL_ENDL;
-    LL_INFOS() << "Drivers" << LL_ENDL;
-    LL_INFOS() << "-------" << LL_ENDL;
-    for (driver_file_map_t::iterator iter = mDriverFiles.begin(),
-             end = mDriverFiles.end();
-         iter != end; iter++)
-    {
-        LLDXDriverFile *filep = iter->second;
-        filep->dump();
-    }
-    if (gWriteDebug)
-    {
-        gWriteDebug("EndDevice\n");
-    }
-
-    return "";
-}
-
-LLDXDriverFile *LLDXDevice::findDriver(const std::string &driver)
-{
-    for (driver_file_map_t::iterator iter = mDriverFiles.begin(),
-             end = mDriverFiles.end();
-         iter != end; iter++)
-    {
-        LLDXDriverFile *filep = iter->second;
-        if (!utf8str_compare_insensitive(filep->mName,driver))
-        {
-            return filep;
-        }
-    }
-
-    return nullptr;
+    return ll_convert<std::string>(std::wstring(wszPropValue));
 }
 
 LLDXHardware::LLDXHardware()
 {
-    mVRAM = 0;
-    gWriteDebug = nullptr;
 }
 
 void LLDXHardware::cleanup()
 {
-}
-
-BOOL LLDXHardware::updateVRAM()
-{
-    U64 vram = getMBVideoMemoryViaDXGI();
-
-    if (vram > 0)
-    {
-        mVRAM = vram / (1024 * 1024);
-        return TRUE;
-    }
-    return FALSE;
-}
-
-U64 LLDXHardware::getMBVideoMemoryViaDXGI()
-{
-    HRESULT hr;
-    HRESULT hrCoInitialize = S_OK;
-    U64 vram = 0;
-
-    hrCoInitialize = CoInitialize(0);
-    if (SUCCEEDED(hrCoInitialize))
-    {
-        IDXGIFactory1* pDXGIFactory = nullptr;
-
-        hr = CreateDXGIFactory1(IID_PPV_ARGS(&pDXGIFactory));
-        if (SUCCEEDED(hr))
-        {
-            llassert(pDXGIFactory != 0);
-            IDXGIAdapter1* dxgiAdapter = nullptr;
-            IDXGIAdapter1* tmpDxgiAdapter = nullptr;
-            UINT adapterIndex = 0;
-            while (pDXGIFactory->EnumAdapters1(adapterIndex, &tmpDxgiAdapter) != DXGI_ERROR_NOT_FOUND)
-            {
-                DXGI_ADAPTER_DESC1 desc;
-                hr = tmpDxgiAdapter->GetDesc1(&desc);
-                if (SUCCEEDED(hr) && !dxgiAdapter && desc.Flags == 0 && tmpDxgiAdapter)
-                {
-                    tmpDxgiAdapter->QueryInterface(IID_PPV_ARGS(&dxgiAdapter));
-                }
-                SAFE_RELEASE(tmpDxgiAdapter);
-                ++adapterIndex;
-            }
-            if (dxgiAdapter != nullptr)
-            {
-                DXGI_ADAPTER_DESC1 desc;
-                dxgiAdapter->GetDesc1(&desc);
-                vram = desc.DedicatedVideoMemory;
-
-                SAFE_RELEASE(dxgiAdapter);
-            }
-
-            SAFE_RELEASE(pDXGIFactory);
-        }
-        CoUninitialize();
-    }
-    return vram;
 }
 
 LLSD LLDXHardware::getDisplayInfo()
@@ -522,7 +333,8 @@ LLSD LLDXHardware::getDisplayInfo()
     LLTimer hw_timer;
     HRESULT       hr;
     LLSD ret;
-    hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
     IDxDiagProvider *dx_diag_providerp = NULL;
     IDxDiagContainer *dx_diag_rootp = NULL;
     IDxDiagContainer *devices_containerp = NULL;
@@ -531,17 +343,10 @@ LLSD LLDXHardware::getDisplayInfo()
     IDxDiagContainer *driver_containerp = NULL;
     DWORD dw_device_count;
 
-    if (FAILED(hr))
-    {
-        LL_WARNS() << "COM initialization failure!" << LL_ENDL;
-        gWriteDebug("COM initialization failure!\n");
-        goto LCleanup;
-    }
-
     // CoCreate a IDxDiagProvider*
     LL_INFOS() << "CoCreateInstance IID_IDxDiagProvider" << LL_ENDL;
     hr = CoCreateInstance(CLSID_DxDiagProvider,
-                          nullptr,
+                          NULL,
                           CLSCTX_INPROC_SERVER,
                           IID_IDxDiagProvider,
                           (LPVOID*) &dx_diag_providerp);
@@ -549,7 +354,6 @@ LLSD LLDXHardware::getDisplayInfo()
     if (FAILED(hr))
     {
         LL_WARNS() << "No DXDiag provider found!  DirectX 9 not installed!" << LL_ENDL;
-        gWriteDebug("No DXDiag provider found!  DirectX 9 not installed!\n");
         goto LCleanup;
     }
     if (SUCCEEDED(hr)) // if FAILED(hr) then dx9 is not installed
@@ -613,7 +417,7 @@ LLSD LLDXHardware::getDisplayInfo()
 
         // Dump the string as an int into the structure
         char *stopstring;
-        ret["VRAM"] = (LLSD::Integer)strtol(ram_str.c_str(), &stopstring, 10);
+        ret["VRAM"] = LLSD::Integer(strtol(ram_str.c_str(), &stopstring, 10));
         std::string device_name = get_string(device_containerp, L"szDescription");
         ret["DeviceName"] = device_name;
         std::string device_driver=  get_string(device_containerp, L"szDriverVersion");
@@ -636,12 +440,12 @@ LLSD LLDXHardware::getDisplayInfo()
                 DWORD dwType = REG_SZ;
                 DWORD dwSize = sizeof(WCHAR) * RV_SIZE;
                 if(ERROR_SUCCESS == RegQueryValueEx(hKey, TEXT("ReleaseVersion"),
-                    nullptr, &dwType, (LPBYTE)release_version, &dwSize))
+                    NULL, &dwType, (LPBYTE)release_version, &dwSize))
                 {
                     // print the value
                     // windows doesn't guarantee to be null terminated
                     release_version[RV_SIZE - 1] = NULL;
-                    ret["DriverVersion"] = ll_convert_wide_to_string(release_version);
+                    ret["DriverVersion"] = ll_convert<std::string>(std::wstring(release_version));
 
                 }
                 RegCloseKey(hKey);
@@ -665,9 +469,218 @@ LCleanup:
     return ret;
 }
 
-void LLDXHardware::setWriteDebugFunc(void (*func)(const char*))
+// static
+void LLDXHardware::updateVRAMBudgetFromDXGI()
 {
-    gWriteDebug = func;
+    if ((gGLManager.mHasAMDAssociations || gGLManager.mHasNVXGpuMemoryInfo) && gGLManager.mVRAM != 0)
+    { // OpenGL already told us the memory budget, don't ask DX
+        return;
+    }
+
+    // Use DXGI to check memory (because WMI doesn't report more than 4Gb)
+    IDXGIFactory4* p_factory = nullptr;
+
+    HRESULT res = CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&p_factory);
+
+    if (FAILED(res))
+    {
+        LL_WARNS() << "CreateDXGIFactory1 failed: 0x" << std::hex << res << LL_ENDL;
+    }
+    else
+    {
+        IDXGIAdapter* p_dxgi_adapter = nullptr;
+        UINT graphics_adapter_index = 0;
+        while (true)
+        {
+            res = p_factory->EnumAdapters(graphics_adapter_index, &p_dxgi_adapter);
+            if (FAILED(res))
+            {
+                if (graphics_adapter_index == 0)
+                {
+                    LL_WARNS() << "EnumAdapters failed: 0x" << std::hex << res << LL_ENDL;
+                }
+            }
+            else
+            {
+                if (graphics_adapter_index == 0) // Should it check largest one isntead of first?
+                {
+                    // EnumAdapters hands back an IDXGIAdapter; QueryInterface up
+                    // to IDXGIAdapter3 for QueryVideoMemoryInfo (Win10+). Zero-init
+                    // info and check the HRESULT so a failed query can't feed
+                    // garbage Budget into the VRAM estimate (it just leaves it 0).
+                    IDXGIAdapter3* p_dxgi_adapter3 = nullptr;
+                    DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+                    if (SUCCEEDED(p_dxgi_adapter->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&p_dxgi_adapter3)) && p_dxgi_adapter3)
+                    {
+                        if (FAILED(p_dxgi_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+                        {
+                            info = {};
+                            LL_WARNS() << "QueryVideoMemoryInfo failed" << LL_ENDL;
+                        }
+                        p_dxgi_adapter3->Release();
+                    }
+                    else
+                    {
+                        LL_WARNS() << "IDXGIAdapter3 unavailable; skipping DXGI VRAM budget" << LL_ENDL;
+                    }
+
+                    // Alternatively use GetDesc from below to get adapter's memory
+                    UINT64 budget_mb = info.Budget / (1024 * 1024);
+                    if (gGLManager.mIsIntel)
+                    {
+                        U32Megabytes phys_mb = gSysMemory.getPhysicalMemoryKB();
+                        LL_WARNS() << "Physical memory: " << phys_mb << " MB" << LL_ENDL;
+
+                        if (phys_mb > 0)
+                        {
+                            if (gGLManager.mIsIntel)
+                            {
+                                // Intel uses 'shared' vram, cap it to 25% of total memory
+                                // Todo: consider a way of detecting integrated Intel and AMD
+                                budget_mb = llmin(budget_mb, (UINT64)(phys_mb * 0.25));
+                            }
+                            else
+                            {
+                                // More budget is generally better, but the way viewer
+                                // utilizes even dedicated VRAM leaves a footprint in RAM
+                                budget_mb = llmin(budget_mb, (UINT64)(phys_mb * 0.75));
+                            }
+                        }
+                        else
+                        {
+                            // if no data available, cap to 2Gb
+                            budget_mb = llmin(budget_mb, (UINT64)2048);
+                        }
+                    }
+                    if (gGLManager.mVRAM < (S32)budget_mb)
+                    {
+                        gGLManager.mVRAM = (S32)budget_mb;
+                        LL_INFOS("RenderInit") << "New VRAM Budget (DX9): " << gGLManager.mVRAM << " MB" << LL_ENDL;
+                    }
+                    else
+                    {
+                        LL_INFOS("RenderInit") << "VRAM Budget (DX9): " << budget_mb
+                            << " MB, current (WMI): " << gGLManager.mVRAM << " MB" << LL_ENDL;
+                    }
+                }
+
+                DXGI_ADAPTER_DESC desc;
+                p_dxgi_adapter->GetDesc(&desc);
+                std::wstring description_w((wchar_t*)desc.Description);
+                std::string description = ll_convert_wide_to_string(description_w);
+                LL_INFOS("Window") << "Graphics adapter index: " << graphics_adapter_index << ", "
+                    << "Description: " << description << ", "
+                    << "DeviceId: " << desc.DeviceId << ", "
+                    << "SubSysId: " << desc.SubSysId << ", "
+                    << "AdapterLuid: " << desc.AdapterLuid.HighPart << "_" << desc.AdapterLuid.LowPart << ", "
+                    << "DedicatedVideoMemory: " << desc.DedicatedVideoMemory / 1024 / 1024 << ", "
+                    << "DedicatedSystemMemory: " << desc.DedicatedSystemMemory / 1024 / 1024 << ", "
+                    << "SharedSystemMemory: " << desc.SharedSystemMemory / 1024 / 1024 << LL_ENDL;
+            }
+
+            if (p_dxgi_adapter)
+            {
+                p_dxgi_adapter->Release();
+                p_dxgi_adapter = NULL;
+            }
+            else
+            {
+                break;
+            }
+
+            graphics_adapter_index++;
+        }
+    }
+
+    if (p_factory)
+    {
+        p_factory->Release();
+    }
+}
+
+// One D3D11 device + one GL interop device for the whole process. CEF zero-copy
+// media surfaces register their textures against these instead of each spinning
+// up a private D3D device. Requires the GL context current and the WGL
+// extensions loaded (LLGLManager::initWGL).
+bool LLDXHardware::initGLDXInterop()
+{
+    if (mGLDXInteropDevice)
+    {
+        return true;   // already up
+    }
+    if (!mGLDXInteropWanted)
+    {
+        LL_INFOS("RenderInit") << "No D3D/GL interop: accelerated media paint is off" << LL_ENDL;
+        return false;
+    }
+    // Require every WGL DX interop entry point the accelerated-paint path uses, not
+    // just wglDXOpenDeviceNV. Otherwise hasGLDXInterop() could report success while
+    // (e.g.) wglDXUnlockObjectsNV is missing, and the consumer would fail mid-blit
+    // instead of cleanly disabling the path up front.
+    if (!wglDXOpenDeviceNV || !wglDXCloseDeviceNV || !wglDXRegisterObjectNV ||
+        !wglDXUnregisterObjectNV || !wglDXLockObjectsNV || !wglDXUnlockObjectsNV)
+    {
+        LL_INFOS("RenderInit") << "WGL_NV_DX_interop2 not fully available; no D3D/GL interop" << LL_ENDL;
+        return false;
+    }
+
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                                   nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context);
+    if (FAILED(hr) || !device)
+    {
+        LL_WARNS("RenderInit") << "D3D11CreateDevice (GL interop) failed: 0x" << std::hex << hr << std::dec << LL_ENDL;
+        if (context) context->Release();
+        if (device) device->Release();
+        return false;
+    }
+
+    // ID3D11Device1 is needed for OpenSharedResource1 (NT-handle shared textures).
+    ID3D11Device1* device1 = nullptr;
+    device->QueryInterface(__uuidof(ID3D11Device1), (void**)&device1);
+    device->Release();
+    if (!device1)
+    {
+        LL_WARNS("RenderInit") << "ID3D11Device1 unavailable; no D3D/GL interop" << LL_ENDL;
+        if (context) context->Release();
+        return false;
+    }
+
+    HANDLE gl_dx = wglDXOpenDeviceNV(device1);
+    if (!gl_dx)
+    {
+        LL_WARNS("RenderInit") << "wglDXOpenDeviceNV failed; no D3D/GL interop" << LL_ENDL;
+        device1->Release();
+        if (context) context->Release();
+        return false;
+    }
+
+    mD3DDevice = device1;
+    mD3DContext = context;
+    mGLDXInteropDevice = gl_dx;
+    LL_INFOS("RenderInit") << "D3D11 <-> GL interop device ready" << LL_ENDL;
+    return true;
+}
+
+void LLDXHardware::cleanupGLDXInterop()
+{
+    if (mGLDXInteropDevice && wglDXCloseDeviceNV)
+    {
+        wglDXCloseDeviceNV((HANDLE)mGLDXInteropDevice);
+    }
+    mGLDXInteropDevice = nullptr;
+    if (mD3DContext)
+    {
+        ((ID3D11DeviceContext*)mD3DContext)->Release();
+        mD3DContext = nullptr;
+    }
+    if (mD3DDevice)
+    {
+        ((ID3D11Device1*)mD3DDevice)->Release();
+        mD3DDevice = nullptr;
+    }
 }
 
 #endif

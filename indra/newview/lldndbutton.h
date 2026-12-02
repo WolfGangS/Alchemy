@@ -40,15 +40,17 @@
  *
  * @see LLLandmarksPanel for example of usage of this class.
  */
-class LLDragAndDropButton : public LLButton
+class LLDragAndDropButton final : public LLButton
 {
 public:
+    AL_VIEW_TYPE(LLDragAndDropButton, LLButton);
+
     struct Params : public LLInitParam::Block<Params, LLButton::Params> {};
 
     LLDragAndDropButton(const Params& params);
 
-    typedef boost::function<bool (
-        S32 /*x*/, S32 /*y*/, MASK /*mask*/, BOOL /*drop*/,
+    typedef std::function<bool (
+        S32 /*x*/, S32 /*y*/, MASK /*mask*/, bool /*drop*/,
         EDragAndDropType /*cargo_type*/,
         void* /*cargo_data*/,
         EAcceptance* /*accept*/,
@@ -64,13 +66,13 @@ public:
     /**
      * Process Drag-And-Drop by delegating the event to drag_drop_handler_t.
      *
-     * @return BOOL - value returned by drag_drop_handler_t if it is set, FALSE otherwise.
+     * @return bool - value returned by drag_drop_handler_t if it is set, false otherwise.
      */
-    /*virtual*/ BOOL handleDragAndDrop(S32 x, S32 y, MASK mask, BOOL drop,
+    /*virtual*/ bool handleDragAndDrop(S32 x, S32 y, MASK mask, bool drop,
         EDragAndDropType cargo_type,
         void* cargo_data,
         EAcceptance* accept,
-        std::string& tooltip_msg);
+        std::string& tooltip_msg) override;
 
 private:
     drag_drop_handler_t mDragDropHandler;

@@ -34,10 +34,12 @@ class LLScrollListCtrl;
 class LLFloaterForgetUser final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterForgetUser, LLFloater);
+
     LLFloaterForgetUser(const LLSD &key);
     ~LLFloaterForgetUser();
 
-    BOOL postBuild();
+    bool postBuild() override;
     void onForgetClicked();
 
 private:

@@ -36,15 +36,40 @@ vec4 getPositionWithDepth(vec2 pos_screen, float depth);
 void calcAtmosphericVarsLinear(vec3 inPositionEye, vec3 norm, vec3 light_dir, out vec3 sunlit, out vec3 amblit, out vec3 atten, out vec3 additive);
 
 float getDepth(vec2 pos_screen);
+bool isFarDepth(float d);
 
-vec3 linear_to_srgb(vec3 c);
-vec3 srgb_to_linear(vec3 c);
+vec3 atmosFragLighting(vec3 light, vec3 additive, vec3 atten);
 
 uniform vec4 waterPlane;
 
 uniform int cube_snapshot;
 
-uniform float sky_hdr_scale;
+#ifdef HAZE_ON_WATER
+// WindLight's dome along the view ray (windlight/windlightDomeF.glsl), as the sky program writes it, before
+// srgb_to_linear and sky_hdr_scale. WindLight's in-scatter converges on a colour of its own, up to two stops off the
+// dome's toward a low sun and half a stop at night, which leaves a seam where far water meets the sky. The water
+// surface converges on the dome behind it instead: it lies below the horizon, where the dome is the horizon's own
+// colour turned only by the sun's glow. Nothing else does, since a few degrees above the horizon the dome changes fast
+// (at dusk, from no sunlight to the sun's glow), and a mountain took the glow of a sun behind it. This variant draws
+// only where the water marked its pixels in the stencil (ALWaterStencil::SURFACE_BIT), seen from above.
+vec3 windlightDome(vec3 dir);
+
+// The rotation from eye space to the dome's frame, eyeToSky, spliced from class1/deferred/environmentBlock.glsl and
+// bound at UB_ENVIRONMENT.
+//[ENGINE_BLOCK Environment]
+
+// How far the water has faded into the sky behind it, seen from high above (ALFarPlane::groundFade): 1 by the height it
+// is no longer drawn from, where the sky is all there is to see.
+uniform float waterGroundFade;
+
+// The weight, 1 - atten, below which in every channel the water's in-scatter is left as WindLight's and the dome is not
+// worked out. At a weight w the convergence moves additive by w (sky w - additive), sky being the halved dome, at most
+// 2.5, so leaving it changes additive by at most 1/256 of itself plus 2.5 / 256^2, in the display-encoded units it is
+// worked in. atmosFragLighting doubles and decodes it into linear HDR, the frame exposed from there: at most 0.94% of
+// the in-scatter's own value at any exposure (the decode's 2.4 power over 256), or 2e-5 times sky_hdr_scale where it is
+// too faint for the power. windlightDome reads its maps at an explicit level, so it may run under this per-pixel test.
+const float HAZE_DOME_MIN_WEIGHT = 1.0 / 256.0;
+#endif
 
 void main()
 {
@@ -64,13 +89,15 @@ void main()
 
     calcAtmosphericVarsLinear(pos.xyz, norm.xyz, light_dir, sunlit, amblit, additive, atten);
 
-    vec3 sunlit_linear = srgb_to_linear(sunlit);
-
     // mask off atmospherics below water (when camera is under water)
     bool do_atmospherics = false;
 
-    if (dot(vec3(0), waterPlane.xyz) + waterPlane.w > 0.0 ||
-        dot(pos.xyz, waterPlane.xyz) + waterPlane.w > 0.0)
+    // No sky reaches here: the pass shades only what the world drew (ALDrawnOnly), the depth bounds holding it off
+    // the cleared depth, or without them a depth test of the triangle on the far plane (hazeV.glsl). A depth read here
+    // as the far plane is stale, then, a read that missed the draws before it, and the pixel is left as it is: hazed
+    // as the far plane, the water's would turn wholly to the sky behind it.
+    if (!isFarDepth(depth) && (dot(vec3(0), waterPlane.xyz) + waterPlane.w > 0.0 ||
+                               dot(pos.xyz, waterPlane.xyz) + waterPlane.w > 0.0))
     {
         do_atmospherics = true;
     }
@@ -78,19 +105,26 @@ void main()
     vec3  irradiance = vec3(0);
     vec3  radiance  = vec3(0);
 
-    if (depth >= 1.0)
-    {
-        //should only be true of sky, clouds, sun/moon, and stars
-        discard;
-    }
-
    float alpha = 0.0;
 
     if (do_atmospherics)
     {
+#ifdef HAZE_ON_WATER
+        atten *= 1.0 - waterGroundFade;
+        vec3 weight = vec3(1.0) - atten;
+        if (max(weight.r, max(weight.g, weight.b)) >= HAZE_DOME_MIN_WEIGHT)
+        {
+            // The dome as the sky above the water has it, unclamped on every path.
+            vec3 dome = windlightDome(eyeToSky * normalize(pos.xyz));
+            // atmosFragLighting doubles additive, so the sky is halved
+            vec3 sky = dome * 0.5;
+            additive = mix(additive, sky * (vec3(1.0) - atten), vec3(1.0) - atten);
+        }
+#endif
+
+        // the in-scatter alone: the blend multiplies what is already lit by alpha
         alpha = atten.r;
-        color = srgb_to_linear(additive*2.0);
-        color *= sky_hdr_scale;
+        color = atmosFragLighting(vec3(0), additive, atten);
     }
     else
     {

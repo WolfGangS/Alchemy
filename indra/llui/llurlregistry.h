@@ -34,9 +34,9 @@
 #include "llstring.h"
 
 #include <string>
-#include <vector>
 
 class LLKeyBindingToStringHandler;
+class LLGameControllerBindingToStringHandler;
 
 /// This default callback for findUrl() simply ignores any label updates
 void LLUrlRegistryNullCallback(const std::string &url,
@@ -62,7 +62,7 @@ void LLUrlRegistryNullCallback(const std::string &url,
 /// As such, you can provide a callback method that will get invoked
 /// when a new label is available for one of your matched Urls.
 ///
-class LLUrlRegistry final : public LLSingleton<LLUrlRegistry>
+class LLUrlRegistry : public LLSingleton<LLUrlRegistry>
 {
     LLSINGLETON(LLUrlRegistry);
     ~LLUrlRegistry();
@@ -76,32 +76,51 @@ public:
     /// your callback is invoked if the matched Url's label changes in the future
     bool findUrl(const std::string &text, LLUrlMatch &match,
                  const LLUrlLabelCallback &cb = &LLUrlRegistryNullCallback,
-                 bool is_content_trusted = false);
-
-    /// a slightly less efficient version of findUrl for wide strings
-    bool findUrl(const LLWString &text, LLUrlMatch &match,
-                 const LLUrlLabelCallback &cb = &LLUrlRegistryNullCallback);
+                 bool is_content_trusted = false, bool skip_non_mentions = false);
 
     // return true if the given string contains a URL that findUrl would match
     bool hasUrl(const std::string &text);
-    bool hasUrl(const LLWString &text);
 
     // return true if the given string is a URL that findUrl would match
     bool isUrl(const std::string &text);
-    bool isUrl(const LLWString &text);
 
     // Set handler for url registry to be capable of parsing and populating keybindings
     void setKeybindingHandler(LLKeyBindingToStringHandler* handler);
 
+    // Set handler for url registry to be capable of parsing and populating
+    // game-controller bindings.
+    void setGameControllerHandler(LLGameControllerBindingToStringHandler* handler);
+
+    bool containsAgentMention(const std::string& text);
+
 private:
+    // The entries' patterns as one set, asked first which of them can
+    // match anywhere in a text at all: the only test of whether a text holds
+    // a Url, which reads each pattern as its entry does
+    void buildUrlSet();
+
+    // The entry whose Url comes first in the text, and where it starts and
+    // ends; null where none has one there
+    LLUrlEntryBase* firstUrlEntry(const std::string& text, bool is_content_trusted, bool skip_non_mentions,
+                                  U32& match_start, U32& match_end);
+
     std::vector<LLUrlEntryBase *> mUrlEntry;
-    LLUrlEntryBase* mUrlEntryTrusted;
+    ALRegexSet mUrlSet;
+    // Each entry's index in the set, in the order of mUrlEntry; -1 for one
+    // the set does not speak for, which is always tried
+    std::vector<S32> mUrlSetIndex;
+    bool mUrlSetBuilt = false;
+    // Whether the set speaks for every entry, so that a text it says none
+    // match in holds no Url
+    bool mUrlSetHasAll = false;
     LLUrlEntryBase* mUrlEntryIcon;
     LLUrlEntryBase* mLLUrlEntryInvalidSLURL;
     LLUrlEntryBase* mUrlEntryHTTPLabel;
     LLUrlEntryBase* mUrlEntrySLLabel;
     LLUrlEntryBase* mUrlEntryNoLink;
     LLUrlEntryBase* mUrlEntryKeybinding;
+    LLUrlEntryBase* mUrlEntryGameController;
+    LLUrlEntryBase* mUrlEntryAgentMention;
 };
 
 #endif

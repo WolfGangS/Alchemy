@@ -32,11 +32,7 @@
 #include "lljoint.h"
 
 #include "llmath.h"
-#include "llcallstack.h"
 #include <boost/algorithm/string.hpp>
-
-S32 LLJoint::sNumUpdates = 0;
-S32 LLJoint::sNumTouches = 0;
 
 template <class T>
 bool attachment_map_iter_compare_key(const T& a, const T& b)
@@ -76,7 +72,7 @@ void LLVector3OverrideMap::showJointVector3Overrides( std::ostringstream& os ) c
 
 U32 LLVector3OverrideMap::count() const
 {
-    return m_map.size();
+    return static_cast<U32>(m_map.size());
 }
 
 void LLVector3OverrideMap::add(const LLUUID& mesh_id, const LLVector3& pos)
@@ -86,7 +82,7 @@ void LLVector3OverrideMap::add(const LLUUID& mesh_id, const LLVector3& pos)
 
 bool LLVector3OverrideMap::remove(const LLUUID& mesh_id)
 {
-    U32 remove_count = m_map.erase(mesh_id);
+    auto remove_count = m_map.erase(mesh_id);
     return (remove_count > 0);
 }
 
@@ -105,10 +101,10 @@ void LLJoint::init()
 {
     mName = "unnamed";
     mParent = NULL;
-    mXform.setScaleChildOffset(TRUE);
+    mXform.setScaleChildOffset(true);
     mXform.setScale(LLVector3(1.0f, 1.0f, 1.0f));
     mDirtyFlags = MATRIX_DIRTY | ROTATION_DIRTY | POSITION_DIRTY;
-    mUpdateXform = TRUE;
+    mUpdateXform = true;
     mSupport = SUPPORT_BASE;
     mEnd = LLVector3(0.0f, 0.0f, 0.0f);
 }
@@ -135,7 +131,7 @@ LLJoint::LLJoint(const std::string &name, LLJoint *parent) :
     mJointNum(-2)
 {
     init();
-    mUpdateXform = FALSE;
+    mUpdateXform = false;
 
     setName(name);
     if (parent)
@@ -194,13 +190,49 @@ void LLJoint::setSupport(const std::string& support_name)
 
 //-----------------------------------------------------------------------------
 // touch()
-// Sets all dirty flags for all children, recursively.
+// Sets all dirty flags for all children, recursively, and tells every joint
+// above that there is now something dirty below it.
 //-----------------------------------------------------------------------------
 void LLJoint::touch(U32 flags)
 {
+    if (flags & MATRIX_DIRTY)
+    {
+        // updateWorldMatrixChildren does not descend into a joint that reports
+        // nothing dirty in or below it, so a dirty matrix has to be announced
+        // upwards or the sweep will walk straight past it. The walk stops at
+        // the first joint already carrying the mark, so the second write of a
+        // frame usually costs one step.
+        //
+        // This sits outside the early-out below on purpose: a joint can be
+        // dirty already and still need the mark, because a joint that leaves
+        // the sweep keeps its flags while its ancestors lose theirs.
+        //
+        // The written joint carries the mark itself when it has children.
+        // They are dirtied below, and a world matrix asked of this joint
+        // before the sweep clears its own matrix flag: without the mark the
+        // sweep would turn back here with everything below still waiting.
+        if (!mChildren.empty())
+        {
+            mDirtyFlags |= SUBTREE_DIRTY;
+        }
+        for (LLJoint* ancestor = mParent;
+             ancestor && !(ancestor->mDirtyFlags & SUBTREE_DIRTY);
+             ancestor = ancestor->mParent)
+        {
+            ancestor->mDirtyFlags |= SUBTREE_DIRTY;
+        }
+    }
+
+    dirtySubtree(flags);
+}
+
+//-----------------------------------------------------------------------------
+// dirtySubtree()
+//-----------------------------------------------------------------------------
+void LLJoint::dirtySubtree(U32 flags)
+{
     if ((flags | mDirtyFlags) != mDirtyFlags)
     {
-        sNumTouches++;
         mDirtyFlags |= flags;
         U32 child_flags = flags;
         if (flags & ROTATION_DIRTY)
@@ -210,7 +242,7 @@ void LLJoint::touch(U32 flags)
 
         for (LLJoint* joint : mChildren)
         {
-            joint->touch(child_flags);
+            joint->dirtySubtree(child_flags);
         }
     }
 }
@@ -243,21 +275,20 @@ LLJoint *LLJoint::getRoot()
 //-----------------------------------------------------------------------------
 // findJoint()
 //-----------------------------------------------------------------------------
-LLJoint *LLJoint::findJoint( const std::string &name )
+LLJoint* LLJoint::findJoint(std::string_view name)
 {
     if (name == getName())
         return this;
 
     for (LLJoint* joint : mChildren)
     {
-        LLJoint *found = joint->findJoint(name);
-        if (found)
+        if (LLJoint* found = joint->findJoint(name))
         {
             return found;
         }
     }
 
-    return NULL;
+    return nullptr;
 }
 
 
@@ -320,19 +351,19 @@ const LLVector3& LLJoint::getPosition()
     return mXform.getPosition();
 }
 
-
-bool do_debug_joint(const std::string& name)
+// Whether a joint's writes are being traced by name. Every setter asks, so in
+// a shipped build the answer is a constant and the compiler drops the sites.
+#ifdef LL_RELEASE_FOR_DOWNLOAD
+static inline bool do_debug_joint(const std::string&)
 {
-#ifdef SHOW_DEBUG
-    if (std::find(LLJoint::s_debugJointNames.begin(), LLJoint::s_debugJointNames.end(),name) != LLJoint::s_debugJointNames.end())
-    {
-        return true;
-    }
     return false;
-#else
-    return false;
-#endif
 }
+#else
+static bool do_debug_joint(const std::string& name)
+{
+    return LLJoint::s_debugJointNames.find(name) != LLJoint::s_debugJointNames.end();
+}
+#endif
 
 //--------------------------------------------------------------------
 // setPosition()
@@ -345,27 +376,17 @@ void LLJoint::setPosition( const LLVector3& requested_pos, bool apply_attachment
     LLUUID mesh_id;
     if (apply_attachment_overrides && m_attachmentPosOverrides.findActiveOverride(mesh_id,active_override))
     {
-#ifdef SHOW_DEBUG
         if (pos != active_override && do_debug_joint(getName()))
         {
-            LLScopedContextString str("setPosition");
             LL_DEBUGS("Avatar") << " joint " << getName() << " requested_pos " << requested_pos
                                 << " overriden by attachment " << active_override << LL_ENDL;
         }
-#endif
         pos = active_override;
     }
-#ifdef SHOW_DEBUG
     if ((pos != getPosition()) && do_debug_joint(getName()))
     {
-        LLScopedContextString str("setPosition");
-        LLCallStack cs;
-        LLContextStatus con_status;
         LL_DEBUGS("Avatar") << " joint " << getName() << " set pos " << pos << LL_ENDL;
-        LL_DEBUGS("Avatar") << "CONTEXT:\n" << "====================\n" << con_status << "====================" << LL_ENDL;
-        LL_DEBUGS("Avatar") << "STACK:\n" << "====================\n" << cs << "====================" << LL_ENDL;
     }
-#endif
     if (pos != getPosition())
     {
         mXform.setPosition(pos);
@@ -438,12 +459,10 @@ void LLJoint::addAttachmentPosOverride( const LLVector3& pos, const LLUUID& mesh
     bool has_active_override_before = hasAttachmentPosOverride( before_pos, before_mesh_id );
     if (!m_attachmentPosOverrides.count())
     {
-#ifdef SHOW_DEBUG
         if (do_debug_joint(getName()))
         {
             LL_DEBUGS("Avatar") << "av " << av_info << " joint " << getName() << " saving m_posBeforeOverrides " << getPosition() << LL_ENDL;
         }
-#endif
         m_posBeforeOverrides = getPosition();
     }
     m_attachmentPosOverrides.add(mesh_id,pos);
@@ -453,12 +472,10 @@ void LLJoint::addAttachmentPosOverride( const LLVector3& pos, const LLUUID& mesh
     if (!has_active_override_before || (after_pos != before_pos))
     {
         active_override_changed = true;
-#ifdef SHOW_DEBUG
         if (do_debug_joint(getName()))
         {
             LL_DEBUGS("Avatar") << "av " << av_info << " joint " << getName() << " addAttachmentPosOverride for mesh " << mesh_id << " pos " << pos << LL_ENDL;
         }
-#endif
         updatePos(av_info);
     }
 }
@@ -484,14 +501,12 @@ void LLJoint::removeAttachmentPosOverride( const LLUUID& mesh_id, const std::str
         if (!has_active_override_after || (after_pos != before_pos))
         {
             active_override_changed = true;
-#ifdef SHOW_DEBUG
             if (do_debug_joint(getName()))
             {
                 LL_DEBUGS("Avatar") << "av " << av_info << " joint " << getName()
                                     << " removeAttachmentPosOverride for " << mesh_id << LL_ENDL;
                 showJointPosOverrides(*this, "remove", av_info);
             }
-#endif
             updatePos(av_info);
         }
     }
@@ -593,22 +608,18 @@ void LLJoint::updatePos(const std::string& av_info)
     LLUUID mesh_id;
     if (m_attachmentPosOverrides.findActiveOverride(mesh_id,found_pos))
     {
-#ifdef SHOW_DEBUG
         if (do_debug_joint(getName()))
         {
             LL_DEBUGS("Avatar") << "av " << av_info << " joint " << getName() << " updatePos, winner of " << m_attachmentPosOverrides.count() << " is mesh " << mesh_id << " pos " << found_pos << LL_ENDL;
         }
-#endif
         pos = found_pos;
     }
     else
     {
-#ifdef SHOW_DEBUG
         if (do_debug_joint(getName()))
         {
             LL_DEBUGS("Avatar") << "av " << av_info << " joint " << getName() << " updatePos, winner is posBeforeOverrides " << m_posBeforeOverrides << LL_ENDL;
         }
-#endif
         pos = m_posBeforeOverrides;
     }
     setPosition(pos);
@@ -623,22 +634,18 @@ void LLJoint::updateScale(const std::string& av_info)
     LLUUID mesh_id;
     if (m_attachmentScaleOverrides.findActiveOverride(mesh_id,found_scale))
     {
-#ifdef SHOW_DEBUG
         if (do_debug_joint(getName()))
         {
             LL_DEBUGS("Avatar") << "av " << av_info << " joint " << getName() << " updateScale, winner of " << m_attachmentScaleOverrides.count() << " is mesh " << mesh_id << " scale " << found_scale << LL_ENDL;
         }
-#endif
         scale = found_scale;
     }
     else
     {
-#ifdef SHOW_DEBUG
         if (do_debug_joint(getName()))
         {
             LL_DEBUGS("Avatar") << "av " << av_info << " joint " << getName() << " updateScale, winner is scaleBeforeOverrides " << m_scaleBeforeOverrides << LL_ENDL;
         }
-#endif
         scale = m_scaleBeforeOverrides;
     }
     setScale(scale);
@@ -655,21 +662,17 @@ void LLJoint::addAttachmentScaleOverride( const LLVector3& scale, const LLUUID& 
     }
     if (!m_attachmentScaleOverrides.count())
     {
-#ifdef SHOW_DEBUG
         if (do_debug_joint(getName()))
         {
             LL_DEBUGS("Avatar") << "av " << av_info << " joint " << getName() << " saving m_scaleBeforeOverrides " << getScale() << LL_ENDL;
         }
-#endif
         m_scaleBeforeOverrides = getScale();
     }
     m_attachmentScaleOverrides.add(mesh_id,scale);
-#ifdef SHOW_DEBUG
     if (do_debug_joint(getName()))
     {
         LL_DEBUGS("Avatar") << "av " << av_info << " joint " << getName() << " addAttachmentScaleOverride for mesh " << mesh_id << " scale " << scale << LL_ENDL;
     }
-#endif
     updateScale(av_info);
 }
 
@@ -684,14 +687,12 @@ void LLJoint::removeAttachmentScaleOverride( const LLUUID& mesh_id, const std::s
     }
     if (m_attachmentScaleOverrides.remove(mesh_id))
     {
-#ifdef SHOW_DEBUG
         if (do_debug_joint(getName()))
         {
             LL_DEBUGS("Avatar") << "av " << av_info << " joint " << getName()
                                 << " removeAttachmentScaleOverride for " << mesh_id << LL_ENDL;
             showJointScaleOverrides(*this, "remove", av_info);
         }
-#endif
         updateScale(av_info);
     }
 }
@@ -801,15 +802,19 @@ void LLJoint::setWorldPosition( const LLVector3& pos )
         return;
     }
 
-    LLMatrix4a temp_matrix = getWorldMatrix();
-    temp_matrix.setTranslate_affine(pos);
+    LLMatrix4 temp_matrix = getWorldMatrix().toMatrix4();
+    temp_matrix.mMatrix[VW][VX] = pos.mV[VX];
+    temp_matrix.mMatrix[VW][VY] = pos.mV[VY];
+    temp_matrix.mMatrix[VW][VZ] = pos.mV[VZ];
 
-    LLMatrix4a invParentWorldMatrix = mParent->getWorldMatrix();
-    invParentWorldMatrix.invert();
+    LLMatrix4 parentWorldMatrix = mParent->getWorldMatrix().toMatrix4();
+    LLMatrix4 invParentWorldMatrix = parentWorldMatrix.invert();
 
-    invParentWorldMatrix.mul(temp_matrix);
+    temp_matrix *= invParentWorldMatrix;
 
-    LLVector3 localPos( invParentWorldMatrix.getRow<LLMatrix4a::ROW_TRANS>().getF32ptr() );
+    LLVector3 localPos( temp_matrix.mMatrix[VW][VX],
+                        temp_matrix.mMatrix[VW][VY],
+                        temp_matrix.mMatrix[VW][VZ] );
 
     setPosition( localPos );
 }
@@ -831,7 +836,12 @@ void LLJoint::setRotation( const LLQuaternion& rot )
 {
     if (rot.isFinite())
     {
-    //  if (mXform.getRotation() != rot)
+        // Writing an unchanged rotation still dirties this joint and, through
+        // touch(), every joint below it -- for anything near the root that is
+        // most of the skeleton. The pose blender rewrites each animated joint
+        // every frame, so a motion holding a pose arrives here with the value
+        // already in place.
+        if (mXform.getRotation() != rot)
         {
             mXform.setRotation(rot);
             touch(MATRIX_DIRTY | ROTATION_DIRTY);
@@ -869,17 +879,56 @@ void LLJoint::setWorldRotation( const LLQuaternion& rot )
         return;
     }
 
-    LLQuaternion2 rota(rot);
-    LLMatrix4a temp_mat(rota);
+    // The local rotation that composes with the parent's world orientation to
+    // give this one. That is what the world rotation is built from -- the
+    // local rotation times the parent's, all the way up -- so scale plays no
+    // part in it, and neither does the position.
+    //
+    // This used to go through matrices: one built from the rotation, one from
+    // the parent with its translation zeroed, that one inverted, the two
+    // multiplied and a quaternion pulled back out. Six of those run every
+    // frame for a standing avatar, two per leg in the inverse kinematics and
+    // one per ankle, and none of them gave back the rotation they were asked
+    // for when the parent carried a scale. LLMatrix4::invert transposes, which
+    // inverts a rotation but not a scale, and the extraction adds one to the
+    // trace before taking a root, which no later normalize can undo. The
+    // joints this runs on are a motion's copies of the avatar's leg joints and
+    // they carry the avatar's joint scales, so on a reshaped leg the answer
+    // was wrong by however far the scale was from one.
+    LLQuaternion2 parent_inverse;
+    parent_inverse.setInverse(LLQuaternion2(mParent->getWorldRotation()));
 
-    LLMatrix4a invParentWorldMatrix = mParent->getWorldMatrix();
-    invParentWorldMatrix.setTranslate_affine(LLVector3(0.f, 0.f, 0.f));
+    LLQuaternion2 local;
+    local.setMul(LLQuaternion2(rot), parent_inverse);
 
-    invParentWorldMatrix.invert();
+    LLQuaternion local_rotation;
+    local.store(local_rotation);
+    setRotation(local_rotation);
+}
 
-    invParentWorldMatrix.mul(temp_mat);
+//--------------------------------------------------------------------
+// setWorldRotationIfMoved()
+//--------------------------------------------------------------------
+void LLJoint::setWorldRotationIfMoved( const LLQuaternion& rot )
+{
+    // A rotation recomputed every frame from inputs that did not change does
+    // not come back bit identical, so the equality compare in setRotation
+    // never fires for a caller fed from one. The avatar root is written from
+    // a slerp toward a target it is already sitting on, and slerp blends its
+    // two arguments rather than returning either, so the root lands a
+    // rounding short of where it already was and dirties the skeleton, every
+    // frame, forever.
+    //
+    // What this tolerance costs is a residual: an interpolating caller stops
+    // once its step falls below it, leaving a gap of the tolerance over the
+    // interpolant. For the root that is at worst a hundredth of a degree,
+    // which moves a joint a metre out by a tenth of a millimetre.
+    constexpr F32 ROTATION_UNCHANGED_EPSILON = 1.e-6f;
 
-    setRotation(LLQuaternion(LLMatrix4(invParentWorldMatrix.getF32ptr())));
+    if (getWorldRotation().isNotEqualEps(rot, ROTATION_UNCHANGED_EPSILON))
+    {
+        setWorldRotation(rot);
+    }
 }
 
 
@@ -901,30 +950,23 @@ void LLJoint::setScale( const LLVector3& requested_scale, bool apply_attachment_
     LLVector3 active_override;
     if (apply_attachment_overrides && m_attachmentScaleOverrides.findActiveOverride(mesh_id,active_override))
     {
-#ifdef SHOW_DEBUG
         if (scale != active_override && do_debug_joint(getName()))
         {
-            LLScopedContextString str("setScale");
             LL_DEBUGS("Avatar") << " joint " << getName() << " requested_scale " << requested_scale
                                 << " overriden by attachment " << active_override << LL_ENDL;
         }
-#endif
         scale = active_override;
     }
-#ifdef SHOW_DEBUG
-    if ((mXform.getScale() != scale) && do_debug_joint(getName()))
+    if (mXform.getScale() == scale)
     {
-        LLScopedContextString str("setScale");
-        LLCallStack cs;
-        LLContextStatus con_status;
-        LL_DEBUGS("Avatar") << " joint " << getName() << " set scale " << scale << LL_ENDL;
-        LL_DEBUGS("Avatar") << "CONTEXT:\n" << "====================\n" << con_status << LL_ENDL;
-        LL_DEBUGS("Avatar") << "STACK:\n" << "====================\n" << cs << "====================" << LL_ENDL;
+        return;
     }
-#endif
+    if (do_debug_joint(getName()))
+    {
+        LL_DEBUGS("Avatar") << " joint " << getName() << " set scale " << scale << LL_ENDL;
+    }
     mXform.setScale(scale);
     touch();
-
 }
 
 
@@ -932,18 +974,11 @@ void LLJoint::setScale( const LLVector3& requested_scale, bool apply_attachment_
 //--------------------------------------------------------------------
 // getWorldMatrix()
 //--------------------------------------------------------------------
-const LLMatrix4a &LLJoint::getWorldMatrix()
+const LLMatrix4a& LLJoint::getWorldMatrix()
 {
     updateWorldMatrixParent();
 
     return mXform.getWorldMatrix();
-}
-
-const LLMatrix4a& LLJoint::getWorldMatrix4a()
-{
-    updateWorldMatrixParent();
-
-    return mWorldMatrix;
 }
 
 
@@ -1001,19 +1036,31 @@ void LLJoint::updateWorldPRSParent()
 
 //-----------------------------------------------------------------------------
 // updateWorldMatrixChildren()
+// Returns the number of world matrices recomputed in this subtree.
 //-----------------------------------------------------------------------------
-void LLJoint::updateWorldMatrixChildren()
+S32 LLJoint::updateWorldMatrixChildren()
 {
-    if (!this->mUpdateXform) return;
+    // The recursion is the cost here, not the recompute: the walk is a pointer
+    // chase over joints that are each their own allocation, and a skeleton of
+    // them does not fit in L1. A joint carrying neither its own dirty matrix
+    // nor the mark that says one is below it has nothing under it to visit.
+    if (!mUpdateXform || !(mDirtyFlags & (MATRIX_DIRTY | SUBTREE_DIRTY)))
+    {
+        return 0;
+    }
 
+    S32 updated = 0;
     if (mDirtyFlags & MATRIX_DIRTY)
     {
         updateWorldMatrix();
+        ++updated;
     }
     for (LLJoint* joint : mChildren)
     {
-        joint->updateWorldMatrixChildren();
+        updated += joint->updateWorldMatrixChildren();
     }
+    mDirtyFlags &= ~SUBTREE_DIRTY;
+    return updated;
 }
 
 //-----------------------------------------------------------------------------
@@ -1023,10 +1070,55 @@ void LLJoint::updateWorldMatrix()
 {
     if (mDirtyFlags & MATRIX_DIRTY)
     {
-        sNumUpdates++;
-        mXform.updateMatrix(FALSE);
-        mWorldMatrix = mXform.getWorldMatrix();
-        mDirtyFlags = 0x0;
+        // The transform builds straight into its own LLMatrix4a, so there is
+        // one world matrix per joint rather than a scalar one to copy from.
+        mXform.updateMatrix(false);
+        // The subtree mark survives: this joint's matrix is current, but a
+        // joint below it may still be waiting, and updateWorldMatrixParent
+        // reaches here without visiting any of them.
+        mDirtyFlags &= ~ALL_DIRTY;
+    }
+}
+
+//-----------------------------------------------------------------------------
+// setUpdateXform()
+//-----------------------------------------------------------------------------
+void LLJoint::setUpdateXform( bool update )
+{
+    // A joint without this is out of the sweep along with everything below it,
+    // and its dirty flags go stale there because nothing clears them while its
+    // ancestors clear theirs. Coming back in has to be announced, or the sweep
+    // will keep walking past a joint that never rebuilt its world matrix.
+    if (update && !mUpdateXform)
+    {
+        mUpdateXform = true;
+        touch();
+    }
+    else
+    {
+        mUpdateXform = update;
+    }
+}
+
+//-----------------------------------------------------------------------------
+// touchIfXformParentMoved()
+//-----------------------------------------------------------------------------
+void LLJoint::touchIfXformParentMoved()
+{
+    // A joint learns its world matrix is stale from a write to itself or to a
+    // joint above it. The root of a joint tree can hang off an LLXform that is
+    // no joint at all -- an avatar sitting on an object hangs its root off the
+    // seat's transform -- and the transforms written to the root are then seat
+    // relative, so they hold still while the seat carries the joint somewhere
+    // else. Nothing in the tree hears about that, so ask the parent directly.
+    const LLVector3 last_position = mXform.getWorldPosition();
+    const LLQuaternion last_rotation = mXform.getWorldRotation();
+
+    mXform.update();
+
+    if (mXform.getWorldPosition() != last_position || mXform.getWorldRotation() != last_rotation)
+    {
+        touch();
     }
 }
 

@@ -42,6 +42,8 @@ class LLDockableFloater : public LLFloater
 
     static void init(LLDockableFloater* thiz);
 public:
+    AL_VIEW_TYPE(LLDockableFloater, LLFloater);
+
     LOG_CLASS(LLDockableFloater);
     LLDockableFloater(LLDockControl* dockControl, const LLSD& key,
             const Params& params = getDefaultParams());
@@ -71,7 +73,7 @@ public:
             bool useTongue, const LLSD& key,
             const Params& params = getDefaultParams());
 
-    virtual ~LLDockableFloater() = default;
+    virtual ~LLDockableFloater();
 
     static LLHandle<LLFloater> getInstanceHandle() { return sInstanceHandle; }
 
@@ -81,21 +83,21 @@ public:
      *  If descendant class overrides postBuild() in order to perform specific
      *  construction then it must still invoke its superclass' implementation.
      */
-    /* virtula */BOOL postBuild();
-    /* virtual */void setDocked(bool docked, bool pop_on_undock = true);
-    /* virtual */void draw();
+    /* virtula */bool postBuild() override;
+    /* virtual */void setDocked(bool docked, bool pop_on_undock = true) override;
+    /* virtual */void draw() override;
 
     /**
      *  If descendant class overrides setVisible() then it must still invoke its
      *  superclass' implementation.
      */
-    /*virtual*/ void setVisible(BOOL visible);
+    /*virtual*/ void setVisible(bool visible) override;
 
     /**
      *  If descendant class overrides setMinimized() then it must still invoke its
      *  superclass' implementation.
      */
-    /*virtual*/ void setMinimized(BOOL minimize);
+    /*virtual*/ void setMinimized(bool minimize) override;
 
     LLView * getDockWidget();
 
@@ -112,8 +114,8 @@ public:
     virtual bool overlapsScreenChannel() { return mOverlapsScreenChannel && getVisible() && isDocked(); }
     virtual void setOverlapsScreenChannel(bool overlaps) { mOverlapsScreenChannel = overlaps; }
 
-    bool getUniqueDocking() { return mUniqueDocking;    }
-    bool getUseTongue() { return mUseTongue; }
+    bool getUniqueDocking() const { return mUniqueDocking;    }
+    bool getUseTongue() const { return mUseTongue; }
 
     void setUseTongue(bool use_tongue) { mUseTongue = use_tongue;}
 private:
@@ -129,7 +131,7 @@ protected:
 
     // Checks if docking should be forced.
     // It may be useful e.g. if floater created in mouselook mode (see EXT-5609)
-    boost::function<BOOL ()> mIsDockedStateForcedCallback;
+    std::function<bool()> mIsDockedStateForcedCallback;
 
 private:
     std::unique_ptr<LLDockControl> mDockControl;

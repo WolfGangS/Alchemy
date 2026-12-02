@@ -44,12 +44,16 @@ class LLNotificationForm;
  *
  * Replaces class LLNotifyBox.
  *
+ * Toast and IM projections can overlap until deferred view deletion completes.
+ *
  * @deprecated this class will be removed after all toast panel types are
  *  implemented in separate classes.
  */
-class LLToastNotifyPanel: public LLCheckBoxToastPanel, public LLInstanceTracker<LLToastNotifyPanel, LLUUID, LLInstanceTrackerReplaceOnCollision>
+class LLToastNotifyPanel: public LLCheckBoxToastPanel, public LLInstanceTracker<LLToastNotifyPanel>
 {
 public:
+    AL_VIEW_TYPE(LLToastNotifyPanel, LLCheckBoxToastPanel);
+
     /**
      * Constructor for LLToastNotifyPanel.
      *
@@ -63,7 +67,7 @@ public:
     LLToastNotifyPanel(const LLNotificationPtr& pNotification, const LLRect& rect = LLRect::null, bool show_images = true);
 
     virtual void init( LLRect rect, bool show_images );
-    virtual void deleteAllChildren();
+    virtual void deleteAllChildren() override;
 
     virtual ~LLToastNotifyPanel();
     LLPanel * getControlPanel() { return mControlPanel; }
@@ -73,7 +77,7 @@ public:
     bool isControlPanelEnabled() const;
 
 protected:
-    LLButton* createButton(const LLSD& form_element, BOOL is_option);
+    LLButton* createButton(const LLSD& form_element, bool is_option);
 
     // Used for callbacks
     struct InstanceAndS32
@@ -134,6 +138,8 @@ protected:
     S32 mNumOptions { 0 };
     S32 mNumButtons { 0 };
 
+    S32 mButtonWidth;
+
     static const std::string sFontDefault;
     static const std::string sFontScript;
 };
@@ -141,6 +147,7 @@ protected:
 class LLIMToastNotifyPanel final : public LLToastNotifyPanel
 {
 public:
+    AL_VIEW_TYPE(LLIMToastNotifyPanel, LLToastNotifyPanel);
 
     LLIMToastNotifyPanel(LLNotificationPtr& pNotification,
                         const LLUUID& session_id,
@@ -150,12 +157,12 @@ public:
 
     void compactButtons();
 
-    virtual void updateNotification();
-    virtual void init( LLRect rect, bool show_images );
+    virtual void updateNotification() override;
+    virtual void init( LLRect rect, bool show_images ) override;
 
     ~LLIMToastNotifyPanel();
 
-    /*virtual*/ void reshape(S32 width, S32 height, BOOL called_from_parent = TRUE);
+    /*virtual*/ void reshape(S32 width, S32 height, bool called_from_parent = true) override;
 
 protected:
     LLTextBase* mParentText;

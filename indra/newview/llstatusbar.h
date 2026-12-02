@@ -33,21 +33,15 @@
 extern S32 STATUS_BAR_HEIGHT;
 
 class LLButton;
-class LLLineEditor;
-class LLMessageSystem;
 class LLTextBox;
-class LLTextEditor;
-class LLUICtrl;
-class LLUUID;
 class LLFrameTimer;
-class LLStatGraph;
 class ALPanelAOPulldown;
 class ALPanelQuickSettingsPulldown;
 class LLPanelPresetsCameraPulldown;
 class LLPanelPresetsPulldown;
 class LLPanelVolumePulldown;
 class LLPanelNearByMedia;
-class LLIconCtrl;
+class LLPanelPulldown;
 class LLSearchEditor;
 
 namespace ll
@@ -61,23 +55,24 @@ class LLStatusBar final
 :   public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLStatusBar, LLPanel);
+
     LLStatusBar(const LLRect& rect );
     /*virtual*/ ~LLStatusBar();
 
     /*virtual*/ void draw() override;
 
-    /*virtual*/ BOOL handleRightMouseDown(S32 x, S32 y, MASK mask) override;
-    /*virtual*/ BOOL postBuild() override;
+    /*virtual*/ bool handleRightMouseDown(S32 x, S32 y, MASK mask) override;
+    /*virtual*/ bool postBuild() override;
 
     // MANIPULATORS
     void        setBalance(S32 balance);
     void        debitBalance(S32 debit);
     void        creditBalance(S32 credit);
 
-    // Request the latest currency balance from the server
+    // Request the latest currency balance from the server.
+    // Reply at process_money_balance_reply()
     static void sendMoneyBalanceRequest();
-
-    void        setHealth(S32 percent);
 
     void setLandCredit(S32 credit);
     void setLandCommitted(S32 committed);
@@ -88,20 +83,34 @@ public:
 
     // ACCESSORS
     S32         getBalance() const;
-    S32         getHealth() const;
 
-    BOOL isUserTiered() const;
+    bool isUserTiered() const;
     S32 getSquareMetersCredit() const;
     S32 getSquareMetersCommitted() const;
     S32 getSquareMetersLeft() const;
 
-    LLPanelNearByMedia* getNearbyMediaPanel() const { return mPanelNearByMedia; }
+    void setBalanceVisible(bool visible);
+
+    LLPanelNearByMedia* getNearbyMediaPanel() { return mPanelNearByMedia; }
 
 private:
 
     void onClickBuyCurrency();
+    void onClickShop();
     void onVolumeChanged(const LLSD& newvalue);
     void onVoiceChanged(const LLSD& newvalue);
+    void onObscureBalanceChanged(const LLSD& newvalue);
+
+    // Built on first hover rather than at login. Six pull-downs meant six XUI
+    // documents parsed and six widget trees built during startup, for panels
+    // that stay invisible until the pointer reaches their button -- and most
+    // of which a given session never opens at all.
+    template <typename T>
+    T* ensurePulldown(T*& slot);
+
+    // Places one under its button and shows it, hiding whichever other one was
+    // up. `centered` picks between the two alignments these six used.
+    void showPulldown(LLPanelPulldown* shown, const LLView* anchor, bool centered);
 
     void onMouseEnterPresetsCamera();
     void onMouseEnterPresets();
@@ -111,9 +120,9 @@ private:
     void onMouseEnterNearbyMedia();
 
     static void onClickAOBtn(void* data);
-    static void onClickVolume(void* data);
     static void onClickMediaToggle(void* data);
-    static void onClickBalance(void* data);
+    static void onClickRefreshBalance(void* data);
+    void onClickToggleBalance();
 
     LLSearchEditor *mFilterEdit;
     LLPanel *mSearchPanel;
@@ -126,9 +135,11 @@ private:
     void updateBalancePanelPosition();
 
     void updateClock();
+    void onClickToggleClockStyle();
 
     void onAOStateChanged();
 
+private:
     LLTextBox   *mTextTime;
     LLTextBox   *mTextFPS;
 
@@ -139,28 +150,31 @@ private:
     LLButton    *mBtnAO;
     LLButton    *mBtnVolume;
     LLTextBox   *mBoxBalance;
-    LLButton    *mBtnBuyL;
     LLButton    *mMediaToggle;
     LLView      *mBalanceBG;
     LLFrameTimer    mClockUpdateTimer;
-    LLFrameTimer*   mFPSUpdateTimer;
+    LLFrameTimer    mFPSUpdateTimer;
+    LLFrameTimer    mMediaUpdateTimer;
 
     S32             mBalance;
-    S32             mHealth;
+    bool            mBalanceClicked;
+    bool            mObscureBalance;
+    LLTimer         mBalanceClickTimer;
     S32             mSquareMetersCredit;
     S32             mSquareMetersCommitted;
-    LLFrameTimer*   mBalanceTimer;
-    LLFrameTimer*   mHealthTimer;
-    LLPanelPresetsCameraPulldown* mPanelPresetsCameraPulldown;
-    LLPanelPresetsPulldown* mPanelPresetsPulldown;
-    ALPanelAOPulldown* mPanelAOPulldown;
-    ALPanelQuickSettingsPulldown* mPanelQuickSettingsPulldown;
-    LLPanelVolumePulldown* mPanelVolumePulldown;
-    LLPanelNearByMedia* mPanelNearByMedia;
+    // Null until first hovered. getNearbyMediaPanel() below hands out the last
+    // of these and its one caller already reads null as "the user has not
+    // touched the media controls", which is exactly true of one never built.
+    LLPanelPresetsCameraPulldown* mPanelPresetsCameraPulldown = nullptr;
+    LLPanelPresetsPulldown* mPanelPresetsPulldown = nullptr;
+    ALPanelAOPulldown* mPanelAOPulldown = nullptr;
+    ALPanelQuickSettingsPulldown* mPanelQuickSettingsPulldown = nullptr;
+    LLPanelVolumePulldown* mPanelVolumePulldown = nullptr;
+    LLPanelNearByMedia* mPanelNearByMedia = nullptr;
 };
 
 // *HACK: Status bar owns your cached money balance. JC
-BOOL can_afford_transaction(S32 cost);
+bool can_afford_transaction(S32 cost);
 
 extern LLStatusBar *gStatusBar;
 

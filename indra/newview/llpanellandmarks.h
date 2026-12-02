@@ -48,11 +48,13 @@ class LLFolderViewModelItemInventory;
 class LLLandmarksPanel : public LLPanelPlacesTab, LLRemoteParcelInfoObserver
 {
 public:
+    AL_VIEW_TYPE(LLLandmarksPanel, LLPanelPlacesTab);
+
     LLLandmarksPanel();
     LLLandmarksPanel(bool is_landmark_panel);
     virtual ~LLLandmarksPanel();
 
-    BOOL postBuild() override;
+    bool postBuild() override;
     void onSearchEdit(const std::string& string) override;
     void onShowOnMap() override;
     void onShowProfile() override;
@@ -68,7 +70,7 @@ public:
     /**
      * Processes drag-n-drop of the Landmarks and folders into trash button.
      */
-    bool handleDragAndDropToTrash(BOOL drop, EDragAndDropType cargo_type, void* cargo_data, EAcceptance* accept) override;
+    bool handleDragAndDropToTrash(bool drop, EDragAndDropType cargo_type, void* cargo_data, EAcceptance* accept) override;
 
     void setCurrentSelectedList(LLPlacesInventoryPanel* inventory_list)
     {
@@ -78,7 +80,7 @@ public:
     /**
      * Selects item with "obj_id" in one of accordion tabs.
      */
-    void setItemSelected(const LLUUID& obj_id, BOOL take_keyboard_focus);
+    void setItemSelected(const LLUUID& obj_id, bool take_keyboard_focus);
 
     void updateMenuVisibility(LLUICtrl* menu);
 
@@ -157,12 +159,14 @@ private:
 };
 
 
-class LLFavoritesPanel : public LLLandmarksPanel
+class LLFavoritesPanel final : public LLLandmarksPanel
 {
 public:
+    AL_VIEW_TYPE(LLFavoritesPanel, LLLandmarksPanel);
+
     LLFavoritesPanel();
 
-    BOOL postBuild() override;
+    bool postBuild() override;
     void initFavoritesInventoryPanel();
 };
 

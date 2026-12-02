@@ -53,8 +53,10 @@ class LLTimeValidatorImpl : public LLTextValidate::ValidatorImpl
 {
 public:
     // virtual
-    bool validate(const std::string& str) override
+    bool validate(std::string_view view) override
     {
+        const std::string str(view);
+
         std::string hours = LLTimeCtrl::getHoursString(str);
         if (!LLTimeCtrl::isHoursStringValid(hours))
             return setError("ValidatorInvalidHours", LLSD().with("STR", hours));
@@ -68,14 +70,6 @@ public:
             return setError("ValidatorInvalidAMPM", LLSD().with("STR", ampm));
 
         return resetError();
-    }
-
-    // virtual
-    bool validate(const LLWString& wstr) override
-    {
-        std::string str = wstring_to_utf8str(wstr);
-
-        return validate(str);
     }
 } validateTimeImpl;
 LLTextValidate::Validator validateTime(validateTimeImpl);
@@ -161,7 +155,7 @@ LLTimeCtrl::LLTimeCtrl(const LLTimeCtrl::Params& p)
     mDownBtn = LLUICtrlFactory::create<LLButton>(down_button_params);
     addChild(mDownBtn);
 
-    setUseBoundingRect( TRUE );
+    setUseBoundingRect( true );
 }
 
 F32 LLTimeCtrl::getTime24() const
@@ -188,27 +182,27 @@ void LLTimeCtrl::setTime24(F32 time)
     updateText();
 }
 
-BOOL LLTimeCtrl::handleKeyHere(KEY key, MASK mask)
+bool LLTimeCtrl::handleKeyHere(KEY key, MASK mask)
 {
     if (mEditor->hasFocus())
     {
         if(key == KEY_UP)
         {
             onUpBtn();
-            return TRUE;
+            return true;
         }
         if(key == KEY_DOWN)
         {
             onDownBtn();
-            return TRUE;
+            return true;
         }
         if (key == KEY_RETURN)
         {
             onCommit();
-            return TRUE;
+            return true;
         }
     }
-    return FALSE;
+    return false;
 }
 
 void LLTimeCtrl::onUpBtn()
@@ -343,21 +337,19 @@ LLTimeCtrl::EEditingPart LLTimeCtrl::getEditingPart()
     S32 cur_pos = mEditor->getCursor();
     std::string time_str = mEditor->getText();
 
-    size_t colon_index = time_str.find_first_of(':');
-    if (colon_index != std::string::npos)
+    auto colon_index = time_str.find_first_of(':');
+
+    if (cur_pos <= colon_index)
     {
-        if (cur_pos <= colon_index)
-        {
-            return HOURS;
-        }
-        else if (cur_pos > colon_index&& cur_pos <= (S32)(time_str.length() - AMPM_LEN))
-        {
-            return MINUTES;
-        }
-        else if (cur_pos > (S32)(time_str.length() - AMPM_LEN))
-        {
-            return DAYPART;
-        }
+        return HOURS;
+    }
+    else if (cur_pos > colon_index && cur_pos <= (S32)(time_str.length() - AMPM_LEN))
+    {
+        return MINUTES;
+    }
+    else if (cur_pos > (S32)(time_str.length() - AMPM_LEN))
+    {
+        return DAYPART;
     }
 
     return NONE;
@@ -378,7 +370,7 @@ std::string LLTimeCtrl::getMinutesString(const std::string& str)
     size_t colon_index = str.find_first_of(':');
     ++colon_index;
 
-    int minutes_len = str.length() - colon_index - AMPM_LEN;
+    auto minutes_len = str.length() - colon_index - AMPM_LEN;
     std::string minutes_str = str.substr(colon_index, minutes_len);
 
     return minutes_str;
@@ -413,7 +405,7 @@ bool LLTimeCtrl::isMinutesStringValid(const std::string& str)
 // static
 bool LLTimeCtrl::isPMAMStringValid(const std::string& str)
 {
-    S32 len = str.length();
+    auto len = str.length();
 
     bool valid = (str[--len] == 'M') && (str[--len] == 'P' || str[len] == 'A');
 

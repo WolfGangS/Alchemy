@@ -47,8 +47,8 @@
 //
 
 LLToolPipette::LLToolPipette()
-:   LLTool(std::string("Pipette")),
-    mSuccess(TRUE)
+:   LLTool(std::string("Pipette"))
+,   mSuccess(true)
 {
 }
 
@@ -57,41 +57,41 @@ LLToolPipette::~LLToolPipette()
 { }
 
 
-BOOL LLToolPipette::handleMouseDown(S32 x, S32 y, MASK mask)
+bool LLToolPipette::handleMouseDown(S32 x, S32 y, MASK mask)
 {
-    mSuccess = TRUE;
+    mSuccess = true;
     mTooltipMsg.clear();
-    setMouseCapture(TRUE);
+    setMouseCapture(true);
     gViewerWindow->pickAsync(x, y, mask, pickCallback);
-    return TRUE;
+    return true;
 }
 
-BOOL LLToolPipette::handleMouseUp(S32 x, S32 y, MASK mask)
+bool LLToolPipette::handleMouseUp(S32 x, S32 y, MASK mask)
 {
-    mSuccess = TRUE;
+    mSuccess = true;
     LLSelectMgr::getInstance()->unhighlightAll();
     // *NOTE: This assumes the pipette tool is a transient tool.
     LLToolMgr::getInstance()->clearTransientTool();
-    setMouseCapture(FALSE);
-    return TRUE;
+    setMouseCapture(false);
+    return true;
 }
 
-BOOL LLToolPipette::handleHover(S32 x, S32 y, MASK mask)
+bool LLToolPipette::handleHover(S32 x, S32 y, MASK mask)
 {
     gViewerWindow->setCursor(mSuccess ? UI_CURSOR_PIPETTE : UI_CURSOR_NO);
     if (hasMouseCapture()) // mouse button is down
     {
         gViewerWindow->pickAsync(x, y, mask, pickCallback);
-        return TRUE;
+        return true;
     }
-    return FALSE;
+    return false;
 }
 
-BOOL LLToolPipette::handleToolTip(S32 x, S32 y, MASK mask)
+bool LLToolPipette::handleToolTip(S32 x, S32 y, MASK mask)
 {
     if (mTooltipMsg.empty())
     {
-        return FALSE;
+        return false;
     }
 
     LLRect sticky_rect;
@@ -100,7 +100,7 @@ BOOL LLToolPipette::handleToolTip(S32 x, S32 y, MASK mask)
         .message(mTooltipMsg)
         .sticky_rect(sticky_rect));
 
-    return TRUE;
+    return true;
 }
 
 void LLToolPipette::handleDeselect()
@@ -109,18 +109,26 @@ void LLToolPipette::handleDeselect()
     mTextureEntry = {};
     if (!mSignal.empty())
     {
-        mSignal(false, mHitObj, mTextureEntry);
+        mSignal(false, mHitObj, -1, mTextureEntry);
     }
     mSignal.disconnect_all_slots();
 }
 
-void LLToolPipette::signalCallback(LLViewerObject* hit_obj, const LLTextureEntry* entry)
+void LLToolPipette::signalCallback(LLViewerObject* hit_obj, S32 te_index, const LLTextureEntry* entry)
 {
-    if (entry)
+    if (hit_obj)
     {
         mHitObj = hit_obj;
+    }
+
+    if (entry)
+    {
         mTextureEntry = *entry;
-        mSignal(true, mHitObj, mTextureEntry);
+    }
+
+    if (mHitObj || entry)
+    {
+        mSignal(true, mHitObj, te_index, mTextureEntry);
     }
 }
 
@@ -132,16 +140,17 @@ void LLToolPipette::pickCallback(const LLPickInfo& pick_info)
     // if we clicked on a face of a valid prim, save off texture entry data
     if (hit_obj &&
         hit_obj->getPCode() == LL_PCODE_VOLUME &&
-        pick_info.mObjectFace != -1)
+        pick_info.mObjectFace != -1 &&
+        hit_obj->getNumTEs() > pick_info.mObjectFace)
     {
         //TODO: this should highlight the selected face only
         LLSelectMgr::getInstance()->highlightObjectOnly(hit_obj);
         const LLTextureEntry* entry = hit_obj->getTE(pick_info.mObjectFace);
-        LLToolPipette::getInstance()->signalCallback(hit_obj, entry);
+        LLToolPipette::getInstance()->signalCallback(hit_obj, pick_info.mObjectFace, entry);
     }
 }
 
-void LLToolPipette::setResult(BOOL success, const std::string& msg)
+void LLToolPipette::setResult(bool success, const std::string& msg)
 {
     mTooltipMsg = msg;
     mSuccess = success;

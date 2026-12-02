@@ -29,17 +29,16 @@
 
 #include "lldrawpool.h"
 
-class LLDrawPoolTerrain final : public LLFacePool
+class LLGLSLShader;
+
+class LLDrawPoolTerrain : public LLFacePool
 {
     LLPointer<LLViewerTexture> mTexturep;
 public:
+    // Four corners per patch; the surface itself comes from the region's maps.
     enum
     {
-        VERTEX_DATA_MASK = LLVertexBuffer::MAP_VERTEX |
-                    LLVertexBuffer::MAP_NORMAL |
-                    LLVertexBuffer::MAP_TANGENT | // Only PBR terrain uses this currently
-                    LLVertexBuffer::MAP_TEXCOORD0 |
-                    LLVertexBuffer::MAP_TEXCOORD1
+        VERTEX_DATA_MASK = LLVertexBuffer::MAP_VERTEX
     };
 
     virtual U32 getVertexDataMask();
@@ -55,6 +54,7 @@ public:
     /*virtual*/ void beginShadowPass(S32 pass);
     /*virtual*/ void endShadowPass(S32 pass);
     /*virtual*/ void renderShadow(S32 pass);
+    /*virtual*/ void addShadowCasters(ALSpotShadowCache::Casters& casters);
 
     /*virtual*/ void prerender();
     /*virtual*/ void dirtyTextures(const std::set<LLViewerFetchedTexture*>& textures);
@@ -69,22 +69,24 @@ public:
     static S32 sPBRDetailMode;
     static F32 sDetailScale; // textures per meter
     static F32 sPBRDetailScale; // textures per meter
+    static F32 sLODFactor; // RenderTerrainLODFactor squared; scales the tessellation density
 
 protected:
     void boostTerrainDetailTextures();
+    // The region's surface maps and the tessellation uniforms, for the bound
+    // program; every pass that draws terrain binds the same ones.
+    void bindSurface(LLGLSLShader* shader);
+    void unbindSurface(LLGLSLShader* shader);
+    void bindParcelOverlay(LLGLSLShader* shader);
 
-    void renderSimple();
-    void renderOwnership();
-
-    void renderFull2TU();
-    void renderFull4TU();
     void renderFullShader();
     void renderFullShaderTextures();
-    void renderFullShaderPBR(BOOL local_materials = false);
+    void renderFullShaderPBR(bool use_local_materials = false);
     void drawLoop();
 
-private:
-    void hilightParcelOwners();
+    // Each projection's uv origin's place on the world's hex lattice (pbrterrainUtilF's terrain_hex_place), from
+    // delta, three to a material (the top, the x slice, the y slice): the world's uv less the region's.
+    static void uploadHexPlaces(LLGLSLShader* shader, const F64 (*delta)[2], U32 materials);
 };
 
 #endif // LL_LLDRAWPOOLSIMPLE_H

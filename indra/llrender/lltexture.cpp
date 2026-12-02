@@ -25,6 +25,11 @@
 #include "linden_common.h"
 #include "lltexture.h"
 
+//virtual
+LLTexture::~LLTexture()
+{
+}
+
 S8   LLTexture::getType() const { llassert(false); return 0; }
 void LLTexture::setKnownDrawSize(S32 width, S32 height) { llassert(false); }
 bool LLTexture::bindDefaultImage(const S32 stage) { llassert(false); return false; }
@@ -35,4 +40,3 @@ S32  LLTexture::getWidth(S32 discard_level) const { llassert(false); return 0; }
 S32  LLTexture::getHeight(S32 discard_level) const { llassert(false); return 0; }
 bool LLTexture::isActiveFetching() { llassert(false); return false; }
 LLImageGL* LLTexture::getGLTexture() const { llassert(false); return nullptr; }
-void LLTexture::updateBindStatsForTester() { }

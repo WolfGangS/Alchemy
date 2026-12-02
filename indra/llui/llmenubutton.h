@@ -31,12 +31,14 @@
 
 class LLToggleableMenu;
 
-class LLMenuButton
+class LLMenuButton final
 : public LLButton
 {
     LOG_CLASS(LLMenuButton);
 
 public:
+    AL_VIEW_TYPE(LLMenuButton, LLButton);
+
     typedef enum e_menu_position
     {
         MP_TOP_LEFT,
@@ -65,8 +67,8 @@ public:
 
     boost::signals2::connection setMouseDownCallback( const mouse_signal_t::slot_type& cb );
 
-    /*virtual*/ BOOL handleMouseDown(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL handleKeyHere(KEY key, MASK mask );
+    bool handleMouseDown(S32 x, S32 y, MASK mask) override;
+    bool handleKeyHere(KEY key, MASK mask) override;
 
     void hideMenu();
 
@@ -89,7 +91,7 @@ protected:
 private:
     void cleanup();
 
-    LLHandle<LLView>        mMenuHandle;
+    LLHandle<LLToggleableMenu> mMenuHandle;
     bool                    mIsMenuShown;
     EMenuPosition           mMenuPosition;
     S32                     mX;

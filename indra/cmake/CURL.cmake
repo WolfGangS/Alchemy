@@ -1,38 +1,15 @@
 # -*- cmake -*-
-include(Prebuilt)
-include(Linking)
-
 include_guard()
-add_library( ll::libcurl INTERFACE IMPORTED )
+add_library(ll::libcurl INTERFACE IMPORTED)
 
-use_system_binary(libcurl)
-use_prebuilt_binary(curl)
-if (WINDOWS)
-    target_link_libraries(ll::libcurl INTERFACE
-      debug ${ARCH_PREBUILT_DIRS_DEBUG}/libcurld.lib
-      optimized ${ARCH_PREBUILT_DIRS_RELEASE}/libcurl.lib
-      ll::openssl
-      ll::nghttp2
-      ll::zlib-ng
-      Normaliz.lib
-      Iphlpapi.lib
-    )
-    target_compile_definitions( ll::libcurl INTERFACE CURL_STATICLIB=1)
-elseif(DARWIN)
-    target_link_libraries(ll::libcurl INTERFACE
-      debug ${ARCH_PREBUILT_DIRS_DEBUG}/libcurld.a
-      optimized ${ARCH_PREBUILT_DIRS_RELEASE}/libcurl.a
-      ll::openssl
-      ll::nghttp2
-      ll::zlib-ng
-      resolv
-    )
-else ()
-    target_link_libraries(ll::libcurl INTERFACE
-      ${ARCH_PREBUILT_DIRS}/libcurl.a
-      ll::openssl
-      ll::nghttp2
-      ll::zlib-ng
-      )
-endif ()
-target_include_directories( ll::libcurl SYSTEM INTERFACE ${LIBS_PREBUILT_DIR}/include)
+# The port exports no CMake config, so the probe for one FindCURL makes first
+# is a search that fails every configure.
+set(CURL_NO_CURL_CMAKE ON)
+find_package(CURL REQUIRED)
+target_link_libraries(ll::libcurl INTERFACE CURL::libcurl)
+
+# The curl port exports no CMake config, so FindCURL builds CURL::libcurl
+# from the library alone and the static build's HTTP/2 dependency has to be
+# named here; OpenSSL and zlib reach the link through their own ll:: targets.
+find_library(NGHTTP2_LIBRARIES nghttp2 REQUIRED)
+target_link_libraries(ll::libcurl INTERFACE ${NGHTTP2_LIBRARIES})

@@ -38,11 +38,6 @@ LLWorkerThread::LLWorkerThread(const std::string& name, bool threaded, bool shou
     LLQueuedThread(name, threaded, should_pause)
 {
     mDeleteMutex = new LLMutex();
-
-    if(!mLocalAPRFilePoolp)
-    {
-        mLocalAPRFilePoolp = new LLVolatileAPRPool(name + " Pool");
-    }
 }
 
 LLWorkerThread::~LLWorkerThread()
@@ -88,27 +83,33 @@ size_t LLWorkerThread::update(F32 max_time_ms)
     // Delete scheduled workers
     std::vector<LLWorkerClass*> delete_list;
     std::vector<LLWorkerClass*> abort_list;
-        mDeleteMutex->lock();
-        for (delete_list_t::iterator iter = mDeleteList.begin();
-             iter != mDeleteList.end(); )
+    mDeleteMutex->lock();
+    for (delete_list_t::iterator iter = mDeleteList.begin();
+         iter != mDeleteList.end(); )
+    {
+        delete_list_t::iterator curiter = iter++;
+        LLWorkerClass* worker = *curiter;
+        // Whether the work has finished is read BEFORE deleteOK is asked. Finished is final for
+        // a worker awaiting deletion -- doWork cannot run for it again -- so anything deleteOK
+        // then finds clear stays clear. Read after, doWork could start something deleteOK must
+        // wait for (a decode, a cache read, an HTTP request) and finish in between, and the
+        // worker would be deleted with it outstanding.
+        const bool work_finished = worker->getFlags(LLWorkerClass::WCF_WORK_FINISHED);
+        if (worker->deleteOK())
         {
-            delete_list_t::iterator curiter = iter++;
-            LLWorkerClass* worker = *curiter;
-            if (worker->deleteOK())
+            if (work_finished)
             {
-                if (worker->getFlags(LLWorkerClass::WCF_WORK_FINISHED))
-                {
-                    worker->setFlags(LLWorkerClass::WCF_DELETE_REQUESTED);
-                    delete_list.push_back(worker);
-                    mDeleteList.erase(curiter);
-                }
-                else if (!worker->getFlags(LLWorkerClass::WCF_ABORT_REQUESTED))
-                {
-                    abort_list.push_back(worker);
-                }
+                worker->setFlags(LLWorkerClass::WCF_DELETE_REQUESTED);
+                delete_list.push_back(worker);
+                mDeleteList.erase(curiter);
+            }
+            else if (!worker->getFlags(LLWorkerClass::WCF_ABORT_REQUESTED))
+            {
+                abort_list.push_back(worker);
             }
         }
-        mDeleteMutex->unlock();
+    }
+    mDeleteMutex->unlock();
     // abort and delete after releasing mutex
     for (LLWorkerClass* worker : abort_list)
     {
@@ -166,6 +167,10 @@ LLWorkerThread::WorkRequest::WorkRequest(handle_t handle, LLWorkerClass* workerc
 {
 }
 
+LLWorkerThread::WorkRequest::~WorkRequest()
+{
+}
+
 // virtual (required for access by LLWorkerThread)
 void LLWorkerThread::WorkRequest::deleteRequest()
 {
@@ -178,9 +183,16 @@ bool LLWorkerThread::WorkRequest::processRequest()
     LL_PROFILE_ZONE_SCOPED;
     LLWorkerClass* workerclass = getWorkerClass();
     workerclass->setWorking(true);
+    workerclass->mWaitsForWake = false;
     bool complete = workerclass->doWork(getParam());
     workerclass->setWorking(false);
     return complete;
+}
+
+// virtual
+bool LLWorkerThread::WorkRequest::waitsForWake()
+{
+    return getWorkerClass()->mWaitsForWake;
 }
 
 // virtual
@@ -280,7 +292,7 @@ bool LLWorkerClass::yield()
     mWorkerThread->checkPause();
     bool res;
     mMutex.lock();
-    res = (getFlags() & WCF_ABORT_REQUESTED) ? true : false;
+    res = (getFlags() & WCF_ABORT_REQUESTED) != 0;
     mMutex.unlock();
     return res;
 }
@@ -320,6 +332,15 @@ void LLWorkerClass::abortWork(bool autocomplete)
         setFlags(WCF_ABORT_REQUESTED);
     }
     mMutex.unlock();
+}
+
+void LLWorkerClass::wakeWork()
+{
+    const handle_t handle(mRequestHandle.load());
+    if (handle != LLWorkerThread::nullHandle())
+    {
+        mWorkerThread->wakeRequest(handle);
+    }
 }
 
 // if doWork is complete or aborted, call endWork() and return true

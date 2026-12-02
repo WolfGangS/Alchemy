@@ -30,8 +30,8 @@
 #include <boost/signals2.hpp>
 
 #include "llavatarname.h"
-#include "llfolderviewitem.h"
-#include "llfolderviewmodel.h"
+#include "../llui/llfolderviewitem.h"
+#include "../llui/llfolderviewmodel.h"
 #include "llviewerfoldertype.h"
 
 // Implementation of conversations list
@@ -79,26 +79,26 @@ public:
     virtual LLPointer<LLUIImage> getOpenIcon() const { return getIcon(); }
     virtual LLFontGL::StyleFlags getLabelStyle() const { return LLFontGL::NORMAL; }
     virtual std::string getLabelSuffix() const { return LLStringUtil::null; }
-    virtual BOOL isItemRenameable() const { return TRUE; }
-    virtual BOOL renameItem(const std::string& new_name) { mName = new_name; mNeedsRefresh = true; return TRUE; }
-    virtual BOOL isItemMovable( void ) const { return FALSE; }
-    virtual BOOL isItemRemovable(bool check_worn = true) const { return FALSE; }
-    virtual BOOL isItemInTrash( void) const { return FALSE; }
-    virtual BOOL removeItem() { return FALSE; }
+    virtual bool isFavorite() const { return false; }
+    virtual bool isAgentInventory() const { return false; }
+    virtual bool isAgentInventoryRoot() const { return false; }
+    virtual bool isItemRenameable() const { return true; }
+    virtual bool renameItem(const std::string& new_name) { mName = new_name; mNeedsRefresh = true; return true; }
+    virtual bool isItemMovable( void ) const { return false; }
+    virtual bool isItemRemovable(bool check_worn = true) const { return false; }
+    virtual bool isItemInTrash( void) const { return false; }
+    virtual bool removeItem() { return false; }
     virtual void removeBatch(std::vector<LLFolderViewModelItem*>& batch) { }
     virtual void move( LLFolderViewModelItem* parent_listener ) { }
     virtual bool isItemCopyable(bool can_copy_as_link = true) const { return false; }
-// [SL:KB] - Patch: Inventory-Actions | Checked: 2013-09-19 (Catznip-3.6)
-    /*virtual*/ bool isItemLinkable() const { return false; }
-// [/SL:KB]
-    virtual BOOL copyToClipboard() const { return FALSE; }
-    virtual BOOL cutToClipboard() { return FALSE; }
-    virtual BOOL isClipboardPasteable() const { return FALSE; }
+    virtual bool copyToClipboard() const { return false; }
+    virtual bool cutToClipboard() { return false; }
+    virtual bool isClipboardPasteable() const { return false; }
     virtual void pasteFromClipboard() { }
     virtual void pasteLinkFromClipboard() { }
     virtual void buildContextMenu(LLMenuGL& menu, U32 flags) { }
-    virtual BOOL isUpToDate() const { return TRUE; }
-    virtual bool hasChildren() const { return FALSE; }
+    virtual bool isUpToDate() const { return true; }
+    virtual bool hasChildren() const { return false; }
     virtual void addChild(LLFolderViewModelItem* child);
 
     virtual bool potentiallyVisible() { return true; }
@@ -122,13 +122,13 @@ public:
     virtual const bool getDistanceToAgent(F64& distance) const { return false; }
 
     // This method will be called to determine if a drop can be
-    // performed, and will set drop to TRUE if a drop is
+    // performed, and will set drop to true if a drop is
     // requested.
-    // Returns TRUE if a drop is possible/happened, FALSE otherwise.
-    virtual BOOL dragOrDrop(MASK mask, BOOL drop,
+    // Returns true if a drop is possible/happened, false otherwise.
+    virtual bool dragOrDrop(MASK mask, bool drop,
                             EDragAndDropType cargo_type,
                             void* cargo_data,
-                            std::string& tooltip_msg) { return FALSE; }
+                            std::string& tooltip_msg) { return false; }
 
 //  bool hasSameValues(std::string name, const LLUUID& uuid) { return ((name == mName) && (uuid == mUUID)); }
     bool hasSameValue(const LLUUID& uuid) { return (uuid == mUUID); }
@@ -163,7 +163,7 @@ public:
     ~LLConversationItemSession();
 
     /*virtual*/ bool hasChildren() const;
-    LLPointer<LLUIImage> getIcon() const { return NULL; }
+    LLPointer<LLUIImage> getIcon() const { return nullptr; }
     void setSessionID(const LLUUID& session_id) { mUUID = session_id; mNeedsRefresh = true; }
     void addParticipant(LLConversationItemParticipant* participant);
     void updateName(LLConversationItemParticipant* participant);
@@ -205,7 +205,7 @@ public:
     bool isModerator() const { return mIsModerator; }
     void moderateVoice(bool mute_voice) { mIsModeratorMuted = mute_voice; }
     void setIsModerator(bool is_moderator) { mIsModerator = is_moderator; mNeedsRefresh = true; }
-    void setTimeNow() { mLastActiveTime = LLFrameTimer::getElapsedSeconds(); mNeedsRefresh = true; }
+    void setTimeNow() { mLastActiveTime = LLFrameTimer::getUptimeSeconds(); mNeedsRefresh = true; }
     void setDistance(F64 dist) { mDistToAgent = dist; mNeedsRefresh = true; }
 
     void buildContextMenu(LLMenuGL& menu, U32 flags);
@@ -232,7 +232,10 @@ private:
     bool mIsModerator;           // default is false
     bool mDisplayModeratorLabel; // default is false
 // [RLVa:KB] - @shownames
-    bool mRlvCheckShowNames;
+    // default is false; setRlvCheckShowNames() may run after fetchAvatarName(),
+    // and the name-cache callback can fire synchronously when the name is
+    // already cached, so we need a defined value before the setter runs.
+    bool mRlvCheckShowNames{ false };
 // [/RLVa:KB]
     std::string mDisplayName;
     F64  mDistToAgent;  // Distance to the agent. A negative (meaningless) value means the distance has not been set.
@@ -263,8 +266,7 @@ public:
     void                setEmptyLookupMessage(const std::string& message) { }
     std::string         getEmptyLookupMessage(bool is_empty_folder = false) const { return mEmpty; }
     bool                showAllResults() const { return true; }
-    std::string::size_type getStringMatchOffset(LLFolderViewModelItem* item) const { return std::string::npos; }
-    std::string::size_type getFilterStringSize() const { return 0; }
+    Match getFilterMatch(LLFolderViewModelItem*) const { return Match(); }
 
     bool                isActive() const { return false; }
     bool                isModified() const { return false; }

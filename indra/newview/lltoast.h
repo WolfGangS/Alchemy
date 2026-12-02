@@ -53,11 +53,11 @@ public:
     LLToastLifeTimer(LLToast* toast, F32 period);
 
     /*virtual*/
-    BOOL tick();
+    bool tick();
     void stop();
     void start();
     void restart();
-    BOOL getStarted();
+    bool getStarted();
     void setPeriod(F32 period);
     F32 getRemainingTimeF32();
 
@@ -74,8 +74,9 @@ class LLToast : public LLModalDialog, public LLInstanceTracker<LLToast>
 {
     friend class LLToastLifeTimer;
 public:
+    AL_VIEW_TYPE(LLToast, LLModalDialog);
 
-    typedef boost::function<void (LLToast* toast)> toast_callback_t;
+    typedef std::function<void (LLToast* toast)> toast_callback_t;
     typedef boost::signals2::signal<void (LLToast* toast)> toast_signal_t;
     typedef boost::signals2::signal<void (LLToast* toast, bool mouse_enter)> toast_hover_check_signal_t;
 
@@ -109,16 +110,16 @@ public:
     static void updateClass();
     static void cleanupToasts();
 
-    static BOOL isAlertToastShown() { return sModalToastsList.size() > 0; }
+    static bool isAlertToastShown() { return sModalToastsList.size() > 0; }
 
     LLToast(const LLToast::Params& p);
     virtual ~LLToast();
-    BOOL postBuild();
+    bool postBuild() override;
 
-    /*virtual*/ void reshape(S32 width, S32 height, BOOL called_from_parent = TRUE);
+    /*virtual*/ void reshape(S32 width, S32 height, bool called_from_parent = true) override;
 
     // Toast handlers
-    virtual BOOL handleMouseDown(S32 x, S32 y, MASK mask);
+    virtual bool handleMouseDown(S32 x, S32 y, MASK mask) override;
 
     //Fading
 
@@ -145,19 +146,19 @@ public:
     //
     LLToastLifeTimer* getTimer() { return mTimer.get();}
     //
-    virtual void draw();
+    virtual void draw() override;
     //
-    virtual void setVisible(BOOL show);
+    virtual void setVisible(bool show) override;
 
-    /*virtual*/ void setBackgroundOpaque(BOOL b);
+    /*virtual*/ void setBackgroundOpaque(bool b);
     //
     virtual void hide();
 
-    /*virtual*/ void setFocus(BOOL b);
+    /*virtual*/ void setFocus(bool b) override;
 
-    /*virtual*/ void onFocusLost();
+    /*virtual*/ void onFocusLost() override;
 
-    /*virtual*/ void onFocusReceived();
+    /*virtual*/ void onFocusReceived() override;
 
     void setLifetime(S32 seconds);
 
@@ -200,7 +201,7 @@ public:
     boost::signals2::connection setMouseEnterCallback( const commit_signal_t::slot_type& cb ) { return mToastMouseEnterSignal.connect(cb); };
     boost::signals2::connection setMouseLeaveCallback( const commit_signal_t::slot_type& cb ) { return mToastMouseLeaveSignal.connect(cb); };
 
-    virtual S32 notifyParent(const LLSD& info);
+    virtual S32 notifyParent(const LLSD& info) override;
 
     LLHandle<LLToast> getHandle() const { return getDerivedHandle<LLToast>(); }
 
@@ -236,7 +237,7 @@ private:
     bool        mCanBeStored;
     bool        mHideBtnEnabled;
     bool        mHideBtnPressed;
-    bool        mIsHidden;  // this flag is TRUE when a toast has faded or was hidden with (x) button (EXT-1849)
+    bool        mIsHidden;  // this flag is true when a toast has faded or was hidden with (x) button (EXT-1849)
     bool        mIsTip;
     bool        mIsFading;
     bool        mIsHovered;

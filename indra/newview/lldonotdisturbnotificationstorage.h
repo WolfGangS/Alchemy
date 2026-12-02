@@ -35,17 +35,17 @@
 
 class LLSD;
 
-class LLDoNotDisturbNotificationStorageTimer final : public LLEventTimer
+class LLDoNotDisturbNotificationStorageTimer : public LLEventTimer
 {
 public:
     LLDoNotDisturbNotificationStorageTimer();
     ~LLDoNotDisturbNotificationStorageTimer();
 
 public:
-    BOOL tick();
+    bool tick();
 };
 
-class LLDoNotDisturbNotificationStorage final : public LLParamSingleton<LLDoNotDisturbNotificationStorage>, public LLNotificationStorage
+class LLDoNotDisturbNotificationStorage : public LLParamSingleton<LLDoNotDisturbNotificationStorage>, public LLNotificationStorage
 {
     LLSINGLETON(LLDoNotDisturbNotificationStorage);
     ~LLDoNotDisturbNotificationStorage();

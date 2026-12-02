@@ -43,13 +43,13 @@ LLViewerTextureAnim::LLViewerTextureAnim(LLVOVolume* vobj) : LLTextureAnim()
     mScaleS = mScaleT = 1;
     mRot = 0;
 
-    mInstanceIndex = sInstanceList.size();
+    mInstanceIndex = static_cast<S32>(sInstanceList.size());
     sInstanceList.push_back(this);
 }
 
 LLViewerTextureAnim::~LLViewerTextureAnim()
 {
-    S32 end_idx = sInstanceList.size()-1;
+    S32 end_idx = static_cast<S32>(sInstanceList.size()) - 1;
 
     if (end_idx != mInstanceIndex)
     {
@@ -123,22 +123,27 @@ S32 LLViewerTextureAnim::animateTextures(F32 &off_s, F32 &off_t,
     }
 
 
-    F32 frame_counter;
+    // Counted in F64, and a loop's count kept within the loop: it grows as long as the animation
+    // runs, and an F32 count of hours rounds a frame's step to nothing, which stops a smooth
+    // scroll dead.
+    F64 counter;
     if (mMode & SMOOTH)
     {
-        frame_counter = mTimer.getElapsedTimeAndResetF32() * mRate + (F32)mLastTime;
+        counter = mTimer.getElapsedTimeF64() * mRate + mLastTime;
+        mTimer.reset();
     }
     else
     {
-        frame_counter = mTimer.getElapsedTimeF32() * mRate;
+        counter = mTimer.getElapsedTimeF64() * mRate;
     }
-    mLastTime = frame_counter;
-
     if (mMode & LOOP)
     {
-        frame_counter  = fmod(frame_counter, full_length);
+        counter = fmod(counter, (F64)full_length);
     }
-    else
+    mLastTime = counter;
+
+    F32 frame_counter = (F32)counter;
+    if (!(mMode & LOOP))
     {
         frame_counter = llmin(full_length - 1.f, frame_counter);
     }
@@ -217,7 +222,7 @@ S32 LLViewerTextureAnim::animateTextures(F32 &off_s, F32 &off_t,
                 result |= SCALE;
                 mScaleS = scale_s = 1.f/mSizeX;
                 mScaleT = scale_t = 1.f/mSizeY;
-                x_frame = fmod(frame_counter, mSizeX);
+                x_frame = fmodf(frame_counter, mSizeX);
                 y_frame = (S32)(frame_counter / mSizeX);
                 x_pos = x_frame * scale_s;
                 y_pos = y_frame * scale_t;

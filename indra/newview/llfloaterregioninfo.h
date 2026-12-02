@@ -75,16 +75,18 @@ class LLFloaterRegionInfo final : public LLFloater
 {
     friend class LLFloaterReg;
 public:
+    AL_VIEW_TYPE(LLFloaterRegionInfo, LLFloater);
 
 
     void onOpen(const LLSD& key) override;
     void onClose(bool app_quitting) override;
-    BOOL postBuild() override;
+    bool postBuild() override;
 
     static void processEstateOwnerRequest(LLMessageSystem* msg, void**);
 
     // get and process region info if necessary.
     static void processRegionInfo(LLMessageSystem* msg);
+    static void sRefreshFromRegion(LLViewerRegion* region);
 
     static const LLUUID& getLastInvoice() { return sRequestInvoice; }
     static void nextInvoice() { sRequestInvoice.generate(); }
@@ -136,6 +138,8 @@ private:
 class LLPanelRegionInfo : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelRegionInfo, LLPanel);
+
     LLPanelRegionInfo();
 
     void onBtnSet();
@@ -146,20 +150,23 @@ public:
     virtual bool refreshFromRegion(LLViewerRegion* region);
     virtual bool estateUpdate(LLMessageSystem* msg) { return true; }
 
-    BOOL postBuild() override;
+    bool postBuild() override;
     virtual void updateChild(LLUICtrl* child_ctrl);
 
-    void enableButton(const std::string& btn_name, BOOL enable = TRUE);
+    void enableButton(const std::string& btn_name, bool enable = true);
     void disableButton(const std::string& btn_name);
 
     void onClickManageTelehub();
+    void onClickManageRestartSchedule();
 
 protected:
     void initCtrl(const std::string& name);
+    template<typename CTRL> void initAndSetCtrl(CTRL*& ctrl, const std::string& name);
+    void initAndSetTexCtrl(LLTextureCtrl*& ctrl, const std::string& name);
 
-    // Returns TRUE if update sent and apply button should be
+    // Returns true if update sent and apply button should be
     // disabled.
-    virtual BOOL sendUpdate() { return TRUE; }
+    virtual bool sendUpdate() { return true; }
 
     typedef std::vector<std::string> strings_t;
     //typedef std::vector<U32> integers_t;
@@ -172,29 +179,35 @@ protected:
 
     // member data
     LLHost mHost;
+    LLHandle<LLFloater> mFloaterRestartScheduleHandle;
 };
 
 /////////////////////////////////////////////////////////////////////////////
 // Actual panels start here
 /////////////////////////////////////////////////////////////////////////////
 
-class LLPanelRegionGeneralInfo : public LLPanelRegionInfo
+class LLPanelRegionGeneralInfo final : public LLPanelRegionInfo
 {
 
 public:
+    AL_VIEW_TYPE(LLPanelRegionGeneralInfo, LLPanelRegionInfo);
+
     LLPanelRegionGeneralInfo()
         :   LLPanelRegionInfo() {}
     ~LLPanelRegionGeneralInfo() {}
 
     bool refreshFromRegion(LLViewerRegion* region) override;
 
-    BOOL postBuild() override;
+    bool postBuild() override;
 
     void onBtnSet();
     void setObjBonusFactor(F32 object_bonus_factor) {mObjBonusFactor = object_bonus_factor;}
+    void setCombatEnabled(bool enabled) { mSupportsCombat2 = enabled; }
 
-protected:
-    BOOL sendUpdate() override;
+  protected:
+    void initCombatCtrl(const std::string &name);
+
+    bool sendUpdate() override;
     void onClickKick();
     void onKickCommit(const uuid_vec_t& ids);
     static void onClickKickAll(void* userdata);
@@ -202,26 +215,29 @@ protected:
     static void onClickMessage(void* userdata);
     bool onMessageCommit(const LLSD& notification, const LLSD& response);
     bool onChangeObjectBonus(const LLSD& notification, const LLSD& response);
+    void onChangeCombatEnabled();
 
     F32 mObjBonusFactor;
-
+    bool mSupportsCombat2 {false};
 };
 
 /////////////////////////////////////////////////////////////////////////////
 
-class LLPanelRegionDebugInfo : public LLPanelRegionInfo
+class LLPanelRegionDebugInfo final : public LLPanelRegionInfo
 {
 public:
+    AL_VIEW_TYPE(LLPanelRegionDebugInfo, LLPanelRegionInfo);
+
     LLPanelRegionDebugInfo()
         :   LLPanelRegionInfo(), mTargetAvatar() {}
     ~LLPanelRegionDebugInfo() {}
 
-    BOOL postBuild() override;
+    bool postBuild() override;
 
     bool refreshFromRegion(LLViewerRegion* region) override;
 
 protected:
-    BOOL sendUpdate() override;
+    bool sendUpdate() override;
 
     void onClickChooseAvatar();
     void callbackAvatarID(const uuid_vec_t& ids, const std::vector<LLAvatarName> names);
@@ -240,22 +256,24 @@ private:
 
 /////////////////////////////////////////////////////////////////////////////
 
-class LLPanelRegionTerrainInfo : public LLPanelRegionInfo
+class LLPanelRegionTerrainInfo final : public LLPanelRegionInfo
 {
     LOG_CLASS(LLPanelRegionTerrainInfo);
 
 public:
+    AL_VIEW_TYPE(LLPanelRegionTerrainInfo, LLPanelRegionInfo);
+
     LLPanelRegionTerrainInfo();
     ~LLPanelRegionTerrainInfo() {}
 
-    BOOL postBuild() override;
+    bool postBuild() override;
 
     bool refreshFromRegion(LLViewerRegion* region) override;                // refresh local settings from region update from simulator
     void setEnvControls(bool available);                                    // Whether environment settings are available for this region
 
     bool validateTextureSizes();
     bool validateMaterials();
-    BOOL validateTextureHeights();
+    bool validateTextureHeights();
 
     //static void onChangeAnything(LLUICtrl* ctrl, void* userData);         // callback for any change, to enable commit button
 
@@ -263,15 +281,16 @@ public:
     void updateForMaterialType();
 
     static void onClickDownloadRaw(void*);
-    static void onClickDownloadRawCallback(const std::vector<std::string>& filenames, void* data);
     static void onClickUploadRaw(void*);
-    static void onClickUploadRawCallback(void* data, const std::vector<std::string>& filenames);
     static void onClickBakeTerrain(void*);
     bool callbackBakeTerrain(const LLSD& notification, const LLSD& response);
     bool callbackTextureHeights(const LLSD& notification, const LLSD& response);
+    void callbackMaterialCommit(S32 index);
 
 protected:
-    BOOL sendUpdate() override;
+    bool sendUpdate() override;
+
+    void initMaterialCtrl(LLTextureCtrl*& ctrl, const std::string& name, S32 index);
 
 private:
     bool mConfirmedTextureHeights;
@@ -279,15 +298,24 @@ private:
     LLCheckBoxCtrl* mMaterialTypeCtrl = nullptr;
     LLTextureCtrl* mTextureDetailCtrl[LLTerrainMaterials::ASSET_COUNT];
     LLTextureCtrl* mMaterialDetailCtrl[LLTerrainMaterials::ASSET_COUNT];
+
     LLUUID mLastSetTextures[LLTerrainMaterials::ASSET_COUNT];
     LLUUID mLastSetMaterials[LLTerrainMaterials::ASSET_COUNT];
+
+    LLSpinCtrl* mMaterialScaleUCtrl[LLTerrainMaterials::ASSET_COUNT];
+    LLSpinCtrl* mMaterialScaleVCtrl[LLTerrainMaterials::ASSET_COUNT];
+    LLSpinCtrl* mMaterialRotationCtrl[LLTerrainMaterials::ASSET_COUNT];
+    LLSpinCtrl* mMaterialOffsetUCtrl[LLTerrainMaterials::ASSET_COUNT];
+    LLSpinCtrl* mMaterialOffsetVCtrl[LLTerrainMaterials::ASSET_COUNT];
 };
 
 /////////////////////////////////////////////////////////////////////////////
 
-class LLPanelEstateInfo : public LLPanelRegionInfo
+class LLPanelEstateInfo final : public LLPanelRegionInfo
 {
 public:
+    AL_VIEW_TYPE(LLPanelEstateInfo, LLPanelRegionInfo);
+
     static void initDispatch(LLDispatcher& dispatch);
 
     void onChangeFixedSun();
@@ -309,7 +337,7 @@ public:
     bool onMessageCommit(const LLSD& notification, const LLSD& response);
 
     LLPanelEstateInfo();
-    ~LLPanelEstateInfo() {}
+    ~LLPanelEstateInfo();
 
     void updateControls(LLViewerRegion* region);
 
@@ -319,7 +347,7 @@ public:
     bool refreshFromRegion(LLViewerRegion* region) override;
     bool estateUpdate(LLMessageSystem* msg) override;
 
-    BOOL postBuild() override;
+    bool postBuild() override;
     void updateChild(LLUICtrl* child_ctrl) override;
     void refresh() override;
 
@@ -331,34 +359,38 @@ public:
     void setOwnerName(const std::string& name);
 
 protected:
-    BOOL sendUpdate() override;
+    bool sendUpdate() override;
     // confirmation dialog callback
     bool callbackChangeLindenEstate(const LLSD& notification, const LLSD& response);
 
     void commitEstateAccess();
     void commitEstateManagers();
 
-    BOOL checkSunHourSlider(LLUICtrl* child_ctrl);
+    bool checkSunHourSlider(LLUICtrl* child_ctrl);
 
     U32 mEstateID;
+    boost::signals2::connection mEstateInfoCommitConnection;
+    boost::signals2::connection mEstateInfoUpdateConnection;
 };
 
 /////////////////////////////////////////////////////////////////////////////
 
-class LLPanelEstateCovenant : public LLPanelRegionInfo
+class LLPanelEstateCovenant final : public LLPanelRegionInfo
 {
 public:
+    AL_VIEW_TYPE(LLPanelEstateCovenant, LLPanelRegionInfo);
+
     LLPanelEstateCovenant();
     ~LLPanelEstateCovenant() {}
 
-    BOOL postBuild() override;
+    bool postBuild() override;
     void updateChild(LLUICtrl* child_ctrl) override;
     bool refreshFromRegion(LLViewerRegion* region) override;
     bool estateUpdate(LLMessageSystem* msg) override;
 
     // LLView overrides
-    BOOL handleDragAndDrop(S32 x, S32 y, MASK mask,
-                           BOOL drop, EDragAndDropType cargo_type,
+    bool handleDragAndDrop(S32 x, S32 y, MASK mask,
+                           bool drop, EDragAndDropType cargo_type,
                            void *cargo_data, EAcceptance *accept,
                            std::string& tooltip_msg) override;
     static bool confirmChangeCovenantCallback(const LLSD& notification, const LLSD& response);
@@ -371,6 +403,7 @@ public:
                                void* user_data, S32 status, LLExtStat ext_status);
 
     // Accessor functions
+    static void updateCovenant(const LLTextBase* source, const LLUUID& asset_id);
     static void updateCovenantText(const std::string& string, const LLUUID& asset_id);
     static void updateEstateName(const std::string& name);
     static void updateLastModified(const std::string& text);
@@ -393,7 +426,7 @@ public:
     } EAssetStatus;
 
 protected:
-    BOOL sendUpdate() override;
+    bool sendUpdate() override;
     LLTextBox*              mEstateNameText;
     LLTextBox*              mEstateOwnerText;
     LLTextBox*              mLastModifiedText;
@@ -406,13 +439,15 @@ protected:
 /////////////////////////////////////////////////////////////////////////////
 
 
-class LLPanelRegionExperiences : public LLPanelRegionInfo
+class LLPanelRegionExperiences final : public LLPanelRegionInfo
 {
     LOG_CLASS(LLPanelRegionExperiences);
 
 public:
+    AL_VIEW_TYPE(LLPanelRegionExperiences, LLPanelRegionInfo);
+
     LLPanelRegionExperiences(){}
-    BOOL postBuild() override;
+    bool postBuild() override;
 
     static bool experienceCoreConfirm(const LLSD& notification, const LLSD& response);
     static void sendEstateExperienceDelta(U32 flags, const LLUUID& agent_id);
@@ -423,7 +458,7 @@ public:
     void processResponse( const LLSD& content );
 
 protected:
-    BOOL sendUpdate() override;
+    bool sendUpdate() override;
 
 private:
     void refreshRegionExperiences();
@@ -442,14 +477,16 @@ private:
 };
 
 
-class LLPanelEstateAccess : public LLPanelRegionInfo
+class LLPanelEstateAccess final : public LLPanelRegionInfo
 {
     LOG_CLASS(LLPanelEstateAccess);
 
 public:
+    AL_VIEW_TYPE(LLPanelEstateAccess, LLPanelRegionInfo);
+
     LLPanelEstateAccess();
 
-    BOOL postBuild() override;
+    bool postBuild() override;
     void updateChild(LLUICtrl* child_ctrl) override;
 
     void updateControls(LLViewerRegion* region);
@@ -491,8 +528,8 @@ private:
     // used for both add and remove operations
     static bool accessCoreConfirm(const LLSD& notification, const LLSD& response);
 
-    // Send the actual EstateOwnerRequest "estateaccessdelta" message
 public:
+    // Send the actual EstateOwnerRequest "estateaccessdelta" message
     static void sendEstateAccessDelta(U32 flags, const LLUUID& agent_id);
 
 private:
@@ -501,8 +538,8 @@ private:
     void searchAgent(LLNameListCtrl* listCtrl, const std::string& search_string);
     void copyListToClipboard(std::string list_name);
 
-    bool mPendingUpdate;
-    BOOL mCtrlsEnabled;
+    bool mPendingUpdate = false;
+    bool mCtrlsEnabled = false;
 };
 
 #endif

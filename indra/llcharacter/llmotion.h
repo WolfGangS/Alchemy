@@ -33,7 +33,6 @@
 #include <string>
 
 #include "llerror.h"
-#include "llframetimer.h"
 #include "llpose.h"
 #include "lluuid.h"
 
@@ -50,7 +49,8 @@ public:
     enum LLMotionBlendType
     {
         NORMAL_BLEND,
-        ADDITIVE_BLEND
+        ADDITIVE_BLEND,
+        NUM_BLEND_TYPES
     };
 
     enum LLMotionInitStatus
@@ -64,7 +64,7 @@ public:
     LLMotion(const LLUUID &id);
 
     // Destructor
-    virtual ~LLMotion() = default;
+    virtual ~LLMotion();
 
 public:
     //-------------------------------------------------------------------------
@@ -75,14 +75,12 @@ public:
     const std::string &getName() const { return mName; }
 
     // set the name of this instance
-    void setName(std::string name) { mName = std::move(name); }
+    void setName(const std::string &name) { mName = name; }
 
     const LLUUID& getID() const { return mID; }
 
     // returns the pose associated with the current state of this motion
-    virtual LLPose* getPose() { return &mPose;}
-
-    void setPose(LLPose pose) { mPose = pose; }
+    LLPose* getPose() { return &mPose; }
 
     void fadeOut();
 
@@ -90,32 +88,27 @@ public:
 
     F32 getFadeWeight() const { return mFadeWeight; }
 
-    F32 getStopTime() const { return mStopTimestamp; }
+    F64 getStopTime() const { return mStopTimestamp; }
 
-    virtual void setStopTime(F32 time);
+    virtual void setStopTime(F64 time);
 
-    BOOL isStopped() const { return mStopped; }
+    bool isStopped() const { return mStopped; }
 
-    void setStopped(BOOL stopped) { mStopped = stopped; }
+    void setStopped(bool stopped) { mStopped = stopped; }
 
-    BOOL isBlending();
-
-    //BD - Eternal animations are never deactivated, never deprecated and never removed,
-    //     released or destroyed, they stay around until we allow them to be deprecated.
-    void setEternal(bool eternal) { mEternal = eternal; }
-    bool getEternal() const { return mEternal; }
+    bool isBlending();
 
     // Activation functions.
     // It is OK for other classes to activate a motion,
     // but only the controller can deactivate it.
-    // Thus, if mActive == TRUE, the motion *may* be on the controllers active list,
-    // but if mActive == FALSE, the motion is gauranteed not to be on the active list.
+    // Thus, if mActive == true, the motion *may* be on the controllers active list,
+    // but if mActive == false, the motion is gauranteed not to be on the active list.
 protected:
     // Used by LLMotionController only
     void deactivate();
-    BOOL isActive() { return mActive; }
+    bool isActive() { return mActive; }
 public:
-    void activate(F32 time);
+    void activate(F64 time);
 
 public:
     //-------------------------------------------------------------------------
@@ -123,7 +116,7 @@ public:
     //-------------------------------------------------------------------------
 
     // motions must specify whether or not they loop
-    virtual BOOL getLoop() = 0;
+    virtual bool getLoop() = 0;
 
     // motions must report their total duration
     virtual F32 getDuration() = 0;
@@ -152,55 +145,36 @@ public:
     virtual LLMotionInitStatus onInitialize(LLCharacter *character) = 0;
 
     // called per time step
-    // must return TRUE while it is active, and
-    // must return FALSE when the motion is completed.
-    virtual BOOL onUpdate(F32 activeTime, U8* joint_mask) = 0;
+    // must return true while it is active, and
+    // must return false when the motion is completed.
+    // activeTime is seconds since activation, in F64: a motion that never stops is active as
+    // long as its character is, and F32 seconds of hours are rounded to milliseconds. Take
+    // differences and phases from it in F64, and narrow only what comes out.
+    virtual bool onUpdate(F64 activeTime, U8* joint_mask) = 0;
 
     // called when a motion is deactivated
     virtual void onDeactivate() = 0;
 
     // can we crossfade this motion with a new instance when restarted?
-    // should ultimately always be TRUE, but lack of emote blending, etc
+    // should ultimately always be true, but lack of emote blending, etc
     // requires this
-    virtual BOOL canDeprecate();
+    virtual bool canDeprecate();
 
     // optional callback routine called when animation deactivated.
     void    setDeactivateCallback( void (*cb)(void *), void* userdata );
 
-    F32 getInterpolationTime() const                    { return mInterpolationTime; }
-    virtual void setInterpolationTime(F32 time)         { mInterpolationTime = time; }
-
-    //BD - functions to set/get our interpolation type
-    //     0 = None,
-    //     1 = Linear Interpolatioon,
-    //     2 = Spherical Linear Interpolation,
-    //     3 = Curve
-    S32 getInterpolationType() const                    { return mInterpolationType; }
-    virtual void setInterpolationType(S32 type)         { mInterpolationType = type; }
-
-    void pauseInterpolationTimer() { mInterpolationTimer.pause(); }
-    void startInterpolationTimer() { mInterpolationTimer.start(); }
-    void stopInterpolationTimer() { mInterpolationTimer.stop(); }
-
-    //BD
-    void addJointState(const LLPointer<LLJointState>& jointState);
-    void removeJointState(const LLPointer<LLJointState>& jointState);
-    const LLPointer<LLJointState> findJointState(const std::string jointName);
-    const LLPointer<LLJointState> findJointState(LLJoint *joint);
-
 protected:
     // called when a motion is activated
-    // must return TRUE to indicate success, or else
+    // must return true to indicate success, or else
     // it will be deactivated
-    virtual BOOL onActivate() = 0;
+    virtual bool onActivate() = 0;
 
-// BD
-//  void addJointState(const LLPointer<LLJointState>& jointState);
+    void addJointState(const LLPointer<LLJointState>& jointState);
 
 protected:
     LLPose      mPose;
-    BOOL        mStopped;       // motion has been stopped;
-    BOOL        mActive;        // motion is on active list (can be stopped or not stopped)
+    bool        mStopped;       // motion has been stopped;
+    bool        mActive;        // motion is on active list (can be stopped or not stopped)
 
     //-------------------------------------------------------------------------
     // these are set implicitly by the motion controller and
@@ -209,21 +183,9 @@ protected:
     std::string     mName;          // instance name assigned by motion controller
     LLUUID          mID;
 
-    //BD - functions to set/get our interpolation type
-    //     0 = None,
-    //     1 = Linear Interpolatioon,
-    //     2 = Spherical Linear Interpolation,
-    //     3 = Curve
-    S32                 mInterpolationType;
-    F32                 mInterpolationTime;
-    LLFrameTimer        mInterpolationTimer;
-
-    //BD - Eternal
-    bool                mEternal;
-
-    F32 mActivationTimestamp;   // time when motion was activated
-    F32 mStopTimestamp;         // time when motion was told to stop
-    F32 mSendStopTimestamp;     // time when simulator should be told to stop this motion
+    F64 mActivationTimestamp;   // time when motion was activated
+    F64 mStopTimestamp;         // time when motion was told to stop
+    F64 mSendStopTimestamp;     // time when simulator should be told to stop this motion
     F32 mResidualWeight;        // blend weight at beginning of stop motion phase
     F32 mFadeWeight;            // for fading in and out based on LOD
     U8  mJointSignature[3][LL_CHARACTER_MAX_ANIMATED_JOINTS];   // signature of which joints are animated at what priority
@@ -235,13 +197,13 @@ protected:
 //-----------------------------------------------------------------------------
 // LLTestMotion
 //-----------------------------------------------------------------------------
-class LLTestMotion final : public LLMotion
+class LLTestMotion : public LLMotion
 {
 public:
     LLTestMotion(const LLUUID &id) : LLMotion(id){}
-    ~LLTestMotion() = default;
+    ~LLTestMotion() {}
     static LLMotion *create(const LLUUID& id) { return new LLTestMotion(id); }
-    BOOL getLoop() { return FALSE; }
+    bool getLoop() { return false; }
     F32 getDuration() { return 0.0f; }
     F32 getEaseInDuration() { return 0.0f; }
     F32 getEaseOutDuration() { return 0.0f; }
@@ -250,8 +212,8 @@ public:
     F32 getMinPixelArea() { return 0.f; }
 
     LLMotionInitStatus onInitialize(LLCharacter*) { LL_INFOS() << "LLTestMotion::onInitialize()" << LL_ENDL; return STATUS_SUCCESS; }
-    BOOL onActivate() { LL_INFOS() << "LLTestMotion::onActivate()" << LL_ENDL; return TRUE; }
-    BOOL onUpdate(F32 time, U8* joint_mask) { LL_INFOS() << "LLTestMotion::onUpdate(" << time << ")" << LL_ENDL; return TRUE; }
+    bool onActivate() { LL_INFOS() << "LLTestMotion::onActivate()" << LL_ENDL; return true; }
+    bool onUpdate(F64 time, U8* joint_mask) { LL_INFOS() << "LLTestMotion::onUpdate(" << time << ")" << LL_ENDL; return true; }
     void onDeactivate() { LL_INFOS() << "LLTestMotion::onDeactivate()" << LL_ENDL; }
 };
 
@@ -259,15 +221,15 @@ public:
 //-----------------------------------------------------------------------------
 // LLNullMotion
 //-----------------------------------------------------------------------------
-class LLNullMotion final : public LLMotion
+class LLNullMotion : public LLMotion
 {
 public:
     LLNullMotion(const LLUUID &id) : LLMotion(id) {}
-    ~LLNullMotion() = default;
+    ~LLNullMotion() {}
     static LLMotion *create(const LLUUID &id) { return new LLNullMotion(id); }
 
     // motions must specify whether or not they loop
-    /*virtual*/ BOOL getLoop() { return TRUE; }
+    /*virtual*/ bool getLoop() { return true; }
 
     // motions must report their total duration
     /*virtual*/ F32 getDuration() { return 1.f; }
@@ -293,14 +255,14 @@ public:
     /*virtual*/ LLMotionInitStatus onInitialize(LLCharacter *character) { return STATUS_SUCCESS; }
 
     // called when a motion is activated
-    // must return TRUE to indicate success, or else
+    // must return true to indicate success, or else
     // it will be deactivated
-    /*virtual*/ BOOL onActivate() { return TRUE; }
+    /*virtual*/ bool onActivate() { return true; }
 
     // called per time step
-    // must return TRUE while it is active, and
-    // must return FALSE when the motion is completed.
-    /*virtual*/ BOOL onUpdate(F32 activeTime, U8* joint_mask) { return TRUE; }
+    // must return true while it is active, and
+    // must return false when the motion is completed.
+    /*virtual*/ bool onUpdate(F64 activeTime, U8* joint_mask) { return true; }
 
     // called when a motion is deactivated
     /*virtual*/ void onDeactivate() {}

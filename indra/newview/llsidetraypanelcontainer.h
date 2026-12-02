@@ -31,7 +31,7 @@
 
 /**
 * LLSideTrayPanelContainer class acts like LLTabContainer with invisible tabs.
-* It is designed to make panel switching easier, avoid setVisible(TRUE) setVisible(FALSE)
+* It is designed to make panel switching easier, avoid setVisible(true) setVisible(false)
 * calls and related workarounds.
 * use onOpen to open sub panel, pass the name of panel to open
 * in key[PARAM_SUB_PANEL_NAME].
@@ -39,9 +39,10 @@
 * open previous or next panel if navigation history is available(after user
 * has opened two or more panels). *NOTE - only back navigation is implemented so far.
 */
-class LLSideTrayPanelContainer : public LLTabContainer
+class LLSideTrayPanelContainer final : public LLTabContainer
 {
 public:
+    AL_VIEW_TYPE(LLSideTrayPanelContainer, LLTabContainer);
 
     struct Params : public LLInitParam::Block<Params, LLTabContainer::Params>
     {
@@ -54,12 +55,12 @@ public:
     * @param key - params to be passed to panel, use key[PARAM_SUB_PANEL_NAME]
     * to specify panel name to be opened.
     */
-    /*virtual*/ void onOpen(const LLSD& key);
+    /*virtual*/ void onOpen(const LLSD& key) override;
 
     /**
      * Opens given subpanel.
      */
-    void openPanel(const std::string& panel_name, const LLSD& key = LLSD::emptyMap());
+    void openPanel(std::string_view panel_name, const LLSD& key = LLSD::emptyMap());
 
     /**
     * Opens previous panel from panel navigation history.
@@ -70,7 +71,7 @@ public:
     * Overrides LLTabContainer::handleKeyHere to disable panel switch on
     * Alt + Left/Right button press.
     */
-    BOOL handleKeyHere(KEY key, MASK mask);
+    bool handleKeyHere(KEY key, MASK mask) override;
 
     /**
     * Name of parameter that stores panel name to open.

@@ -26,8 +26,6 @@
 
 #if LL_WINDOWS
 
-#if LL_OS_DRAGDROP_ENABLED
-
 #include "linden_common.h"
 
 #include "llwindowwin32.h"
@@ -177,7 +175,7 @@ class LLDragDropWin32Target:
                     ScreenToClient(mAppWindowHandle, &pt2);
 
                     LLCoordWindow cursor_coord_window(pt2.x, pt2.y);
-                    MASK mask = gKeyboard->currentMask(TRUE);
+                    MASK mask = gKeyboard->currentMask(true);
 
                     LLWindowCallbacks::DragNDropResult result = window_imp->completeDragNDropRequest(cursor_coord_window.convert(), mask, LLWindowCallbacks::DNDA_START_TRACKING, mDropType, mDropData);
                     switch (result)
@@ -217,7 +215,7 @@ class LLDragDropWin32Target:
 //                  PVOID data = GlobalLock( stgmed.hGlobal );
 //                  mDropUrl = std::string( (char*)data );
 //                  // XXX MAJOR MAJOR HACK!
-//                  LLWindowWin32 *window_imp = (LLWindowWin32 *)GetWindowLong(mAppWindowHandle, GWL_USERDATA);
+//                  LLWindowWin32 *window_imp = (LLWindowWin32 *)GetWindowLongPtr( mAppWindowHandle, GWLP_USERDATA );
 //                  if (NULL != window_imp)
 //                  {
 //                      LLCoordGL gl_coord( 0, 0 );
@@ -228,7 +226,7 @@ class LLDragDropWin32Target:
 //                      ScreenToClient( mAppWindowHandle, &pt2 );
 //
 //                      LLCoordWindow cursor_coord_window( pt2.x, pt2.y );
-//                      MASK mask = gKeyboard->currentMask(TRUE);
+//                      MASK mask = gKeyboard->currentMask(true);
 //
 //                      LLWindowCallbacks::DragNDropResult result = window_imp->completeDragNDropRequest( cursor_coord_window.convert(), mask,
 //                          LLWindowCallbacks::DNDA_START_TRACKING, mDropUrl );
@@ -287,7 +285,7 @@ class LLDragDropWin32Target:
                     ScreenToClient( mAppWindowHandle, &pt2 );
 
                     LLCoordWindow cursor_coord_window( pt2.x, pt2.y );
-                    MASK mask = gKeyboard->currentMask(TRUE);
+                    MASK mask = gKeyboard->currentMask(true);
 
 // [SL:KB] - Patch: Build-DragNDrop | Checked: 2013-07-22 (Catznip-3.6)
                     LLWindowCallbacks::DragNDropResult result = window_imp->completeDragNDropRequest(cursor_coord_window.convert(), mask, LLWindowCallbacks::DNDA_TRACK, mDropType, mDropData);
@@ -330,7 +328,7 @@ class LLDragDropWin32Target:
             if (NULL != window_imp)
             {
                 LLCoordGL gl_coord( 0, 0 );
-                MASK mask = gKeyboard->currentMask(TRUE);
+                MASK mask = gKeyboard->currentMask(true);
 // [SL:KB] - Patch: Build-DragNDrop | Checked: 2013-07-22 (Catznip-3.6)
                 window_imp->completeDragNDropRequest(gl_coord, mask, LLWindowCallbacks::DNDA_STOP_TRACKING, mDropType, mDropData);
 // [/SL:KB]
@@ -366,7 +364,7 @@ class LLDragDropWin32Target:
                     LL_INFOS() << LL_ENDL;
 
                     // no keyboard modifier option yet but we could one day
-                    MASK mask = gKeyboard->currentMask( TRUE );
+                    MASK mask = gKeyboard->currentMask( true );
 
                     // actually do the drop
 // [SL:KB] - Patch: Build-DragNDrop | Checked: 2013-07-22 (Catznip-3.6)
@@ -435,8 +433,8 @@ LLDragDropWin32::~LLDragDropWin32()
 //
 bool LLDragDropWin32::init( HWND hWnd )
 {
-    if ( NOERROR != OleInitialize( NULL ) )
-        return FALSE;
+    if ( S_OK != OleInitialize( NULL ) )
+        return false;
 
     mDropTarget = new LLDragDropWin32Target( hWnd );
     if ( mDropTarget )
@@ -478,8 +476,6 @@ void LLDragDropWin32::reset()
 
     OleUninitialize();
 }
-
-#endif // LL_OS_DRAGDROP_ENABLED
 
 #endif // LL_WINDOWS
 

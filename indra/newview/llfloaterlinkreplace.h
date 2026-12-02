@@ -37,9 +37,11 @@
 class LLButton;
 class LLTextBox;
 
-class LLInventoryLinkReplaceDropTarget : public LLLineEditor
+class LLInventoryLinkReplaceDropTarget final : public LLLineEditor
 {
 public:
+    AL_VIEW_TYPE(LLInventoryLinkReplaceDropTarget, LLLineEditor);
+
     struct Params : public LLInitParam::Block<Params, LLLineEditor::Params>
     {
         Params()
@@ -56,17 +58,17 @@ public:
         return mDADSignal.connect(cb);
     }
 
-    virtual BOOL postBuild()
+    virtual bool postBuild() override
     {
-        setEnabled(FALSE);
+        setEnabled(false);
         return LLLineEditor::postBuild();
     }
 
-    virtual BOOL handleDragAndDrop(S32 x, S32 y, MASK mask, BOOL drop,
+    virtual bool handleDragAndDrop(S32 x, S32 y, MASK mask, bool drop,
                                    EDragAndDropType cargo_type,
                                    void* cargo_data,
                                    EAcceptance* accept,
-                                   std::string& tooltip_msg);
+                                   std::string& tooltip_msg) override;
 
     LLUUID getItemID() const { return mItemID; }
     void setItem(LLInventoryItem* item);
@@ -83,13 +85,15 @@ class LLFloaterLinkReplace final : public LLFloater, LLEventTimer
     LOG_CLASS(LLFloaterLinkReplace);
 
 public:
+    AL_VIEW_TYPE(LLFloaterLinkReplace, LLFloater);
+
     LLFloaterLinkReplace(const LLSD& key);
     virtual ~LLFloaterLinkReplace();
 
-    BOOL postBuild();
-    virtual void onOpen(const LLSD& key);
+    bool postBuild() override;
+    virtual void onOpen(const LLSD& key) override;
 
-    virtual BOOL tick();
+    virtual bool tick() override;
 
 private:
     void checkEnableStart();

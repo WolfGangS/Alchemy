@@ -39,17 +39,21 @@
 class LLScrollingPanel : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLScrollingPanel, LLPanel);
+
     LLScrollingPanel(const LLPanel::Params& params) : LLPanel(params) {}
-    virtual void updatePanel(BOOL allow_modify) = 0;
+    virtual void updatePanel(bool allow_modify) = 0;
 };
 
 
 /*
  * A set of panels that are displayed in a sequence inside a scroll container.
  */
-class LLScrollingPanelList : public LLUICtrl
+class LLScrollingPanelList final : public LLUICtrl
 {
 public:
+    AL_VIEW_TYPE(LLScrollingPanelList, LLUICtrl);
+
     struct Params : public LLInitParam::Block<Params, LLUICtrl::Params>
     {
         Optional<bool> is_horizontal;
@@ -66,15 +70,15 @@ public:
 
     typedef std::deque<LLScrollingPanel*>   panel_list_t;
 
-    virtual void setValue(const LLSD& value) {};
+    virtual void setValue(const LLSD& value) override {};
 
-    virtual void        draw();
+    virtual void        draw() override;
 
     void                clearPanels();
     S32                 addPanel(LLScrollingPanel* panel, bool back = false);
     void                removePanel(LLScrollingPanel* panel);
     void                removePanel(U32 panel_index);
-    void                updatePanels(BOOL allow_modify);
+    void                updatePanels(bool allow_modify);
     void                rearrange();
 
     const panel_list_t& getPanelList() const { return mPanelList; }

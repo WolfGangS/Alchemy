@@ -26,6 +26,7 @@
 
 #ifndef LL_LLLOGCHAT_H
 #define LL_LLLOGCHAT_H
+#include "llcond.h"
 #include "llthread.h"
 
 class LLChat;
@@ -37,19 +38,18 @@ public:
     ~LLActionThread();
 
     void waitFinished();
-    bool isFinished() { return mFinished; }
+    bool isFinished() { return mFinished.get(); }
 protected:
     void setFinished();
 private:
-    bool mFinished;
-    LLMutex mMutex;
-    LLCondition mRunCondition;
+    LLOneShotCond mFinished;
 };
 
-class LLLoadHistoryThread final : public LLActionThread
+class LLLoadHistoryThread : public LLActionThread
 {
 private:
-    const std::string& mFileName;
+    // The worker owns its input after the Preview closes.
+    const std::string mFileName;
     std::list<LLSD>* mMessages;
     LLSD mLoadParams;
     bool mNewLoad;
@@ -57,16 +57,15 @@ public:
     LLLoadHistoryThread(const std::string& file_name, std::list<LLSD>* messages, const LLSD& load_params);
     ~LLLoadHistoryThread();
     //void setHistoryParams(const std::string& file_name, const LLSD& load_params);
-    void loadHistory(const std::string& file_name, std::list<LLSD>* messages, const LLSD& load_params);
-    void run() override;
+    virtual void loadHistory(const std::string& file_name, std::list<LLSD>* messages, const LLSD& load_params);
+    virtual void run();
 
     typedef boost::signals2::signal<void (std::list<LLSD>* messages,const std::string& file_name)> load_end_signal_t;
-    load_end_signal_t * mLoadEndSignal;
+    load_end_signal_t mLoadEndSignal;
     boost::signals2::connection setLoadEndSignal(const load_end_signal_t::slot_type& cb);
-    void removeLoadEndSignal(const load_end_signal_t::slot_type& cb);
 };
 
-class LLDeleteHistoryThread final : public LLActionThread
+class LLDeleteHistoryThread : public LLActionThread
 {
 private:
     std::list<LLSD>* mMessages;
@@ -75,11 +74,11 @@ public:
     LLDeleteHistoryThread(std::list<LLSD>* messages, LLLoadHistoryThread* loadThread);
     ~LLDeleteHistoryThread();
 
-    void run() override;
+    virtual void run();
     static void deleteHistory();
 };
 
-class LLLogChat final : public LLSingleton<LLLogChat>
+class LLLogChat : public LLSingleton<LLLogChat>
 {
     LLSINGLETON(LLLogChat);
     ~LLLogChat();
@@ -92,7 +91,7 @@ public:
         LOG_END
     };
 
-    static std::string timestamp2LogString(U32 timestamp, bool withdate);
+    static std::string timestamp2LogString(U32 timestamp, bool withdate, bool withseconds = false);
     static std::string makeLogFileName(std::string(filename));
     static void renameLogFile(const std::string& old_filename, const std::string& new_filename);
     /**
@@ -107,9 +106,15 @@ public:
     static void findTranscriptFiles(std::string pattern, std::vector<std::string>& list_of_transcriptions);
     static void getListOfTranscriptFiles(std::vector<std::string>& list);
     static void getListOfTranscriptBackupFiles(std::vector<std::string>& list_of_transcriptions);
-    static bool anyTranscriptsExist();
 
     static void loadChatHistory(const std::string& file_name, std::list<LLSD>& messages, const LLSD& load_params = LLSD(), bool is_group = false);
+    // Enumerate the ordinary transcript followed by lexical monthly shards, then
+    // reuse the canonical parser for each exact path.
+    static void getTranscriptFamily(const std::string& file_name, std::vector<std::string>& paths);
+    // Worker reads use captured paths and an explicit full-history policy; the caller
+    // checks account/privacy state before dispatch and before publishing the result.
+    static void loadChatHistoryExact(const std::string& path, std::list<LLSD>& messages,
+                                    const LLSD& load_params);
 
     typedef boost::signals2::signal<void ()> save_history_signal_t;
     boost::signals2::connection setSaveHistorySignal(const save_history_signal_t::slot_type& cb);
@@ -123,13 +128,20 @@ public:
         std::vector<std::string>& listOfFilesToMove);
 
     static void deleteTranscripts();
+
+    // The success-returning sweep lets durable ChatService deletion remain pending
+    // until every legacy transcript target has been removed safely.
+    static bool deleteTranscriptContent(const std::string& directory);
+    static void notifyTranscriptCreated();
+    // Whether history can be opened: plaintext or direct service rows, subject to deletion.
     static bool isTranscriptExist(const LLUUID& avatar_id, bool is_group=false);
     static bool isNearbyTranscriptExist();
     static bool isAdHocTranscriptExist(std::string file_name);
     static bool isTranscriptFileFound(std::string fullname);
 
+    static std::string getGroupChatSuffix();
+
     bool historyThreadsFinished(LLUUID session_id);
-    LLLoadHistoryThread* getLoadHistoryThread(LLUUID session_id);
     LLDeleteHistoryThread* getDeleteHistoryThread(LLUUID session_id);
     bool addLoadHistoryThread(LLUUID& session_id, LLLoadHistoryThread* lthread);
     bool addDeleteHistoryThread(LLUUID& session_id, LLDeleteHistoryThread* dthread);
@@ -144,7 +156,7 @@ private:
     save_history_signal_t * mSaveHistorySignal;
     std::map<LLUUID,LLLoadHistoryThread *> mLoadHistoryThreads;
     std::map<LLUUID,LLDeleteHistoryThread *> mDeleteHistoryThreads;
-    LLMutex mHistoryThreadsMutex;
+    LLMutex* mHistoryThreadsMutex;
 };
 
 /**

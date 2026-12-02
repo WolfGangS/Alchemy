@@ -28,7 +28,7 @@
 #define LL_LLASSETTYPE_H
 
 #include <string>
-#include <vector>
+#include <string_view>
 
 class LL_COMMON_API LLAssetType
 {
@@ -129,8 +129,10 @@ public:
 
         AT_SETTINGS = 56,   // Collection of settings
         AT_MATERIAL = 57,   // Render Material
+        AT_GLTF = 58,   // gltf json document
+        AT_GLTF_BIN = 59, // gltf binary data
 
-        AT_COUNT = 58,
+        AT_COUNT = 60,
 
             // +*********************************************************+
             // |  TO ADD AN ELEMENT TO THIS ENUM:                        |
@@ -145,18 +147,18 @@ public:
         AT_NONE = -1
     };
 
-    // machine transation between type and strings
-    static EType                lookup(const char* name); // safe conversion to std::string, *TODO: deprecate
-    static EType                lookup(const std::string_view type_name);
-    static const char*          lookup(EType asset_type);
+    // machine translation between type and strings
+    static EType                lookup(std::string_view type_name); // AT_UNKNOWN when no type has the name
+    static std::string_view     lookup(EType asset_type);           // BADLOOKUP when the type has no entry
 
     // translation from a type to a human readable form.
-    static EType                lookupHumanReadable(const char* desc_name); // safe conversion to std::string, *TODO: deprecate
-    static EType                lookupHumanReadable(const std::string_view readable_name);
-    static const char*          lookupHumanReadable(EType asset_type);
+    static EType                lookupHumanReadable(std::string_view readable_name); // AT_NONE when no type has the name
+    static std::string_view     lookupHumanReadable(EType asset_type); // empty for AT_UNKNOWN and AT_NONE
 
-    static EType                getType(std::string desc_name);
-    static const std::string&   getDesc(EType asset_type);
+    static std::string_view     getDesc(EType asset_type);
+
+    // the type has an entry; AT_UNKNOWN and AT_NONE have one
+    static bool                 isKnown(EType asset_type);
 
     static bool                 lookupCanLink(EType asset_type);
     static bool                 lookupIsLinkType(EType asset_type);
@@ -164,12 +166,13 @@ public:
     static bool                 lookupIsAssetFetchByIDAllowed(EType asset_type); // the asset allows direct download
     static bool                 lookupIsAssetIDKnowable(EType asset_type); // asset data can be known by the viewer
 
-    static std::vector<std::string> getAssetTypeNames();
+    static LLSD getTypeNames();
 
-    static const std::string    BADLOOKUP;
+    static constexpr std::string_view BADLOOKUP = "llassettype_bad_lookup";
 
-    LLAssetType() = delete;
-    ~LLAssetType() = delete;
+protected:
+    LLAssetType() {}
+    ~LLAssetType() {}
 };
 
 #endif // LL_LLASSETTYPE_H

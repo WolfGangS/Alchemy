@@ -42,6 +42,8 @@ struct ContainerViewRegistry : public LLChildRegistry<ContainerViewRegistry>
 class LLContainerView : public LLView
 {
 public:
+    AL_VIEW_TYPE(LLContainerView, LLView);
+
     struct Params : public LLInitParam::Block<Params, LLView::Params>
     {
         Optional<std::string> label;
@@ -49,8 +51,8 @@ public:
         Optional<bool> display_children;
         Params()
             : label("label"),
-              show_label("show_label", FALSE),
-              display_children("display_children", TRUE)
+              show_label("show_label", false),
+              display_children("display_children", true)
         {
             changeDefault(mouse_opaque, false);
         }
@@ -65,30 +67,38 @@ protected:
 public:
     ~LLContainerView();
 
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ bool addChild(LLView* view, S32 tab_group = 0);
+    bool postBuild() override;
+    bool addChild(LLView* view, S32 tab_group = 0) override;
 
-    /*virtual*/ BOOL handleDoubleClick(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL handleMouseDown(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL handleMouseUp(S32 x, S32 y, MASK mask);
+    bool handleDoubleClick(S32 x, S32 y, MASK mask) override;
+    bool handleMouseDown(S32 x, S32 y, MASK mask) override;
+    bool handleMouseUp(S32 x, S32 y, MASK mask) override;
 
-    /*virtual*/ void draw();
-    /*virtual*/ void reshape(S32 width, S32 height, BOOL called_from_parent = TRUE);
-    /*virtual*/ LLRect getRequiredRect();   // Return the height of this object, given the set options.
+    void draw() override;
+    void reshape(S32 width, S32 height, bool called_from_parent = true) override;
+    LLRect getRequiredRect() override;   // Return the height of this object, given the set options.
 
     void setLabel(const std::string& label);
-    void showLabel(BOOL show) { mShowLabel = show; }
-    void setDisplayChildren(BOOL displayChildren);
-    BOOL getDisplayChildren() { return mDisplayChildren; }
+    void showLabel(bool show) { mShowLabel = show; }
+    void setDisplayChildren(bool displayChildren);
+    bool getDisplayChildren() const { return mDisplayChildren; }
     void setScrollContainer(LLScrollContainer* scroll) {mScrollContainer = scroll;}
 
  private:
+    LLRect getChildCullRectScreen() override;
+
+    // The scroll container this view is scrolled *by*, found in postBuild --
+    // these views are built straight from XUI, with no code in between to hand
+    // one over. Null unless the container scrolls this view itself: only then
+    // does its window govern this view's size, and a section nested inside a
+    // scrolled view sizes to its own contents as it always has.
     LLScrollContainer* mScrollContainer;
-    void arrange(S32 width, S32 height, BOOL called_from_parent = TRUE);
-    BOOL mShowLabel;
+
+    void arrange(S32 width, S32 height, bool called_from_parent = true);
+    bool mShowLabel;
 
 protected:
-    BOOL mDisplayChildren;
+    bool mDisplayChildren;
     std::string mLabel;
 };
 #endif // LL_CONTAINERVIEW_

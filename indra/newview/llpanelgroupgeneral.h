@@ -40,39 +40,38 @@ class LLComboBox;
 class LLSpinCtrl;
 class LLAvatarName;
 
-class LLPanelGroupGeneral : public LLPanelGroupTab
+class LLPanelGroupGeneral final : public LLPanelGroupTab
 {
 public:
+    AL_VIEW_TYPE(LLPanelGroupGeneral, LLPanelGroupTab);
+
     LLPanelGroupGeneral();
     virtual ~LLPanelGroupGeneral();
 
     // LLPanelGroupTab
-    virtual void activate();
-    virtual bool needsApply(std::string& mesg);
-    virtual bool apply(std::string& mesg);
-    virtual void cancel();
+    virtual void activate() override;
+    virtual bool needsApply(std::string& mesg) override;
+    virtual bool apply(std::string& mesg) override;
+    virtual void cancel() override;
 
-    virtual void update(LLGroupChange gc);
+    virtual void update(LLGroupChange gc) override;
 
-    virtual BOOL postBuild();
+    virtual bool postBuild() override;
 
-    virtual void draw();
+    virtual void draw() override;
 
-    virtual void setGroupID(const LLUUID& id);
+    virtual void setGroupID(const LLUUID& id) override;
 
-    virtual void setupCtrls (LLPanel* parent);
+    virtual void setupCtrls (LLPanel* parent) override;
 private:
     void    reset();
 
-    void    resetDirty();
+    void    resetDirty() override;
 
     static void onFocusEdit(LLFocusableElement* ctrl, void* data);
     static void onCommitAny(LLUICtrl* ctrl, void* data);
     static void onCommitUserOnly(LLUICtrl* ctrl, void* data);
     static void onCommitEnrollment(LLUICtrl* ctrl, void* data);
-// [SL:KB] - Patch: Chat-GroupOptions | Checked: Catznip-5.2
-           void onCommitSnoozeChat();
-// [/SL:KB]
     static void onClickInfo(void* userdata);
     static void onReceiveNotices(LLUICtrl* ctrl, void* data);
 
@@ -81,8 +80,8 @@ private:
     void updateChanged();
     bool confirmMatureApply(const LLSD& notification, const LLSD& response);
 
-    BOOL            mChanged;
-    BOOL            mFirstUse;
+    bool            mChanged;
+    bool            mFirstUse;
     std::string     mIncompleteMemberDataStr;
 
     // Group information (include any updates in updateChanged)
@@ -98,14 +97,10 @@ private:
     LLSpinCtrl      *mSpinEnrollmentFee;
     LLCheckBoxCtrl  *mCtrlReceiveNotices;
     LLCheckBoxCtrl  *mCtrlListGroup;
-// [SL:KB] - Patch: Chat-GroupOptions | Checked: 2012-06-21 (Catznip-3.3)
-    LLCheckBoxCtrl  *mCtrlReceiveChat = nullptr;
-    LLCheckBoxCtrl  *mCtrlSnoozeOnClose = nullptr;
-    LLComboBox      *mCtrlSnoozeDuration = nullptr;
-// [/SL:KB]
     LLTextBox       *mActiveTitleLabel;
     LLComboBox      *mComboActiveTitle;
     LLComboBox      *mComboMature;
+    LLCheckBoxCtrl  *mCtrlReceiveGroupChat = nullptr;
 };
 
 #endif

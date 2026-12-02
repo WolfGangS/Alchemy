@@ -31,8 +31,7 @@
 #include "../llviewercontrol.h"
 // Class to test
 #include "../llworldmipmap.h"
-// Tut header
-#include "../test/lltut.h"
+#include <catch2/catch_test_macros.hpp>
 
 // -------------------------------------------------------------------------------------------
 // Stubbing: Declarations required to link and run the class being tested
@@ -42,33 +41,22 @@
 // * Do not make any assumption as to how those classes or methods work (i.e. don't copy/paste code)
 // * A simulator for a class can be implemented here. Please comment and document thoroughly.
 
-
-#include "../llagent.h"
-LLAgent::LLAgent() : mAgentAccess(NULL) { }
-LLAgent::~LLAgent() { }
-LLViewerRegion* LLAgent::getRegion() const { return nullptr; }
-
-LLAgent gAgent;
-
-#include "../llviewerregion.h"
-std::string LLViewerRegion::getMapServerURL() const { return {}; }
-
 void LLGLTexture::setBoostLevel(S32 ) { }
-LLViewerFetchedTexture* LLViewerTextureManager::getFetchedTextureFromUrl(const std::string&, FTType, BOOL, LLGLTexture::EBoostLevel, S8,
+LLViewerFetchedTexture* LLViewerTextureManager::getFetchedTextureFromUrl(const std::string&, FTType, bool, LLGLTexture::EBoostLevel, S8,
                                                                          LLGLint, LLGLenum, const LLUUID& ) { return NULL; }
 
 LLControlGroup::LLControlGroup(const std::string& name) : LLInstanceTracker<LLControlGroup, std::string>(name) { }
 LLControlGroup::~LLControlGroup() { }
-std::string LLControlGroup::getString(const std::string_view) { return std::string("test_url"); }
-LLControlGroup gSavedSettings("test_settings");
+std::string LLControlGroup::getString(std::string_view) { return std::string("test_url"); }
+LLControlGroup gSavedSettings("llworldmipmap");
 
 // End Stubbing
 // -------------------------------------------------------------------------------------------
 
 // -------------------------------------------------------------------------------------------
-// TUT
+// Tests
 // -------------------------------------------------------------------------------------------
-namespace tut
+namespace
 {
     // Test wrapper declaration
     struct worldmipmap_test
@@ -92,51 +80,39 @@ namespace tut
         }
     };
 
-    // Tut templating thingamagic: test group, object and test instance
-    typedef test_group<worldmipmap_test> worldmipmap_t;
-    typedef worldmipmap_t::object worldmipmap_object_t;
-    tut::worldmipmap_t tut_worldmipmap("LLWorldMipmap");
-
     // ---------------------------------------------------------------------------------------
     // Test functions
     // Notes:
     // * Test as many as you possibly can without requiring a full blown simulation of everything
-    // * The tests are executed in sequence so the test instance state may change between calls
-    // * Remember that you cannot test private methods with tut
     // ---------------------------------------------------------------------------------------
     // Test static methods
-    // Test 1 : scaleToLevel()
-    template<> template<>
-    void worldmipmap_object_t::test<1>()
+    TEST_CASE_METHOD(worldmipmap_test, "LLWorldMipmap: scaleToLevel is MAP_LEVELS at zero and 1 from a tile's size up", "[LLWorldMipmap]")
     {
         S32 level = mMap->scaleToLevel(0.0);
-        ensure("scaleToLevel() test 1 failed", level == LLWorldMipmap::MAP_LEVELS);
+        CHECK(level == LLWorldMipmap::MAP_LEVELS);
         level = mMap->scaleToLevel((F32)LLWorldMipmap::MAP_TILE_SIZE);
-        ensure("scaleToLevel() test 2 failed", level == 1);
+        CHECK(level == 1);
         level = mMap->scaleToLevel(10.f * LLWorldMipmap::MAP_TILE_SIZE);
-        ensure("scaleToLevel() test 3 failed", level == 1);
+        CHECK(level == 1);
     }
-    // Test 2 : globalToMipmap()
-    template<> template<>
-    void worldmipmap_object_t::test<2>()
+    TEST_CASE_METHOD(worldmipmap_test, "LLWorldMipmap: globalToMipmap gives a position's region grid cell", "[LLWorldMipmap]")
     {
         U32 grid_x, grid_y;
         mMap->globalToMipmap(1000.f*REGION_WIDTH_METERS, 1000.f*REGION_WIDTH_METERS, 1, &grid_x, &grid_y);
-        ensure("globalToMipmap() test 1 failed", (grid_x == 1000) && (grid_y == 1000));
+        CHECK(grid_x == 1000);
+        CHECK(grid_y == 1000);
         mMap->globalToMipmap(0.0, 0.0, LLWorldMipmap::MAP_LEVELS, &grid_x, &grid_y);
-        ensure("globalToMipmap() test 2 failed", (grid_x == 0) && (grid_y == 0));
+        CHECK(grid_x == 0);
+        CHECK(grid_y == 0);
     }
-    // Test 3 : getObjectsTile()
-    template<> template<>
-    void worldmipmap_object_t::test<3>()
+    TEST_CASE_METHOD(worldmipmap_test, "LLWorldMipmap: getObjectsTile without loading gives nothing for a tile not loaded", "[LLWorldMipmap]")
     {
-        // Depends on some inline methods in LLViewerImage... Thinking about how to make this work
-        // LLPointer<LLViewerImage> img = mMap->getObjectsTile(0, 0, 1);
-        // ensure("getObjectsTile() test failed", img.isNull());
+        // Loading is not tested: it boosts the texture the texture manager
+        // fetches, and this binary's stub fetches none.
+        LLPointer<LLViewerFetchedTexture> img = mMap->getObjectsTile(0, 0, 1, false);
+        CHECK(img.isNull());
     }
-    // Test 4 : equalizeBoostLevels()
-    template<> template<>
-    void worldmipmap_object_t::test<4>()
+    TEST_CASE_METHOD(worldmipmap_test, "LLWorldMipmap: equalizeBoostLevels does not throw", "[LLWorldMipmap]")
     {
         try
         {
@@ -144,12 +120,10 @@ namespace tut
         }
         catch (...)
         {
-            fail("equalizeBoostLevels() test failed");
+            FAIL("equalizeBoostLevels() threw");
         }
     }
-    // Test 5 : dropBoostLevels()
-    template<> template<>
-    void worldmipmap_object_t::test<5>()
+    TEST_CASE_METHOD(worldmipmap_test, "LLWorldMipmap: dropBoostLevels does not throw", "[LLWorldMipmap]")
     {
         try
         {
@@ -157,12 +131,10 @@ namespace tut
         }
         catch (...)
         {
-            fail("dropBoostLevels() test failed");
+            FAIL("dropBoostLevels() threw");
         }
     }
-    // Test 6 : reset()
-    template<> template<>
-    void worldmipmap_object_t::test<6>()
+    TEST_CASE_METHOD(worldmipmap_test, "LLWorldMipmap: reset does not throw", "[LLWorldMipmap]")
     {
         try
         {
@@ -170,7 +142,7 @@ namespace tut
         }
         catch (...)
         {
-            fail("reset() test failed");
+            FAIL("reset() threw");
         }
     }
 }

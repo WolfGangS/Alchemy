@@ -37,18 +37,22 @@ class LLPanelLoginListener;
 class LLSLURL;
 class LLCredential;
 
-class LLPanelLogin final :
+class LLPanelLogin final:
     public LLPanel,
     public LLViewerMediaObserver
 {
     LOG_CLASS(LLPanelLogin);
 public:
+    AL_VIEW_TYPE(LLPanelLogin, LLPanel);
+
     LLPanelLogin(const LLRect &rect,
                 void (*callback)(S32 option, void* user_data),
                 void *callback_data);
     ~LLPanelLogin();
 
-    void setFocus( BOOL b ) override;
+    void draw() override;
+
+    virtual void setFocus( bool b ) override;
 
     static void show(const LLRect &rect,
         void (*callback)(S32 option, void* user_data),
@@ -58,10 +62,11 @@ public:
     static void populateFields(LLPointer<LLCredential> credential, bool remember_user, bool remember_psswrd);
     static void resetFields();
     static void getFields(LLPointer<LLCredential>& credential, bool& remember_user, bool& remember_psswrd);
+    static void setCredentialFields(const std::string& username, const std::string& password);
 
-    static BOOL isCredentialSet() { return sCredentialSet; }
+    static bool isCredentialSet() { return sCredentialSet; }
 
-    static BOOL areCredentialFieldsDirty();
+    static bool areCredentialFieldsDirty();
     static void setLocation(const LLSLURL& slurl);
     static void autologinToLocation(const LLSLURL& slurl);
 
@@ -69,7 +74,6 @@ public:
     static void updateLocationSelectorsVisibility();
 
     static void closePanel();
-
 
     static void loadLoginPage();
     static void giveFocus();
@@ -88,13 +92,13 @@ public:
     // extract name from cred in a format apropriate for username field
     static std::string getUserName(LLPointer<LLCredential> &cred);
 
+    void collapseGridPanel(bool collapse);
+
 private:
     friend class LLPanelLoginListener;
     void addFavoritesToStartLocation();
-    void addUsersWithFavoritesToUsername();
     void onSelectServer();
     void onLocationSLURL();
-    void refreshGridList();
 
     static void setFields(LLPointer<LLCredential> credential);
 
@@ -108,11 +112,11 @@ private:
     static void onRememberPasswordCheck(void*);
     static void onPassKey(LLLineEditor* caller, void* user_data);
 
-    static void connectCallback(const LLSD& notification, const LLSD& response);
-    static void connect();
+    bool onUpdateNotification(const LLSD& notify);
 
 private:
     std::unique_ptr<LLPanelLoginListener> mListener;
+    LLTempBoundListener mAlertListener;
 
     void updateLoginButtons();
     void populateUserList(LLPointer<LLCredential> credential);
@@ -120,20 +124,27 @@ private:
     void            (*mCallback)(S32 option, void *userdata);
     void*           mCallbackData;
 
-    BOOL            mPasswordModified;
+    bool            mPasswordModified;
     bool            mShowFavorites;
 
     static LLPanelLogin* sInstance;
-    static BOOL     sCapslockDidNotification;
-    bool            mFirstLoginThisInstall;
+    static bool     sCapslockDidNotification;
 
-    static BOOL sCredentialSet;
+    static bool sCredentialSet;
 
     unsigned int mUsernameLength;
     unsigned int mPasswordLength;
     unsigned int mLocationLength;
 
-    boost::signals2::connection mGridListChangedConnection;
+    LLTimer mForceRefreshTimer;
+    bool mForceRefresh {false};
+
+    bool mAlertNotif;
+    LLButton* mLoginBtn;
+    LLLayoutPanel* mGridPanel;
+    LLLayoutStack* mLoginStack;
+
+    LLMediaCtrl* mWebBrowser;
 };
 
 #endif

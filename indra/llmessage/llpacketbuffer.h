@@ -35,20 +35,38 @@ class LLPacketBuffer
 {
 public:
     LLPacketBuffer(const LLHost &host, const char *datap, const S32 size);
-    LLPacketBuffer(S32 hSocket);           // receive a packet
-    ~LLPacketBuffer() = default;
+    LLPacketBuffer(S32 hSocket);    // receive a packet
+    ~LLPacketBuffer();
+
+    LLPacketBuffer(const LLPacketBuffer&) = default;
+    LLPacketBuffer& operator=(const LLPacketBuffer&) = default;
 
     S32         getSize() const                 { return mSize; }
     const char  *getData() const                { return mData; }
     LLHost      getHost() const                 { return mHost; }
     LLHost      getReceivingInterface() const   { return mReceivingIF; }
+
     void init(S32 hSocket);
+    void init(const char* buffer, S32 data_size, const LLHost& host);
+
+    // Whether LLCircuitData::checkPacketInID() has already been run for this
+    // packet (done at socket-read time, before this packet was sorted into
+    // the high/low priority inbound queue).
+    bool    getPacketIDChecked() const          { return mPacketIDChecked; }
+    void    setPacketIDChecked(bool checked)    { mPacketIDChecked = checked; }
+
+    // Whether this packet, a reliable one, was acked as it was read off the
+    // socket, before it was sorted into the inbound queue.
+    bool    getAcked() const                    { return mAcked; }
+    void    setAcked(bool acked)                { mAcked = acked; }
 
 protected:
-    char    mData[NET_BUFFER_SIZE];        // packet data       /* Flawfinder : ignore */
-    S32     mSize;          // size of buffer in bytes
-    LLHost  mHost;         // source/dest IP and port
-    LLHost  mReceivingIF;         // source/dest IP and port
+    char    mData[NET_BUFFER_SIZE]; // packet data       /* Flawfinder : ignore */
+    S32     mSize;                  // size of buffer in bytes
+    LLHost  mHost;                  // source/dest IP and port
+    LLHost  mReceivingIF;           // source/dest IP and port
+    bool    mPacketIDChecked = false;
+    bool    mAcked = false;
 };
 
 #endif

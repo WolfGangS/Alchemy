@@ -93,7 +93,7 @@ LLMultiSliderCtrl::LLMultiSliderCtrl(const LLMultiSliderCtrl::Params& p)
     {
         if (p.label_width == 0)
         {
-            label_width = p.font()->getWidth(p.label);
+            label_width = p.font()->getWidth(p.label());
         }
         LLRect label_rect( left, top, label_width, bottom );
         LLTextBox::Params params;
@@ -114,13 +114,13 @@ LLMultiSliderCtrl::LLMultiSliderCtrl(const LLMultiSliderCtrl::Params& p)
             text_width = 0;
             // calculate the size of the text box (log max_value is number of digits - 1 so plus 1)
             if ( p.max_value() )
-                text_width = p.font()->getWidth(std::string("0")) * ( static_cast < S32 > ( log10  ( p.max_value ) ) + p.decimal_digits + 1 );
+                text_width = p.font()->getWidth("0") * ( static_cast < S32 > ( log10  ( p.max_value ) ) + p.decimal_digits + 1 );
 
             if ( p.increment < 1.0f )
-                text_width += p.font()->getWidth(std::string(".")); // (mostly) take account of decimal point in value
+                text_width += p.font()->getWidth("."); // (mostly) take account of decimal point in value
 
             if ( p.min_value < 0.0f || p.max_value < 0.0f )
-                text_width += p.font()->getWidth(std::string("-")); // (mostly) take account of minus sign
+                text_width += p.font()->getWidth("-"); // (mostly) take account of minus sign
 
             // padding to make things look nicer
             text_width += 8;
@@ -144,7 +144,7 @@ LLMultiSliderCtrl::LLMultiSliderCtrl(const LLMultiSliderCtrl::Params& p)
             mEditor->setFocusReceivedCallback( boost::bind(LLMultiSliderCtrl::onEditorGainFocus, _1, this) );
             // don't do this, as selecting the entire text is single clicking in some cases
             // and double clicking in others
-            //mEditor->setSelectAllonFocusReceived(TRUE);
+            //mEditor->setSelectAllonFocusReceived(true);
             addChild(mEditor);
         }
         else
@@ -219,7 +219,7 @@ void LLMultiSliderCtrl::setValue(const LLSD& value)
     updateText();
 }
 
-void LLMultiSliderCtrl::setSliderValue(const std::string& name, F32 v, BOOL from_event)
+void LLMultiSliderCtrl::setSliderValue(const std::string& name, F32 v, bool from_event)
 {
     mMultiSlider->setSliderValue(name, v, from_event );
     mCurValue = mMultiSlider->getCurSliderValue();
@@ -237,15 +237,15 @@ void LLMultiSliderCtrl::resetCurSlider()
     mMultiSlider->resetCurSlider();
 }
 
-BOOL LLMultiSliderCtrl::setLabelArg( const std::string& key, const LLStringExplicit& text )
+bool LLMultiSliderCtrl::setLabelArg( const std::string& key, const LLStringExplicit& text )
 {
-    BOOL res = FALSE;
+    bool res = false;
     if (mLabelBox)
     {
         res = mLabelBox->setTextArg(key, text);
         if (res && mLabelWidth == 0)
         {
-            S32 label_width = mFont->getWidth(mLabelBox->getText());
+            S32 label_width = mFont->getWidthBytes(mLabelBox->getText(), 0, S32_MAX);
             LLRect rect = mLabelBox->getRect();
             S32 prev_right = rect.mRight;
             rect.mRight = rect.mLeft + label_width;
@@ -329,7 +329,7 @@ void LLMultiSliderCtrl::clear()
 
 }
 
-BOOL LLMultiSliderCtrl::isMouseHeldDown()
+bool LLMultiSliderCtrl::isMouseHeldDown()
 {
     return gFocusMgr.getMouseCapture() == mMultiSlider;
 }
@@ -363,12 +363,12 @@ void LLMultiSliderCtrl::onEditorCommit( LLUICtrl* ctrl, const LLSD& userdata)
     if (!ctrl)
         return;
 
-    LLMultiSliderCtrl* self = dynamic_cast<LLMultiSliderCtrl*>(ctrl->getParent());
+    LLMultiSliderCtrl* self = ctrl->getParentAs<LLMultiSliderCtrl>();
     llassert(self);
     if (!self) // cast failed - wrong type! :O
         return;
 
-    BOOL success = FALSE;
+    bool success = false;
     F32 val = self->mCurValue;
     F32 saved_val = self->mCurValue;
 
@@ -380,9 +380,10 @@ void LLMultiSliderCtrl::onEditorCommit( LLUICtrl* ctrl, const LLSD& userdata)
         if( self->mMultiSlider->getMinValue() <= val && val <= self->mMultiSlider->getMaxValue() )
         {
             self->setCurSliderValue( val );  // set the value temporarily so that the callback can retrieve it.
-            if( !self->mValidateSignal || (*(self->mValidateSignal))( self, val ) )
+            enable_signal_t* signal = self->validateSignal();
+            if( !signal || (*signal)( self, val ) )
             {
-                success = TRUE;
+                success = true;
             }
         }
     }
@@ -405,18 +406,19 @@ void LLMultiSliderCtrl::onEditorCommit( LLUICtrl* ctrl, const LLSD& userdata)
 // static
 void LLMultiSliderCtrl::onSliderCommit(LLUICtrl* ctrl, const LLSD& userdata)
 {
-    LLMultiSliderCtrl* self = dynamic_cast<LLMultiSliderCtrl*>(ctrl->getParent());
+    LLMultiSliderCtrl* self = ctrl->getParentAs<LLMultiSliderCtrl>();
     if (!self)
         return;
 
-    BOOL success = FALSE;
+    bool success = false;
     F32 saved_val = self->mCurValue;
     F32 new_val = self->mMultiSlider->getCurSliderValue();
 
     self->mCurValue = new_val;  // set the value temporarily so that the callback can retrieve it.
-    if( !self->mValidateSignal || (*(self->mValidateSignal))( self, new_val ) )
+    enable_signal_t* signal = self->validateSignal();
+    if( !signal || (*signal)( self, new_val ) )
     {
-        success = TRUE;
+        success = true;
     }
 
     if( success )
@@ -434,13 +436,13 @@ void LLMultiSliderCtrl::onSliderCommit(LLUICtrl* ctrl, const LLSD& userdata)
     self->updateText();
 }
 
-void LLMultiSliderCtrl::setEnabled(BOOL b)
+void LLMultiSliderCtrl::setEnabled(bool b)
 {
     LLF32UICtrl::setEnabled( b );
 
     if( mLabelBox )
     {
-        mLabelBox->setColor( b ? mTextEnabledColor.get() : mTextDisabledColor.get() );
+        mLabelBox->setColor( b ? mTextEnabledColor : mTextDisabledColor );
     }
 
     mMultiSlider->setEnabled( b );
@@ -452,12 +454,12 @@ void LLMultiSliderCtrl::setEnabled(BOOL b)
 
     if( mTextBox )
     {
-        mTextBox->setColor( b ? mTextEnabledColor.get() : mTextDisabledColor.get() );
+        mTextBox->setColor( b ? mTextEnabledColor : mTextDisabledColor );
     }
 }
 
 
-void LLMultiSliderCtrl::setTentative(BOOL b)
+void LLMultiSliderCtrl::setTentative(bool b)
 {
     if( mEditor )
     {
@@ -469,11 +471,11 @@ void LLMultiSliderCtrl::setTentative(BOOL b)
 
 void LLMultiSliderCtrl::onCommit()
 {
-    setTentative(FALSE);
+    setTentative(false);
 
     if( mEditor )
     {
-        mEditor->setTentative(FALSE);
+        mEditor->setTentative(false);
     }
 
     setControlValue(getValueF32());
@@ -518,7 +520,7 @@ void LLMultiSliderCtrl::reportInvalidData()
 }
 
 // virtual
-void LLMultiSliderCtrl::setControlName(std::string_view control_name, LLView* context)
+void LLMultiSliderCtrl::setControlName(const std::string& control_name, LLView* context)
 {
     mMultiSlider->setControlName(control_name, context);
 }

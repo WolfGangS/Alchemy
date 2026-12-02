@@ -30,63 +30,46 @@
 
 class LLRotation;
 
-#include <cassert>
+#include <assert.h>
 #include "llpreprocessor.h"
-#include "llmath.h"
 #include "llmemory.h"
 
-///////////////////////////////////
-// FIRST TIME USERS PLEASE READ
-//////////////////////////////////
-// This is just the beginning of LLVector4a. There are many more useful functions
-// yet to be implemented. For example, setNeg to negate a vector, rotate() to apply
-// a matrix rotation, various functions to manipulate only the X, Y, and Z elements
-// and many others (including a whole variety of accessors). So if you don't see a
-// function here that you need, please contact Falcon or someone else with SSE
-// experience (Richard, I think, has some and davep has a little as of the time
-// of this writing, July 08, 2010) about getting it implemented before you resort to
-// LLVector3/LLVector4.
-/////////////////////////////////
-class LLIVector4a;
-
+// A four-lane float vector in one register: x, y, z and w, w usually
+// carried along rather than meant. Every operation is a lane-wise
+// instruction or a short fixed sequence of them; there is nothing here that
+// loops or branches on the data.
 class alignas(16) LLVector4a
 {
-    friend class LLIVector4a;
-    LL_ALIGN_NEW
 public:
 
     ///////////////////////////////////
     // STATIC METHODS
     ///////////////////////////////////
 
-    // Call initClass() at startup to avoid 15,000+ cycle penalties from denormalized numbers
-    static void initClass()
-    {
-#if LL_WINDOWS
-        unsigned int current_word = 0;
-        _controlfp_s(&current_word, _DN_FLUSH, _MCW_DN);
-#endif
-        _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
-        _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
-        _MM_SET_ROUNDING_MODE(_MM_ROUND_NEAREST);
-    }
+    // llmath's startup, once, before any other thread starts: sets the main
+    // thread's floating-point mode, worker threads setting their own at
+    // entry (set_thread_fp_mode in llthread.h), and makes meshoptimizer take
+    // its scratch from the calling thread's ALScratchArena.
+    static void initClass();
 
     // Return a vector of all zeros
-    static inline LLVector4a getZero()
+    static inline const LLVector4a& getZero()
     {
-        return _mm_setzero_ps();
+        extern const LLVector4a LL_V4A_ZERO;
+        return LL_V4A_ZERO;
     }
 
     // Return a vector of all epsilon, where epsilon is a small float suitable for approximate equality checks
-    static inline LLVector4a getEpsilon()
+    static inline const LLVector4a& getEpsilon()
     {
-        return _mm_set1_ps(F_APPROXIMATELY_ZERO);
+        extern const LLVector4a LL_V4A_EPSILON;
+        return LL_V4A_EPSILON;
     }
 
     // Copy 16 bytes from src to dst. Source and destination must be 16-byte aligned
     static inline void copy4a(F32* dst, const F32* src)
     {
-        _mm_store_ps(dst, _mm_load_ps(src));
+        alsimd::store(dst, alsimd::load(src));
     }
 
     // Copy words 16-byte blocks from src to dst. Source and destination must not overlap.
@@ -97,22 +80,17 @@ public:
     // CONSTRUCTORS
     ////////////////////////////////////
 
-#ifdef SHOW_ASSERT
     //LLVector4a is plain data which should never have a default constructor or destructor(malloc&free won't trigger it)
-    LLVector4a()
-    { //DO NOT INITIALIZE -- The overhead is completely unnecessary
-        ll_assert_aligned(this,16);
-    }
-#else
     LLVector4a() = default;
-#endif
 
     LLVector4a(F32 x, F32 y, F32 z, F32 w = 0.f)
     {
         set(x,y,z,w);
     }
 
-    LLVector4a(F32 x)
+    // Every lane x. Explicit, so that a float never becomes a vector by
+    // itself: writing `v = 1.f` is almost never meant as a splat.
+    explicit LLVector4a(F32 x)
     {
         splat(x);
     }
@@ -127,6 +105,49 @@ public:
         mQ = q;
     }
 
+    bool operator==(const LLVector4a& rhs) const
+    {
+        return equals4(rhs);
+    }
+
+    bool operator!=(const LLVector4a& rhs) const
+    {
+        return !(*this == rhs);
+    }
+
+    const LLVector4a& operator+=(const LLVector4a& rhs)
+    {
+        add(rhs);
+        return *this;
+    }
+
+    const LLVector4a& operator-=(const LLVector4a& rhs)
+    {
+        sub(rhs);
+        return *this;
+    }
+
+    LLVector4a operator+(const LLVector4a& rhs) const
+    {
+        LLVector4a result = *this;
+        result.add(rhs);
+        return result;
+    }
+
+    LLVector4a operator-(const LLVector4a& rhs) const
+    {
+        LLVector4a result = *this;
+        result.sub(rhs);
+        return result;
+    }
+
+    LLVector4a cross3(const LLVector4a& b) const
+    {
+        LLVector4a result;
+        result.setCross3(*this, b);
+        return result;
+    }
+
     ////////////////////////////////////
     // LOAD/STORE
     ////////////////////////////////////
@@ -134,11 +155,11 @@ public:
     // Load from 16-byte aligned src array (preferred method of loading)
     inline void load4a(const F32* src);
 
-    // Load from unaligned src array (NB: Significantly slower than load4a)
+    // Load from unaligned src array
     inline void loadua(const F32* src);
 
-    // Load only three floats beginning at address 'src'. Slowest method.
-    inline void load3(const F32* src, const F32 w = 0.f);
+    // Load only three floats beginning at address 'src'; w is zero
+    inline void load3(const F32* src);
 
     // Store to a 16-byte aligned memory address
     inline void store4a(F32* dst) const;
@@ -147,27 +168,23 @@ public:
     // BASIC GET/SET
     ////////////////////////////////////
 
-    // Return a "this" as an F32 pointer.
+    // The four floats in memory. The register is stored to the object on
+    // the way, so reading them one at a time in a loop that also does
+    // vector math costs a round trip through memory each time.
     inline F32* getF32ptr();
 
-    // Return a "this" as a const F32 pointer.
-    inline const F32* const getF32ptr() const;
+    inline const F32* getF32ptr() const;
 
-    // Read-only access a single float in this vector. Do not use in proximity to any function call that manipulates
-    // the data at the whole vector level or you will incur a substantial penalty. Consider using the splat functions instead
+    // Read one lane. Prefer getScalarAt<N>() where N is known at compile
+    // time, and the vector operations where the value is going back into a
+    // register.
     inline F32 operator[](const S32 idx) const;
 
-    // Prefer this method for read-only access to a single element. Prefer the templated version if the elem is known at compile time.
+    // Lane idx, in a register
     inline LLSimdScalar getScalarAt(const S32 idx) const;
 
-    // Prefer this method for read-only access to a single element. Prefer the templated version if the elem is known at compile time.
+    // Lane N, in a register
     template <int N> LL_FORCE_INLINE LLSimdScalar getScalarAt() const;
-
-    // Prefer this method for read-only access to a single element. Prefer the templated version if the elem is known at compile time.
-    inline LLVector4a getVectorAt(const S32 idx) const;
-
-    // Prefer this method for read-only access to a single element. Prefer the templated version if the elem is known at compile time.
-    template <int N> LL_FORCE_INLINE LLVector4a getVectorAt() const;
 
     // Set to an x, y, z and optional w provided
     inline void set(F32 x, F32 y, F32 z, F32 w = 0.f);
@@ -187,9 +204,6 @@ public:
     // Set all 4 elements to element i of v, with i NOT known at compile time
     inline void splat(const LLVector4a& v, U32 i);
 
-    // Sets element N to that of src's element N. Much cleaner than.. {LLVector4Logical mask; mask.clear(); mask.setElement<N>(); target.setSelectWithMask(mask,src,target);}
-    template <int N> inline void copyComponent(const LLVector4a& src);
-
     // Select bits from sourceIfTrue and sourceIfFalse according to bits in mask
     inline void setSelectWithMask( const LLVector4Logical& mask, const LLVector4a& sourceIfTrue, const LLVector4a& sourceIfFalse );
 
@@ -200,17 +214,8 @@ public:
     // Set this to the element-wise (a + b)
     inline void setAdd(const LLVector4a& a, const LLVector4a& b);
 
-    // Set this to the element-wise (a + b)
-    inline void setAdd(const LLVector4a& a, const LLIVector4a& b);
-
-    // Set this to the element-wise (a0 + b0, a1, a2, a3)
-    inline void setAddFirst(const LLVector4a& a, const LLVector4a& b);
-
     // Set this to element-wise (a - b)
     inline void setSub(const LLVector4a& a, const LLVector4a& b);
-
-    // Set this to element-wise (a - b)
-    inline void setSub(const LLVector4a& a, const LLIVector4a& b);
 
     // Set this to element-wise multiply (a * b)
     inline void setMul(const LLVector4a& a, const LLVector4a& b);
@@ -221,11 +226,11 @@ public:
     // Set this to the element-wise absolute value of src
     inline void setAbs(const LLVector4a& src);
 
+    // Set this to the element-wise negation of src
+    inline void setNeg(const LLVector4a& src);
+
     // Add to each component in this vector the corresponding component in rhs
     inline void add(const LLVector4a& rhs);
-
-    // Add the first component of rhs to the first componant in this vector
-    inline void addFirst(const LLVector4a& rhs);
 
     // Subtract from each component in this vector the corresponding component in rhs
     inline void sub(const LLVector4a& rhs);
@@ -238,6 +243,9 @@ public:
 
     // Multiply this vector by x in a scalar fashion
     inline void mul(const F32 x);
+
+    // Negate every component
+    inline void negate();
 
     // Set this to (a x b) (geometric cross-product)
     inline void setCross3(const LLVector4a& a, const LLVector4a& b);
@@ -254,7 +262,7 @@ public:
     // Return the 4D dot product of this vector and b
     inline LLSimdScalar dot4(const LLVector4a& b) const;
 
-    // Normalize this vector with respect to the x, y, and z components only. Accurate to 22 bites of precision. W component is destroyed
+    // Normalize this vector with respect to the x, y, and z components only. Accurate to 22 bits of precision. W component is destroyed
     // Note that this does not consider zero length vectors!
     inline void normalize3();
 
@@ -271,13 +279,13 @@ public:
     // Normalize this vector with respect to the x, y, and z components only. Accurate only to 10-12 bits of precision. W component is destroyed
     // Same as above except substitutes default vector contents if the vector is non-finite or degenerate due to zero length.
     //
-    inline void normalize3fast_checked(LLVector4a* d = nullptr);
+    inline void normalize3fast_checked(LLVector4a* d = 0);
 
     // Return true if this vector is normalized with respect to x,y,z up to tolerance
-    inline LLBool32 isNormalized3( F32 tolerance = 1e-3 ) const;
+    inline bool isNormalized3( F32 tolerance = 1e-3 ) const;
 
     // Return true if this vector is normalized with respect to all components up to tolerance
-    inline LLBool32 isNormalized4( F32 tolerance = 1e-3 ) const;
+    inline bool isNormalized4( F32 tolerance = 1e-3 ) const;
 
     // Set all elements to the length of vector 'v'
     inline void setAllLength3( const LLVector4a& v );
@@ -285,24 +293,25 @@ public:
     // Get this vector's length
     inline LLSimdScalar getLength3() const;
 
-    // Set the components of this vector to the minimum of the corresponding components of lhs and rhs
+    // Set the components of this vector to the minimum of the corresponding components of lhs and rhs.
+    // A NaN in either gives whichever the machine picks; clamp() where that matters.
     inline void setMin(const LLVector4a& lhs, const LLVector4a& rhs);
 
     // Set the components of this vector to the maximum of the corresponding components of lhs and rhs
     inline void setMax(const LLVector4a& lhs, const LLVector4a& rhs);
 
-    // Clamps this vector to be within the component-wise range low to high (inclusive)
+    // Clamps this vector to be within the component-wise range low to high (inclusive). A NaN lane stays NaN.
     inline void clamp( const LLVector4a& low, const LLVector4a& high );
 
-    // Set this to  (c * lhs) + rhs * ( 1 - c)
+    // Set this to lhs + (rhs - lhs) * c
     inline void setLerp(const LLVector4a& lhs, const LLVector4a& rhs, F32 c);
 
-    // Return true (nonzero) if x, y, z (and w for Finite4) are all finite floats
-    inline LLBool32 isFinite3() const;
-    inline LLBool32 isFinite4() const;
+    // Return true if x, y, z (and w for Finite4) are all finite floats
+    inline bool isFinite3() const;
+    inline bool isFinite4() const;
 
     // Set this vector to 'vec' rotated by the LLRotation or LLQuaternion2 provided
-    void setRotated( const LLRotation& rot, const LLVector4a& vec );
+    inline void setRotated( const LLRotation& rot, const LLVector4a& vec );
     void setRotated( const class LLQuaternion2& quat, const LLVector4a& vec );
 
     // Set this vector to 'vec' rotated by the INVERSE of the LLRotation or LLQuaternion2 provided
@@ -313,21 +322,13 @@ public:
     void quantize8( const LLVector4a& low, const LLVector4a& high );
     void quantize16( const LLVector4a& low, const LLVector4a& high );
 
-    void negate();
-
-    // Set this vector to  rhs(2, 3, 2, 3)
-    inline void setMoveHighLow(const LLVector4a& rhs);
-
-    // Move high order bits to low order bits (2, 3, 2, 3)
-    inline void moveHighLow();
-
     ////////////////////////////////////
     // LOGICAL
     ////////////////////////////////////
     // The functions in this section will compare the elements in this vector
     // to those in rhs and return an LLVector4Logical with all bits set in elements
     // where the comparison was true and all bits unset in elements where the comparison
-    // was false. See llvector4logica.h
+    // was false. See llvector4logical.h
     ////////////////////////////////////
     // WARNING: Other than equals3 and equals4, these functions do NOT account
     // for floating point tolerance. You should include the appropriate tolerance
@@ -353,7 +354,6 @@ public:
     // OPERATORS
     ////////////////////////////////////
 
-    // Do NOT add aditional operators without consulting someone with SSE experience
     inline const LLVector4a& operator= ( const LLQuad& rhs );
 
     inline operator LLQuad() const;
@@ -362,10 +362,8 @@ private:
     LLQuad mQ;
 };
 
-#ifndef SHOW_ASSERT
-static_assert(std::is_trivial<LLVector4a>::value, "LLVector4a must be a trivial type");
-static_assert(std::is_standard_layout<LLVector4a>::value, "LLVector4a must be a standard layout type");
-#endif
+static_assert(std::is_trivially_copyable<LLVector4a>::value && std::is_standard_layout<LLVector4a>::value, "LLVector4a is plain data");
+static_assert(sizeof(LLVector4a) == 16 && alignof(LLVector4a) == 16, "LLVector4a is one register");
 
 inline void update_min_max(LLVector4a& min, LLVector4a& max, const LLVector4a& p)
 {
@@ -378,130 +376,4 @@ inline std::ostream& operator<<(std::ostream& s, const LLVector4a& v)
     s << "(" << v[0] << ", " << v[1] << ", " << v[2] << ", " << v[3] << ")";
     return s;
 }
-
-class alignas(16) LLIVector4a
-{
-public:
-    friend class LLVector4a;
-    LL_ALIGN_NEW
-
-    // Constants
-    // Return a vector of all zeros
-    static inline LLIVector4a getZero()
-    {
-        return _mm_setzero_si128();
-    }
-
-    ////////////////////////////////////
-    // CONSTRUCTORS
-    ////////////////////////////////////
-
-    LLIVector4a() = default;
-    /*{ //DO NOT INITIALIZE -- The overhead is completely unnecessary
-        ll_assert_aligned(this, 16);
-    }*/
-
-    //LLIVector4a(S32 x, S32 y, S32 z, S32 w = 0)
-    //{
-    //  set(x, y, z, w);
-    //}
-
-    explicit LLIVector4a(S16 x)
-    {
-        splat16(x);
-    }
-
-    explicit LLIVector4a(S32 x)
-    {
-        splat32(x);
-    }
-
-    explicit LLIVector4a(S64 x)
-    {
-        splat64(x);
-    }
-
-    LLIVector4a(LLIQuad q)
-    {
-        mQ = q;
-    }
-
-    LLIVector4a(const LLVector4a& rhs)
-    {
-        setFloatTrunc(rhs);
-    }
-
-    ////////////////////////////////////
-    // LOAD/STORE
-    ////////////////////////////////////
-
-    // Load from 16-byte aligned src array (preferred method of loading)
-    inline void load128a(const S32* src)
-    {
-        mQ = _mm_load_si128((LLIQuad*)src);
-    }
-
-    // Load from unaligned src array (NB: Significantly slower than load4a)
-    inline void load128ua(const S32* src)
-    {
-        mQ = _mm_loadu_si128((LLIQuad*)src);
-    }
-
-    // Store to a 16-byte aligned memory address
-    inline void store128a(S32* dst) const
-    {
-        _mm_store_si128((LLIQuad*)dst, mQ);
-    }
-
-    inline void splat16(const S16 x)
-    {
-        mQ = _mm_set1_epi16(x);
-    }
-
-    inline void splat32(const S32 x)
-    {
-        mQ = _mm_set1_epi32(x);
-    }
-
-    inline void splat64(const S64 x)
-    {
-        mQ = _mm_set1_epi64x(x);
-    }
-
-    inline void setFloatTrunc(const LLVector4a& rhs)
-    {
-        mQ = _mm_cvttps_epi32(rhs.mQ);
-    }
-
-    inline void setMin16(const LLIVector4a& lhs, const LLIVector4a& rhs)
-    {
-        mQ = _mm_min_epi16(lhs.mQ, rhs.mQ);
-    }
-
-    inline void min16(const LLIVector4a& rhs)
-    {
-        mQ = _mm_min_epi16(mQ, rhs.mQ);
-    }
-
-    inline void setMax16(const LLIVector4a& lhs, const LLIVector4a& rhs)
-    {
-        mQ = _mm_max_epi16(lhs.mQ, rhs.mQ);
-    }
-
-    inline void max16(const LLIVector4a& rhs)
-    {
-        mQ = _mm_max_epi16(mQ, rhs.mQ);
-    }
-
-    inline operator LLIQuad() const
-    {
-        return mQ;
-    }
-
-    LLIQuad mQ;
-} LL_ALIGN_POSTFIX(16);
-
-static_assert(std::is_trivial<LLIVector4a>{}, "LLIVector4a must be a trivial type");
-static_assert(std::is_standard_layout<LLIVector4a>{}, "LLIVector4a must be a standard layout type");
-
 #endif

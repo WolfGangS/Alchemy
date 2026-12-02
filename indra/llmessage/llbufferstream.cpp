@@ -212,15 +212,17 @@ int LLBufferStreamBuf::sync()
     address = mBuffer->seek(mChannels.out(), address, -1);
     if(address)
     {
-        LLBufferArray::segment_iterator_t it;
-        it = mBuffer->splitAfter(address);
         LLBufferArray::segment_iterator_t end = mBuffer->endSegment();
+        LLBufferArray::segment_iterator_t it = mBuffer->getSegment(address);
         if(it != end)
         {
-            ++it;
-            if(it != end)
+            // Give back what the put area did not use. A write that
+            // filled its segment left nothing over, and the segment
+            // after that one is not the put area's to erase.
+            if(address != ((*it).data() + (*it).size() - 1))
             {
-                mBuffer->eraseSegment(it);
+                it = mBuffer->splitAfter(address);
+                mBuffer->eraseSegment(++it);
             }
             return_value = 0;
         }
@@ -234,17 +236,10 @@ int LLBufferStreamBuf::sync()
 }
 
 // virtual
-#if( LL_WINDOWS || __GNUC__ > 2)
 LLBufferStreamBuf::pos_type LLBufferStreamBuf::seekoff(
     LLBufferStreamBuf::off_type off,
     std::ios::seekdir way,
     std::ios::openmode which)
-#else
-streampos LLBufferStreamBuf::seekoff(
-    streamoff off,
-    std::ios::seekdir way,
-    std::ios::openmode which)
-#endif
 {
     if(!mBuffer
        || ((way == std::ios::beg) && (off < 0))
@@ -273,7 +268,7 @@ streampos LLBufferStreamBuf::seekoff(
         }
 
         LLMutexLock lock(mBuffer->getMutex());
-        address = mBuffer->seek(mChannels.in(), base_addr, off);
+        address = mBuffer->seek(mChannels.in(), base_addr, (S32)off);
         if(address)
         {
             LLBufferArray::segment_iterator_t iter;
@@ -306,7 +301,7 @@ streampos LLBufferStreamBuf::seekoff(
         }
 
         LLMutexLock lock(mBuffer->getMutex());
-        address = mBuffer->seek(mChannels.out(), base_addr, off);
+        address = mBuffer->seek(mChannels.out(), base_addr, (S32)off);
         if(address)
         {
             LLBufferArray::segment_iterator_t iter;
@@ -319,12 +314,8 @@ streampos LLBufferStreamBuf::seekoff(
         }
     }
 
-#if( LL_WINDOWS || __GNUC__ > 2 )
     S32 rv = (S32)(intptr_t)address;
     return (pos_type)rv;
-#else
-    return (streampos)address;
-#endif
 }
 
 
@@ -336,5 +327,9 @@ LLBufferStream::LLBufferStream(
     LLBufferArray* buffer) :
     std::iostream(&mStreamBuf),
     mStreamBuf(channels, buffer)
+{
+}
+
+LLBufferStream::~LLBufferStream()
 {
 }

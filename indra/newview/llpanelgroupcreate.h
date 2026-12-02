@@ -40,15 +40,17 @@ class LLScrollListCtrl;
 class LLSpinCtrl;
 
 
-class LLPanelGroupCreate : public LLPanel
+class LLPanelGroupCreate final : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLPanelGroupCreate, LLPanel);
+
     LLPanelGroupCreate();
     virtual ~LLPanelGroupCreate();
 
-    virtual BOOL postBuild();
+    bool postBuild() override;
 
-    void onOpen(const LLSD& key);
+    void onOpen(const LLSD& key) override;
 
     static void refreshCreatedGroup(const LLUUID& group_id);
 

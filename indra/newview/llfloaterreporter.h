@@ -78,11 +78,13 @@ class LLFloaterReporter final
 :   public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterReporter, LLFloater);
+
     LLFloaterReporter(const LLSD& key);
     /*virtual*/ ~LLFloaterReporter();
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& key);
-    /*virtual*/ void onClose(bool app_quitting);
+    /*virtual*/ bool postBuild() override;
+    /*virtual*/ void onOpen(const LLSD& key) override;
+    /*virtual*/ void onClose(bool app_quitting) override;
 
     static void onIdle(void* user_data);
 
@@ -93,7 +95,8 @@ public:
 
     static void showFromObject(const LLUUID& object_id, const LLUUID& experience_id = LLUUID::null);
     static void showFromAvatar(const LLUUID& avatar_id, const std::string avatar_name);
-    static void showFromChat(const LLUUID& avatar_id, const std::string& avatar_name, const std::string& time, const std::string& description);
+    static void showFromChatObj(const LLUUID& object_id, const std::string& time, const std::string& description);
+    static void showFromChatAv(const LLUUID& avatar_id, const std::string& avatar_name, const std::string& time, const std::string& description);
     static void showFromExperience(const LLUUID& experience_id);
 
     static void onClickSend         (void *userdata);
@@ -107,7 +110,7 @@ public:
 
     void onLoadScreenshotDialog(const LLSD& notification, const LLSD& response);
 
-    void takeNewSnapshot(bool refresh);
+    void takeNewSnapshot();
 
 private:
     static void show(const LLUUID& object_id, const std::string& avatar_name = LLStringUtil::null, const LLUUID& experience_id = LLUUID::null);
@@ -119,13 +122,12 @@ private:
     void sendReportViaLegacy(const LLSD & report);
     void sendReportViaCaps(std::string url, std::string sshot_url, const LLSD & report);
     void setPosBox(const LLVector3d &pos);
-    void enableControls(BOOL own_avatar);
+    void enableControls(bool own_avatar);
     void getExperienceInfo(const LLUUID& object_id);
     void getObjectInfo(const LLUUID& object_id);
     void callbackAvatarID(const uuid_vec_t& ids, const std::vector<LLAvatarName> names);
     void setFromAvatarID(const LLUUID& avatar_id);
     void onAvatarNameCache(const LLUUID& avatar_id, const LLAvatarName& av_name);
-    void onUpdateScreenshot();
 
     static void requestAbuseCategoriesCoro(std::string url, LLHandle<LLFloater> handle);
     static void finishedARPost(const LLSD &);
@@ -138,10 +140,10 @@ private:
     LLUUID          mExperienceID;
     // Store the real name, not the link, for upstream reporting
     std::string     mOwnerName;
-    BOOL            mDeselectOnClose;
-    BOOL            mPicking;
+    bool            mDeselectOnClose;
+    bool            mPicking;
     LLVector3       mPosition;
-    BOOL            mCopyrightWarningSeen;
+    bool            mCopyrightWarningSeen;
     std::string     mDefaultSummary;
     LLResourceData* mResourceDatap;
     boost::signals2::connection mAvatarNameCacheConnection;

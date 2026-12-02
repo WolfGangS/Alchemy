@@ -40,22 +40,24 @@ class LLInventoryItem;
 class LLSidepanelInventorySubpanel : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLSidepanelInventorySubpanel, LLPanel);
+
     LLSidepanelInventorySubpanel(const LLPanel::Params& p = getDefaultParams());
     virtual ~LLSidepanelInventorySubpanel();
 
-    /*virtual*/ void setVisible(BOOL visible);
-    virtual BOOL postBuild();
-    virtual void draw();
+    /*virtual*/ void setVisible(bool visible) override;
+    virtual bool postBuild() override;
+    virtual void draw() override;
     virtual void reset();
 
     void dirty();
-    void setIsEditing(BOOL edit);
+    void setIsEditing(bool edit);
 protected:
-    virtual void refresh() = 0;
+    virtual void refresh() override = 0;
     virtual void save() = 0;
     virtual void updateVerbs();
 
-    BOOL getIsEditing() const;
+    bool getIsEditing() const;
 
     //
     // UI Elements
@@ -66,8 +68,8 @@ protected:
     LLButton*                   mCancelBtn;
 
 private:
-    BOOL mIsDirty;      // item properties need to be updated
-    BOOL mIsEditing;    // if we're in edit mode
+    bool mIsDirty;      // item properties need to be updated
+    bool mIsEditing;    // if we're in edit mode
 };
 
 #endif // LL_LLSIDEPANELINVENTORYSUBPANEL_H

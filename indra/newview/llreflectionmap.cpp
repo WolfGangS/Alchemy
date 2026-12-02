@@ -33,7 +33,7 @@
 #include "llworld.h"
 #include "llshadermgr.h"
 
-extern F32SecondsImplicit gFrameTimeSeconds;
+extern F64SecondsImplicit gFrameTimeSeconds;
 
 extern U32 get_box_fan_indices(LLCamera* camera, const LLVector4a& center);
 
@@ -43,15 +43,14 @@ LLReflectionMap::LLReflectionMap()
 
 LLReflectionMap::~LLReflectionMap()
 {
-    if (mOcclusionQuery)
-    {
-        glDeleteQueries(1, &mOcclusionQuery);
-    }
 }
 
 void LLReflectionMap::update(U32 resolution, U32 face, bool force_dynamic, F32 near_clip, bool useClipPlane, LLPlane clipPlane)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_DISPLAY;
+    if (!mCubeArray.notNull())
+        return;
+
     mLastUpdateTime = gFrameTimeSeconds;
     llassert(mCubeArray.notNull());
     llassert(mCubeIndex != -1);
@@ -65,8 +64,9 @@ void LLReflectionMap::update(U32 resolution, U32 face, bool force_dynamic, F32 n
     }
 
     F32 clip = (near_clip > 0) ? near_clip : getNearClip();
+    bool dynamic = force_dynamic || getIsDynamic();
 
-    gViewerWindow->cubeSnapshot(LLVector3(mOrigin), mCubeArray, mCubeIndex, face, clip, getIsDynamic() || force_dynamic, useClipPlane, clipPlane);
+    gViewerWindow->cubeSnapshot(LLVector3(mOrigin), mCubeArray, mCubeIndex, face, clip, dynamic, useClipPlane, clipPlane);
 }
 
 void LLReflectionMap::autoAdjustOrigin()
@@ -82,7 +82,6 @@ void LLReflectionMap::autoAdjustOrigin()
 
         if (part && part->mPartitionType == LLViewerRegion::PARTITION_VOLUME)
         {
-            mPriority = 0;
             // cast a ray towards 8 corners of bounding box
             // nudge origin towards center of empty space
 
@@ -170,10 +169,9 @@ void LLReflectionMap::autoAdjustOrigin()
     }
     else if (mViewerObject && !mViewerObject->isDead())
     {
-        mPriority = 1;
         mOrigin.load3(mViewerObject->getPositionAgent().mV);
 
-        if (mViewerObject->getVolume() && ((LLVOVolume*)mViewerObject)->getReflectionProbeIsBox())
+        if (mViewerObject->getVolume() && ((LLVOVolume*)mViewerObject.get())->getReflectionProbeIsBox())
         {
             LLVector3 s = mViewerObject->getScale().scaledVec(LLVector3(0.5f, 0.5f, 0.5f));
             mRadius = s.magVec();
@@ -185,7 +183,89 @@ void LLReflectionMap::autoAdjustOrigin()
     }
 }
 
-bool LLReflectionMap::intersects(LLReflectionMap* other)
+void LLReflectionMap::syncToViewerObject()
+{
+    if (!mViewerObject || mViewerObject->isDead())
+    {
+        return;
+    }
+
+    mOrigin.load3(mViewerObject->getPositionAgent().mV);
+
+    if (!mViewerObject->getVolumeConst())
+    {
+        return;
+    }
+
+    if (((LLVOVolume*)mViewerObject.get())->getReflectionProbeIsBox())
+    {
+        LLVector3 s = mViewerObject->getScale().scaledVec(LLVector3(0.5f, 0.5f, 0.5f));
+        mRadius = s.magVec();
+    }
+    else
+    {
+        mRadius = mViewerObject->getScale().mV[0] * 0.5f;
+    }
+}
+
+void LLReflectionMap::orphan()
+{
+    mGroup = nullptr;
+    mViewerObject = nullptr;
+    mOrphaned = true;
+
+    // The sort orders by priority before distance, so a placed probe left at 1 would still sort
+    // ahead of every automatic probe, take a place inside the budget for the update before it is
+    // deleted, and push the last automatic probe out of its cube slot.
+    mPriority = 0;
+}
+
+bool LLReflectionMap::addEclipser(ALProbeEclipse& eclipse) const
+{
+    if (!mViewerObject || mViewerObject->isDead())
+    {
+        return false;
+    }
+
+    LLVector3 origin(mOrigin.getF32ptr());
+    if (mViewerObject->getVolumeConst() && ((LLVOVolume*)mViewerObject.get())->getReflectionProbeIsBox())
+    {
+        // The influence volume is the object's box, an axis-aligned box of its half-scale in its own frame.
+        eclipse.addBox(origin, mViewerObject->getRenderRotation(), mViewerObject->getScale() * 0.5f);
+    }
+    else
+    {
+        eclipse.addSphere(origin, mRadius);
+    }
+    return true;
+}
+
+bool LLReflectionMap::neighborsAreStale() const
+{
+    if (mNeighborRadius < 0.f)
+    { // never built
+        return true;
+    }
+
+    // A tenth of the radius. Drift smaller than that cannot change which probes matter by more
+    // than the sphere weight's own falloff already blends over, and the threshold is measured
+    // against the volume the list was built at rather than against the previous frame, so slow
+    // movement still accumulates until it crosses.
+    const F32 DRIFT_FRACTION = 0.1f;
+    F32 slack = llmax(mRadius * DRIFT_FRACTION, 0.1f);
+
+    if (fabsf(mRadius - mNeighborRadius) > slack)
+    {
+        return true;
+    }
+
+    LLVector4a delta;
+    delta.setSub(mOrigin, mNeighborOrigin);
+
+    return delta.getLength3().getF32() > slack;
+}
+
+bool LLReflectionMap::intersects(LLReflectionMap* other) const
 {
     LLVector4a delta;
     delta.setSub(other->mOrigin, mOrigin);
@@ -201,24 +281,24 @@ bool LLReflectionMap::intersects(LLReflectionMap* other)
 
 extern LLControlGroup gSavedSettings;
 
-F32 LLReflectionMap::getAmbiance()
+F32 LLReflectionMap::getAmbiance() const
 {
     F32 ret = 0.f;
-    if (mViewerObject && mViewerObject->getVolume())
+    if (mViewerObject && mViewerObject->getVolumeConst())
     {
-        ret = ((LLVOVolume*)mViewerObject)->getReflectionProbeAmbiance();
+        ret = mViewerObject->getReflectionProbeAmbiance();
     }
 
     return ret;
 }
 
-F32 LLReflectionMap::getNearClip()
+F32 LLReflectionMap::getNearClip() const
 {
     const F32 MINIMUM_NEAR_CLIP = 0.1f;
 
     F32 ret = 0.f;
 
-    if (mViewerObject && mViewerObject->getVolume())
+    if (mViewerObject && mViewerObject->getVolumeConst())
     {
         ret = mViewerObject->getReflectionProbeNearClip();
     }
@@ -234,12 +314,13 @@ F32 LLReflectionMap::getNearClip()
     return llmax(ret, MINIMUM_NEAR_CLIP);
 }
 
-bool LLReflectionMap::getIsDynamic()
+bool LLReflectionMap::getIsDynamic() const
 {
-    static LLCachedControl<S32> sProbeDetail(gSavedSettings, "RenderReflectionProbeDetail", -1);
-    if (sProbeDetail > (S32) LLReflectionMapManager::DetailLevel::STATIC_ONLY &&
+    static LLCachedControl<S32> detail(gSavedSettings, "RenderReflectionProbeDetail", 1);
+    if (detail() > (S32)LLReflectionMapManager::DetailLevel::STATIC_ONLY &&
         mViewerObject &&
-        mViewerObject->getVolume())
+        !mViewerObject->isDead() &&
+        mViewerObject->getVolumeConst())
     {
         return mViewerObject->getReflectionProbeIsDynamic();
     }
@@ -252,32 +333,24 @@ bool LLReflectionMap::getBox(LLMatrix4& box)
     if (mViewerObject)
     {
         LLVolume* volume = mViewerObject->getVolume();
-        if (volume)
+        if (volume && mViewerObject->getReflectionProbeIsBox())
         {
-            LLVOVolume* vobjp = (LLVOVolume*)mViewerObject;
-
-            if (vobjp->getReflectionProbeIsBox())
+            LLVector3 s = mViewerObject->getScale().scaledVec(LLVector3(0.5f, 0.5f, 0.5f));
+            mRadius = s.magVec();
+            if (mViewerObject->mDrawable != nullptr)
             {
-                LLVector3 s = vobjp->getScale().scaledVec(LLVector3(0.5f, 0.5f, 0.5f));
-                mRadius = s.magVec();
-                if (vobjp->mDrawable != nullptr)
-                {
-                    // object to agent space (no scale)
-                    LLMatrix4a scale;
-                    scale.setIdentity();
-                    scale.applyScale_affine(s);
-                    scale.transpose();
+                // object unit cube to camera space: the scale, then the object's
+                // world matrix, then the view
+                LLMatrix4a mv;
+                mv.setMul(LLMatrix4a::scaling(s.mV[0], s.mV[1], s.mV[2]), mViewerObject->mDrawable->getWorldMatrix());
+                mv.setMul(mv, LLViewerCamera::getCurrent().getModelview());
 
-                    // construct object to camera space (with scale)
-                    LLMatrix4a mv = gGLModelView;
-                    mv.mul(vobjp->mDrawable->getWorldMatrix());
-                    mv.mul(scale);
+                // inverse is camera space to object unit cube
+                mv.invert();
 
-                    // inverse is camera space to object unit cube
-                    mv.invert();
-                    box = LLMatrix4(mv);
-                    return true;
-                }
+                mv.store(box);
+
+                return true;
             }
         }
     }
@@ -285,26 +358,42 @@ bool LLReflectionMap::getBox(LLMatrix4& box)
     return false;
 }
 
-bool LLReflectionMap::isActive()
+bool LLReflectionMap::isActive() const
 {
     return mCubeIndex != -1;
 }
 
-bool LLReflectionMap::isRelevant()
+bool LLReflectionMap::isRelevant() const
 {
-    static LLCachedControl<S32> RenderReflectionProbeLevel(gSavedSettings, "RenderReflectionProbeLevel", 3);
+    // The level the programs sample the probes at.
+    const S32 probe_level = gPipeline.shaderInputs().mGlobal.mProbeLevel;
 
-    if (mViewerObject && RenderReflectionProbeLevel > 0)
+    if (mOrphaned)
+    { // whatever it was registered for is gone; the manager deletes it on its next update
+        return false;
+    }
+
+    if (!mInReach)
+    { // wholly beyond draw distance, as is every probe of the region a teleport left
+        return false;
+    }
+
+    if (mViewerObject && probe_level > 0)
     { // not an automatic probe
         return true;
     }
 
-    if (RenderReflectionProbeLevel == 3)
+    if (mInsideManualProbe)
+    { // a manual probe already covers everything this one could, see ALProbeEclipse
+        return false;
+    }
+
+    if (probe_level == 3)
     { // all automatics are relevant
         return true;
     }
 
-    if (RenderReflectionProbeLevel == 2)
+    if (probe_level == 2)
     { // terrain and water only, ignore probes that have a group
         return !mGroup;
     }
@@ -317,7 +406,8 @@ bool LLReflectionMap::isRelevant()
 void LLReflectionMap::doOcclusion(const LLVector4a& eye)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_PIPELINE;
-    if (LLGLSLShader::sProfileEnabled)
+    // Not while a shader profile holds the occlusion targets: the probe keeps what its last query said.
+    if (!gGL.queries().canBegin(ALQueryKind::Occlusion))
     {
         return;
     }
@@ -331,44 +421,37 @@ void LLReflectionMap::doOcclusion(const LLVector4a& eye)
     LLVector4a o;
     o.setSub(mOrigin, eye);
 
-    bool do_query = false;
-
     if (o.getLength3().getF32() < dist)
     { // eye is inside radius, don't attempt to occlude
-        mOccluded = false;
+        clearOcclusion();
         return;
     }
 
-    if (mOcclusionQuery == 0)
-    { // no query was previously issued, allocate one and issue
-        LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("rmdo - glGenQueries");
-        glGenQueries(1, &mOcclusionQuery);
-        do_query = true;
-    }
-    else
-    { // query was previously issued, check it and only issue a new query
-        // if previous query is available
-        LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("rmdo - glGetQueryObject");
-        GLuint result = 0;
-        glGetQueryObjectuiv(mOcclusionQuery, GL_QUERY_RESULT_AVAILABLE, &result);
-
-        if (result > 0)
+    // One query at a time: the next is issued once the last has been read, or has expired unread.
+    ALQueryPool& queries = gGL.queries();
+    if (mOcclusionQuery.isValid())
+    {
+        LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("rmdo - query result");
+        U64 passed = 0;
+        const ALQueryPool::Status status = queries.result(mOcclusionQuery, passed);
+        if (status == ALQueryPool::Status::Pending)
         {
-            do_query = true;
-            glGetQueryObjectuiv(mOcclusionQuery, GL_QUERY_RESULT, &result);
-            mOccluded = result == 0;
-            mOcclusionPendingFrames = 0;
+            return;
         }
-        else
+        if (status == ALQueryPool::Status::Ready)
         {
-            mOcclusionPendingFrames++;
+            mOccluded = passed == 0;
         }
     }
 
-    if (do_query)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_PIPELINE("rmdo - push query");
-        glBeginQuery(GL_ANY_SAMPLES_PASSED, mOcclusionQuery);
+        ALQueryScope query(queries, ALQueryKind::Occlusion);
+        mOcclusionQuery = query.ticket();
+        if (!mOcclusionQuery.isValid())
+        {
+            return;
+        }
 
         LLGLSLShader* shader = LLGLSLShader::sCurBoundShaderPtr;
 
@@ -376,8 +459,6 @@ void LLReflectionMap::doOcclusion(const LLVector4a& eye)
         shader->uniform3f(LLShaderMgr::BOX_SIZE, mRadius, mRadius, mRadius);
 
         gPipeline.mCubeVB->drawRange(LLRender::TRIANGLE_FAN, 0, 7, 8, get_box_fan_indices(LLViewerCamera::getInstance(), mOrigin));
-
-        glEndQuery(GL_ANY_SAMPLES_PASSED);
     }
 #endif
 }

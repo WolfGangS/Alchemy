@@ -20,24 +20,26 @@
 
 class LLViewerInventoryItem;
 
-class LLFloaterHexEditor : public LLFloater
+class LLFloaterHexEditor final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterHexEditor, LLFloater);
+
     LLFloaterHexEditor(const LLSD& key);
 
     void onOpen(const LLSD& key) override;
-    BOOL postBuild() override;
+    bool postBuild() override;
 
     LLViewerInventoryItem* mItem;
     LLAssetType::EType mAssetType;
     LLHexEditor* mEditor;
 
-    static void imageCallback(BOOL success,
+    static void imageCallback(bool success,
                     LLViewerFetchedTexture *src_vi,
                     LLImageRaw* src,
                     LLImageRaw* aux_src,
                     S32 discard_level,
-                    BOOL final,
+                    bool final,
                     void* userdata);
     static void assetCallback(const LLUUID& asset_uuid,
                     LLAssetType::EType type,

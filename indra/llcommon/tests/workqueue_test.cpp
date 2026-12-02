@@ -13,18 +13,22 @@
 #include "linden_common.h"
 // associated header
 #include "workqueue.h"
+#include "alprecisewaiter.h"
 // STL headers
 // std headers
 #include <chrono>
 #include <deque>
+#include <future>
 // external library headers
 // other Linden headers
-#include "../test/lltut.h"
+#include <catch2/catch_test_macros.hpp>
+#include "altestfailure.h"
 #include "../test/catch_and_store_what_in.h"
 #include "llcond.h"
 #include "llcoros.h"
 #include "lleventcoro.h"
 #include "llstring.h"
+#include "lltimer.h"
 #include "stringize.h"
 
 using namespace LL;
@@ -32,46 +36,69 @@ using namespace std::literals::chrono_literals; // ms suffix
 using namespace std::literals::string_literals; // s suffix
 
 /*****************************************************************************
-*   TUT
+*   Tests
 *****************************************************************************/
-namespace tut
+namespace
 {
     struct workqueue_data
     {
         WorkSchedule queue{"queue"};
     };
-    typedef test_group<workqueue_data> workqueue_group;
-    typedef workqueue_group::object object;
-    workqueue_group workqueuegrp("workqueue");
 
-    template<> template<>
-    void object::test<1>()
+    TEST_CASE_METHOD(workqueue_data, "workqueue: a schedule is findable by name and an unnamed one gets a default", "[workqueue]")
     {
-        set_test_name("name");
-        ensure_equals("didn't capture name", queue.getKey(), "queue");
-        ensure("not findable", WorkSchedule::getInstance("queue") == queue.getWeak().lock());
+        CHECK(queue.getKey() == "queue");
+        CHECK(WorkSchedule::getInstance("queue") == queue.getWeak().lock());
         WorkSchedule q2;
-        ensure("has no name", LLStringUtil::startsWith(q2.getKey(), "WorkQueue"));
+        CHECK(LLStringUtil::startsWith(q2.getKey(), "WorkQueue"));
     }
 
-    template<> template<>
-    void object::test<2>()
+    TEST_CASE_METHOD(workqueue_data, "workqueue: posted work runs only when the queue is serviced", "[workqueue]")
     {
-        set_test_name("post");
         bool wasRun{ false };
         // We only get away with binding a simple bool because we're running
         // the work on the same thread.
         queue.post([&wasRun](){ wasRun = true; });
         queue.close();
-        ensure("ran too soon", ! wasRun);
+        UNSCOPED_INFO("ran too soon");
+        CHECK_FALSE(wasRun);
         queue.runUntilClose();
-        ensure("didn't run", wasRun);
+        CHECK(wasRun);
     }
 
-    template<> template<>
-    void object::test<3>()
+    TEST_CASE_METHOD(workqueue_data, "workqueue: runNext waits for work not yet due and runs it", "[workqueue]")
     {
-        set_test_name("postEvery");
+        bool wasRun{ false };
+        LLTimer waited;
+        queue.post([&wasRun](){ wasRun = true; }, WorkSchedule::TimePoint::clock::now() + 50ms);
+        CHECK(queue.runNext());
+        CHECK(wasRun);
+        CHECK(waited.getElapsedTimeF64() >= 0.05);
+        CHECK(waited.getElapsedTimeF64() < 5.0);
+    }
+
+    TEST_CASE_METHOD(workqueue_data, "workqueue: runNext runs what a closed queue holds and then returns false", "[workqueue]")
+    {
+        int runs{ 0 };
+        queue.post([&runs](){ ++runs; });
+        queue.close();
+        CHECK_FALSE(queue.runNext());
+        CHECK(runs == 1);
+        CHECK_FALSE(queue.runNext());
+        CHECK(runs == 1);
+    }
+
+    TEST_CASE_METHOD(workqueue_data, "workqueue: closing an empty queue from another thread ends runNext's wait", "[workqueue]")
+    {
+        LLTimer waited;
+        auto closer = std::async(std::launch::async, [this]() { queue.close(); });
+        CHECK_FALSE(queue.runNext());
+        closer.get();
+        CHECK(waited.getElapsedTimeF64() < 5.0);
+    }
+
+    TEST_CASE_METHOD(workqueue_data, "workqueue: postEvery repeats at its interval until the work returns false", "[workqueue]")
+    {
         // record of runs
         using Shared = std::deque<WorkSchedule::TimePoint>;
         // This is an example of how to share data between the originator of
@@ -110,11 +137,13 @@ namespace tut
              data.get([](const Shared& data){ return data.size(); }) < 3; )
         {
             queue.runPending();
-            std::this_thread::sleep_for(interval/10);
+            // Often enough that a run is noted well inside the half
+            // interval it may be late, without spinning between looks.
+            ALPreciseWaiter::sleepFor(interval / 100.0);
         }
         // Take a copy of the captured deque.
         Shared result = data.get();
-        ensure_equals("called wrong number of times", result.size(), 3);
+        REQUIRE(result.size() == 3);
         // postEvery() assumes you want the first call to happen right away.
         // Pretend our start time was (interval) earlier than that, to make
         // our too early/too late tests uniform for all entries.
@@ -125,10 +154,11 @@ namespace tut
             start += interval;
             try
             {
-                ensure(STRINGIZE("call " << i << " too soon"), diff >= interval);
-                ensure(STRINGIZE("call " << i << " too late"), diff < interval*1.5);
+                CAPTURE(i);
+                REQUIRE(diff >= interval);
+                REQUIRE(diff < interval*1.5);
             }
-            catch (const tut::failure&)
+            catch (const ll_test::Failure&)
             {
                 auto interval_ms = interval / 1ms;
                 auto diff_ms = diff / 1ms;
@@ -139,10 +169,8 @@ namespace tut
         }
     }
 
-    template<> template<>
-    void object::test<4>()
+    TEST_CASE_METHOD(workqueue_data, "workqueue: postTo hands int and string results to the caller's callback", "[workqueue]")
     {
-        set_test_name("postTo");
         WorkSchedule main("main");
         auto qptr = WorkSchedule::getInstance("queue");
         int result = 0;
@@ -158,7 +186,7 @@ namespace tut
         qptr->runOne();
         // this should run the callback
         main.runOne();
-        ensure_equals("failed to run int callback", result, 17);
+        CHECK(result == 17);
 
         std::string alpha;
         // postTo() handles arbitrary return types
@@ -168,13 +196,48 @@ namespace tut
             [&alpha](const std::string& s){ alpha = s; });
         qptr->runPending();
         main.runPending();
-        ensure_equals("failed to run string callback", alpha, "abc");
+        CHECK(alpha == "abc");
     }
 
-    template<> template<>
-    void object::test<5>()
+    // Counts its copies. A copy made as work is posted stays with the thread that
+    // posted it, and goes there while the queue's thread uses the original: an LLSD's
+    // count of its owners is no atomic, so the two would race on it.
+    struct CopyCount
     {
-        set_test_name("postTo with void return");
+        int* mCopies;
+        explicit CopyCount(int* copies): mCopies(copies) {}
+        CopyCount(const CopyCount& other): mCopies(other.mCopies) { ++*mCopies; }
+        CopyCount(CopyCount&& other) noexcept: mCopies(other.mCopies) {}
+        CopyCount& operator=(const CopyCount& other) { mCopies = other.mCopies; ++*mCopies; return *this; }
+        CopyCount& operator=(CopyCount&& other) noexcept { mCopies = other.mCopies; return *this; }
+    };
+
+    TEST_CASE_METHOD(workqueue_data, "workqueue: posting moves the work in, and postTo its result back", "[workqueue]")
+    {
+        int copies = 0;
+        CopyCount held(&copies);
+        queue.post([held = std::move(held)]() {});
+        CHECK(copies == 0);
+        queue.runOne();
+
+        // The worker's thread hands its result to the caller's queue, keeping no copy.
+        // (A schedule copies what it pops, on the thread popping it.)
+        WorkSchedule main("main");
+        auto qptr = WorkSchedule::getInstance("queue");
+        bool called = false;
+        copies = 0;
+        main.postTo(
+            qptr,
+            [&copies](){ return CopyCount(&copies); },
+            [&called](CopyCount){ called = true; });
+        qptr->runOne();
+        CHECK(copies == 0);
+        main.runOne();
+        CHECK(called);
+    }
+
+    TEST_CASE_METHOD(workqueue_data, "workqueue: postTo with void work still runs the callback", "[workqueue]")
+    {
         WorkSchedule main("main");
         auto qptr = WorkSchedule::getInstance("queue");
         std::string observe;
@@ -188,23 +251,23 @@ namespace tut
             [&observe](){ observe.append(";main"); });
         qptr->runOne();
         main.runOne();
-        ensure_equals("failed to run both lambdas", observe, "queue;main");
+        CHECK(observe == "queue;main");
     }
 
-    template<> template<>
-    void object::test<6>()
+    TEST_CASE_METHOD(workqueue_data, "workqueue: waitForResult throws on the main coroutine but works on others", "[workqueue]")
     {
-        set_test_name("waitForResult");
         std::string stored;
         // Try to call waitForResult() on this thread's main coroutine. It
         // should throw because the main coroutine must service the queue.
         auto what{ catch_what<WorkSchedule::Error>(
                 [this, &stored](){ stored = queue.waitForResult(
                         [](){ return "should throw"; }); }) };
-        ensure("lambda should not have run", stored.empty());
-        ensure_not("waitForResult() should have thrown", what.empty());
-        ensure(STRINGIZE("should mention waitForResult: " << what),
-               what.find("waitForResult") != std::string::npos);
+        UNSCOPED_INFO("lambda should not have run");
+        CHECK(stored.empty());
+        UNSCOPED_INFO("waitForResult() should have thrown");
+        CHECK_FALSE(what.empty());
+        UNSCOPED_INFO("exception: " << what);
+        CHECK(what.find("waitForResult") != std::string::npos);
 
         // Call waitForResult() on a coroutine, with a string result.
         LLCoros::instance().launch(
@@ -218,7 +281,7 @@ namespace tut
         // 'queue'. Service it.
         queue.runOne();
         llcoro::suspend();
-        ensure_equals("bad waitForResult return", stored, "string result");
+        CHECK(stored == "string result");
 
         // Call waitForResult() on a coroutine, with a void callable.
         stored.clear();
@@ -233,7 +296,8 @@ namespace tut
         llcoro::suspend();
         queue.runOne();
         llcoro::suspend();
-        ensure_equals("didn't run coroutine", stored, "ran");
-        ensure("void waitForResult() didn't return", done);
+        CHECK(stored == "ran");
+        UNSCOPED_INFO("void waitForResult() didn't return");
+        CHECK(done);
     }
-} // namespace tut
+} // anonymous namespace

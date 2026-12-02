@@ -40,9 +40,11 @@ class LLPanelMainInventory;
 class LLSidepanelItemInfo;
 class LLSidepanelTaskInfo;
 
-class LLSidepanelInventory : public LLPanel
+class LLSidepanelInventory final : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLSidepanelInventory, LLPanel);
+
     LLSidepanelInventory();
     virtual ~LLSidepanelInventory();
 
@@ -53,15 +55,15 @@ public:
     void observeInboxCreation();
     void observeInboxModifications(const LLUUID& inboxID);
 
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& key);
+    /*virtual*/ bool postBuild() override;
+    /*virtual*/ void onOpen(const LLSD& key) override;
 
     LLInventoryPanel* getActivePanel(); // Returns an active inventory panel, if any.
     void selectAllItemsPanel();
     LLInventoryPanel* getInboxPanel() const { return mInventoryPanelInbox.get(); }
 
     LLPanelMainInventory* getMainInventoryPanel() const { return mPanelMainInventory; }
-    BOOL isMainInventoryPanelActive() const;
+    bool isMainInventoryPanelActive() const;
 
     void clearSelections(bool clearMain, bool clearInbox);
     std::set<LLFolderViewItem*> getInboxSelectionList();
@@ -88,7 +90,7 @@ protected:
     // Tracks highlighted (selected) item in inventory panel.
     LLInventoryItem *getSelectedItem();
     U32 getSelectedCount();
-    void onSelectionChange(const std::deque<LLFolderViewItem*> &items, BOOL user_action);
+    void onSelectionChange(const std::deque<LLFolderViewItem*> &items, bool user_action);
     // "wear", "teleport", etc.
     void performActionOnSelection(const std::string &action);
 
@@ -110,7 +112,6 @@ protected:
     void                        onBackButtonClicked();
 
 private:
-    LLButton*                   mInboxBtn = nullptr;
     bool                        mInboxEnabled;
 
     LLInventoryCategoriesObserver*  mCategoriesObserver;

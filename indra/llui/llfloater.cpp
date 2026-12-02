@@ -29,7 +29,6 @@
 // mini-map floater, etc.
 
 #include "linden_common.h"
-#include "llviewereventrecorder.h"
 #include "llfloater.h"
 
 #include "llfocusmgr.h"
@@ -48,6 +47,7 @@
 #include "llmenugl.h"   // MENU_BAR_HEIGHT
 #include "llmodaldialog.h"
 #include "lltextbox.h"
+#include "lltoolbar.h"  // LLToolBar::requestRefresh
 #include "llresmgr.h"
 #include "llui.h"
 #include "llwindow.h"
@@ -128,9 +128,20 @@ bool LLFloater::sShowCollapseButton = false;
 // [/SL:KB]
 
 LLMultiFloater* LLFloater::sHostp = NULL;
-BOOL            LLFloater::sQuitting = FALSE; // Flag to prevent storing visibility controls while quitting
+bool            LLFloater::sQuitting = false; // Flag to prevent storing visibility controls while quitting
 
 LLFloaterView* gFloaterView = NULL;
+
+// Where a floater goes when it leaves its host: the view the host itself
+// lives in. A host in the floater view hands it to the floater view, which
+// is what has always happened, and a host inside a panel hands it to that
+// panel rather than to the window the panel is in. The host's rect, which
+// is what places it next, is in that same view's coordinates either way.
+static LLView* detached_into(LLMultiFloater* host)
+{
+    LLView* parent = host ? host->getParent() : nullptr;
+    return parent ? parent : (LLView*)gFloaterView;
+}
 
 /*==========================================================================*|
 // DEV-38598: The fundamental problem with this operation is that it can only
@@ -198,11 +209,12 @@ LLFloater::Params::Params()
     save_visibility("save_visibility", false),
     can_dock("can_dock", false),
     show_title("show_title", true),
-    show_help("show_help", false),
     auto_close("auto_close", false),
     positioning("positioning", LLFloaterEnums::POSITIONING_RELATIVE),
+    header_font("header_font", LLFontGL::getFontSansSerif()),
     header_height("header_height", 0),
     legacy_header_height("legacy_header_height", 0),
+    header_vpad("header_vpad", 7),
     close_image("close_image"),
     restore_image("restore_image"),
     minimize_image("minimize_image"),
@@ -246,14 +258,15 @@ void LLFloater::initClass()
         sButtonToolTips[i] = LLTrans::getString( sButtonToolTipsIndex[i] );
     }
 
-    LLControlVariable* ctrl = LLUI::getInstance()->mSettingGroups["config"]->getControl("ActiveFloaterTransparency").get();
+    LLControlGroup* config = LLUI::getInstance()->getSettingGroup("config");
+    LLControlVariable* ctrl = config ? config->getControl("ActiveFloaterTransparency").get() : nullptr;
     if (ctrl)
     {
         ctrl->getSignal()->connect(boost::bind(&LLFloater::updateActiveFloaterTransparency));
         updateActiveFloaterTransparency();
     }
 
-    ctrl = LLUI::getInstance()->mSettingGroups["config"]->getControl("InactiveFloaterTransparency").get();
+    ctrl = config ? config->getControl("InactiveFloaterTransparency").get() : nullptr;
     if (ctrl)
     {
         ctrl->getSignal()->connect(boost::bind(&LLFloater::updateInactiveFloaterTransparency));
@@ -263,7 +276,14 @@ void LLFloater::initClass()
 }
 
 // defaults for floater param block pulled from widgets/floater.xml
-static LLWidgetNameRegistry::StaticRegistrar sRegisterFloaterParams(&typeid(LLFloater::Params), "floater");
+static LLWidgetNameRegistry::StaticRegistrar sRegisterFloaterParams(typeid(LLFloater::Params), "floater");
+
+// A floater is the root of its file and never a child of anything, so no
+// child registry names it and the schema would not know the tag exists.
+// Both tags are read into this block: initFloaterXML tells them apart only
+// to decide whether the floater hosts the children it then builds.
+static LLWidgetSchemaRegistrar<LLFloater> sFloaterSchema("floater");
+static LLWidgetSchemaRegistrar<LLFloater> sMultiFloaterSchema("multi_floater");
 
 LLFloater::LLFloater(const LLSD& key, const LLFloater::Params& p)
 :   LLPanel(),  // intentionally do not pass params here, see initFromParams
@@ -284,7 +304,6 @@ LLFloater::LLFloater(const LLSD& key, const LLFloater::Params& p)
     mResizable(p.can_resize),
     mResizableHeight(p.can_resize_height),
     mResizableWidth(p.can_resize_width),
-    mShowHelp(p.show_help),
     mAutoClose(p.auto_close),
     mPositioning(p.positioning),
     mMinWidth(p.min_width),
@@ -292,18 +311,18 @@ LLFloater::LLFloater(const LLSD& key, const LLFloater::Params& p)
     mHeaderHeight(p.header_height),
     mLegacyHeaderHeight(p.legacy_header_height),
     mDefaultRectForGroup(true),
-    mMinimized(FALSE),
+    mMinimized(false),
 // [SL:KB] - Patch: UI-FloaterCollapse | Checked: Catznip-3.2
     mCollapseOnMinimize(false),
 // [/SL:KB]
-    mForeground(FALSE),
-    mFirstLook(TRUE),
+    mForeground(false),
+    mFirstLook(true),
     mButtonScale(1.0f),
-    mAutoFocus(TRUE), // automatically take focus when opened
+    mAutoFocus(true), // automatically take focus when opened
     mCanDock(false),
     mDocked(false),
     mTornOff(false),
-    mHasBeenDraggedWhileMinimized(FALSE),
+    mHasBeenDraggedWhileMinimized(false),
     mPreviousMinimizedBottom(0),
     mPreviousMinimizedLeft(0),
     mDefaultRelativeX(p.rel_x),
@@ -315,7 +334,8 @@ LLFloater::LLFloater(const LLSD& key, const LLFloater::Params& p)
     static bool sShowCollapseInit = false;
     if (!sShowCollapseInit)
     {
-        if (LLControlVariable* pControl = LLUI::instance().mSettingGroups["config"]->getControl("ShowFloaterCollapseButton"))
+        LLControlGroup* config = LLUI::instance().getSettingGroup("config");
+        if (LLControlVariable* pControl = config ? config->getControl("ShowFloaterCollapseButton").get() : nullptr)
         {
             sShowCollapseButton = pControl->getValue().asBoolean();
             pControl->getSignal()->connect(boost::bind(&LLFloater::handleShowCollapseButtonChanged, _2));
@@ -328,10 +348,10 @@ LLFloater::LLFloater(const LLSD& key, const LLFloater::Params& p)
 //  mNotificationContext = new LLFloaterNotificationContext(getHandle());
 
     // Clicks stop here.
-    setMouseOpaque(TRUE);
+    setMouseOpaque(true);
 
     // Floaters always draw their background, unlike every other panel.
-    setBackgroundVisible(TRUE);
+    setBackgroundVisible(true);
 
     // Floaters start not minimized.  When minimized, they save their
     // prior rectangle to be used on restore.
@@ -340,7 +360,7 @@ LLFloater::LLFloater(const LLSD& key, const LLFloater::Params& p)
     memset(mButtonsEnabled, 0, BUTTON_COUNT * sizeof(bool));
     memset(mButtons, 0, BUTTON_COUNT * sizeof(LLButton*));
 
-    addDragHandle();
+    addDragHandle(p);
     addResizeCtrls();
 
     initFromParams(p);
@@ -354,37 +374,37 @@ void LLFloater::initFloater(const Params& p)
     // Close button.
     if (mCanClose)
     {
-        mButtonsEnabled[BUTTON_CLOSE] = TRUE;
+        mButtonsEnabled[BUTTON_CLOSE] = true;
     }
 
     // Help button: '?'
     //SL-14050 Disable all Help question marks
-    mButtonsEnabled[BUTTON_HELP] = FALSE;
+    mButtonsEnabled[BUTTON_HELP] = false;
 
     // Minimize button only for top draggers
 // [SL:KB] - Patch: UI-FloaterCollapse | Checked: Catznip-5.2
     if (!mDragOnLeft)
     {
         if (mCanMinimize)
-            mButtonsEnabled[BUTTON_MINIMIZE] = TRUE;
+            mButtonsEnabled[BUTTON_MINIMIZE] = true;
         if (mCanCollapse)
             mButtonsEnabled[BUTTON_COLLAPSE] = sShowCollapseButton;
     }
 // [/SL:KB]
 //  if ( !mDragOnLeft && mCanMinimize )
 //  {
-//      mButtonsEnabled[BUTTON_MINIMIZE] = TRUE;
+//      mButtonsEnabled[BUTTON_MINIMIZE] = true;
 //  }
 
     if(mCanDock)
     {
-        mButtonsEnabled[BUTTON_DOCK] = TRUE;
+        mButtonsEnabled[BUTTON_DOCK] = true;
     }
 
     buildButtons(p);
 
     // Floaters are created in the invisible state
-    setVisible(FALSE);
+    setVisible(false);
 
     if (!getParent())
     {
@@ -392,7 +412,7 @@ void LLFloater::initFloater(const Params& p)
     }
 }
 
-void LLFloater::addDragHandle()
+void LLFloater::addDragHandle(const LLFloater::Params& floater_params)
 {
     if (!mDragHandle)
     {
@@ -402,6 +422,8 @@ void LLFloater::addDragHandle()
             p.name("drag");
             p.follows.flags(FOLLOWS_ALL);
             p.label(mTitle);
+            p.font(floater_params.header_font);
+            p.label_vpad(floater_params.header_vpad);
             mDragHandle = LLUICtrlFactory::create<LLDragHandleLeft>(p);
         }
         else // drag on top
@@ -410,6 +432,8 @@ void LLFloater::addDragHandle()
             p.name("Drag Handle");
             p.follows.flags(FOLLOWS_ALL);
             p.label(mTitle);
+            p.font(floater_params.header_font);
+            p.label_vpad(floater_params.header_vpad);
             mDragHandle = LLUICtrlFactory::create<LLDragHandleTop>(p);
         }
         addChild(mDragHandle);
@@ -586,7 +610,7 @@ LLFloater::~LLFloater()
     // This is important so that floaters with persistent rects (i.e., those
     // created with rect control rather than an LLRect) are restored in their
     // correct, non-minimized positions.
-    setMinimized( FALSE );
+    setMinimized( false );
 
     delete mDragHandle;
     for (S32 i = 0; i < 4; i++)
@@ -619,6 +643,8 @@ void LLFloater::storeRectControl()
 
 void LLFloater::storeVisibilityControl()
 {
+    // Todo: this is a bit pricey, gets called each frame
+    // on LLAppViewer::idle(), optimize!
     if( !sQuitting && mVisibilityControl.size() > 1 )
     {
         getControlGroup()->setBOOL( mVisibilityControl, getVisible() );
@@ -651,15 +677,29 @@ std::string LLFloater::getControlName(const std::string& name, const LLSD& key)
 LLControlGroup* LLFloater::getControlGroup()
 {
     // Floater size, position, visibility, etc are saved in per-account settings.
-    return LLUI::getInstance()->mSettingGroups["account"];
+    return LLUI::getInstance()->getSettingGroup("account");
 }
 
-void LLFloater::setVisible( BOOL visible )
+void LLFloater::setVisible( bool visible )
 {
+    const bool was_visible = getVisible();
+
     LLPanel::setVisible(visible); // calls onVisibilityChange()
+
+    // Most of what decides whether a toolbar button looks pressed is whether
+    // some floater is open, so this is the change those buttons are waiting
+    // for. Only on the transition: this is reached with the value the floater
+    // already holds often enough, and saying so every time would leave the
+    // toolbars asking their buttons on every frame again, which is the whole
+    // of what the count is for.
+    if (was_visible != visible)
+    {
+        LLToolBar::requestRefresh();
+    }
+
     if( visible && mFirstLook )
     {
-        mFirstLook = FALSE;
+        mFirstLook = false;
     }
 
     if( !visible )
@@ -672,11 +712,13 @@ void LLFloater::setVisible( BOOL visible )
         }
     }
 
-    for (const auto& dependent_handle : mDependents)
+    // Over a copy: a dependent shown or hidden here can reach back and take
+    // itself off this set -- closing is one way -- and the iterator would then
+    // be standing on a node that had gone.
+    handle_set_t dependents = mDependents;
+    for (const LLHandle<LLFloater>& handle : dependents)
     {
-        LLFloater* floaterp = dependent_handle.get();
-
-        if (floaterp)
+        if (LLFloater* floaterp = handle.get())
         {
             floaterp->setVisible(visible);
         }
@@ -686,7 +728,7 @@ void LLFloater::setVisible( BOOL visible )
 }
 
 
-void LLFloater::setIsSingleInstance(BOOL is_single_instance)
+void LLFloater::setIsSingleInstance(bool is_single_instance)
 {
     mSingleInstance = is_single_instance;
     if (!mIsReuseInitialized)
@@ -697,26 +739,31 @@ void LLFloater::setIsSingleInstance(BOOL is_single_instance)
 
 
 // virtual
-void LLFloater::onVisibilityChange ( BOOL new_visibility )
+void LLFloater::onVisibilityChange ( bool new_visibility )
 {
     if (new_visibility)
     {
         if (getHost())
-            getHost()->setFloaterFlashing(this, FALSE);
+            getHost()->setFloaterFlashing(this, false);
     }
     LLPanel::onVisibilityChange ( new_visibility );
 }
 
 void LLFloater::openFloater(const LLSD& key)
 {
-    LL_INFOS() << "Opening floater " << getName() << " full path: " << getPathname() << LL_ENDL;
+    // All of this runs inside the click that asked for it, so without a zone
+    // here the whole of it is charged to whatever was draining the mouse queue.
+    LL_PROFILE_ZONE_NAMED_CATEGORY_UI("open floater");
+    LL_PROFILE_ZONE_TEXT(getName().c_str(), getName().length());
 
-#if AL_VIEWER_EVENT_RECORDER
-    if(LLViewerEventRecorder::getLoggingStatus())
     {
-        LLViewerEventRecorder::instance().logVisibilityChange( getPathname(), getName(), true,"floater"); // Last param is event subtype or empty string
+        // getPathname builds a string by walking to the root, and it is asked
+        // for twice here. The recorder is asked only when it is listening: it
+        // took its arguments by value and dropped them on its first line, so
+        // every open paid for a pathname nobody read.
+        LL_PROFILE_ZONE_NAMED_CATEGORY_UI("open floater log");
+        LL_INFOS() << "Opening floater " << getName() << " full path: " << getPathname() << LL_ENDL;
     }
-#endif
 
     mKey = key; // in case we need to open ourselves again
 
@@ -740,38 +787,65 @@ void LLFloater::openFloater(const LLSD& key)
 
     if (getHost() != NULL)
     {
-        getHost()->setMinimized(FALSE);
+        LL_PROFILE_ZONE_NAMED_CATEGORY_UI("open floater show hosted");
+        getHost()->setMinimized(false);
         getHost()->setVisibleAndFrontmost(mAutoFocus && !getIsChrome());
         getHost()->showFloater(this);
     }
     else
     {
-        LLFloater* floater_to_stack = LLFloaterReg::getLastFloaterInGroup(mInstanceName);
-        if (!floater_to_stack)
+        LL_PROFILE_ZONE_NAMED_CATEGORY_UI("open floater show");
+        LLFloater* floater_to_stack = nullptr;
         {
-            floater_to_stack = LLFloaterReg::getLastFloaterCascading();
+            // Both walk the registry's floater lists, and llfloaterreg has no
+            // zones of its own at all.
+            LL_PROFILE_ZONE_NAMED_CATEGORY_UI("open floater find stack");
+            floater_to_stack = LLFloaterReg::getLastFloaterInGroup(mInstanceName);
+            if (!floater_to_stack)
+            {
+                floater_to_stack = LLFloaterReg::getLastFloaterCascading();
+            }
         }
-        applyControlsAndPosition(floater_to_stack);
-        setMinimized(FALSE);
-        setVisibleAndFrontmost(mAutoFocus && !getIsChrome());
+        {
+            // Restores the saved rect, which for a resizable floater is a
+            // reshape -- and this runs while the floater is still hidden, so
+            // it lays out the whole of it before anyone can see it.
+            LL_PROFILE_ZONE_NAMED_CATEGORY_UI("open floater position");
+            applyControlsAndPosition(floater_to_stack);
+        }
+        {
+            LL_PROFILE_ZONE_NAMED_CATEGORY_UI("open floater unminimize");
+            setMinimized(false);
+        }
+        {
+            // setVisible and its notification cascade, then the floater view
+            // reordering itself around the new front floater.
+            LL_PROFILE_ZONE_NAMED_CATEGORY_UI("open floater frontmost");
+            setVisibleAndFrontmost(mAutoFocus && !getIsChrome());
+        }
     }
 
-    mOpenSignal(this, key);
-    onOpen(key);
+    {
+        // Where a floater does its own work -- populating a list, requesting
+        // data, rebuilding a panel -- and the most likely place for an open to
+        // cost real time.
+        LL_PROFILE_ZONE_NAMED_CATEGORY_UI("open floater onOpen");
+        mOpenSignal(this, key);
+        onOpen(key);
+    }
 
     dirtyRect();
 }
 
 void LLFloater::closeFloater(bool app_quitting)
 {
-    LL_INFOS() << "Closing floater " << getName() << LL_ENDL;
+    LL_PROFILE_ZONE_NAMED_CATEGORY_UI("close floater");
+    LL_PROFILE_ZONE_TEXT(getName().c_str(), getName().length());
 
-#if AL_VIEWER_EVENT_RECORDER
-    if(LLViewerEventRecorder::getLoggingStatus())
     {
-        LLViewerEventRecorder::instance().logVisibilityChange( getPathname(), getName(), false,"floater"); // Last param is event subtype or empty string
+        LL_PROFILE_ZONE_NAMED_CATEGORY_UI("close floater log");
+        LL_INFOS() << "Closing floater " << getName() << LL_ENDL;
     }
-#endif
 
     if (app_quitting)
     {
@@ -780,14 +854,15 @@ void LLFloater::closeFloater(bool app_quitting)
 
     // Always unminimize before trying to close.
     // Most of the time the user will never see this state.
-    setMinimized(FALSE);
+    setMinimized(false);
 
     if (canClose())
     {
-        if (getHost())
+        if (LLMultiFloater* host = getHost())
         {
-            ((LLMultiFloater*)getHost())->removeFloater(this);
-            gFloaterView->addChild(this);
+            LLView* into = detached_into(host);
+            host->removeFloater(this);
+            into->addChild(this);
         }
 
         if (getSoundFlags() != SILENT
@@ -812,7 +887,7 @@ void LLFloater::closeFloater(bool app_quitting)
                     LLFloater* dependee = mDependeeHandle.get();
                     if (dependee && !dependee->isDead())
                     {
-                        dependee->setFocus(TRUE);
+                        dependee->setFocus(true);
                     }
                 }
             }
@@ -845,8 +920,13 @@ void LLFloater::closeFloater(bool app_quitting)
         dirtyRect();
 
         // Close callbacks
-        onClose(app_quitting);
-        mCloseSignal(this, LLSD(app_quitting));
+        {
+            // The mirror of onOpen, and the same warning applies: a floater
+            // tearing down or saving state does it here.
+            LL_PROFILE_ZONE_NAMED_CATEGORY_UI("close floater onClose");
+            onClose(app_quitting);
+            mCloseSignal(this, LLSD(app_quitting));
+        }
 
         // Hide or Destroy
         if (mSingleInstance)
@@ -854,11 +934,11 @@ void LLFloater::closeFloater(bool app_quitting)
             // Hide the instance
             if (getHost())
             {
-                getHost()->setVisible(FALSE);
+                getHost()->setVisible(false);
             }
             else
             {
-                setVisible(FALSE);
+                setVisible(false);
                 if (!mReuseInstance)
                 {
                     destroy();
@@ -867,7 +947,7 @@ void LLFloater::closeFloater(bool app_quitting)
         }
         else
         {
-            setVisible(FALSE); // hide before destroying (so onVisibilityChange() gets called)
+            setVisible(false); // hide before destroying (so onVisibilityChange() gets called)
             if (!mReuseInstance)
             {
                 destroy();
@@ -888,12 +968,6 @@ void LLFloater::closeHostedFloater()
     {
         closeFloater();
     }
-}
-
-/*virtual*/
-void LLFloater::reshape(S32 width, S32 height, BOOL called_from_parent)
-{
-    LLPanel::reshape(width, height, called_from_parent);
 }
 
 // virtual
@@ -918,7 +992,7 @@ void LLFloater::releaseFocus()
 {
     LLUI::getInstance()->removePopup(this);
 
-    setFocus(FALSE);
+    setFocus(false);
 
     if( gFocusMgr.childHasMouseCapture( this ) )
     {
@@ -1026,8 +1100,8 @@ bool LLFloater::applyRectControl()
             && !x_control->isDefault()
             && !y_control->isDefault())
         {
-            mPosition.mX = x_control->getValue().asReal();
-            mPosition.mY = y_control->getValue().asReal();
+            mPosition.mX = (LL_COORD_FLOATER::value_t)x_control->getValue().asReal();
+            mPosition.mY = (LL_COORD_FLOATER::value_t)y_control->getValue().asReal();
             mPositioning = LLFloaterEnums::POSITIONING_RELATIVE;
             applyRelativePosition();
 
@@ -1192,23 +1266,23 @@ std::string LLFloater::getShortTitle() const
     }
 }
 
-BOOL LLFloater::canSnapTo(const LLView* other_view)
+bool LLFloater::canSnapTo(const LLView* other_view)
 {
     if (NULL == other_view)
     {
         LL_WARNS() << "other_view is NULL" << LL_ENDL;
-        return FALSE;
+        return false;
     }
 
     if (other_view != getParent())
     {
-        const LLFloater* other_floaterp = dynamic_cast<const LLFloater*>(other_view);
+        const LLFloater* other_floaterp = other_view->as<LLFloater>();
         if (other_floaterp
             && other_floaterp->getSnapTarget() == getHandle()
             && mDependents.find(other_floaterp->getHandle()) != mDependents.end())
         {
             // this is a dependent that is already snapped to us, so don't snap back to it
-            return FALSE;
+            return false;
         }
     }
 
@@ -1224,7 +1298,7 @@ void LLFloater::setSnappedTo(const LLView* snap_view)
     else
     {
         //RN: assume it's a floater as it must be a sibling to our parent floater
-        const LLFloater* floaterp = dynamic_cast<const LLFloater*>(snap_view);
+        const LLFloater* floaterp = snap_view->as<LLFloater>();
         if (floaterp)
         {
             setSnapTarget(floaterp->getHandle());
@@ -1239,12 +1313,18 @@ void LLFloater::handleReshape(const LLRect& new_rect, bool by_user)
 
     if (by_user && !getHost())
     {
-        LLFloaterView * floaterVp = dynamic_cast<LLFloaterView*>(getParent());
+        LLFloaterView * floaterVp = getParentAs<LLFloaterView>();
         if (floaterVp)
         {
             floaterVp->adjustToFitScreen(this, !isMinimized());
         }
     }
+
+    // Where the reshape actually left us, which is not new_rect once
+    // adjustToFitScreen above has had its say. Everything below asks what moved
+    // and by how much, and both ends of that have to be rects this floater
+    // really held: the one it started at and the one it came to rest at.
+    const LLRect settled_rect = getRect();
 
     // if not minimized, adjust all snapped dependents to new shape
     if (!isMinimized())
@@ -1271,24 +1351,64 @@ void LLFloater::handleReshape(const LLRect& new_rect, bool by_user)
             {
                 S32 delta_x = 0;
                 S32 delta_y = 0;
+
+                // take translation of dependee floater into account
+                delta_x += settled_rect.mLeft - old_rect.mLeft;
+                delta_y += settled_rect.mBottom - old_rect.mBottom;
+
                 // check to see if it snapped to right or top, and move if dependee floater is resizing
                 LLRect dependent_rect = floaterp->getRect();
-                if (dependent_rect.mLeft - getRect().mLeft >= old_rect.getWidth() || // dependent on my right?
-                    dependent_rect.mRight == getRect().mLeft + old_rect.getWidth()) // dependent aligned with my right
+                if ((dependent_rect.mLeft >= old_rect.mRight || // dependent on my right?
+                     dependent_rect.mRight == old_rect.mRight) // dependent aligned with my right
+                    && dependent_rect.mBottom <= old_rect.mTop + 1)
                 {
                     // was snapped directly onto right side or aligned with it
-                    delta_x += new_rect.getWidth() - old_rect.getWidth();
+                    delta_x += settled_rect.getWidth() - old_rect.getWidth();
+
+                    // make sure dependent still touches floater and din't go too high,
+                    // it can go over edge, but should't detach completely
+                    if (delta_y > 0
+                        && dependent_rect.mBottom + delta_y > settled_rect.mTop)
+                    {
+                        delta_y = llmax(settled_rect.mTop - dependent_rect.mBottom, 0);
+                    }
                 }
-                if (dependent_rect.mBottom - getRect().mBottom >= old_rect.getHeight() ||
-                    dependent_rect.mTop == getRect().mBottom + old_rect.getHeight())
+                else if (dependent_rect.mRight == old_rect.mLeft)
                 {
-                    // was snapped directly onto top side or aligned with it
-                    delta_y += new_rect.getHeight() - old_rect.getHeight();
+                    // make sure dependent still touches floater and don't go too high
+                    if (delta_y > 0
+                        && dependent_rect.mBottom <= old_rect.mTop
+                        && dependent_rect.mBottom + delta_y > settled_rect.mTop)
+                    {
+                        delta_y = llmax(settled_rect.mTop - dependent_rect.mBottom, 0);
+                    }
                 }
 
-                // take translation of dependee floater into account as well
-                delta_x += new_rect.mLeft - old_rect.mLeft;
-                delta_y += new_rect.mBottom - old_rect.mBottom;
+                if ((dependent_rect.mBottom >= old_rect.mTop ||
+                     dependent_rect.mTop == old_rect.mTop)
+                    && dependent_rect.mLeft <= old_rect.mRight + 1)
+                {
+                    // was snapped directly onto top side or aligned with it
+                    delta_y += settled_rect.getHeight() - old_rect.getHeight();
+
+                    // make sure dependent still touches floater
+                    // and din't go too far to the right
+                    if (delta_x > 0
+                        && dependent_rect.mLeft + delta_x > settled_rect.mRight)
+                    {
+                        delta_x = llmax(settled_rect.mRight - dependent_rect.mLeft, 0);
+                    }
+                }
+                else if (dependent_rect.mTop == old_rect.mBottom)
+                {
+                    // make sure dependent still touches floater and don't go too far to the right
+                    if (delta_x > 0
+                        && dependent_rect.mLeft <= old_rect.mRight
+                        && dependent_rect.mLeft + delta_x > settled_rect.mRight)
+                    {
+                        delta_x = llmax(settled_rect.mRight - dependent_rect.mLeft, 0);
+                    }
+                }
 
                 dependent_rect.translate(delta_x, delta_y);
                 floaterp->setShape(dependent_rect, by_user);
@@ -1298,11 +1418,11 @@ void LLFloater::handleReshape(const LLRect& new_rect, bool by_user)
     else
     {
         // If minimized, and origin has changed, set
-        // mHasBeenDraggedWhileMinimized to TRUE
-        if ((new_rect.mLeft != old_rect.mLeft) ||
-            (new_rect.mBottom != old_rect.mBottom))
+        // mHasBeenDraggedWhileMinimized to true
+        if ((settled_rect.mLeft != old_rect.mLeft) ||
+            (settled_rect.mBottom != old_rect.mBottom))
         {
-            mHasBeenDraggedWhileMinimized = TRUE;
+            mHasBeenDraggedWhileMinimized = true;
         }
     }
 }
@@ -1320,7 +1440,7 @@ void LLFloater::setCollapsed(bool collapsed)
 }
 // [/SL:KB]
 
-void LLFloater::setMinimized(BOOL minimize)
+void LLFloater::setMinimized(bool minimize)
 {
     const LLFloater::Params& default_params = LLFloater::getDefaultParams();
     S32 floater_header_size = default_params.header_height;
@@ -1336,7 +1456,7 @@ void LLFloater::setMinimized(BOOL minimize)
     if (minimize)
     {
         // minimized flag should be turned on before release focus
-        mMinimized = TRUE;
+        mMinimized = true;
         mExpandedRect = getRect();
 
         // If the floater has been dragged while minimized in the
@@ -1362,19 +1482,20 @@ void LLFloater::setMinimized(BOOL minimize)
 
         if (mButtonsEnabled[BUTTON_MINIMIZE])
         {
-            mButtonsEnabled[BUTTON_MINIMIZE] = FALSE;
-            mButtonsEnabled[BUTTON_RESTORE] = TRUE;
+            mButtonsEnabled[BUTTON_MINIMIZE] = false;
+            mButtonsEnabled[BUTTON_RESTORE] = true;
         }
 // [SL:KB] - Patch: UI-FloaterCollapse | Checked: Catznip-3.2
         if (mButtonsEnabled[BUTTON_COLLAPSE])
         {
-            mButtonsEnabled[BUTTON_COLLAPSE] = FALSE;
-            mButtonsEnabled[BUTTON_RESTORE] = TRUE;
+            mButtonsEnabled[BUTTON_COLLAPSE] = false;
+            mButtonsEnabled[BUTTON_RESTORE] = true;
         }
 // [/SL:KB]
 
-        setBorderVisible(TRUE);
+        setBorderVisible(true);
 
+        mDependentsHiddenOnMinimize.clear();
         for(handle_set_iter_t dependent_it = mDependents.begin();
             dependent_it != mDependents.end();
             ++dependent_it)
@@ -1384,11 +1505,15 @@ void LLFloater::setMinimized(BOOL minimize)
             {
                 if (floaterp->isMinimizeable())
                 {
-                    floaterp->setMinimized(TRUE);
+                    floaterp->setMinimized(true);
                 }
-                else if (!floaterp->isMinimized())
+                else if (!floaterp->isMinimized() && floaterp->getVisible())
                 {
-                    floaterp->setVisible(FALSE);
+                    // Remembered, because a restore shows back what this hid
+                    // and nothing else: a dependent the user had already put
+                    // away stays away.
+                    mDependentsHiddenOnMinimize.insert(floaterp->getHandle());
+                    floaterp->setVisible(false);
                 }
             }
         }
@@ -1400,19 +1525,19 @@ void LLFloater::setMinimized(BOOL minimize)
         {
             if (mResizeBar[i] != NULL)
             {
-                mResizeBar[i]->setEnabled(FALSE);
+                mResizeBar[i]->setEnabled(false);
             }
             if (mResizeHandle[i] != NULL)
             {
-                mResizeHandle[i]->setEnabled(FALSE);
+                mResizeHandle[i]->setEnabled(false);
             }
         }
 
         // Reshape *after* setting mMinimized
 // [SL:KB] - Patch: UI-FloaterCollapse | Checked: Catznip-3.2
-        reshape( (!mCollapseOnMinimize) ? minimized_width : mExpandedRect.getWidth(), floater_header_size, TRUE);
+        reshape( (!mCollapseOnMinimize) ? minimized_width : mExpandedRect.getWidth(), floater_header_size, true);
 // [/SL:KB]
-//      reshape( minimized_width, floater_header_size, TRUE);
+//      reshape( minimized_width, floater_header_size, true);
     }
     else
     {
@@ -1447,8 +1572,8 @@ void LLFloater::setMinimized(BOOL minimize)
             mButtonsEnabled[BUTTON_MINIMIZE] = mCanMinimize;
             mButtonsEnabled[BUTTON_COLLAPSE] = mCanCollapse && sShowCollapseButton;
 // [/SL:KB]
-//          mButtonsEnabled[BUTTON_MINIMIZE] = TRUE;
-            mButtonsEnabled[BUTTON_RESTORE] = FALSE;
+//          mButtonsEnabled[BUTTON_MINIMIZE] = true;
+            mButtonsEnabled[BUTTON_RESTORE] = false;
         }
 
         // show dependent floater
@@ -1459,10 +1584,14 @@ void LLFloater::setMinimized(BOOL minimize)
             LLFloater* floaterp = dependent_it->get();
             if (floaterp)
             {
-                floaterp->setMinimized(FALSE);
-                floaterp->setVisible(TRUE);
+                floaterp->setMinimized(false);
+                if (mDependentsHiddenOnMinimize.count(floaterp->getHandle()))
+                {
+                    floaterp->setVisible(true);
+                }
             }
         }
+        mDependentsHiddenOnMinimize.clear();
 
         for (S32 i = 0; i < 4; i++)
         {
@@ -1476,21 +1605,21 @@ void LLFloater::setMinimized(BOOL minimize)
             }
         }
 
-        mMinimized = FALSE;
+        mMinimized = false;
 // [SL:KB] - Patch: UI-FloaterCollapse | Checked: Catznip-3.2
         mCollapseOnMinimize = false;
 // [/SL:KB]
         setFrontmost();
         // Reshape *after* setting mMinimized
-        reshape( mExpandedRect.getWidth(), mExpandedRect.getHeight(), TRUE );
+        reshape( mExpandedRect.getWidth(), mExpandedRect.getHeight(), true );
     }
 
-    make_ui_sound("UISndWindowClose");
+    make_ui_sound(minimize ? "UISndWindowClose" : "UISndWindowOpen");
     updateTitleButtons();
     applyTitle ();
 }
 
-void LLFloater::setFocus( BOOL b )
+void LLFloater::setFocus( bool b )
 {
     if (b && getIsChrome())
     {
@@ -1498,7 +1627,7 @@ void LLFloater::setFocus( BOOL b )
     }
     LLView* last_focus = gFocusMgr.getLastFocusForGroup(this);
     // a descendent already has focus
-    BOOL child_had_focus = hasFocus();
+    bool child_had_focus = hasFocus();
 
     // give focus to first valid descendent
     LLPanel::setFocus(b);
@@ -1506,7 +1635,7 @@ void LLFloater::setFocus( BOOL b )
     if (b)
     {
         // only push focused floaters to front of stack if not in midst of ctrl-tab cycle
-        LLFloaterView * parent = dynamic_cast<LLFloaterView *>(getParent());
+        LLFloaterView * parent = getParentAs<LLFloaterView>();
         if (!getHost() && parent && !parent->getCycleMode())
         {
             if (!isFrontmost())
@@ -1521,7 +1650,7 @@ void LLFloater::setFocus( BOOL b )
             last_focus->isInVisibleChain())
         {
             // *FIX: should handle case where focus doesn't stick
-            last_focus->setFocus(TRUE);
+            last_focus->setFocus(true);
         }
     }
     updateTransparency(b ? TT_ACTIVE : TT_INACTIVE);
@@ -1536,15 +1665,15 @@ void LLFloater::setRect(const LLRect &rect)
 }
 
 // virtual
-void LLFloater::setIsChrome(BOOL is_chrome)
+void LLFloater::setIsChrome(bool is_chrome)
 {
     // chrome floaters don't take focus at all
     if (is_chrome)
     {
         // remove focus if we're changing to chrome
-        setFocus(FALSE);
+        setFocus(false);
         // can't Ctrl-Tab to "chrome" floaters
-        setFocusRoot(FALSE);
+        setFocusRoot(false);
         mButtons[BUTTON_CLOSE]->setToolTip(LLStringExplicit(getButtonTooltip(Params(), BUTTON_CLOSE, is_chrome)));
     }
 
@@ -1552,7 +1681,7 @@ void LLFloater::setIsChrome(BOOL is_chrome)
 }
 
 // Change the draw style to account for the foreground state.
-void LLFloater::setForeground(BOOL front)
+void LLFloater::setForeground(bool front)
 {
     if (front != mForeground)
     {
@@ -1597,13 +1726,13 @@ void LLFloater::setHost(LLMultiFloater* host)
         // add tear off button
         if (mCanTearOff)
         {
-            mButtonsEnabled[BUTTON_TEAR_OFF] = TRUE;
+            mButtonsEnabled[BUTTON_TEAR_OFF] = true;
         }
     }
     else if (!mHostHandle.isDead() && !host)
     {
         mButtonScale = 1.f;
-        //mButtonsEnabled[BUTTON_TEAR_OFF] = FALSE;
+        //mButtonsEnabled[BUTTON_TEAR_OFF] = false;
     }
     if (host)
     {
@@ -1638,7 +1767,7 @@ void LLFloater::moveResizeHandlesToFront()
 }
 
 /*virtual*/
-BOOL LLFloater::isFrontmost()
+bool LLFloater::isFrontmost()
 {
     LLFloaterView* floater_view = getParentByType<LLFloaterView>();
     return getVisible()
@@ -1646,14 +1775,39 @@ BOOL LLFloater::isFrontmost()
                 && floater_view->getFrontmost() == this);
 }
 
-void LLFloater::addDependentFloater(LLFloater* floaterp, BOOL reposition, BOOL resize)
+void LLFloater::addDependentFloater(LLFloater* floaterp, bool reposition, bool resize)
 {
     mDependents.insert(floaterp->getHandle());
     floaterp->mDependeeHandle = getHandle();
 
+    // The view this floater lives in, which is the one the dependent is being
+    // placed beside. Only a floater with no view of its own falls back to the
+    // global one.
+    LLFloaterView* floater_view = getParentByType<LLFloaterView>();
+    if (!floater_view)
+    {
+        floater_view = gFloaterView;
+    }
+    if (!floater_view)
+    {
+        return;
+    }
+
+    // And the view the dependent lives in too. A floater is made in the global
+    // one, but a window can live in a view of its own -- the snapshot floater's
+    // is drawn over every other, and takes every click while it freezes the
+    // frame -- and would cover, or keep the mouse from, what it opened. Only a
+    // floater that stands on its own is moved; one hosted in a tab stays put.
+    LLView* dependent_parent = floaterp->getParent();
+    if (dependent_parent != floater_view && ALViewType::as<LLFloaterView>(dependent_parent))
+    {
+        dependent_parent->removeChild(floaterp);
+        floater_view->addChild(floaterp);
+    }
+
     if (reposition)
     {
-        LLRect rect = gFloaterView->findNeighboringPosition(this, floaterp);
+        LLRect rect = floater_view->findNeighboringPosition(this, floaterp);
         if (resize)
         {
             const LLRect& base = getRect();
@@ -1661,20 +1815,20 @@ void LLFloater::addDependentFloater(LLFloater* floaterp, BOOL reposition, BOOL r
                 rect.mBottom = base.mBottom;
             else if (rect.mLeft == base.mLeft)
                 rect.mRight = base.mRight;
-            floaterp->reshape(rect.getWidth(), rect.getHeight(), FALSE);
+            floaterp->reshape(rect.getWidth(), rect.getHeight(), false);
         }
         floaterp->setRect(rect);
         floaterp->setSnapTarget(getHandle());
     }
-    gFloaterView->adjustToFitScreen(floaterp, FALSE, TRUE);
+    floater_view->adjustToFitScreen(floaterp, false, true);
     if (floaterp->isFrontmost())
     {
         // make sure to bring self and sibling floaters to front
-        gFloaterView->bringToFront(floaterp, floaterp->getAutoFocus() && !getIsChrome());
+        floater_view->bringToFront(floaterp, floaterp->getAutoFocus() && !getIsChrome());
     }
 }
 
-void LLFloater::addDependentFloater(LLHandle<LLFloater> dependent, BOOL reposition, BOOL resize)
+void LLFloater::addDependentFloater(LLHandle<LLFloater> dependent, bool reposition, bool resize)
 {
     LLFloater* dependent_floaterp = dependent.get();
     if(dependent_floaterp)
@@ -1727,7 +1881,7 @@ void LLFloater::fitWithDependentsOnScreen(const LLRect& left, const LLRect& bott
     mTranslateWithDependents = false;
 }
 
-BOOL LLFloater::offerClickToButton(S32 x, S32 y, MASK mask, EFloaterButton index)
+bool LLFloater::offerClickToButton(S32 x, S32 y, MASK mask, EFloaterButton index)
 {
     if( mButtonsEnabled[index] )
     {
@@ -1740,35 +1894,33 @@ BOOL LLFloater::offerClickToButton(S32 x, S32 y, MASK mask, EFloaterButton index
             my_butt->handleMouseDown(local_x, local_y, mask))
         {
             // the button handled it
-            return TRUE;
+            return true;
         }
     }
-    return FALSE;
+    return false;
 }
 
-BOOL LLFloater::handleScrollWheel(S32 x, S32 y, S32 clicks)
+bool LLFloater::handleScrollWheel(S32 x, S32 y, LLScrollDelta delta)
 {
-    LLPanel::handleScrollWheel(x,y,clicks);
-    return TRUE;//always
+    LLPanel::handleScrollWheel(x,y,delta);
+    return true;//always
+}
+
+bool LLFloater::handleScrollHWheel(S32 x, S32 y, LLScrollDelta delta)
+{
+    LLPanel::handleScrollHWheel(x, y, delta);
+    return true; // always
 }
 
 // virtual
-BOOL LLFloater::handleMouseUp(S32 x, S32 y, MASK mask)
+bool LLFloater::handleMouseUp(S32 x, S32 y, MASK mask)
 {
     LL_DEBUGS() << "LLFloater::handleMouseUp calling LLPanel (really LLView)'s handleMouseUp (first initialized xui to: " << getPathname() << " )" << LL_ENDL;
-    BOOL handled = LLPanel::handleMouseUp(x,y,mask); // Not implemented in LLPanel so this actually calls LLView
-
-#if AL_VIEWER_EVENT_RECORDER
-    if (handled && LLViewerEventRecorder::getLoggingStatus()) {
-        LLViewerEventRecorder::instance().updateMouseEventInfo(x,y,-55,-55,getPathname());
-    }
-#endif
-
-    return handled;
+    return LLPanel::handleMouseUp(x, y, mask); // Not implemented in LLPanel so this actually calls LLView
 }
 
 // virtual
-BOOL LLFloater::handleMouseDown(S32 x, S32 y, MASK mask)
+bool LLFloater::handleMouseDown(S32 x, S32 y, MASK mask)
 {
     if( mMinimized )
     {
@@ -1776,38 +1928,31 @@ BOOL LLFloater::handleMouseDown(S32 x, S32 y, MASK mask)
         // Note: this block and the offerClickToButton helper method can be removed
         // because the parent container will handle it for us but we'll keep it here
         // for safety until after reworking the panel code to manage hidden children.
-        if(offerClickToButton(x, y, mask, BUTTON_CLOSE)) return TRUE;
-        if(offerClickToButton(x, y, mask, BUTTON_RESTORE)) return TRUE;
-        if(offerClickToButton(x, y, mask, BUTTON_TEAR_OFF)) return TRUE;
-        if(offerClickToButton(x, y, mask, BUTTON_DOCK)) return TRUE;
+        if(offerClickToButton(x, y, mask, BUTTON_CLOSE)) return true;
+        if(offerClickToButton(x, y, mask, BUTTON_RESTORE)) return true;
+        if(offerClickToButton(x, y, mask, BUTTON_TEAR_OFF)) return true;
+        if(offerClickToButton(x, y, mask, BUTTON_DOCK)) return true;
 
-        setFrontmost(TRUE, FALSE);
+        setFrontmost(true, false);
         // Otherwise pass to drag handle for movement
         return mDragHandle->handleMouseDown(x, y, mask);
     }
     else
     {
         bringToFront( x, y );
-        BOOL handled = LLPanel::handleMouseDown( x, y, mask );
-
-#if AL_VIEWER_EVENT_RECORDER
-        if (handled && LLViewerEventRecorder::getLoggingStatus()) {
-            LLViewerEventRecorder::instance().updateMouseEventInfo(x,y,-55,-55,getPathname());
-        }
-#endif
-        return handled;
+        return LLPanel::handleMouseDown(x, y, mask);
     }
 }
 
 // virtual
-BOOL LLFloater::handleRightMouseDown(S32 x, S32 y, MASK mask)
+bool LLFloater::handleRightMouseDown(S32 x, S32 y, MASK mask)
 {
-    BOOL was_minimized = mMinimized;
+    bool was_minimized = mMinimized;
     bringToFront( x, y );
     return was_minimized || LLPanel::handleRightMouseDown( x, y, mask );
 }
 
-BOOL LLFloater::handleMiddleMouseDown(S32 x, S32 y, MASK mask)
+bool LLFloater::handleMiddleMouseDown(S32 x, S32 y, MASK mask)
 {
     bringToFront( x, y );
     return LLPanel::handleMiddleMouseDown( x, y, mask );
@@ -1815,26 +1960,26 @@ BOOL LLFloater::handleMiddleMouseDown(S32 x, S32 y, MASK mask)
 
 
 // virtual
-BOOL LLFloater::handleDoubleClick(S32 x, S32 y, MASK mask)
+bool LLFloater::handleDoubleClick(S32 x, S32 y, MASK mask)
 {
 // [SL:KB] - Patch: UI-FloaterCollapse | Checked: Catznip-3.4
     // If currently minimized double-click always restores; otherwise, check for double-click in the header area
     if (mMinimized)
     {
-        setMinimized(FALSE);
-        return TRUE;
+        setMinimized(false);
+        return true;
     }
     else if ( (mHeaderHeight > 0) && (mDragHandle) && (mButtons[BUTTON_COLLAPSE]) && (mButtons[BUTTON_COLLAPSE]->getVisible()) && (mButtons[BUTTON_COLLAPSE]->getEnabled()) &&
               ( ((!mDragOnLeft) && (mDragHandle->getRect().mTop >= y) && (mDragHandle->getRect().mTop - mHeaderHeight <= y)) ||
                 ((mDragOnLeft) && (mDragHandle->getRect().pointInRect(x,y)))) )
     {
         setCollapsed(true);
-        return TRUE;
+        return true;
     }
     return LLPanel::handleDoubleClick(x, y, mask);
 // [/SL:KB]
-//  BOOL was_minimized = mMinimized;
-//  setMinimized(FALSE);
+//  bool was_minimized = mMinimized;
+//  setMinimized(false);
 //  return was_minimized || LLPanel::handleDoubleClick(x, y, mask);
 }
 
@@ -1850,7 +1995,7 @@ void LLFloater::bringToFront( S32 x, S32 y )
         }
         else
         {
-            LLFloaterView* parent = dynamic_cast<LLFloaterView*>( getParent() );
+            LLFloaterView* parent = getParentAs<LLFloaterView>();
             if (parent)
             {
                 parent->bringToFront(this, !getIsChrome());
@@ -1869,22 +2014,28 @@ void LLFloater::goneFromFront()
 }
 
 // virtual
-void LLFloater::setVisibleAndFrontmost(BOOL take_focus,const LLSD& key)
+void LLFloater::setVisibleAndFrontmost(bool take_focus,const LLSD& key)
 {
     LLMultiFloater* hostp = getHost();
     if (hostp)
     {
-        hostp->setVisible(TRUE);
+        hostp->setVisible(true);
         hostp->setFrontmost(take_focus);
     }
     else
     {
-        setVisible(TRUE);
-        setFrontmost(take_focus);
+        {
+            LL_PROFILE_ZONE_NAMED_CATEGORY_UI("floater set visible");
+            setVisible(true);
+        }
+        {
+            LL_PROFILE_ZONE_NAMED_CATEGORY_UI("floater set frontmost");
+            setFrontmost(take_focus);
+        }
     }
 }
 
-void LLFloater::setFrontmost(BOOL take_focus, BOOL restore)
+void LLFloater::setFrontmost(bool take_focus, bool restore)
 {
     LLMultiFloater* hostp = getHost();
     if (hostp)
@@ -1897,7 +2048,7 @@ void LLFloater::setFrontmost(BOOL take_focus, BOOL restore)
     {
         // there are more than one floater view
         // so we need to query our parent directly
-        LLFloaterView * parent = dynamic_cast<LLFloaterView*>( getParent() );
+        LLFloaterView * parent = getParentAs<LLFloaterView>();
         if (parent)
         {
             parent->bringToFront(this, take_focus, restore);
@@ -1919,7 +2070,7 @@ void LLFloater::setCanDock(bool b)
         }
         else
         {
-            mButtonsEnabled[BUTTON_DOCK] = FALSE;
+            mButtonsEnabled[BUTTON_DOCK] = false;
         }
     }
     updateTitleButtons();
@@ -1934,7 +2085,7 @@ void LLFloater::setDocked(bool docked, bool pop_on_undock)
 
         if (mDocked)
         {
-            setMinimized(FALSE);
+            setMinimized(false);
             mPositioning = LLFloaterEnums::POSITIONING_RELATIVE;
         }
 
@@ -1971,9 +2122,9 @@ void LLFloater::onClickTearOff(LLFloater* self)
     if (host_floater) //Tear off
     {
         LLRect new_rect;
+        LLView* into = detached_into(host_floater);
         host_floater->removeFloater(self);
-        // reparent to floater view
-        gFloaterView->addChild(self);
+        into->addChild(self);
 
         self->openFloater(self->getKey());
         if (self->mSaveRect && !self->mRectControl.empty())
@@ -1985,9 +2136,9 @@ void LLFloater::onClickTearOff(LLFloater* self)
             new_rect.setLeftTopAndSize(host_floater->getRect().mLeft + 5, host_floater->getRect().mTop - floater_header_size - 5, self->getRect().getWidth(), self->getRect().getHeight());
             self->setRect(new_rect);
         }
-        gFloaterView->adjustToFitScreen(self, FALSE);
+        gFloaterView->adjustToFitScreen(self, false);
         // give focus to new window to keep continuity for the user
-        self->setFocus(TRUE);
+        self->setFocus(true);
         self->setTornOff(true);
     }
     else  //Attach to parent.
@@ -2001,7 +2152,7 @@ void LLFloater::onClickTearOff(LLFloater* self)
                 self->mPosition = LLCoordGL(screen_rect.getCenterX(), screen_rect.getCenterY()).convert();
                 self->storeRectControl();
             }
-            self->setMinimized(FALSE); // to reenable minimize button if it was minimized
+            self->setMinimized(false); // to reenable minimize button if it was minimized
             new_host->showFloater(self);
             // make sure host is visible
             new_host->openFloater(new_host->getKey());
@@ -2063,11 +2214,7 @@ void LLFloater::handleShowCollapseButtonChanged(const LLSD& sdValue)
 void LLFloater::closeFrontmostFloater()
 {
     LLFloater* floater_to_close = gFloaterView->getFrontmostClosableFloater();
-    if (LLMultiFloater* multi_floater = dynamic_cast<LLMultiFloater*>(floater_to_close))
-    {
-        multi_floater->closeDockedFloater();
-    }
-    else if(floater_to_close)
+    if(floater_to_close)
     {
         floater_to_close->closeFloater();
     }
@@ -2091,6 +2238,14 @@ void LLFloater::onClickClose( LLFloater* self )
     self->onClickCloseBtn();
 }
 
+// static
+void LLFloater::onClickClose(LLFloater* self, bool app_quitting)
+{
+    if (!self)
+        return;
+    self->onClickCloseBtn(app_quitting);
+}
+
 void LLFloater::onClickCloseBtn(bool app_quitting)
 {
     closeFloater(false);
@@ -2100,9 +2255,14 @@ void LLFloater::onClickCloseBtn(bool app_quitting)
 // virtual
 void LLFloater::draw()
 {
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
+    LL_PROFILE_ZONE_TEXT(getTitle().c_str(), getTitle().length());
+
     // draw background
     if( isBackgroundVisible() )
     {
+        const F32 alpha = getCurrentTransparency();
+
         drawShadow(this);
 
         S32 left = LLPANEL_BORDER_WIDTH;
@@ -2127,7 +2287,6 @@ void LLFloater::draw()
             overlay_color = getTransparentImageOverlay();
         }
 
-        const F32 alpha = getCurrentTransparency();
         if (image)
         {
             // We're using images for this floater's backgrounds
@@ -2148,35 +2307,20 @@ void LLFloater::draw()
                 const LLFontGL* font = LLFontGL::getFontSansSerif();
                 LLRect r = getRect();
                 gl_rect_2d_offset_local(0, r.getHeight(), r.getWidth(), r.getHeight() - font->getLineHeight() - 1,
-                    titlebar_focus_color % alpha, 0, TRUE);
+                    titlebar_focus_color % alpha, 0, true);
             }
         }
     }
 
     LLPanel::updateDefaultBtn();
 
-    if( getDefaultButton() )
-    {
-        if (hasFocus() && getDefaultButton()->getEnabled())
-        {
-            LLButton* focus_ctrl = dynamic_cast<LLButton*>(gFocusMgr.getKeyboardFocus());
-            // is this button a direct descendent and not a nested widget (e.g. checkbox)?
-            BOOL focus_is_child_button = focus_ctrl != NULL && focus_ctrl->getParent() == this;
-            // only enable default button when current focus is not a button
-            getDefaultButton()->setBorderEnabled(!focus_is_child_button);
-        }
-        else
-        {
-            getDefaultButton()->setBorderEnabled(FALSE);
-        }
-    }
     if (isMinimized())
     {
         for (S32 i = 0; i < BUTTON_COUNT; i++)
         {
             drawChild(mButtons[i]);
         }
-        drawChild(mDragHandle, 0, 0, TRUE);
+        drawChild(mDragHandle, 0, 0, true);
     }
     else
     {
@@ -2191,7 +2335,7 @@ void LLFloater::draw()
         LLFloater* old_host = mLastHostHandle.get();
         if (!old_host)
         {
-            setCanTearOff(FALSE);
+            setCanTearOff(false);
         }
     }
 }
@@ -2219,34 +2363,49 @@ void    LLFloater::drawShadow(LLPanel* panel)
 
 void LLFloater::updateTransparency(LLView* view, ETypeTransparency transparency_type)
 {
-    if (view)
-    {
-        if (view->isCtrl())
-        {
-            static_cast<LLUICtrl*>(view)->setTransparencyType(transparency_type);
-        }
+    if (!view) return;
 
-        for (LLView* pChild : *view->getChildList())
-        {
-            if ((pChild->getChildCount()) || (pChild->isCtrl()))
-                updateTransparency(pChild, transparency_type);
-        }
-    }
+    // The walk itself belongs to LLView: it has to stop at hidden views and
+    // resume when they are shown, and setVisible is the only place that knows.
+    view->applyTransparencyType((U8)transparency_type);
 }
 
 void LLFloater::updateTransparency(ETypeTransparency transparency_type)
 {
+    // Reached several times on a single open: setFocus ends with it,
+    // setFrontmost ends with it, and the two reach each other -- setFocus
+    // brings itself to front, which focuses, which sets transparency again.
+    // Each pass walks the floater to hand every control a value.
+    //
+    // Asked for the value already pushed, that walk assigns each control what
+    // it is already holding -- with one exception, which is why the tree's own
+    // count is compared beside the value. A control built since the last pass
+    // is holding the transparency it was constructed with, and skipping on the
+    // value alone would leave it holding that until the floater next changed
+    // between active and inactive. A list rebuilt while its floater sits
+    // unfocused is that case, and it draws opaque in a faded floater.
+    if (mAppliedTransparency == transparency_type
+        && mAppliedTreeGeneration == LLView::sTreeGeneration)
+    {
+        return;
+    }
+    mAppliedTransparency = transparency_type;
+    mAppliedTreeGeneration = LLView::sTreeGeneration;
+
+    LL_PROFILE_ZONE_NAMED_CATEGORY_UI("floater update transparency");
+    LLView::sTransparencyViewsWalked = 0;
     updateTransparency(this, transparency_type);
+    LL_PROFILE_ZONE_NUM(LLView::sTransparencyViewsWalked);
 }
 
-void    LLFloater::setCanMinimize(BOOL can_minimize)
+void    LLFloater::setCanMinimize(bool can_minimize)
 {
     // if removing minimize/restore button programmatically,
     // go ahead and unminimize floater
     mCanMinimize = can_minimize;
     if (!can_minimize)
     {
-        setMinimized(FALSE);
+        setMinimized(false);
     }
 
     mButtonsEnabled[BUTTON_MINIMIZE] = can_minimize && !isMinimized();
@@ -2268,7 +2427,7 @@ void LLFloater::setCanCollapse(bool can_collapse)
 }
 // [/SL:KB]
 
-void    LLFloater::setCanClose(BOOL can_close)
+void    LLFloater::setCanClose(bool can_close)
 {
     mCanClose = can_close;
     mButtonsEnabled[BUTTON_CLOSE] = can_close;
@@ -2276,7 +2435,7 @@ void    LLFloater::setCanClose(BOOL can_close)
     updateTitleButtons();
 }
 
-void    LLFloater::setCanTearOff(BOOL can_tear_off)
+void    LLFloater::setCanTearOff(bool can_tear_off)
 {
     mCanTearOff = can_tear_off;
     mButtonsEnabled[BUTTON_TEAR_OFF] = mCanTearOff && !mHostHandle.isDead();
@@ -2285,27 +2444,27 @@ void    LLFloater::setCanTearOff(BOOL can_tear_off)
 }
 
 
-void LLFloater::setCanResize(BOOL can_resize)
+void LLFloater::setCanResize(bool can_resize)
 {
     mResizable = can_resize;
     enableResizeCtrls(can_resize, mResizableWidth, mResizableHeight);
 }
 
-void LLFloater::setCanDrag(BOOL can_drag)
+void LLFloater::setCanDrag(bool can_drag)
 {
     // if we delete drag handle, we no longer have access to the floater's title
     // so just enable/disable it
     if (!can_drag && mDragHandle->getEnabled())
     {
-        mDragHandle->setEnabled(FALSE);
+        mDragHandle->setEnabled(false);
     }
     else if (can_drag && !mDragHandle->getEnabled())
     {
-        mDragHandle->setEnabled(TRUE);
+        mDragHandle->setEnabled(true);
     }
 }
 
-bool LLFloater::getCanDrag()
+bool LLFloater::getCanDrag() const
 {
     return mDragHandle->getEnabled();
 }
@@ -2351,21 +2510,19 @@ void LLFloater::updateTitleButtons()
             LLRect btn_rect;
             if (mDragOnLeft)
             {
-                const S32 size = ll_round((F32)floater_close_box_size * mButtonScale);
                 btn_rect.setLeftTopAndSize(
                     LLPANEL_BORDER_WIDTH,
                     getRect().getHeight() - close_box_from_top - (floater_close_box_size + 1) * button_count,
-                    size,
-                    size);
+                    ll_round((F32)floater_close_box_size * mButtonScale),
+                    ll_round((F32)floater_close_box_size * mButtonScale));
             }
             else
             {
-                const S32 size = ll_round((F32)floater_close_box_size * mButtonScale);
                 btn_rect.setLeftTopAndSize(
                     getRect().getWidth() - LLPANEL_BORDER_WIDTH - (floater_close_box_size + 1) * button_count,
                     getRect().getHeight() - close_box_from_top,
-                    size,
-                    size);
+                    ll_round((F32)floater_close_box_size * mButtonScale),
+                    ll_round((F32)floater_close_box_size * mButtonScale));
             }
 
             // first time here, init 'buttons_rect'
@@ -2381,13 +2538,13 @@ void LLFloater::updateTitleButtons()
                     buttons_rect.mLeft = btn_rect.mLeft;
             }
             mButtons[i]->setRect(btn_rect);
-            mButtons[i]->setVisible(TRUE);
+            mButtons[i]->setVisible(true);
             // the restore button should have a tab stop so that it takes action when you Ctrl-Tab to a minimized floater
             mButtons[i]->setTabStop(i == BUTTON_RESTORE);
         }
         else
         {
-            mButtons[i]->setVisible(FALSE);
+            mButtons[i]->setVisible(false);
         }
     }
     if (mDragHandle)
@@ -2415,8 +2572,8 @@ void LLFloater::drawConeToOwner(F32 &context_cone_opacity,
         owner_view->localRectToOtherView(owner_view->getLocalRect(), &owner_rect, this);
         LLRect local_rect = getLocalRect();
 
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-        LLGLEnable(GL_CULL_FACE);
+        gGL.getTextureSlot(0)->unbind();
+        LLGLEnable cull_face(GL_CULL_FACE);
         gGL.begin(LLRender::TRIANGLE_STRIP);
         {
             gGL.color4f(0.f, 0.f, 0.f, contex_cone_in_alpha * context_cone_opacity);
@@ -2445,11 +2602,11 @@ void LLFloater::drawConeToOwner(F32 &context_cone_opacity,
 
     if (gFocusMgr.childHasMouseCapture(getDragHandle()))
     {
-        context_cone_opacity = ll_lerp(context_cone_opacity, max_cone_opacity, LLSmoothInterpolation::getInterpolant(fade_time));
+        context_cone_opacity = lerp(context_cone_opacity, max_cone_opacity, LLSmoothInterpolation::getInterpolant(fade_time));
     }
     else
     {
-        context_cone_opacity = ll_lerp(context_cone_opacity, 0.f, LLSmoothInterpolation::getInterpolant(fade_time));
+        context_cone_opacity = lerp(context_cone_opacity, 0.f, LLSmoothInterpolation::getInterpolant(fade_time));
     }
 }
 
@@ -2469,21 +2626,19 @@ void LLFloater::buildButtons(const Params& floater_params)
         LLRect btn_rect;
         if (mDragOnLeft)
         {
-            const S32 size = ll_round((F32)floater_close_box_size * mButtonScale);
             btn_rect.setLeftTopAndSize(
                 LLPANEL_BORDER_WIDTH,
                 getRect().getHeight() - close_box_from_top - (floater_close_box_size + 1) * (i + 1),
-                size,
-                size);
+                ll_round(floater_close_box_size * mButtonScale),
+                ll_round(floater_close_box_size * mButtonScale));
         }
         else
         {
-            const S32 size = ll_round((F32)floater_close_box_size * mButtonScale);
             btn_rect.setLeftTopAndSize(
                 getRect().getWidth() - LLPANEL_BORDER_WIDTH - (floater_close_box_size + 1) * (i + 1),
                 getRect().getHeight() - close_box_from_top,
-                size,
-                size);
+                ll_round(floater_close_box_size * mButtonScale),
+                ll_round(floater_close_box_size * mButtonScale));
         }
 
         LLButton::Params p;
@@ -2583,26 +2738,32 @@ static LLDefaultChildRegistry::Register<LLFloaterView> r("floater_view");
 
 LLFloaterView::LLFloaterView (const Params& p)
 :   LLUICtrl (p),
-    mFocusCycleMode(FALSE),
-    mMinimizePositionVOffset(0),
-    mSnapOffsetBottom(0),
-    mSnapOffsetRight(0)
+    mFocusCycleMode(false),
+    mMinimizePositionVOffset(0)
 {
     mSnapView = getHandle();
 }
 
+bool LLFloaterView::addChild(LLView* child, S32 tab_group)
+{
+    if (child && !child->as<LLFloater>())
+    {
+        LL_WARNS() << "\"" << child->getName() << "\" is not a floater and cannot be a child of " << getName() << LL_ENDL;
+        return false;
+    }
+    return LLUICtrl::addChild(child, tab_group);
+}
+
 // By default, adjust vertical.
-void LLFloaterView::reshape(S32 width, S32 height, BOOL called_from_parent)
+void LLFloaterView::reshape(S32 width, S32 height, bool called_from_parent)
 {
     LLView::reshape(width, height, called_from_parent);
 
     mLastSnapRect = getSnapRect();
 
-    for (LLView* viewp  : *getChildList())
+    for ( child_list_const_iter_t child_it = getChildList()->begin(); child_it != getChildList()->end(); ++child_it)
     {
-        if (!viewp->isFloater())
-            continue;
-
+        LLView* viewp = *child_it;
         LLFloater* floaterp = static_cast<LLFloater*>(viewp);
         if (floaterp->isDependent())
         {
@@ -2661,11 +2822,7 @@ void LLFloaterView::restoreAll()
     child_list_t child_list = *(getChildList());
     for (LLView* child : child_list)
     {
-        LLFloater* floaterp = dynamic_cast<LLFloater*>(child);
-        if (floaterp)
-        {
-            floaterp->setMinimized(FALSE);
-        }
+        static_cast<LLFloater*>(child)->setMinimized(false);
     }
 
     // *FIX: make sure dependents are restored
@@ -2739,8 +2896,13 @@ LLRect LLFloaterView::findNeighboringPosition( LLFloater* reference_floater, LLF
 }
 
 
-void LLFloaterView::bringToFront(LLFloater* child, BOOL give_focus, BOOL restore)
+void LLFloaterView::bringToFront(LLFloater* child, bool give_focus, bool restore)
 {
+    // Walks every floater, dynamic_cast-ing as it goes, and can reorder the
+    // child list -- which for a view means the draw and hit-test order of
+    // everything on screen.
+    LL_PROFILE_ZONE_NAMED_CATEGORY_UI("floater bring to front");
+
     if (!child)
         return;
 
@@ -2749,7 +2911,7 @@ void LLFloaterView::bringToFront(LLFloater* child, BOOL give_focus, BOOL restore
     {
         if (give_focus && child->canFocusStealFrontmost() && !gFocusMgr.childHasKeyboardFocus(child))
         {
-            child->setFocus(TRUE);
+            child->setFocus(true);
         }
         return;
     }
@@ -2770,15 +2932,12 @@ void LLFloaterView::bringToFront(LLFloater* child, BOOL give_focus, BOOL restore
     }
     std::vector<LLFloater*> floaters_to_move;
     // Look at all floaters...tab
-    for (LLView* childp : *getChildList())
+    for (child_list_const_iter_t child_it = beginChild(); child_it != endChild(); ++child_it)
     {
-        if (!childp->isFloater())
-            continue;
-
-        LLFloater* floater = static_cast<LLFloater*>(childp);
+        LLFloater* floater = static_cast<LLFloater*>(*child_it);
 
         // ...but if I'm a dependent floater...
-        if (floater && child->isDependent())
+        if (child->isDependent())
         {
             // ...look for floaters that have me as a dependent...
             LLFloater::handle_set_iter_t found_dependent = floater->mDependents.find(child->getHandle());
@@ -2801,22 +2960,25 @@ void LLFloaterView::bringToFront(LLFloater* child, BOOL give_focus, BOOL restore
         }
     }
 
-    for (LLFloater* floaterp : floaters_to_move)
+    std::vector<LLFloater*>::iterator floater_it;
+    for(floater_it = floaters_to_move.begin(); floater_it != floaters_to_move.end(); ++floater_it)
     {
+        LLFloater* floaterp = *floater_it;
         sendChildToFront(floaterp);
 
         // always unminimize dependee, but allow dependents to stay minimized
         if (!floaterp->isDependent())
         {
-            floaterp->setMinimized(FALSE);
+            floaterp->setMinimized(false);
         }
     }
     floaters_to_move.clear();
 
     // ...then bringing my own dependents to the front...
-    for (const auto& dep_handle : child->mDependents)
+    for (LLFloater::handle_set_iter_t dependent_it = child->mDependents.begin();
+        dependent_it != child->mDependents.end(); ++dependent_it)
     {
-        LLFloater* dependent = dep_handle.get();
+        LLFloater* dependent = dependent_it->get();
         if (dependent)
         {
             sendChildToFront(dependent);
@@ -2832,12 +2994,12 @@ void LLFloaterView::bringToFront(LLFloater* child, BOOL give_focus, BOOL restore
 
     if(restore)
     {
-        child->setMinimized(FALSE);
+        child->setMinimized(false);
     }
 
     if (give_focus && !gFocusMgr.childHasKeyboardFocus(child))
     {
-        child->setFocus(TRUE);
+        child->setFocus(true);
         // floater did not take focus, so relinquish focus to world
         if (!child->hasFocus())
         {
@@ -2858,26 +3020,30 @@ void LLFloaterView::highlightFocusedFloater()
             continue;
         }
 
-        BOOL floater_or_dependent_has_focus = gFocusMgr.childHasKeyboardFocus(floater);
-        for(const auto& dep_handle : floater->mDependents)
+        bool floater_or_dependent_has_focus = gFocusMgr.childHasKeyboardFocus(floater);
+        for(LLFloater::handle_set_iter_t dependent_it = floater->mDependents.begin();
+            dependent_it != floater->mDependents.end();
+            ++dependent_it)
         {
-            LLFloater* dependent_floaterp = dep_handle.get();
+            LLFloater* dependent_floaterp = dependent_it->get();
             if (dependent_floaterp && gFocusMgr.childHasKeyboardFocus(dependent_floaterp))
             {
-                floater_or_dependent_has_focus = TRUE;
+                floater_or_dependent_has_focus = true;
             }
         }
 
         // now set this floater and all its dependents
         floater->setForeground(floater_or_dependent_has_focus);
 
-        for (const auto& dep_handle : floater->mDependents)
+        for(LLFloater::handle_set_iter_t dependent_it = floater->mDependents.begin();
+            dependent_it != floater->mDependents.end(); )
         {
-            LLFloater* dependent_floaterp = dep_handle.get();
+            LLFloater* dependent_floaterp = dependent_it->get();
             if (dependent_floaterp)
             {
                 dependent_floaterp->setForeground(floater_or_dependent_has_focus);
             }
+            ++dependent_it;
         }
 
         floater->cleanupHandles();
@@ -2908,7 +3074,7 @@ void LLFloaterView::unhighlightFocusedFloater()
     {
         LLFloater *floater = (LLFloater *)(*child_it);
 
-        floater->setForeground(FALSE);
+        floater->setForeground(false);
     }
 }
 
@@ -2917,7 +3083,7 @@ void LLFloaterView::focusFrontFloater()
     LLFloater* floaterp = getFrontmost();
     if (floaterp)
     {
-        floaterp->setFocus(TRUE);
+        floaterp->setFocus(true);
     }
 }
 
@@ -2928,23 +3094,35 @@ void LLFloaterView::getMinimizePosition(S32 *left, S32 *bottom)
     static LLUICachedControl<S32> minimized_width ("UIMinimizedWidth", 0);
     LLRect snap_rect_local = getLocalSnapRect();
     snap_rect_local.mTop += mMinimizePositionVOffset;
+
+    // A step of nothing would walk the grid forever, and neither of these is a
+    // size this view chose.
+    if (minimized_width <= 0 || floater_header_size <= 0)
+    {
+        *left = snap_rect_local.mLeft;
+        *bottom = snap_rect_local.mBottom;
+        return;
+    }
+
+    // Both bounds are edges of the snap rect, which is inset by whatever
+    // toolbars are showing; a width compared against a column that starts at
+    // that inset loses the inset twice.
     for(S32 col = snap_rect_local.mLeft;
-        col < snap_rect_local.getWidth() - minimized_width;
+        col < snap_rect_local.mRight - minimized_width;
         col += minimized_width)
     {
         for(S32 row = snap_rect_local.mTop - floater_header_size;
-        row > floater_header_size;
+        row > snap_rect_local.mBottom;
         row -= floater_header_size ) //loop rows
         {
 
-            bool foundGap = TRUE;
-            for(LLView* viewp : *getChildList()) //loop floaters
+            bool foundGap = true;
+            for(child_list_const_iter_t child_it = getChildList()->begin();
+                child_it != getChildList()->end();
+                ++child_it) //loop floaters
             {
-                if (!viewp->isFloater())
-                    continue;
-
                 // Examine minimized children.
-                LLFloater* floater = static_cast<LLFloater*>(viewp);
+                LLFloater* floater = static_cast<LLFloater*>(*child_it);
                 if(floater->isMinimized())
                 {
                     LLRect r = floater->getRect();
@@ -2955,7 +3133,7 @@ void LLFloaterView::getMinimizePosition(S32 *left, S32 *bottom)
                     {
                         // needs the check for off grid. can't drag,
                         // but window resize makes them off
-                        foundGap = FALSE;
+                        foundGap = false;
                         break;
                     }
                 }
@@ -2990,9 +3168,6 @@ void LLFloaterView::closeAllChildren(bool app_quitting)
     for (child_list_const_iter_t it = child_list.begin(); it != child_list.end(); ++it)
     {
         LLView* viewp = *it;
-        if (!viewp->isFloater())
-            continue;
-
         child_list_const_iter_t exists = std::find(getChildList()->begin(), getChildList()->end(), viewp);
         if (exists == getChildList()->end())
         {
@@ -3032,13 +3207,10 @@ void LLFloaterView::hideAllFloaters()
 {
     child_list_t child_list = *(getChildList());
 
-    for (LLView* viewp : child_list)
+    for (child_list_iter_t it = child_list.begin(); it != child_list.end(); ++it)
     {
-        if (!viewp->isFloater())
-            continue;
-
-        LLFloater* floaterp = static_cast<LLFloater*>(viewp);
-        if (floaterp && floaterp->getVisible())
+        LLFloater* floaterp = static_cast<LLFloater*>(*it);
+        if (floaterp->getVisible())
         {
             floaterp->setVisible(false);
             boost::signals2::connection connection = floaterp->mCloseSignal.connect(boost::bind(&LLFloaterView::hiddenFloaterClosed, this, floaterp));
@@ -3049,28 +3221,28 @@ void LLFloaterView::hideAllFloaters()
 
 void LLFloaterView::showHiddenFloaters()
 {
-    for (auto& hidden_floater : mHiddenFloaters)
+    for (hidden_floaters_t::iterator it = mHiddenFloaters.begin(), end_it = mHiddenFloaters.end();
+        it != end_it;
+        ++it)
     {
-        LLFloater* floaterp = hidden_floater.first.get();
+        LLFloater* floaterp = it->first.get();
         if (floaterp)
         {
             floaterp->setVisible(true);
         }
-        hidden_floater.second.disconnect();
+        it->second.disconnect();
     }
     mHiddenFloaters.clear();
 }
 
-BOOL LLFloaterView::allChildrenClosed()
+bool LLFloaterView::allChildrenClosed()
 {
     // see if there are any visible floaters (some floaters "close"
     // by setting themselves invisible)
-    for (LLView* viewp : *getChildList())
+    for (child_list_const_iter_t it = getChildList()->begin(); it != getChildList()->end(); ++it)
     {
-        if (!viewp->isFloater())
-            continue;
+        LLFloater* floaterp = static_cast<LLFloater*>(*it);
 
-        LLFloater* floaterp = static_cast<LLFloater*>(viewp);
         if (floaterp->getVisible() && !floaterp->isDead() && floaterp->isCloseable())
         {
             return false;
@@ -3079,15 +3251,13 @@ BOOL LLFloaterView::allChildrenClosed()
     return true;
 }
 
-void LLFloaterView::shiftFloaters(S32 x_offset, S32 y_offset)
+void LLFloaterView::shiftMinimizedFloaters(S32 x_offset, S32 y_offset)
 {
-    for (LLView* viewp : *getChildList())
+    for (child_list_const_iter_t it = getChildList()->begin(); it != getChildList()->end(); ++it)
     {
-        if (!viewp->isFloater())
-            continue;
+        LLFloater* floaterp = static_cast<LLFloater*>(*it);
 
-        LLFloater* floaterp = static_cast<LLFloater*>(viewp);
-        if (floaterp && floaterp->isMinimized())
+        if (floaterp->isMinimized())
         {
             floaterp->translate(x_offset, y_offset);
         }
@@ -3099,17 +3269,14 @@ void LLFloaterView::refresh()
     LLRect snap_rect = getSnapRect();
     if (snap_rect != mLastSnapRect)
     {
-        reshape(getRect().getWidth(), getRect().getHeight(), TRUE);
+        reshape(getRect().getWidth(), getRect().getHeight(), true);
     }
 
     // Constrain children to be entirely on the screen
-    for (LLView* viewp : *getChildList())
+    for ( child_list_const_iter_t child_it = getChildList()->begin(); child_it != getChildList()->end(); ++child_it)
     {
-        if (!viewp->isFloater())
-            continue;
-
-        LLFloater* floaterp = static_cast<LLFloater*>(viewp);
-        if (floaterp && floaterp->getVisible() )
+        LLFloater* floaterp = static_cast<LLFloater*>(*child_it);
+        if (floaterp->getVisible())
         {
             // minimized floaters are kept fully onscreen
             adjustToFitScreen(floaterp, !floaterp->isMinimized());
@@ -3117,7 +3284,7 @@ void LLFloaterView::refresh()
     }
 }
 
-void LLFloaterView::adjustToFitScreen(LLFloater* floater, BOOL allow_partial_outside, BOOL snap_in_toolbars/* = false*/)
+void LLFloaterView::adjustToFitScreen(LLFloater* floater, bool allow_partial_outside, bool snap_in_toolbars/* = false*/)
 {
     if (floater->getParent() != this)
     {
@@ -3176,7 +3343,9 @@ void LLFloaterView::adjustToFitScreen(LLFloater* floater, BOOL allow_partial_out
         }
     }
 
-    const LLRect& constraint = snap_in_toolbars ? getSnapRect() : gFloaterView->getRect();
+    // This view, not whichever one is global: a second floater view -- the XUI
+    // tool builds one -- would otherwise hold its floaters to the viewer's.
+    const LLRect constraint = snap_in_toolbars ? getSnapRect() : getRect();
     S32 min_overlap_pixels = allow_partial_outside ? FLOATER_MIN_VISIBLE_PIXELS : S32_MAX;
 
     floater->fitWithDependentsOnScreen(mToolbarLeftRect, mToolbarBottomRect, mToolbarRightRect, constraint, min_overlap_pixels);
@@ -3191,11 +3360,12 @@ void LLFloaterView::draw()
 
     if (mFocusCycleMode && focused_floater)
     {
-        for (LLView* viewp : *getChildList())
+        child_list_const_iter_t child_it = getChildList()->begin();
+        for (;child_it != getChildList()->end(); ++child_it)
         {
-            if (viewp != focused_floater)
+            if ((*child_it) != focused_floater)
             {
-                drawChild(viewp);
+                drawChild(*child_it);
             }
         }
 
@@ -3222,15 +3392,12 @@ LLRect LLFloaterView::getSnapRect() const
 
 LLFloater *LLFloaterView::getFocusedFloater() const
 {
-    for (LLView* viewp : *getChildList())
+    for ( child_list_const_iter_t child_it = getChildList()->begin(); child_it != getChildList()->end(); ++child_it)
     {
-        if (viewp->isFloater())
+        LLFloater* floaterp = static_cast<LLFloater*>(*child_it);
+        if (floaterp->hasFocus())
         {
-            LLFloater* ctrlp = static_cast<LLFloater*>(viewp);
-            if ( ctrlp && ctrlp->hasFocus() )
-            {
-                return ctrlp;
-            }
+            return floaterp;
         }
     }
     return NULL;
@@ -3238,11 +3405,12 @@ LLFloater *LLFloaterView::getFocusedFloater() const
 
 LLFloater *LLFloaterView::getFrontmost() const
 {
-    for (LLView* viewp : *getChildList())
+    for ( child_list_const_iter_t child_it = getChildList()->begin(); child_it != getChildList()->end(); ++child_it)
     {
+        LLView* viewp = *child_it;
         if ( viewp->getVisible() && !viewp->isDead())
         {
-            return (LLFloater *)viewp;
+            return static_cast<LLFloater*>(viewp);
         }
     }
     return NULL;
@@ -3251,11 +3419,12 @@ LLFloater *LLFloaterView::getFrontmost() const
 LLFloater *LLFloaterView::getBackmost() const
 {
     LLFloater* back_most = NULL;
-    for (LLView* viewp : *getChildList())
+    for ( child_list_const_iter_t child_it = getChildList()->begin(); child_it != getChildList()->end(); ++child_it)
     {
+        LLView* viewp = *child_it;
         if ( viewp->getVisible() )
         {
-            back_most = (LLFloater *)viewp;
+            back_most = static_cast<LLFloater*>(viewp);
         }
     }
     return back_most;
@@ -3269,9 +3438,9 @@ void LLFloaterView::syncFloaterTabOrder()
 
     // look for a visible modal dialog, starting from first
     LLModalDialog* modal_dialog = NULL;
-    for (LLView* viewp : *getChildList())
+    for ( child_list_const_iter_t child_it = getChildList()->begin(); child_it != getChildList()->end(); ++child_it)
     {
-        LLModalDialog* dialog = dynamic_cast<LLModalDialog*>(viewp);
+        LLModalDialog* dialog = (*child_it)->as<LLModalDialog>();
         if (dialog && dialog->isModal() && dialog->getVisible())
         {
             modal_dialog = dialog;
@@ -3286,7 +3455,7 @@ void LLFloaterView::syncFloaterTabOrder()
 
         if( !gFocusMgr.childHasKeyboardFocus( modal_dialog ) )
         {
-            modal_dialog->setFocus(TRUE);
+            modal_dialog->setFocus(true);
         }
 
         if( !gFocusMgr.childHasMouseCapture( modal_dialog ) )
@@ -3297,12 +3466,8 @@ void LLFloaterView::syncFloaterTabOrder()
     else
     {
         // otherwise, make sure the focused floater is in the front of the child list
-        for ( child_list_const_reverse_iter_t child_it = getChildList()->rbegin(), end_it = getChildList()->rend(); child_it != end_it; ++child_it)
+        for ( child_list_const_reverse_iter_t child_it = getChildList()->rbegin(); child_it != getChildList()->rend(); ++child_it)
         {
-            LLView* viewp = *child_it;
-            if (!viewp->isFloater())
-                continue;
-
             LLFloater* floaterp = static_cast<LLFloater*>(*child_it);
             if (gFocusMgr.childHasKeyboardFocus(floaterp))
             {
@@ -3322,7 +3487,7 @@ void LLFloaterView::syncFloaterTabOrder()
                         }
                     }
 
-                    bringToFront(floaterp, FALSE);
+                    bringToFront(floaterp, false);
 
                     // Restore top floaters
                     if (!listTop.empty())
@@ -3351,7 +3516,7 @@ LLFloater*  LLFloaterView::getParentFloater(LLView* viewp) const
         parentp = parentp->getParent();
     }
 
-    if (parentp == this && viewp->isFloater())
+    if (parentp == this)
     {
         return static_cast<LLFloater*>(viewp);
     }
@@ -3362,8 +3527,9 @@ LLFloater*  LLFloaterView::getParentFloater(LLView* viewp) const
 S32 LLFloaterView::getZOrder(LLFloater* child)
 {
     S32 rv = 0;
-    for (LLView* viewp : *getChildList())
+    for ( child_list_const_iter_t child_it = getChildList()->begin(); child_it != getChildList()->end(); ++child_it)
     {
+        LLView* viewp = *child_it;
         if(viewp == child)
         {
             break;
@@ -3373,10 +3539,12 @@ S32 LLFloaterView::getZOrder(LLFloater* child)
     return rv;
 }
 
-void LLFloaterView::pushVisibleAll(BOOL visible, const skip_list_t& skip_list)
+void LLFloaterView::pushVisibleAll(bool visible, const skip_list_t& skip_list)
 {
-    for (LLView* view : *getChildList())
+    for (child_list_const_iter_t child_iter = getChildList()->begin();
+         child_iter != getChildList()->end(); ++child_iter)
     {
+        LLView *view = *child_iter;
         if (skip_list.find(view) == skip_list.end())
         {
             view->pushVisible(visible);
@@ -3419,7 +3587,8 @@ void LLFloaterView::setToolbarRect(LLToolBarEnums::EToolBarLocation tb, const LL
         mToolbarRightRect = toolbar_rect;
         break;
     case LLToolBarEnums::TOOLBAR_TOP:
-        mToolbarTopRect = toolbar_rect;
+        // Only the left, bottom and right rects are consulted, by
+        // fitWithDependentsOnScreen.
         break;
     default:
         LL_WARNS() << "setToolbarRect() passed odd toolbar number " << (S32) tb << LL_ENDL;
@@ -3453,35 +3622,6 @@ void LLFloater::setKey(const LLSD& newkey)
 {
     // Note: We don't have to do anything special with registration when we change keys
     mKey = newkey;
-}
-
-//static
-void LLFloater::setupParamsForExport(Params& p, LLView* parent)
-{
-    // Do rectangle munging to topleft layout first
-    LLPanel::setupParamsForExport(p, parent);
-
-    // Copy the rectangle out to apply layout constraints
-    LLRect rect = p.rect;
-
-    // Null out other settings
-    p.rect.left.setProvided(false);
-    p.rect.top.setProvided(false);
-    p.rect.right.setProvided(false);
-    p.rect.bottom.setProvided(false);
-
-    // Explicitly set width/height
-    p.rect.width.set( rect.getWidth(), true );
-    p.rect.height.set( rect.getHeight(), true );
-
-    // If you can't resize this floater, don't export min_height
-    // and min_width
-    bool can_resize = p.can_resize;
-    if (!can_resize)
-    {
-        p.min_height.setProvided(false);
-        p.min_width.setProvided(false);
-    }
 }
 
 void LLFloater::initFromParams(const LLFloater::Params& p)
@@ -3570,7 +3710,7 @@ boost::signals2::connection LLFloater::setCloseCallback( const commit_signal_t::
     return mCloseSignal.connect(cb);
 }
 
-bool LLFloater::initFloaterXML(LLXMLNodePtr node, LLView *parent, const std::string& filename, LLXMLNodePtr output_node)
+bool LLFloater::initFloaterXML(LLXMLNodePtr node, LLView *parent, const std::string& filename)
 {
     LL_PROFILE_ZONE_SCOPED;
     Params default_params(LLUICtrlFactory::getDefaultParams<LLFloater>());
@@ -3583,52 +3723,28 @@ bool LLFloater::initFloaterXML(LLXMLNodePtr node, LLView *parent, const std::str
 
     if (!xml_filename.empty())
     {
-        auto& uifactory_inst = LLUICtrlFactory::instance();
-
         LLXMLNodePtr referenced_xml;
 
-        if (output_node)
-        {
-            //if we are exporting, we want to export the current xml
-            //not the referenced xml
-            Params output_params;
-            parser.readXUI(node, output_params, uifactory_inst.getCurFileName());
-            setupParamsForExport(output_params, parent);
-            output_node->setName(node->getName()->mString);
-            parser.writeXUI(output_node, output_params, LLInitParam::default_parse_rules(), &default_params);
-            return TRUE;
-        }
-
-
-
-        uifactory_inst.pushFileName(xml_filename);
+        LLUICtrlFactory::instance().pushFileName(xml_filename);
 
         if (!LLUICtrlFactory::getLayeredXMLNode(xml_filename, referenced_xml))
         {
             LL_WARNS() << "Couldn't parse panel from: " << xml_filename << LL_ENDL;
 
-            return FALSE;
+            return false;
         }
 
         Params referenced_params;
-        parser.readXUI(referenced_xml, referenced_params, uifactory_inst.getCurFileName());
+        parser.readXUI(referenced_xml, referenced_params, LLUICtrlFactory::getInstance()->getCurFileName());
         params.fillFrom(referenced_params);
 
         // add children using dimensions from referenced xml for consistent layout
         setShape(params.rect);
         LLUICtrlFactory::createChildren(this, referenced_xml, child_registry_t::instance());
 
-        uifactory_inst.popFileName();
+        LLUICtrlFactory::instance().popFileName();
     }
 
-
-    if (output_node)
-    {
-        Params output_params(params);
-        setupParamsForExport(output_params, parent);
-        output_node->setName(node->getName()->mString);
-        parser.writeXUI(output_node, output_params, LLInitParam::default_parse_rules(), &default_params);
-    }
 
     // Default floater position to top-left corner of screen
     // However, some legacy floaters have explicit top or bottom
@@ -3653,7 +3769,7 @@ bool LLFloater::initFloaterXML(LLXMLNodePtr node, LLView *parent, const std::str
         LLFloater::setFloaterHost((LLMultiFloater*) this);
     }
 
-    LLUICtrlFactory::createChildren(this, node, child_registry_t::instance(), output_node);
+    LLUICtrlFactory::createChildren(this, node, child_registry_t::instance());
 
     if (node->hasName("multi_floater"))
     {
@@ -3677,7 +3793,7 @@ bool LLFloater::initFloaterXML(LLXMLNodePtr node, LLView *parent, const std::str
         setRect(rect);
     }
 
-    BOOL result;
+    bool result;
     result = postBuild();
 
     if (!result)
@@ -3686,7 +3802,7 @@ bool LLFloater::initFloaterXML(LLXMLNodePtr node, LLView *parent, const std::str
     }
 
     applyRectControl(); // If we have a saved rect control, apply it
-    gFloaterView->adjustToFitScreen(this, FALSE); // Floaters loaded from XML should all fit on screen
+    gFloaterView->adjustToFitScreen(this, false); // Floaters loaded from XML should all fit on screen
 
     moveResizeHandlesToFront();
 
@@ -3734,6 +3850,23 @@ bool LLFloater::buildFromFile(const std::string& filename)
         return false;
     }
 
+    return buildFromXML(root, filename);
+}
+
+// The same build against a tree somebody already holds. A tool that keeps a
+// file's layers in memory -- because they are being edited, and the disk has
+// not heard about it yet -- has the tree the read above would have produced,
+// and going to the file again would be reading the version the edit is not in.
+bool LLFloater::buildFromXML(LLXMLNodePtr root, const std::string& filename)
+{
+    LL_PROFILE_ZONE_SCOPED;
+
+    if (root.isNull())
+    {
+        LL_WARNS() << "No floater tree to build from: " << filename << LL_ENDL;
+        return false;
+    }
+
     // root must be called floater
     if( !(root->hasName("floater") || root->hasName("multi_floater")) )
     {
@@ -3744,8 +3877,7 @@ bool LLFloater::buildFromFile(const std::string& filename)
     bool res = true;
 
     LL_DEBUGS() << "Building floater " << filename << LL_ENDL;
-    auto& uictrl_factory = LLUICtrlFactory::instance();
-    uictrl_factory.pushFileName(filename);
+    LLUICtrlFactory::instance().pushFileName(filename);
     {
         if (!getFactoryMap().empty())
         {
@@ -3756,7 +3888,7 @@ bool LLFloater::buildFromFile(const std::string& filename)
         getCommitCallbackRegistrar().pushScope();
         getEnableCallbackRegistrar().pushScope();
 
-        res = initFloaterXML(root, getParent(), filename, NULL);
+        res = initFloaterXML(root, getParent(), filename);
 
         setXMLFilename(filename);
 
@@ -3768,7 +3900,7 @@ bool LLFloater::buildFromFile(const std::string& filename)
             LLPanel::sFactoryStack.pop_front();
         }
     }
-    uictrl_factory.popFileName();
+    LLUICtrlFactory::instance().popFileName();
 
     return res;
 }
@@ -3788,7 +3920,7 @@ void LLFloater::stackWith(LLFloater& other)
     }
     next_rect.translate(floater_offset, -floater_offset);
 
-    const LLRect& rect = !mRectControl.empty() ? getControlGroup()->getRect(mRectControl) : LLRect::null;
+    const LLRect& rect = getControlGroup()->getRect(mRectControl);
     if (rect.notEmpty() && !mDefaultRectForGroup && mResizable)
     {
         next_rect.setLeftTopAndSize(next_rect.mLeft, next_rect.mTop, llmax(mMinWidth, rect.getWidth()), llmax(mMinHeight, rect.getHeight()));
@@ -3820,7 +3952,7 @@ void LLFloater::applyRelativePosition()
 
 
 LLCoordFloater::LLCoordFloater(F32 x, F32 y, LLFloater& floater)
-:   coord_t((S32)x, (S32)y)
+:   coord_t(x, y)
 {
     mFloater = floater.getHandle();
 }
@@ -3863,28 +3995,28 @@ LLCoordCommon LL_COORD_FLOATER::convertToCommon() const
     LLCoordCommon out;
     if (self.mX < -0.5f)
     {
-        out.mX = ll_round(rescale(self.mX, -1.f, -0.5f, snap_rect.mLeft - (floater_width - FLOATER_MIN_VISIBLE_PIXELS), snap_rect.mLeft));
+        out.mX = ll_round(rescale(self.mX, -1.f, -0.5f, (F32)(snap_rect.mLeft - (floater_width - FLOATER_MIN_VISIBLE_PIXELS)), (F32)snap_rect.mLeft));
     }
     else if (self.mX > 0.5f)
     {
-        out.mX = ll_round(rescale(self.mX, 0.5f, 1.f, snap_rect.mRight - floater_width, snap_rect.mRight - FLOATER_MIN_VISIBLE_PIXELS));
+        out.mX = ll_round(rescale(self.mX, 0.5f, 1.f, (F32)(snap_rect.mRight - floater_width), (F32)(snap_rect.mRight - FLOATER_MIN_VISIBLE_PIXELS)));
     }
     else
     {
-        out.mX = ll_round(rescale(self.mX, -0.5f, 0.5f, snap_rect.mLeft, snap_rect.mRight - floater_width));
+        out.mX = ll_round(rescale(self.mX, -0.5f, 0.5f, (F32)snap_rect.mLeft, (F32)(snap_rect.mRight - floater_width)));
     }
 
     if (self.mY < -0.5f)
     {
-        out.mY = ll_round(rescale(self.mY, -1.f, -0.5f, snap_rect.mBottom - (floater_height - FLOATER_MIN_VISIBLE_PIXELS), snap_rect.mBottom));
+        out.mY = ll_round(rescale(self.mY, -1.f, -0.5f, (F32)(snap_rect.mBottom - (floater_height - FLOATER_MIN_VISIBLE_PIXELS)), (F32)snap_rect.mBottom));
     }
     else if (self.mY > 0.5f)
     {
-        out.mY = ll_round(rescale(self.mY, 0.5f, 1.f, snap_rect.mTop - floater_height, snap_rect.mTop - FLOATER_MIN_VISIBLE_PIXELS));
+        out.mY = ll_round(rescale(self.mY, 0.5f, 1.f, (F32)(snap_rect.mTop - floater_height), (F32)(snap_rect.mTop - FLOATER_MIN_VISIBLE_PIXELS)));
     }
     else
     {
-        out.mY = ll_round(rescale(self.mY, -0.5f, 0.5f, snap_rect.mBottom, snap_rect.mTop - floater_height));
+        out.mY = ll_round(rescale(self.mY, -0.5f, 0.5f, (F32)snap_rect.mBottom, (F32)(snap_rect.mTop - floater_height)));
     }
 
     // return center point instead of lower left
@@ -3911,27 +4043,27 @@ void LL_COORD_FLOATER::convertFromCommon(const LLCoordCommon& from)
 
     if (from_x < snap_rect.mLeft)
     {
-        self.mX = rescale(from_x, snap_rect.mLeft - (floater_width - FLOATER_MIN_VISIBLE_PIXELS), snap_rect.mLeft, -1.f, -0.5f);
+        self.mX = rescale((F32)from_x, (F32)(snap_rect.mLeft - (floater_width - FLOATER_MIN_VISIBLE_PIXELS)), (F32)snap_rect.mLeft, -1.f, -0.5f);
     }
     else if (from_x + floater_width > snap_rect.mRight)
     {
-        self.mX = rescale(from_x, snap_rect.mRight - floater_width, snap_rect.mRight - FLOATER_MIN_VISIBLE_PIXELS, 0.5f, 1.f);
+        self.mX = rescale((F32)from_x, (F32)(snap_rect.mRight - floater_width), (F32)(snap_rect.mRight - FLOATER_MIN_VISIBLE_PIXELS), 0.5f, 1.f);
     }
     else
     {
-        self.mX = rescale(from_x, snap_rect.mLeft, snap_rect.mRight - floater_width, -0.5f, 0.5f);
+        self.mX = rescale((F32)from_x, (F32)snap_rect.mLeft, (F32)(snap_rect.mRight - floater_width), -0.5f, 0.5f);
     }
 
     if (from_y < snap_rect.mBottom)
     {
-        self.mY = rescale(from_y, snap_rect.mBottom - (floater_height - FLOATER_MIN_VISIBLE_PIXELS), snap_rect.mBottom, -1.f, -0.5f);
+        self.mY = rescale((F32)from_y, (F32)(snap_rect.mBottom - (floater_height - FLOATER_MIN_VISIBLE_PIXELS)), (F32)snap_rect.mBottom, -1.f, -0.5f);
     }
     else if (from_y + floater_height > snap_rect.mTop)
     {
-        self.mY = rescale(from_y, snap_rect.mTop - floater_height, snap_rect.mTop - FLOATER_MIN_VISIBLE_PIXELS, 0.5f, 1.f);
+        self.mY = rescale((F32)from_y, (F32)(snap_rect.mTop - floater_height), (F32)(snap_rect.mTop - FLOATER_MIN_VISIBLE_PIXELS), 0.5f, 1.f);
     }
     else
     {
-        self.mY = rescale(from_y, snap_rect.mBottom, snap_rect.mTop - floater_height, -0.5f, 0.5f);
+        self.mY = rescale((F32)from_y, (F32)snap_rect.mBottom, (F32)(snap_rect.mTop - floater_height), -0.5f, 0.5f);
     }
 }

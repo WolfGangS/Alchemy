@@ -50,12 +50,12 @@ class TestHTTPRequestHandler(BaseHTTPRequestHandler):
     """This subclass of BaseHTTPRequestHandler is to receive and echo
     LLSD-flavored messages sent by the C++ LLHTTPClient.
 
-    Target URLs are fairly free-form and are assembled by 
+    Target URLs are fairly free-form and are assembled by
     concatinating fragments.  Currently defined fragments
     are:
     - '/reflect/'       Request headers are bounced back to caller
                         after prefixing with 'X-Reflect-'
-    - '/fail/'          Body of request can contain LLSD with 
+    - '/fail/'          Body of request can contain LLSD with
                         'reason' string and 'status' integer
                         which will become response header.
     - '/bug2295/'       206 response, no data in body:
@@ -63,19 +63,20 @@ class TestHTTPRequestHandler(BaseHTTPRequestHandler):
     -- '/bug2295/1/'       "Content-Range: bytes 0-75/*"
     -- '/bug2295/2/'       "Content-Range: bytes 0-75/2983",
                            "Content-Length: 0"
-    -- '/bug2295/00000018/0/'  Generates PARTIAL_FILE (18) error in libcurl.
+    -- '/bug2295/00000012/0/'  Generates PARTIAL_FILE (18, 0x12) error in libcurl.
                            "Content-Range: bytes 0-75/2983",
                            "Content-Length: 76"
     -- '/bug2295/inv_cont_range/0/'  Generates HE_INVALID_CONTENT_RANGE error in llcorehttp.
     - '/503/'           Generate 503 responses with various kinds
                         of 'retry-after' headers
-    -- '/503/0/'            "Retry-After: 2"   
+    -- '/503/0/'            "Retry-After: 2"
     -- '/503/1/'            "Retry-After: Thu, 31 Dec 2043 23:59:59 GMT"
     -- '/503/2/'            "Retry-After: Fri, 31 Dec 1999 23:59:59 GMT"
     -- '/503/3/'            "Retry-After: "
     -- '/503/4/'            "Retry-After: (*#*(@*(@(")"
     -- '/503/5/'            "Retry-After: aklsjflajfaklsfaklfasfklasdfklasdgahsdhgasdiogaioshdgo"
     -- '/503/6/'            "Retry-After: 1 2 3 4 5 6 7 8 9 10"
+    - '/redirect/'      307 response sending the request on to '/'
 
     Some combinations make no sense, there's no effort to protect
     you from that.
@@ -94,13 +95,13 @@ class TestHTTPRequestHandler(BaseHTTPRequestHandler):
         except (KeyError, ValueError):
             return ""
         max_chunk_size = 10*1024*1024
-        L = []
+        L = bytes()
         while size_remaining:
             chunk_size = min(size_remaining, max_chunk_size)
             chunk = self.rfile.read(chunk_size)
-            L.append(chunk.decode('utf-8'))
+            L += chunk
             size_remaining -= len(chunk)
-        return (''.join(L)).encode('utf-8')
+        return L.decode("utf-8")
         # end of swiped read() logic
 
     def read_xml(self):
@@ -132,7 +133,7 @@ class TestHTTPRequestHandler(BaseHTTPRequestHandler):
         # self.answer(self.read())
         try:
             self.answer(dict(reply="success", status=200,
-                             reason=self.read().decode('utf-8')))
+                             reason=self.read()))
         except self.ignore_exceptions as e:
             print("Exception during POST (ignoring): %s" % str(e), file=sys.stderr)
 
@@ -141,7 +142,7 @@ class TestHTTPRequestHandler(BaseHTTPRequestHandler):
         # self.answer(self.read())
         try:
             self.answer(dict(reply="success", status=200,
-                             reason=self.read().decode('utf-8')))
+                             reason=self.read()))
         except self.ignore_exceptions as e:
             print("Exception during PUT (ignoring): %s" % str(e), file=sys.stderr)
 
@@ -150,7 +151,12 @@ class TestHTTPRequestHandler(BaseHTTPRequestHandler):
         if "/sleep/" in self.path:
             time.sleep(30)
 
-        if "/503/" in self.path:
+        if "/redirect/" in self.path:
+            self.send_response(307)
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif "/503/" in self.path:
             # Tests for various kinds of 'Retry-After' header parsing
             body = None
             if "/503/0/" in self.path:
@@ -183,7 +189,7 @@ class TestHTTPRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-type", "text/plain")
             self.end_headers()
             if body:
-                self.wfile.write(body.encode('utf-8'))
+                self.wfile.write(body.encode("utf-8"))
         elif "/bug2295/" in self.path:
             # Test for https://jira.secondlife.com/browse/BUG-2295
             #
@@ -218,7 +224,7 @@ class TestHTTPRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-type", "text/plain")
             self.end_headers()
             if body:
-                self.wfile.write(body.encode('utf-8'))
+                self.wfile.write(body.encode("utf-8"))
         elif "fail" not in self.path:
             data = data.copy()          # we're going to modify
             # Ensure there's a "reply" key in data, even if there wasn't before
@@ -230,7 +236,7 @@ class TestHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.reflect_headers()
             self.send_header("Content-type", "application/llsd+xml")
             self.send_header("Content-Length", str(len(response)))
-            self.send_header("X-LL-Special", "Mememememe")
+            self.send_header("X-LL-Special", "Mememememe");
             self.end_headers()
             if withdata:
                 self.wfile.write(response)
@@ -252,9 +258,9 @@ class TestHTTPRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def reflect_headers(self):
-        for name in list(self.headers.keys()):
-            # print("Header:  %s: %s" % (name, self.headers[name]))
-            self.send_header("X-Reflect-" + name, str(self.headers[name]))
+        for (name, val) in self.headers.items():
+            # print("Header: %s %s" % (name, val), file=sys.stderr)
+            self.send_header("X-Reflect-" + name, val)
 
     if not VERBOSE:
         # When VERBOSE is set, skip both these overrides because they exist to
@@ -274,6 +280,13 @@ class Server(HTTPServer):
     # operation of freeport() absolutely depends on it being off.
     allow_reuse_address = False
 
+    # The listen backlog. The server answers one request at a time, and a
+    # test fires half a dozen at once, some of which retry; the default
+    # of five is fewer than that, and where the kernel refuses a SYN the
+    # backlog cannot hold rather than dropping it -- macOS -- the client
+    # sees a connection refused and the test a failure that is nobody's.
+    request_queue_size = 128
+
     # Override of BaseServer.handle_error().  Not too interested
     # in errors and the default handler emits a scary traceback
     # to stderr which annoys some.  Disable this override to get
@@ -281,9 +294,9 @@ class Server(HTTPServer):
     # a failure status.
     def handle_error(self, request, client_address):
         print('-'*40)
-        print('Ignoring exception during processing of request from', end=' ')
-        print(client_address)
+        print('Ignoring exception during processing of request from %' % (client_address))
         print('-'*40)
+
 
 if __name__ == "__main__":
     do_valgrind = False
@@ -308,8 +321,8 @@ if __name__ == "__main__":
 
     # Pass the selected port number to the subject test program via the
     # environment. We don't want to impose requirements on the test program's
-    # command-line parsing -- and anyway, for C++ integration tests, that's
-    # performed in TUT code rather than our own.
+    # command-line parsing -- and anyway, for C++ tests, that's performed in
+    # Catch2's code rather than our own.
     os.environ["LL_TEST_PORT"] = str(httpd.server_port)
     debug("$LL_TEST_PORT = %s", httpd.server_port)
     if do_valgrind:

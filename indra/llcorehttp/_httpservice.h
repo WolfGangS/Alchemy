@@ -28,6 +28,7 @@
 #define _LLCORE_HTTP_SERVICE_H_
 
 
+#include <atomic>
 #include <vector>
 
 #include "linden_common.h"
@@ -36,6 +37,7 @@
 #include "httprequest.h"
 #include "_httppolicyglobal.h"
 #include "_httppolicyclass.h"
+#include "alhttpwake.h"
 
 
 namespace LLCoreInt
@@ -86,8 +88,8 @@ protected:
     virtual ~HttpService();
 
 private:
-    HttpService(const HttpService &);           // Not defined
-    void operator=(const HttpService &);        // Not defined
+    HttpService(const HttpService&) = delete;
+    void operator=(const HttpService&) = delete;
 
 public:
     enum EState
@@ -104,7 +106,8 @@ public:
     // requests.
     enum ELoopSpeed
     {
-        NORMAL,                 ///< continuous polling of request, ready, active queues
+        IMMEDIATE,              ///< go round again at once: a slot came free or a policy change applied
+        NORMAL,                 ///< wait for the transfers, a request or the policy's next deadline
         REQUEST_SLEEP           ///< can sleep indefinitely waiting for request queue write
     };
 
@@ -121,8 +124,10 @@ public:
     /// transition from RUNNING to STOPPED is performed by the
     /// worker thread itself.  This has two weaknesses:
     /// - race where the thread hasn't really stopped but will
-    /// - data ordering between threads where a non-worker thread
-    ///   may see a stale RUNNING status.
+    /// - a non-worker thread may see RUNNING a little after the
+    ///   worker has stopped.  Once it sees STOPPED, everything the
+    ///   worker did before stopping is visible to it, so it may
+    ///   delete what the worker used.
     ///
     /// This transition is generally of interest only to unit tests
     /// and these weaknesses shouldn't be any real burden.
@@ -175,6 +180,15 @@ public:
     /// Threading:  callable by consumer thread.
     HttpRequest::policy_t createPolicyClass();
 
+    /// How many times the worker's loop has come round since
+    /// the service was made.
+    ///
+    /// Threading:  callable by any thread.
+    U64 getLoopCount() const
+        {
+            return mLoopCount.load(std::memory_order_relaxed);
+        }
+
 protected:
     void threadRun(LLCoreInt::HttpThread * thread);
 
@@ -215,10 +229,12 @@ protected:
     static HttpService *                sInstance;
 
     // === shared data ===
-    static volatile EState              sState;
+    static std::atomic<EState>          sState;
     HttpRequestQueue *                  mRequestQueue;  // Refcounted
     LLAtomicU32                         mExitRequested;
     std::unique_ptr<LLCoreInt::HttpThread>      mThread;
+    std::atomic<U64>                    mLoopCount;
+    ALHttpWake                          mWake;          // Signalled through mRequestQueue
 
     // === working-thread-only data ===
     HttpPolicy *                        mPolicy;        // Simple pointer, has ownership

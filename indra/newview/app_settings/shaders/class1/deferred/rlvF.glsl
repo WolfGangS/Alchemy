@@ -1,5 +1,6 @@
 /**
  *
+ * $LicenseInfo:firstyear=2018&license=viewerlgpl$
  * Copyright (c) 2018-2020, Kitty Barnett
  *
  * The source code in this file is provided to you under the terms of the
@@ -20,8 +21,6 @@ out vec4 frag_color;
 in vec2 vary_fragcoord;
 
 uniform sampler2D diffuseRect;
-uniform sampler2D depthMap;
-uniform mat4 inv_proj;
 uniform vec2 screen_res;
 
 uniform int  rlvEffectMode;     // ESphereMode
@@ -66,9 +65,14 @@ vec3 blur13(sampler2D source, vec2 tc, vec2 direction)
 
 const float pi = 3.14159265;
 
+// The widest blur a sphere may ask for, in taps either side of centre. kernelSize is a script's
+// @setsphere_param, unvalidated, and an unbounded loop on it can hang the GPU until the driver
+// resets it; min/max take an infinity to the bound and a NaN fails the loop test outright.
+const float MAX_BLUR_PIXELS_PER_SIDE = 32.0;
+
 // http://callumhay.blogspot.com/2010/09/gaussian-blur-shader-glsl.html
 vec3 blurVariable(sampler2D source, vec2 tc, float kernelSize, vec2 direction, float strength) {
-  float numBlurPixelsPerSide = float(kernelSize / 2);
+  float numBlurPixelsPerSide = min(max(floor(kernelSize * 0.5), 0.0), MAX_BLUR_PIXELS_PER_SIDE);
 
   // Incremental Gaussian Coefficent Calculation (See GPU Gems 3 pp. 877 - 889)
   vec3 incrementalGaussian;
@@ -120,7 +124,10 @@ void main()
     effectStrength = mix(effectStrength, mix(0.0, SPHERE_VALUEMIN, SPHERE_DISTEXTEND.x), distance < SPHERE_DISTMIN);
     effectStrength = mix(effectStrength, mix(0.0, SPHERE_VALUEMAX, SPHERE_DISTEXTEND.y), distance > SPHERE_DISTMAX);
 
-    vec3 fragColor ;
+    // fragColor must be assigned on every switch path, including an out-of-range
+    // mode -- otherwise it is used uninitialized (undefined output; the driver warns
+    // "might be used before initialized"). The default case passes the scene through.
+    vec3 fragColor;
     switch (rlvEffectMode)
     {
         case 0:     // Blend
@@ -131,8 +138,16 @@ void main()
             fragColor = blur13(diffuseRect, fragTC, BLUR_DIRECTION * vec2(effectStrength));
             break;
         case 2:     // Blur (variable)
-            fragColor = texture(diffuseRect, fragTC).rgb;
-            fragColor = mix(fragColor, blurVariable(diffuseRect, fragTC, SPHERE_PARAMS.x, BLUR_DIRECTION, effectStrength), bvec3(effectStrength > 0.0));
+            // Only where the sphere blurs at all: a mix argument is evaluated whichever
+            // operand it selects.
+            if (effectStrength > 0.0)
+            {
+                fragColor = blurVariable(diffuseRect, fragTC, SPHERE_PARAMS.x, BLUR_DIRECTION, effectStrength);
+            }
+            else
+            {
+                fragColor = texture(diffuseRect, fragTC).rgb;
+            }
             break;
         case 3:     // ChromaticAberration
             fragColor = chromaticAberration(diffuseRect, fragTC, SPHERE_PARAMS.xy, SPHERE_PARAMS.zw, effectStrength);
@@ -145,6 +160,9 @@ void main()
                 fragTC = vec2(pixelWidth * floor(fragTC.x / pixelWidth), pixelHeight * floor(fragTC.y / pixelHeight));
                 fragColor = texture(diffuseRect, fragTC).rgb;
             }
+            break;
+        default:    // Unknown mode: pass the scene through unmodified.
+            fragColor = texture(diffuseRect, fragTC).rgb;
             break;
     }
 

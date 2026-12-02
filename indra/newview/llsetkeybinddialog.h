@@ -53,35 +53,37 @@ public:
     virtual bool onSetKeyBind(EMouseClickType click, KEY key, MASK mask, bool all_modes) = 0;
 };
 
-class LLSetKeyBindDialog : public LLModalDialog
+class LLSetKeyBindDialog final : public LLModalDialog
 {
 public:
+    AL_VIEW_TYPE(LLSetKeyBindDialog, LLModalDialog);
+
     LLSetKeyBindDialog(const LLSD& key);
     ~LLSetKeyBindDialog();
 
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void onOpen(const LLSD& data);
-    /*virtual*/ void onClose(bool app_quiting);
-    /*virtual*/ void draw();
+    /*virtual*/ bool postBuild() override;
+    /*virtual*/ void onOpen(const LLSD& data) override;
+    /*virtual*/ void onClose(bool app_quiting) override;
+    /*virtual*/ void draw() override;
 
     void setParent(LLKeyBindResponderInterface* parent, LLView* frustum_origin, U32 key_mask = DEFAULT_KEY_FILTER);
 
     // Wrapper around recordAndHandleKey
     // It does not record, it handles, but handleKey function is already in use
-    static bool recordKey(KEY key, MASK mask, BOOL down);
+    static bool recordKey(KEY key, MASK mask, bool down);
 
-    BOOL handleAnyMouseClick(S32 x, S32 y, MASK mask, EMouseClickType clicktype, BOOL down);
+    bool handleAnyMouseClick(S32 x, S32 y, MASK mask, EMouseClickType clicktype, bool down) override;
     static void onCancel(void* user_data);
     static void onBlank(void* user_data);
     static void onDefault(void* user_data);
-    static void onClickTimeout(void* user_data, MASK mask);
+    static void onClickTimeout(void* user_data, EMouseClickType clicktype, MASK mask);
 
     static bool isRecording() { return sRecordKeys; }
 
     class Updater;
 
 private:
-    bool recordAndHandleKey(KEY key, MASK mask, BOOL down);
+    bool recordAndHandleKey(KEY key, MASK mask, bool down);
     void setKeyBind(EMouseClickType click, KEY key, MASK mask, bool all_modes);
     LLKeyBindResponderInterface *pParent;
     LLCheckBoxCtrl *pCheckBox;
@@ -90,6 +92,7 @@ private:
     U32 mKeyFilterMask;
     Updater *pUpdater;
     KEY mLastMaskKey;
+    EMouseClickType mPendingMouseClick;
 
     static bool sRecordKeys; // for convinience and not to check instance each time
 

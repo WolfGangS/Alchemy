@@ -41,6 +41,8 @@ class LLXfer;
 #include "llassetstorage.h"
 #include "lldir.h"
 #include <deque>
+#include <optional>
+#include <string_view>
 #include "llthrottle.h"
 
 class LLHostStatus
@@ -51,7 +53,7 @@ class LLHostStatus
     S32    mNumPending;
 
     LLHostStatus() {mNumActive = 0; mNumPending = 0;};
-    virtual ~LLHostStatus() = default;
+    virtual ~LLHostStatus(){};
 };
 
 // Class stores ack information, to be put on list so we can throttle xfer rate.
@@ -76,7 +78,7 @@ class LLXferManager
     S32    mHardLimitOutgoingXfersPerCircuit;   // At this limit, kill off the connection
     S32    mMaxIncomingXfers;
 
-    BOOL    mUseAckThrottling; // Use ack throttling to cap file xfer bandwidth
+    bool    mUseAckThrottling; // Use ack throttling to cap file xfer bandwidth
     std::deque<LLXferAckInfo> mXferAckQueue;
     LLThrottle mAckThrottle;
  public:
@@ -85,8 +87,8 @@ class LLXferManager
     // an xfer must happen asap.
     enum
     {
-        LOW_PRIORITY = FALSE,
-        HIGH_PRIORITY = TRUE,
+        LOW_PRIORITY = false,
+        HIGH_PRIORITY = true,
     };
 
     // Linked FIFO list, add to the front and pull from back
@@ -100,7 +102,7 @@ class LLXferManager
  protected:
     // implementation methods
     virtual void startPendingDownloads();
-    virtual void addToList(LLXfer* xferp, xfer_list_t & xfer_list, BOOL is_priority);
+    virtual void addToList(LLXfer* xferp, xfer_list_t & xfer_list, bool is_priority);
     std::multiset<std::string> mExpectedTransfers; // files that are authorized to transfer out
     std::multiset<std::string> mExpectedRequests;  // files that are authorized to be downloaded on top of
     std::multiset<std::string> mExpectedVFileTransfers; // files that are authorized to transfer out
@@ -113,7 +115,7 @@ class LLXferManager
     virtual void init();
     virtual void cleanup();
 
-    void setUseAckThrottling(const BOOL use);
+    void setUseAckThrottling(const bool use);
     void setAckThrottleBPS(const F32 bps);
 
 // list management routines
@@ -135,9 +137,9 @@ class LLXferManager
 // general utility routines
     virtual void registerCallbacks(LLMessageSystem *mesgsys);
     virtual U64 getNextID ();
-    virtual S32 encodePacketNum(S32 packet_num, BOOL is_eof);
+    virtual S32 encodePacketNum(S32 packet_num, bool is_eof);
     virtual S32 decodePacketNum(S32 packet_num);
-    virtual BOOL isLastPacket(S32 packet_num);
+    virtual bool isLastPacket(S32 packet_num);
 
 // file requesting routines
 // .. to file
@@ -145,19 +147,19 @@ class LLXferManager
                              const std::string& remote_filename,
                              ELLPath remote_path,
                              const LLHost& remote_host,
-                             BOOL delete_remote_on_completion,
+                             bool delete_remote_on_completion,
                              void (*callback)(void**,S32,LLExtStat), void** user_data,
-                             BOOL is_priority = FALSE,
-                             BOOL use_big_packets = FALSE);
+                             bool is_priority = false,
+                             bool use_big_packets = false);
     /*
 // .. to memory
     virtual void requestFile(const std::string& remote_filename,
                              ELLPath remote_path,
                              const LLHost &remote_host,
-                             BOOL delete_remote_on_completion,
+                             bool delete_remote_on_completion,
                              void (*callback)(void*, S32, void**, S32, LLExtStat),
                              void** user_data,
-                             BOOL is_priority = FALSE);
+                             bool is_priority = false);
     */
 // vfile requesting
 // .. to vfile
@@ -165,7 +167,7 @@ class LLXferManager
                               LLAssetType::EType type,
                               const LLHost& remote_host,
                               void (*callback)(void**,S32,LLExtStat), void** user_data,
-                              BOOL is_priority = FALSE);
+                              bool is_priority = false);
     /**
         When arbitrary files are requested to be transfered (by giving a dir of LL_PATH_NONE)
        they must be "expected", but having something pre-authorize them. This pair of functions
@@ -180,6 +182,13 @@ class LLXferManager
     */
     virtual void expectFileForRequest(const std::string& filename);
     virtual bool validateFileForRequest(const std::string& filename);
+
+    /**
+        The cache file a request from no folder names by the legacy "data/"
+        prefix: the name without the prefix, or nothing where the name does
+        not begin with it.
+    */
+    static std::optional<std::string_view> legacyCacheName(std::string_view filename);
 
     /**
         Same idea but for VFiles, kept separate to avoid namespace overlap

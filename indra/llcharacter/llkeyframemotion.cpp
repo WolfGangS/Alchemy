@@ -29,6 +29,8 @@
 //-----------------------------------------------------------------------------
 #include "linden_common.h"
 
+#include <algorithm>
+
 #include "llmath.h"
 #include "llanimationstates.h"
 #include "llassetstorage.h"
@@ -38,6 +40,7 @@
 #include "lldir.h"
 #include "llendianswizzle.h"
 #include "llkeyframemotion.h"
+#include "llsimdmath.h"
 #include "llquantize.h"
 #include "m3math.h"
 #include "message.h"
@@ -66,7 +69,7 @@ static F32 MAX_CONSTRAINTS = 10;
 //-----------------------------------------------------------------------------
 LLKeyframeMotion::JointMotionList::JointMotionList()
     : mDuration(0.f),
-      mLoop(FALSE),
+      mLoop(false),
       mLoopInPoint(0.f),
       mLoopOutPoint(0.f),
       mEaseInDuration(0.f),
@@ -81,7 +84,6 @@ LLKeyframeMotion::JointMotionList::~JointMotionList()
 {
     for_each(mConstraints.begin(), mConstraints.end(), DeletePointer());
     mConstraints.clear();
-    for_each(mJointMotionArray.begin(), mJointMotionArray.end(), DeletePointer());
     mJointMotionArray.clear();
 }
 
@@ -91,35 +93,234 @@ U32 LLKeyframeMotion::JointMotionList::dumpDiagInfo()
 
     for (U32 i = 0; i < getNumJointMotions(); i++)
     {
-        LLKeyframeMotion::JointMotion* joint_motion_p = mJointMotionArray[i];
+        LLKeyframeMotion::JointMotion* joint_motion_p = &mJointMotionArray[i];
 
         LL_INFOS() << "\tJoint " << joint_motion_p->mJointName << LL_ENDL;
         if (joint_motion_p->mUsage & LLJointState::SCALE)
         {
-            LL_INFOS() << "\t" << joint_motion_p->mScaleCurve.mNumKeys << " scale keys at "
-            << joint_motion_p->mScaleCurve.mNumKeys * sizeof(ScaleKey) << " bytes" << LL_ENDL;
+            LL_INFOS() << "\t" << joint_motion_p->mScaleCurve.getNumKeys() << " scale keys at "
+            << joint_motion_p->mScaleCurve.getNumKeys() * (sizeof(F32) + sizeof(LLVector4a)) << " bytes" << LL_ENDL;
 
-            total_size += joint_motion_p->mScaleCurve.mNumKeys * sizeof(ScaleKey);
+            total_size += joint_motion_p->mScaleCurve.getNumKeys() * (sizeof(F32) + sizeof(LLVector4a));
         }
         if (joint_motion_p->mUsage & LLJointState::ROT)
         {
-            LL_INFOS() << "\t" << joint_motion_p->mRotationCurve.mNumKeys << " rotation keys at "
-            << joint_motion_p->mRotationCurve.mNumKeys * sizeof(RotationKey) << " bytes" << LL_ENDL;
+            LL_INFOS() << "\t" << joint_motion_p->mRotationCurve.getNumKeys() << " rotation keys at "
+            << joint_motion_p->mRotationCurve.getNumKeys() * (sizeof(F32) + sizeof(LLQuaternion2)) << " bytes" << LL_ENDL;
 
-            total_size += joint_motion_p->mRotationCurve.mNumKeys * sizeof(RotationKey);
+            total_size += joint_motion_p->mRotationCurve.getNumKeys() * (sizeof(F32) + sizeof(LLQuaternion2));
         }
         if (joint_motion_p->mUsage & LLJointState::POS)
         {
-            LL_INFOS() << "\t" << joint_motion_p->mPositionCurve.mNumKeys << " position keys at "
-            << joint_motion_p->mPositionCurve.mNumKeys * sizeof(PositionKey) << " bytes" << LL_ENDL;
+            LL_INFOS() << "\t" << joint_motion_p->mPositionCurve.getNumKeys() << " position keys at "
+            << joint_motion_p->mPositionCurve.getNumKeys() * (sizeof(F32) + sizeof(LLVector4a)) << " bytes" << LL_ENDL;
 
-            total_size += joint_motion_p->mPositionCurve.mNumKeys * sizeof(PositionKey);
+            total_size += joint_motion_p->mPositionCurve.getNumKeys() * (sizeof(F32) + sizeof(LLVector4a));
         }
     }
     LL_INFOS() << "Size: " << total_size << " bytes" << LL_ENDL;
 
     return total_size;
 }
+
+//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+// KeyCurve
+//-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+
+namespace
+{
+    LLVector4a blend_keys(F32 u, const LLVector4a& before, const LLVector4a& after)
+    {
+        LLVector4a blended;
+        blended.setLerp(before, after, u);
+        return blended;
+    }
+
+    LLQuaternion2 blend_keys(F32 u, const LLQuaternion2& before, const LLQuaternion2& after)
+    {
+        // Along the arc, not across the chord. A lerp arrives early in the
+        // middle of the move, by an amount that grows with how far apart the
+        // two keys are -- and the optimizer that wrote this animation deleted
+        // every key its own interpolation could do without, so the keys left
+        // are the ones furthest apart.
+        LLQuaternion2 blended;
+        blended.setSlerp(before, after, u);
+        return blended;
+    }
+
+    // The constraint solver writes the chain's joints with the motion's own
+    // rotations, so that it has a kinematic pose to measure against, and puts
+    // them back when it is done. Nearly every way out of that function is an
+    // early return -- a joint that is not there, a higher priority motion
+    // already holding the chain, a solution that is singular -- and each of
+    // them used to leave the joints written and the avatar wearing a pose no
+    // motion had asked for.
+    class ScopedChainRotations
+    {
+    public:
+        ~ScopedChainRotations()
+        {
+            for (S32 i = 0; i < mCount; ++i)
+            {
+                mJoints[i]->setRotation(mRotations[i]);
+            }
+        }
+
+        // Remembers what the joint is holding, before the caller writes it.
+        void hold(LLJoint* joint)
+        {
+            llassert(mCount < MAX_CHAIN_LENGTH);
+            mJoints[mCount] = joint;
+            mRotations[mCount] = joint->getRotation();
+            ++mCount;
+        }
+
+    private:
+        LLJoint*     mJoints[MAX_CHAIN_LENGTH] = {};
+        LLQuaternion mRotations[MAX_CHAIN_LENGTH];
+        S32          mCount = 0;
+    };
+
+    // What a curve with no keys in it answers with. The vector types default
+    // to whatever was in the memory, so this cannot be T().
+    template <typename T> T empty_curve_value();
+
+    template <> LLVector4a empty_curve_value<LLVector4a>()
+    {
+        LLVector4a zero;
+        zero.clear();
+        return zero;
+    }
+
+    template <> LLQuaternion2 empty_curve_value<LLQuaternion2>()
+    {
+        return LLQuaternion2::identity();
+    }
+}
+
+//-----------------------------------------------------------------------------
+// KeyCurve::setKey()
+//-----------------------------------------------------------------------------
+template <typename T>
+void LLKeyframeMotion::KeyCurve<T>::setKey(F32 time, const T& value)
+{
+    // Keys arrive in time order from every asset that is not out to cost
+    // something, so the common case appends without a search.
+    if (mTimes.empty() || time > mTimes.back())
+    {
+        mTimes.push_back(time);
+        mValues.push_back(value);
+        return;
+    }
+    auto at = std::lower_bound(mTimes.begin(), mTimes.end(), time);
+    const size_t index = at - mTimes.begin();
+    if (at != mTimes.end() && *at == time)
+    {
+        mValues[index] = value;
+        return;
+    }
+    mTimes.insert(at, time);
+    mValues.insert(mValues.begin() + index, value);
+}
+
+//-----------------------------------------------------------------------------
+// KeyCurve::findKey()
+//-----------------------------------------------------------------------------
+template <typename T>
+U32 LLKeyframeMotion::KeyCurve<T>::findKey(F32 time, U32 hint) const
+{
+    const U32 count = getNumKeys();
+    // An index is the answer when the key before it is earlier than the time
+    // and the key at it is not. Playback samples a curve in order, a few
+    // times per key, so the last answer or the one after it nearly always
+    // is, and two reads settle it.
+    auto is_answer = [&](U32 index)
+    {
+        return (index == 0 || mTimes[index - 1] < time)
+            && (index == count || mTimes[index] >= time);
+    };
+    if (hint <= count && is_answer(hint))
+    {
+        return hint;
+    }
+    if (hint < count && is_answer(hint + 1))
+    {
+        return hint + 1;
+    }
+    return static_cast<U32>(std::lower_bound(mTimes.begin(), mTimes.end(), time) - mTimes.begin());
+}
+
+//-----------------------------------------------------------------------------
+// KeyCurve::getValue()
+//-----------------------------------------------------------------------------
+template <typename T>
+T LLKeyframeMotion::KeyCurve<T>::getValue(F32 time) const
+{
+    U32 cursor = 0;
+    return getValue(time, cursor);
+}
+
+template <typename T>
+T LLKeyframeMotion::KeyCurve<T>::getValue(F32 time, U32& cursor) const
+{
+    const U32 count = getNumKeys();
+    if (count == 0)
+    {
+        return empty_curve_value<T>();
+    }
+
+    const U32 right = findKey(time, cursor);
+    cursor = right;
+    if (right == count)
+    {
+        // Past the last key. A looping animation whose keys stop before its
+        // loop does spends this stretch on its way back to the pose the loop
+        // starts from; anything else holds where it ended.
+        const F32 last = mTimes[count - 1];
+        if (mLoopSeam && time > last)
+        {
+            const F32 u = llmin(1.f, (time - last) / (mLoopOutTime - last));
+            return blend_keys(u, mValues[count - 1], mLoopInValue);
+        }
+        return mValues[count - 1];
+    }
+    if (right == 0 || mTimes[right] == time)
+    {
+        // Before the first key, or exactly on one
+        return mValues[right];
+    }
+    if (mInterpolationType == IT_STEP)
+    {
+        return mValues[right - 1];
+    }
+    const F32 before = mTimes[right - 1];
+    const F32 u = (time - before) / (mTimes[right] - before);
+    return blend_keys(u, mValues[right - 1], mValues[right]);
+}
+
+//-----------------------------------------------------------------------------
+// KeyCurve::setLoopSeam()
+//-----------------------------------------------------------------------------
+template <typename T>
+void LLKeyframeMotion::KeyCurve<T>::setLoopSeam(bool looping, F32 loop_in_time, F32 loop_out_time)
+{
+    mLoopSeam = false;
+    if (!looping || mTimes.empty() || loop_out_time <= mTimes.back())
+    {
+        return;
+    }
+
+    // Read the loop's first pose with the tail switched off, so that this is
+    // the keys talking and not a seam left over from the last time.
+    mLoopInValue = getValue(loop_in_time);
+    mLoopOutTime = loop_out_time;
+    mLoopSeam = true;
+}
+
+template class LLKeyframeMotion::KeyCurve<LLVector4a>;
+template class LLKeyframeMotion::KeyCurve<LLQuaternion2>;
 
 //-----------------------------------------------------------------------------
 //-----------------------------------------------------------------------------
@@ -130,7 +331,7 @@ U32 LLKeyframeMotion::JointMotionList::dumpDiagInfo()
 //-----------------------------------------------------------------------------
 // JointMotion::update()
 //-----------------------------------------------------------------------------
-void LLKeyframeMotion::JointMotion::update(LLJointState* joint_state, F32 time, F32 duration)
+void LLKeyframeMotion::JointMotion::update(LLJointState* joint_state, F32 time, KeyCursors& cursors)
 {
     // this value being 0 is the cause of https://jira.lindenlab.com/browse/SL-22678 but I haven't
     // managed to get a stack to see how it got here. Testing for 0 here will stop the crash.
@@ -144,25 +345,25 @@ void LLKeyframeMotion::JointMotion::update(LLJointState* joint_state, F32 time, 
     //-------------------------------------------------------------------------
     // update scale component of joint state
     //-------------------------------------------------------------------------
-    if ((usage & LLJointState::SCALE) && mScaleCurve.mNumKeys)
+    if ((usage & LLJointState::SCALE) && mScaleCurve.getNumKeys())
     {
-        joint_state->setScale( mScaleCurve.getValue( time, duration ) );
+        joint_state->setScale( mScaleCurve.getValue( time, cursors.mScale ) );
     }
 
     //-------------------------------------------------------------------------
     // update rotation component of joint state
     //-------------------------------------------------------------------------
-    if ((usage & LLJointState::ROT) && mRotationCurve.mNumKeys)
+    if ((usage & LLJointState::ROT) && mRotationCurve.getNumKeys())
     {
-        joint_state->setRotation( mRotationCurve.getValue( time, duration ) );
+        joint_state->setRotation( mRotationCurve.getValue( time, cursors.mRotation ) );
     }
 
     //-------------------------------------------------------------------------
     // update position component of joint state
     //-------------------------------------------------------------------------
-    if ((usage & LLJointState::POS) && mPositionCurve.mNumKeys)
+    if ((usage & LLJointState::POS) && mPositionCurve.getNumKeys())
     {
-        joint_state->setPosition( mPositionCurve.getValue( time, duration ) );
+        joint_state->setPosition( mPositionCurve.getValue( time, cursors.mPosition ) );
     }
 }
 
@@ -179,9 +380,9 @@ void LLKeyframeMotion::JointMotion::update(LLJointState* joint_state, F32 time, 
 //-----------------------------------------------------------------------------
 LLKeyframeMotion::LLKeyframeMotion(const LLUUID &id)
     : LLMotion(id),
-        mJointMotionList(NULL),
-        mPelvisp(NULL),
-        mCharacter(NULL),
+        mJointMotionList(nullptr),
+        mPelvisp(nullptr),
+        mCharacter(nullptr),
         mLastSkeletonSerialNum(0),
         mLastUpdateTime(0.f),
         mLastLoopedTime(0.f),
@@ -255,11 +456,12 @@ LLMotion::LLMotionInitStatus LLKeyframeMotion::onInitialize(LLCharacter *charact
                                         LLAssetType::AT_ANIMATION,
                                         onLoadComplete,
                                         (void*)character_id,
-                                        FALSE);
+                                        false);
         }
         else
         {
-            LL_INFOS("Animation") << "Attempted to fetch animation " << mName << " with null id for character " << mCharacter->getID() << LL_ENDL;
+            LL_INFOS("Animation") << "Attempted to fetch animation '" << mName << "' with null id"
+                << " for character " << mCharacter->getID() << LL_ENDL;
         }
 
         return STATUS_HOLD;
@@ -315,7 +517,7 @@ LLMotion::LLMotionInitStatus LLKeyframeMotion::onInitialize(LLCharacter *charact
     U8 *anim_data;
     S32 anim_file_size;
 
-    BOOL success = FALSE;
+    bool success = false;
     LLFileSystem* anim_file = new LLFileSystem(mID, LLAssetType::AT_ANIMATION);
     if (!anim_file || !anim_file->getSize())
     {
@@ -337,7 +539,7 @@ LLMotion::LLMotionInitStatus LLKeyframeMotion::onInitialize(LLCharacter *charact
         }
         else
         {
-            LL_WARNS() << "Failed to allocate buffer: " << anim_file_size << mID << LL_ENDL;
+            LL_WARNS() << "Failed to allocate buffer: " << anim_file_size << " " << mID << LL_ENDL;
         }
         delete anim_file;
         anim_file = NULL;
@@ -370,7 +572,7 @@ LLMotion::LLMotionInitStatus LLKeyframeMotion::onInitialize(LLCharacter *charact
 //-----------------------------------------------------------------------------
 // setupPose()
 //-----------------------------------------------------------------------------
-BOOL LLKeyframeMotion::setupPose()
+bool LLKeyframeMotion::setupPose()
 {
     // add all valid joint states to the pose
     for (U32 jm=0; jm<mJointMotionList->getNumJointMotions(); jm++)
@@ -395,57 +597,54 @@ BOOL LLKeyframeMotion::setupPose()
         mPelvisp = mCharacter->getJoint("mPelvis");
         if (!mPelvisp)
         {
-            return FALSE;
+            return false;
         }
     }
 
-    // setup loop keys
-    setLoopIn(mJointMotionList->mLoopInPoint);
-    setLoopOut(mJointMotionList->mLoopOutPoint);
-
-    return TRUE;
+    return true;
 }
 
 //-----------------------------------------------------------------------------
 // LLKeyframeMotion::onActivate()
 //-----------------------------------------------------------------------------
-BOOL LLKeyframeMotion::onActivate()
+bool LLKeyframeMotion::onActivate()
 {
     // If the keyframe anim has an associated emote, trigger it.
-    if( mJointMotionList->mEmoteName.length() > 0 )
+    if (mJointMotionList->mEmoteID.notNull())
     {
-        LLUUID emote_anim_id = gAnimLibrary.stringToAnimState(mJointMotionList->mEmoteName);
         // don't start emote if already active to avoid recursion
-        if (!mCharacter->isMotionActive(emote_anim_id))
+        if (!mCharacter->isMotionActive(mJointMotionList->mEmoteID))
         {
-            mCharacter->startMotion( emote_anim_id );
+            mCharacter->startMotion(mJointMotionList->mEmoteID);
         }
     }
 
     mLastLoopedTime = 0.f;
 
-    return TRUE;
+    return true;
 }
 
 //-----------------------------------------------------------------------------
 // LLKeyframeMotion::onUpdate()
 //-----------------------------------------------------------------------------
-BOOL LLKeyframeMotion::onUpdate(F32 time, U8* joint_mask)
+bool LLKeyframeMotion::onUpdate(F64 time, U8* joint_mask)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
     // llassert(time >= 0.f);       // This will fire
-    time = llmax(0.f, time);
+    time = llmax(0.0, time);
 
+    // The loop's phase is taken in F64 and only then narrowed: a loop that has run for hours
+    // has a time F32 rounds to milliseconds, and the phase would step by that.
     if (mJointMotionList->mLoop)
     {
         if (mJointMotionList->mDuration == 0.0f)
         {
-            time = 0.f;
+            time = 0.0;
             mLastLoopedTime = 0.0f;
         }
         else if (mStopped)
         {
-            mLastLoopedTime = llmin(mJointMotionList->mDuration, mLastLoopedTime + time - mLastUpdateTime);
+            mLastLoopedTime = llmin(mJointMotionList->mDuration, mLastLoopedTime + (F32)(time - mLastUpdateTime));
         }
         else if (time > mJointMotionList->mLoopOutPoint)
         {
@@ -456,21 +655,21 @@ BOOL LLKeyframeMotion::onUpdate(F32 time, U8* joint_mask)
             else
             {
                 mLastLoopedTime = mJointMotionList->mLoopInPoint +
-                    fmod(time - mJointMotionList->mLoopOutPoint,
-                    mJointMotionList->mLoopOutPoint - mJointMotionList->mLoopInPoint);
+                    (F32)fmod(time - mJointMotionList->mLoopOutPoint,
+                    (F64)(mJointMotionList->mLoopOutPoint - mJointMotionList->mLoopInPoint));
             }
         }
         else
         {
-            mLastLoopedTime = time;
+            mLastLoopedTime = (F32)time;
         }
     }
     else
     {
-        mLastLoopedTime = time;
+        mLastLoopedTime = (F32)time;
     }
 
-    applyKeyframes(mLastLoopedTime);
+    applyKeyframes(mLastLoopedTime, joint_mask);
 
     applyConstraints(mLastLoopedTime, joint_mask);
 
@@ -482,29 +681,56 @@ BOOL LLKeyframeMotion::onUpdate(F32 time, U8* joint_mask)
 //-----------------------------------------------------------------------------
 // applyKeyframes()
 //-----------------------------------------------------------------------------
-void LLKeyframeMotion::applyKeyframes(F32 time)
+void LLKeyframeMotion::applyKeyframes(F32 time, const U8* joint_mask)
 {
-    llassert_always (mJointMotionList->getNumJointMotions() <= mJointStates.size());
-    for (U32 i=0; i<mJointMotionList->getNumJointMotions(); i++)
+    const U32 count = mJointMotionList->getNumJointMotions();
+    llassert_always(count <= mJointStates.size());
+    if (mKeyCursors.size() != count)
     {
-        mJointMotionList->getJointMotion(i)->update(mJointStates[i],
-                                                      time,
-                                                      mJointMotionList->mDuration );
+        mKeyCursors.resize(count);
     }
 
-    LLJoint::JointPriority* pose_priority = (LLJoint::JointPriority* )mCharacter->getAnimationData("Hand Pose Priority");
-    if (pose_priority)
+    const S32 motion_priority = mJointMotionList->mBasePriority;
+
+    for (U32 i = 0; i < count; i++)
     {
-        if (mJointMotionList->mMaxPriority >= *pose_priority)
+        JointMotion* joint_motion = mJointMotionList->getJointMotion(i);
+
+        // A joint already turned by a motion at full weight, and at a priority
+        // this one cannot reach, is a joint whose curves are sampled into a
+        // contribution the blend then interpolates away to nothing. The mask
+        // is built from full weight motions only, so a motion still easing in
+        // holds nothing here and everything under it is still sampled.
+        //
+        // Only the rotation is skipped this way. A position or a scale is
+        // summed on its own account, and the asset format has no scale keys at
+        // all, so a joint carrying anything but rotation is left alone.
+        if ((joint_motion->mUsage & (LLJointState::POS | LLJointState::SCALE)) == 0)
         {
-            mCharacter->setAnimationData("Hand Pose", &mJointMotionList->mHandPose);
-            mCharacter->setAnimationData("Hand Pose Priority", &mJointMotionList->mMaxPriority);
+            const LLJoint* joint = mJointStates[i]->getJoint();
+            if (joint)
+            {
+                const S32 joint_num = joint->getJointNum();
+                const S32 priority = (joint_motion->mPriority == LLJoint::USE_MOTION_PRIORITY)
+                                   ? motion_priority : joint_motion->mPriority;
+                if (joint_num >= 0
+                    && joint_num < (S32)LL_CHARACTER_MAX_ANIMATED_JOINTS
+                    && joint_mask[joint_num] >= (0xff >> (7 - priority)))
+                {
+                    continue;
+                }
+            }
         }
+
+        joint_motion->update(mJointStates[i], time, mKeyCursors[i]);
     }
-    else
+
+    // The hand pose goes to the motion asking at the highest priority, and
+    // between equals to the one that asked last.
+    if (!mCharacter->hasHandPoseRequest()
+        || mJointMotionList->mMaxPriority >= mCharacter->getHandPoseRequestPriority())
     {
-        mCharacter->setAnimationData("Hand Pose", &mJointMotionList->mHandPose);
-        mCharacter->setAnimationData("Hand Pose Priority", &mJointMotionList->mMaxPriority);
+        mCharacter->requestHandPose(mJointMotionList->mHandPose, mJointMotionList->mMaxPriority);
     }
 }
 
@@ -547,22 +773,22 @@ void LLKeyframeMotion::onDeactivate()
 // setStopTime()
 //-----------------------------------------------------------------------------
 // time is in seconds since character creation
-void LLKeyframeMotion::setStopTime(F32 time)
+void LLKeyframeMotion::setStopTime(F64 time)
 {
     LLMotion::setStopTime(time);
 
     if (mJointMotionList->mLoop && mJointMotionList->mLoopOutPoint != mJointMotionList->mDuration)
     {
-        F32 start_loop_time = mActivationTimestamp + mJointMotionList->mLoopInPoint;
-        F32 loop_fraction_time;
+        const F64 start_loop_time = mActivationTimestamp + mJointMotionList->mLoopInPoint;
+        F64 loop_fraction_time;
         if (mJointMotionList->mLoopOutPoint == mJointMotionList->mLoopInPoint)
         {
-            loop_fraction_time = 0.f;
+            loop_fraction_time = 0.0;
         }
         else
         {
             loop_fraction_time = fmod(time - start_loop_time,
-                mJointMotionList->mLoopOutPoint - mJointMotionList->mLoopInPoint);
+                (F64)(mJointMotionList->mLoopOutPoint - mJointMotionList->mLoopInPoint));
         }
         mStopTimestamp = llmax(time,
             (time - loop_fraction_time) + (mJointMotionList->mDuration - mJointMotionList->mLoopInPoint) - getEaseOutDuration());
@@ -619,7 +845,7 @@ void LLKeyframeMotion::initializeConstraint(JointConstraint* constraint)
 void LLKeyframeMotion::activateConstraint(JointConstraint* constraint)
 {
     JointConstraintSharedData *shared_data = constraint->mSharedData;
-    constraint->mActive = TRUE;
+    constraint->mActive = true;
     S32 joint_num;
 
     // grab ground position if we need to
@@ -651,17 +877,17 @@ void LLKeyframeMotion::deactivateConstraint(JointConstraint *constraintp)
 {
     if (constraintp->mSourceVolume)
     {
-        constraintp->mSourceVolume->mUpdateXform = FALSE;
+        constraintp->mSourceVolume->setUpdateXform(false);
     }
 
     if (constraintp->mSharedData->mConstraintTargetType != CONSTRAINT_TARGET_TYPE_GROUND)
     {
         if (constraintp->mTargetVolume)
         {
-            constraintp->mTargetVolume->mUpdateXform = FALSE;
+            constraintp->mTargetVolume->setUpdateXform(false);
         }
     }
-    constraintp->mActive = FALSE;
+    constraintp->mActive = false;
 }
 
 //-----------------------------------------------------------------------------
@@ -675,7 +901,7 @@ void LLKeyframeMotion::applyConstraint(JointConstraint* constraint, F32 time, U8
     LLVector3       positions[MAX_CHAIN_LENGTH];
     const F32*      joint_lengths = constraint->mJointLengths;
     LLVector3       velocities[MAX_CHAIN_LENGTH - 1];
-    LLQuaternion    old_rots[MAX_CHAIN_LENGTH];
+    ScopedChainRotations chain_rotations;
     S32             joint_num;
 
     if (time < shared_data->mEaseInStartTime)
@@ -724,7 +950,7 @@ void LLKeyframeMotion::applyConstraint(JointConstraint* constraint, F32 time, U8
             // skip constraint
             return;
         }
-        old_rots[joint_num] = cur_joint->getRotation();
+        chain_rotations.hold(cur_joint);
         cur_joint->setRotation(getJointState(shared_data->mJointStateIndices[joint_num])->getRotation());
     }
 
@@ -838,9 +1064,9 @@ void LLKeyframeMotion::applyConstraint(JointConstraint* constraint, F32 time, U8
             // convert intermediate joint positions to world coordinates
             positions[joint_num] = ( constraint->mPositions[joint_num] * mPelvisp->getWorldRotation()) + mPelvisp->getWorldPosition();
             F32 time_constant = 1.f / clamp_rescale(constraint->mFixupDistanceRMS, 0.f, 0.5f, 0.2f, 8.f);
-//          LL_INFOS() << "Interpolant " << LLSmoothInterpolation::getInterpolant(time_constant, FALSE) << " and fixup distance " << constraint->mFixupDistanceRMS << " on " << mCharacter->findCollisionVolume(shared_data->mSourceConstraintVolume)->getName() << LL_ENDL;
+//          LL_INFOS() << "Interpolant " << LLSmoothInterpolation::getInterpolant(time_constant, false) << " and fixup distance " << constraint->mFixupDistanceRMS << " on " << mCharacter->findCollisionVolume(shared_data->mSourceConstraintVolume)->getName() << LL_ENDL;
             positions[joint_num] = lerp(positions[joint_num], kinematic_position,
-                LLSmoothInterpolation::getInterpolant(time_constant, FALSE));
+                LLSmoothInterpolation::getInterpolant(time_constant, false));
         }
 
         S32 iteration_count;
@@ -936,7 +1162,7 @@ void LLKeyframeMotion::applyConstraint(JointConstraint* constraint, F32 time, U8
 
         // save simulated positions in pelvis-space and calculate total fixup distance
         constraint->mFixupDistanceRMS = 0.f;
-        F32 delta_time = llmax(0.02f, llabs(time - mLastUpdateTime));
+        F32 delta_time = llmax(0.02f, (F32)llabs(time - mLastUpdateTime));
         for (joint_num = 1; joint_num < shared_data->mChainLength; joint_num++)
         {
             LLVector3 new_pos = (positions[joint_num] - mPelvisp->getWorldPosition()) * ~mPelvisp->getWorldRotation();
@@ -946,17 +1172,8 @@ void LLKeyframeMotion::applyConstraint(JointConstraint* constraint, F32 time, U8
         constraint->mFixupDistanceRMS *= 1.f / (constraint->mTotalLength * (F32)(shared_data->mChainLength - 1));
         constraint->mFixupDistanceRMS = (F32) sqrt(constraint->mFixupDistanceRMS);
 
-        //reset old joint rots
-        for (joint_num = 0; joint_num <= shared_data->mChainLength; joint_num++)
-        {
-            LLJoint* cur_joint = getJoint(shared_data->mJointStateIndices[joint_num]);
-            if (!cur_joint)
-            {
-                return;
-            }
-
-            cur_joint->setRotation(old_rots[joint_num]);
-        }
+        // the chain's own rotations go back on the way out, whichever way out
+        // this takes
     }
     // simple positional constraint (pelvis only)
     else if (getJointState(shared_data->mJointStateIndices[0])->getUsage() & LLJointState::POS)
@@ -975,10 +1192,10 @@ void LLKeyframeMotion::applyConstraint(JointConstraint* constraint, F32 time, U8
 // allow_invalid_joints should be true when handling existing content, to avoid breakage.
 // During upload, we should be more restrictive and reject such animations.
 //-----------------------------------------------------------------------------
-BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, bool allow_invalid_joints)
+bool LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, bool allow_invalid_joints)
 {
-    BOOL old_version = FALSE;
-    auto joint_motion_list = std::make_unique<LLKeyframeMotion::JointMotionList>();
+    bool old_version = false;
+    std::unique_ptr<LLKeyframeMotion::JointMotionList> joint_motion_list = std::make_unique<LLKeyframeMotion::JointMotionList>();
 
     //-------------------------------------------------------------------------
     // get base priority
@@ -987,39 +1204,47 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
     U16 version;
     U16 sub_version;
 
+    // Amimation identifier for log messages
+    auto asset = [&]() -> std::string
+        {
+            return asset_id.asString() + ", char " + mCharacter->getID().asString();
+        };
+
     if (!dp.unpackU16(version, "version"))
     {
-        LL_WARNS() << "can't read version number for animation " << asset_id << LL_ENDL;
-        return FALSE;
+        LL_WARNS() << "can't read version number"
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
     if (!dp.unpackU16(sub_version, "sub_version"))
     {
-        LL_WARNS() << "can't read sub version number for animation " << asset_id << LL_ENDL;
-        return FALSE;
+        LL_WARNS() << "can't read sub version number"
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
     if (version == 0 && sub_version == 1)
     {
-        old_version = TRUE;
+        old_version = true;
     }
     else if (version != KEYFRAME_MOTION_VERSION || sub_version != KEYFRAME_MOTION_SUBVERSION)
     {
 #if LL_RELEASE
         LL_WARNS() << "Bad animation version " << version << "." << sub_version
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
 #else
         LL_ERRS() << "Bad animation version " << version << "." << sub_version
-                  << " for animation " << asset_id << LL_ENDL;
+                  << " for animation " << asset() << LL_ENDL;
 #endif
     }
 
     if (!dp.unpackS32(temp_priority, "base_priority"))
     {
         LL_WARNS() << "can't read animation base_priority"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
     joint_motion_list->mBasePriority = (LLJoint::JointPriority) temp_priority;
 
@@ -1031,8 +1256,8 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
     else if (joint_motion_list->mBasePriority < LLJoint::USE_MOTION_PRIORITY)
     {
         LL_WARNS() << "bad animation base_priority " << joint_motion_list->mBasePriority
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
     //-------------------------------------------------------------------------
@@ -1041,16 +1266,16 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
     if (!dp.unpackF32(joint_motion_list->mDuration, "duration"))
     {
         LL_WARNS() << "can't read duration"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
     if (joint_motion_list->mDuration > MAX_ANIM_DURATION ||
         !llfinite(joint_motion_list->mDuration))
     {
         LL_WARNS() << "invalid animation duration"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
     //-------------------------------------------------------------------------
@@ -1058,16 +1283,34 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
     //-------------------------------------------------------------------------
     if (!dp.unpackString(joint_motion_list->mEmoteName, "emote_name"))
     {
-        LL_WARNS() << "can't read optional_emote_animation"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+        LL_WARNS() << "can't read emote_name"
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
-    if(joint_motion_list->mEmoteName==mID.asString())
+    if (!joint_motion_list->mEmoteName.empty())
     {
-        LL_WARNS() << "Malformed animation mEmoteName==mID"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+        if (joint_motion_list->mEmoteName == mID.asString())
+        {
+            LL_WARNS() << "Malformed animation mEmoteName==mID"
+                       << " for animation " << asset() << LL_ENDL;
+            return false;
+        }
+        // "Closed_Mouth" is a very popular emote name we should ignore
+        if (joint_motion_list->mEmoteName == "Closed_Mouth")
+        {
+            joint_motion_list->mEmoteName.clear();
+        }
+        else
+        {
+            joint_motion_list->mEmoteID = gAnimLibrary.stringToAnimState(joint_motion_list->mEmoteName);
+            if (joint_motion_list->mEmoteID.isNull())
+            {
+                LL_WARNS() << "unknown emote_name '" << joint_motion_list->mEmoteName << "'"
+                           << " for animation " << asset() << LL_ENDL;
+                joint_motion_list->mEmoteName.clear();
+            }
+        }
     }
 
     //-------------------------------------------------------------------------
@@ -1077,32 +1320,34 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
         !llfinite(joint_motion_list->mLoopInPoint))
     {
         LL_WARNS() << "can't read loop point"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
     if (!dp.unpackF32(joint_motion_list->mLoopOutPoint, "loop_out_point") ||
         !llfinite(joint_motion_list->mLoopOutPoint))
     {
         LL_WARNS() << "can't read loop point"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
-    if (!dp.unpackS32(joint_motion_list->mLoop, "loop"))
+    S32 loop{ 0 };
+    if (!dp.unpackS32(loop, "loop"))
     {
         LL_WARNS() << "can't read loop"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
+    joint_motion_list->mLoop = static_cast<bool>(loop);
 
     //SL-17206 hack to alter Female_land loop setting, while current behavior won't be changed serverside
     LLUUID const female_land_anim("ca1baf4d-0a18-5a1f-0330-e4bd1e71f09e");
     LLUUID const formal_female_land_anim("6a9a173b-61fa-3ad5-01fa-a851cfc5f66a");
     if (female_land_anim == asset_id || formal_female_land_anim == asset_id)
     {
-        LL_WARNS() << "Animation(" << asset_id << ") won't be looped." << LL_ENDL;
-        joint_motion_list->mLoop = FALSE;
+        LL_WARNS() << "Animation " << asset() << " won't be looped." << LL_ENDL;
+        joint_motion_list->mLoop = false;
     }
 
     //-------------------------------------------------------------------------
@@ -1112,16 +1357,16 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
         !llfinite(joint_motion_list->mEaseInDuration))
     {
         LL_WARNS() << "can't read easeIn"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
     if (!dp.unpackF32(joint_motion_list->mEaseOutDuration, "ease_out_duration") ||
         !llfinite(joint_motion_list->mEaseOutDuration))
     {
         LL_WARNS() << "can't read easeOut"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
     //-------------------------------------------------------------------------
@@ -1131,15 +1376,15 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
     if (!dp.unpackU32(word, "hand_pose"))
     {
         LL_WARNS() << "can't read hand pose"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
-    if(word > LLHandMotion::NUM_HAND_POSES)
+    if (word > LLHandMotion::NUM_HAND_POSES)
     {
         LL_WARNS() << "invalid LLHandMotion::eHandPose index: " << word
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
     joint_motion_list->mHandPose = (LLHandMotion::eHandPose)word;
@@ -1148,30 +1393,34 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
     // get number of joint motions
     //-------------------------------------------------------------------------
     U32 num_motions = 0;
-    S32 rotation_dupplicates = 0;
-    S32 position_dupplicates = 0;
+    S32 rotation_duplicates = 0;
+    S32 position_duplicates = 0;
     if (!dp.unpackU32(num_motions, "num_joints"))
     {
         LL_WARNS() << "can't read number of joints"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
     if (num_motions == 0)
     {
         LL_WARNS() << "no joints"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
     else if (num_motions > LL_CHARACTER_MAX_ANIMATED_JOINTS)
     {
         LL_WARNS() << "too many joints"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
+    // Built to size in one go rather than grown: the loop below holds a
+    // pointer into the array across the whole of a joint's parse, and a
+    // growing vector would move it out from under itself. A joint the parse
+    // gives up on leaves its entry blank, and the list is thrown away.
     joint_motion_list->mJointMotionArray.clear();
-    joint_motion_list->mJointMotionArray.reserve(num_motions);
+    joint_motion_list->mJointMotionArray.resize(num_motions);
     mJointStates.clear();
     mJointStates.reserve(num_motions);
 
@@ -1179,24 +1428,23 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
     // initialize joint motions
     //-------------------------------------------------------------------------
 
-    for(U32 i=0; i<num_motions; ++i)
+    for (U32 i = 0; i < num_motions; ++i)
     {
-        JointMotion* joint_motion = new JointMotion;
-        joint_motion_list->mJointMotionArray.push_back(joint_motion);
+        JointMotion* joint_motion = &joint_motion_list->mJointMotionArray[i];
 
         std::string joint_name;
         if (!dp.unpackString(joint_name, "joint_name"))
         {
             LL_WARNS() << "can't read joint name"
-                       << " for animation " << asset_id << LL_ENDL;
-            return FALSE;
+                       << " for animation " << asset() << LL_ENDL;
+            return false;
         }
 
         if (joint_name == "mScreen" || joint_name == "mRoot")
         {
             LL_WARNS() << "attempted to animate special " << joint_name << " joint"
-                       << " for animation " << asset_id << LL_ENDL;
-            return FALSE;
+                       << " for animation " << asset() << LL_ENDL;
+            return false;
         }
 
         //---------------------------------------------------------------------
@@ -1213,21 +1461,21 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
                 LL_WARNS() << "Joint will be omitted from animation: joint_num " << joint_num
                            << " is outside of legal range [0-"
                            << LL_CHARACTER_MAX_ANIMATED_JOINTS << ") for joint " << joint->getName()
-                           << " for animation " << asset_id << LL_ENDL;
-                joint = nullptr;
+                           << " for animation " << asset() << LL_ENDL;
+                joint = NULL;
             }
         }
         else
         {
             LL_WARNS() << "invalid joint name: " << joint_name
-                       << " for animation " << asset_id << LL_ENDL;
+                       << " for animation " << asset() << LL_ENDL;
             if (!allow_invalid_joints)
             {
-                return FALSE;
+                return false;
             }
         }
 
-        joint_motion->mJointName = std::move(joint_name); // Do not use joint_name after this point.
+        joint_motion->mJointName = joint_name;
 
         LLPointer<LLJointState> joint_state = new LLJointState;
         mJointStates.push_back(joint_state);
@@ -1241,15 +1489,27 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
         if (!dp.unpackS32(joint_priority, "joint_priority"))
         {
             LL_WARNS() << "can't read joint priority."
-                       << " for animation " << asset_id << LL_ENDL;
-            return FALSE;
+                       << " for animation " << asset() << LL_ENDL;
+            return false;
         }
 
         if (joint_priority < LLJoint::USE_MOTION_PRIORITY)
         {
             LL_WARNS() << "joint priority unknown - too low."
-                       << " for animation " << asset_id << LL_ENDL;
-            return FALSE;
+                       << " for animation " << asset() << LL_ENDL;
+            return false;
+        }
+
+        // A priority becomes a run of low bits, 0xff >> (7 - priority), in
+        // every joint signature and in every test against one. Above seven
+        // that shift runs off the end of the word, and the asset says what the
+        // priority is.
+        if (joint_priority > LL_CHARACTER_MAX_PRIORITY)
+        {
+            LL_WARNS() << "joint priority " << joint_priority << " is above "
+                       << LL_CHARACTER_MAX_PRIORITY
+                       << " for animation " << asset() << LL_ENDL;
+            return false;
         }
 
         joint_motion->mPriority = (LLJoint::JointPriority)joint_priority;
@@ -1264,15 +1524,16 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
         //---------------------------------------------------------------------
         // scan rotation curve header
         //---------------------------------------------------------------------
-        if (!dp.unpackS32(joint_motion->mRotationCurve.mNumKeys, "num_rot_keys") || joint_motion->mRotationCurve.mNumKeys < 0)
+        S32 num_rot_keys = 0;
+        if (!dp.unpackS32(num_rot_keys, "num_rot_keys") || num_rot_keys < 0)
         {
             LL_WARNS() << "can't read number of rotation keys"
-                       << " for animation " << asset_id << LL_ENDL;
-            return FALSE;
+                       << " for animation " << asset() << LL_ENDL;
+            return false;
         }
 
         joint_motion->mRotationCurve.mInterpolationType = IT_LINEAR;
-        if (joint_motion->mRotationCurve.mNumKeys != 0)
+        if (num_rot_keys != 0)
         {
             joint_state->setUsage(joint_state->getUsage() | LLJointState::ROT );
         }
@@ -1282,7 +1543,7 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
         //---------------------------------------------------------------------
         RotationCurve *rCurve = &joint_motion->mRotationCurve;
 
-        for (S32 k = 0; k < joint_motion->mRotationCurve.mNumKeys; k++)
+        for (S32 k = 0; k < num_rot_keys; k++)
         {
             F32 time;
             U16 time_short;
@@ -1293,8 +1554,8 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
                     !llfinite(time))
                 {
                     LL_WARNS() << "can't read rotation key (" << k << ")"
-                               << " for animation " << asset_id << LL_ENDL;
-                    return FALSE;
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
 
             }
@@ -1303,8 +1564,8 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
                 if (!dp.unpackU16(time_short, "time"))
                 {
                     LL_WARNS() << "can't read rotation key (" << k << ")"
-                               << " for animation " << asset_id << LL_ENDL;
-                    return FALSE;
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
 
                 time = U16_to_F32(time_short, 0.f, joint_motion_list->mDuration);
@@ -1312,13 +1573,12 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
                 if (time < 0 || time > joint_motion_list->mDuration)
                 {
                     LL_WARNS() << "invalid frame time"
-                               << " for animation " << asset_id << LL_ENDL;
-                    return FALSE;
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
             }
 
-            RotationKey rot_key;
-            rot_key.mTime = time;
+            LLQuaternion rotation;
             LLVector3 rot_angles;
             U16 x, y, z;
 
@@ -1326,77 +1586,86 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
             {
                 if (!dp.unpackVector3(rot_angles, "rot_angles"))
                 {
-                    LL_WARNS() << "can't read rot_angles in rotation key (" << k << ")" << LL_ENDL;
-                    return FALSE;
+                    LL_WARNS() << "can't read rot_angles in rotation key (" << k << ")"
+                        << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
                 if (!rot_angles.isFinite())
                 {
-                    LL_WARNS() << "non-finite angle in rotation key (" << k << ")" << LL_ENDL;
-                    return FALSE;
+                    LL_WARNS() << "non-finite angle in rotation key (" << k << ")"
+                        << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
 
                 LLQuaternion::Order ro = StringToOrder("ZYX");
-                rot_key.mValue = mayaQ(rot_angles.mV[VX], rot_angles.mV[VY], rot_angles.mV[VZ], ro);
+                rotation = mayaQ(rot_angles.mV[VX], rot_angles.mV[VY], rot_angles.mV[VZ], ro);
             }
             else
             {
                 if (!dp.unpackU16(x, "rot_angle_x"))
                 {
-                    LL_WARNS() << "can't read rot_angle_x in rotation key (" << k << ")" << LL_ENDL;
-                    return FALSE;
+                    LL_WARNS() << "can't read rot_angle_x in rotation key (" << k << ")"
+                        << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
                 if (!dp.unpackU16(y, "rot_angle_y"))
                 {
-                    LL_WARNS() << "can't read rot_angle_y in rotation key (" << k << ")" << LL_ENDL;
-                    return FALSE;
+                    LL_WARNS() << "can't read rot_angle_y in rotation key (" << k << ")"
+                        << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
                 if (!dp.unpackU16(z, "rot_angle_z"))
                 {
-                    LL_WARNS() << "can't read rot_angle_z in rotation key (" << k << ")" << LL_ENDL;
-                    return FALSE;
+                    LL_WARNS() << "can't read rot_angle_z in rotation key (" << k << ")"
+                        << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
 
                 LLVector3 rot_vec;
                 rot_vec.mV[VX] = U16_to_F32(x, -1.f, 1.f);
                 rot_vec.mV[VY] = U16_to_F32(y, -1.f, 1.f);
                 rot_vec.mV[VZ] = U16_to_F32(z, -1.f, 1.f);
+
                 if (!rot_vec.isFinite())
                 {
                     LL_WARNS() << "non-finite angle in rotation key (" << k << ")"
-                        << " for animation " << asset_id << LL_ENDL;
-                    return FALSE;
+                        << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
-                rot_key.mValue.unpackFromVector3(rot_vec);
+                rotation.unpackFromVector3(rot_vec);
             }
 
-            if( !(rot_key.mValue.isFinite()) )
+            if (!rotation.isFinite())
             {
                 LL_WARNS() << "non-finite angle in rotation key (" << k << ")"
-                    << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
-            rCurve->mKeys[time] = rot_key;
+            rCurve->setKey(time, LLQuaternion2(rotation));
         }
 
-        if (joint_motion->mRotationCurve.mNumKeys > joint_motion->mRotationCurve.mKeys.size())
+        if (static_cast<U32>(num_rot_keys) > rCurve->getNumKeys())
         {
-            rotation_dupplicates++;
-            LL_INFOS() << "Motion: " << asset_id << " had dupplicate rotation keys that were removed" << LL_ENDL;
+            rotation_duplicates++;
+            LL_INFOS() << "Motion " << asset() << " had duplicated rotation keys that were removed: "
+                << num_rot_keys << " > " << rCurve->getNumKeys()
+                << " (" << rotation_duplicates << ")" << LL_ENDL;
         }
 
         //---------------------------------------------------------------------
         // scan position curve header
         //---------------------------------------------------------------------
-        if (!dp.unpackS32(joint_motion->mPositionCurve.mNumKeys, "num_pos_keys") || joint_motion->mPositionCurve.mNumKeys < 0)
+        S32 num_pos_keys = 0;
+        if (!dp.unpackS32(num_pos_keys, "num_pos_keys") || num_pos_keys < 0)
         {
             LL_WARNS() << "can't read number of position keys"
-                       << " for animation " << asset_id << LL_ENDL;
-            return FALSE;
+                       << " for animation " << asset() << LL_ENDL;
+            return false;
         }
 
         joint_motion->mPositionCurve.mInterpolationType = IT_LINEAR;
-        if (joint_motion->mPositionCurve.mNumKeys != 0)
+        if (num_pos_keys != 0)
         {
             joint_state->setUsage(joint_state->getUsage() | LLJointState::POS );
         }
@@ -1405,20 +1674,21 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
         // scan position curve keys
         //---------------------------------------------------------------------
         PositionCurve *pCurve = &joint_motion->mPositionCurve;
-        BOOL is_pelvis = joint_motion->mJointName == "mPelvis";
-        for (S32 k = 0; k < joint_motion->mPositionCurve.mNumKeys; k++)
+        bool is_pelvis = joint_motion->mJointName == "mPelvis";
+        for (S32 k = 0; k < num_pos_keys; k++)
         {
             U16 time_short;
-            PositionKey pos_key;
+            F32 time;
+            LLVector3 position;
 
             if (old_version)
             {
-                if (!dp.unpackF32(pos_key.mTime, "time") ||
-                    !llfinite(pos_key.mTime))
+                if (!dp.unpackF32(time, "time") ||
+                    !llfinite(time))
                 {
                     LL_WARNS() << "can't read position key (" << k << ")"
-                               << " for animation " << asset_id << LL_ENDL;
-                    return FALSE;
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
             }
             else
@@ -1426,25 +1696,26 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
                 if (!dp.unpackU16(time_short, "time"))
                 {
                     LL_WARNS() << "can't read position key (" << k << ")"
-                               << " for animation " << asset_id << LL_ENDL;
-                    return FALSE;
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
 
-                pos_key.mTime = U16_to_F32(time_short, 0.f, joint_motion_list->mDuration);
+                time = U16_to_F32(time_short, 0.f, joint_motion_list->mDuration);
             }
 
             if (old_version)
             {
-                if (!dp.unpackVector3(pos_key.mValue, "pos"))
+                if (!dp.unpackVector3(position, "pos"))
                 {
-                    LL_WARNS() << "can't read pos in position key (" << k << ")" << LL_ENDL;
-                    return FALSE;
+                    LL_WARNS() << "can't read pos in position key (" << k << ")"
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
 
                 //MAINT-6162
-                pos_key.mValue.mV[VX] = llclamp( pos_key.mValue.mV[VX], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
-                pos_key.mValue.mV[VY] = llclamp( pos_key.mValue.mV[VY], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
-                pos_key.mValue.mV[VZ] = llclamp( pos_key.mValue.mV[VZ], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
+                position.mV[VX] = llclamp( position.mV[VX], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
+                position.mV[VY] = llclamp( position.mV[VY], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
+                position.mV[VZ] = llclamp( position.mV[VZ], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
 
             }
             else
@@ -1453,56 +1724,66 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
 
                 if (!dp.unpackU16(x, "pos_x"))
                 {
-                    LL_WARNS() << "can't read pos_x in position key (" << k << ")" << LL_ENDL;
-                    return FALSE;
+                    LL_WARNS() << "can't read pos_x in position key (" << k << ")"
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
                 if (!dp.unpackU16(y, "pos_y"))
                 {
-                    LL_WARNS() << "can't read pos_y in position key (" << k << ")" << LL_ENDL;
-                    return FALSE;
+                    LL_WARNS() << "can't read pos_y in position key (" << k << ")"
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
                 if (!dp.unpackU16(z, "pos_z"))
                 {
-                    LL_WARNS() << "can't read pos_z in position key (" << k << ")" << LL_ENDL;
-                    return FALSE;
+                    LL_WARNS() << "can't read pos_z in position key (" << k << ")"
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
 
-                pos_key.mValue.mV[VX] = U16_to_F32(x, -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
-                pos_key.mValue.mV[VY] = U16_to_F32(y, -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
-                pos_key.mValue.mV[VZ] = U16_to_F32(z, -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
+                position.mV[VX] = U16_to_F32(x, -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
+                position.mV[VY] = U16_to_F32(y, -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
+                position.mV[VZ] = U16_to_F32(z, -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
             }
 
-            if( !(pos_key.mValue.isFinite()) )
+            if (!position.isFinite())
             {
-                LL_WARNS() << "non-finite position in key (" << k << ")"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                LL_WARNS() << "non-finite position in key"
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
-            pCurve->mKeys[pos_key.mTime] = pos_key;
+            LLVector4a key_position;
+            key_position.load3(position.mV);
+            pCurve->setKey(time, key_position);
 
             if (is_pelvis)
             {
-                joint_motion_list->mPelvisBBox.addPoint(pos_key.mValue);
+                joint_motion_list->mPelvisBBox.addPoint(position);
             }
         }
 
-        if (joint_motion->mPositionCurve.mNumKeys > joint_motion->mPositionCurve.mKeys.size())
+        if (static_cast<U32>(num_pos_keys) > pCurve->getNumKeys())
         {
-            position_dupplicates++;
+            position_duplicates++;
+            LL_INFOS() << "Motion " << asset() << " had duplicated position keys that were removed: "
+                << num_pos_keys << " > " << pCurve->getNumKeys()
+                << " (" << position_duplicates << ")" << LL_ENDL;
         }
 
         joint_motion->mUsage = joint_state->getUsage();
     }
 
-    if (rotation_dupplicates > 0)
+    if (rotation_duplicates > 0)
     {
-        LL_INFOS() << "Motion: " << asset_id << " had " << rotation_dupplicates << " dupplicate rotation keys that were removed" << LL_ENDL;
+        LL_INFOS() << "Motion " << asset() << " had " << rotation_duplicates
+            << " duplicated rotation keys that were removed" << LL_ENDL;
     }
 
-    if (position_dupplicates > 0)
+    if (position_duplicates > 0)
     {
-        LL_INFOS() << "Motion: " << asset_id << " had " << position_dupplicates << " dupplicate position keys that were removed" << LL_ENDL;
+        LL_INFOS() << "Motion " << asset() << " had " << position_duplicates
+            << " duplicated position keys that were removed" << LL_ENDL;
     }
 
     //-------------------------------------------------------------------------
@@ -1512,14 +1793,14 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
     if (!dp.unpackS32(num_constraints, "num_constraints"))
     {
         LL_WARNS() << "can't read number of constraints"
-                   << " for animation " << asset_id << LL_ENDL;
-        return FALSE;
+                   << " for animation " << asset() << LL_ENDL;
+        return false;
     }
 
     if (num_constraints > MAX_CONSTRAINTS || num_constraints < 0)
     {
         LL_WARNS() << "Bad number of constraints... ignoring: " << num_constraints
-                   << " for animation " << asset_id << LL_ENDL;
+                   << " for animation " << asset() << LL_ENDL;
     }
     else
     {
@@ -1530,36 +1811,51 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
         for(S32 i = 0; i < num_constraints; ++i)
         {
             // read in constraint data
-            auto constraintp = std::make_unique<JointConstraintSharedData>();
+            std::unique_ptr<JointConstraintSharedData> constraintp = std::make_unique<JointConstraintSharedData>();
             U8 byte = 0;
 
             if (!dp.unpackU8(byte, "chain_length"))
             {
                 LL_WARNS() << "can't read constraint chain length"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
             constraintp->mChainLength = (S32) byte;
 
             if((U32)constraintp->mChainLength > joint_motion_list->getNumJointMotions())
             {
                 LL_WARNS() << "invalid constraint chain length"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
+            }
+
+            // The solver holds a chain in fixed arrays of MAX_CHAIN_LENGTH,
+            // and indexes them from zero to the chain length inclusive -- the
+            // chain has one more joint in it than it has links. A longer one
+            // read straight past the end of five of those arrays, three of
+            // them on the stack and three inside the constraint, and the
+            // length arrives in a byte from the asset. Real content asks for
+            // two.
+            if (constraintp->mChainLength >= MAX_CHAIN_LENGTH)
+            {
+                LL_WARNS() << "constraint chain length " << constraintp->mChainLength
+                           << " is longer than " << (MAX_CHAIN_LENGTH - 1)
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if (!dp.unpackU8(byte, "constraint_type"))
             {
                 LL_WARNS() << "can't read constraint type"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if( byte >= NUM_CONSTRAINT_TYPES )
             {
                 LL_WARNS() << "invalid constraint type"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
             constraintp->mConstraintType = (EConstraintType)byte;
 
@@ -1568,8 +1864,8 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
             if (!dp.unpackBinaryDataFixed(bin_data, BIN_DATA_LENGTH, "source_volume"))
             {
                 LL_WARNS() << "can't read source volume name"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             bin_data[BIN_DATA_LENGTH] = 0; // Ensure null termination
@@ -1578,29 +1874,29 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
             if (constraintp->mSourceConstraintVolume == -1)
             {
                 LL_WARNS() << "not a valid source constraint volume " << str
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if (!dp.unpackVector3(constraintp->mSourceConstraintOffset, "source_offset"))
             {
                 LL_WARNS() << "can't read constraint source offset"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if( !(constraintp->mSourceConstraintOffset.isFinite()) )
             {
                 LL_WARNS() << "non-finite constraint source offset"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if (!dp.unpackBinaryDataFixed(bin_data, BIN_DATA_LENGTH, "target_volume"))
             {
                 LL_WARNS() << "can't read target volume name"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             bin_data[BIN_DATA_LENGTH] = 0; // Ensure null termination
@@ -1617,78 +1913,78 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
                 if (constraintp->mTargetConstraintVolume == -1)
                 {
                     LL_WARNS() << "not a valid target constraint volume " << str
-                               << " for animation " << asset_id << LL_ENDL;
-                    return FALSE;
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
             }
 
             if (!dp.unpackVector3(constraintp->mTargetConstraintOffset, "target_offset"))
             {
                 LL_WARNS() << "can't read constraint target offset"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if( !(constraintp->mTargetConstraintOffset.isFinite()) )
             {
                 LL_WARNS() << "non-finite constraint target offset"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if (!dp.unpackVector3(constraintp->mTargetConstraintDir, "target_dir"))
             {
                 LL_WARNS() << "can't read constraint target direction"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if( !(constraintp->mTargetConstraintDir.isFinite()) )
             {
                 LL_WARNS() << "non-finite constraint target direction"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if (!constraintp->mTargetConstraintDir.isExactlyZero())
             {
-                constraintp->mUseTargetOffset = TRUE;
+                constraintp->mUseTargetOffset = true;
     //          constraintp->mTargetConstraintDir *= constraintp->mSourceConstraintOffset.magVec();
             }
 
             if (!dp.unpackF32(constraintp->mEaseInStartTime, "ease_in_start") || !llfinite(constraintp->mEaseInStartTime))
             {
                 LL_WARNS() << "can't read constraint ease in start time"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if (!dp.unpackF32(constraintp->mEaseInStopTime, "ease_in_stop") || !llfinite(constraintp->mEaseInStopTime))
             {
                 LL_WARNS() << "can't read constraint ease in stop time"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if (!dp.unpackF32(constraintp->mEaseOutStartTime, "ease_out_start") || !llfinite(constraintp->mEaseOutStartTime))
             {
                 LL_WARNS() << "can't read constraint ease out start time"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             if (!dp.unpackF32(constraintp->mEaseOutStopTime, "ease_out_stop") || !llfinite(constraintp->mEaseOutStopTime))
             {
                 LL_WARNS() << "can't read constraint ease out stop time"
-                           << " for animation " << asset_id << LL_ENDL;
-                return FALSE;
+                           << " for animation " << asset() << LL_ENDL;
+                return false;
             }
 
             LLJoint* joint = mCharacter->findCollisionVolume(constraintp->mSourceConstraintVolume);
             // get joint to which this collision volume is attached
             if (!joint)
             {
-                return FALSE;
+                return false;
             }
 
             constraintp->mJointStateIndices = new S32[constraintp->mChainLength + 1]; // note: mChainLength is size-limited - comes from a byte
@@ -1700,8 +1996,8 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
                 {
                     LL_WARNS() << "Joint with no parent: " << joint->getName()
                                << " Emote: " << joint_motion_list->mEmoteName
-                               << " for animation " << asset_id << LL_ENDL;
-                    return FALSE;
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
                 joint = parent;
                 constraintp->mJointStateIndices[i] = -1;
@@ -1712,8 +2008,8 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
                     if ( !constraint_joint )
                     {
                         LL_WARNS() << "Invalid joint " << j
-                                   << " for animation " << asset_id << LL_ENDL;
-                        return FALSE;
+                                   << " for animation " << asset() << LL_ENDL;
+                        return false;
                     }
 
                     if(constraint_joint == joint)
@@ -1725,8 +2021,8 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
                 if (constraintp->mJointStateIndices[i] < 0 )
                 {
                     LL_WARNS() << "No joint index for constraint " << i
-                               << " for animation " << asset_id << LL_ENDL;
-                    return FALSE;
+                               << " for animation " << asset() << LL_ENDL;
+                    return false;
                 }
             }
 
@@ -1735,21 +2031,22 @@ BOOL LLKeyframeMotion::deserialize(LLDataPacker& dp, const LLUUID& asset_id, boo
     }
 
     // *FIX: support cleanup of old keyframe data
-    mJointMotionList = joint_motion_list.release();
+    mJointMotionList = joint_motion_list.release(); // release from unique_ptr to member;
+    setupLoopSeams();
     LLKeyframeDataCache::addKeyframeData(getID(),  mJointMotionList);
     mAssetStatus = ASSET_LOADED;
 
     setupPose();
 
-    return TRUE;
+    return true;
 }
 
 //-----------------------------------------------------------------------------
 // serialize()
 //-----------------------------------------------------------------------------
-BOOL LLKeyframeMotion::serialize(LLDataPacker& dp) const
+bool LLKeyframeMotion::serialize(LLDataPacker& dp) const
 {
-    BOOL success = TRUE;
+    bool success = true;
 
     LL_DEBUGS("BVH") << "serializing" << LL_ENDL;
 
@@ -1784,53 +2081,63 @@ BOOL LLKeyframeMotion::serialize(LLDataPacker& dp) const
         JointMotion* joint_motionp = mJointMotionList->getJointMotion(i);
         success &= dp.packString(joint_motionp->mJointName, "joint_name");
         success &= dp.packS32(joint_motionp->mPriority, "joint_priority");
-        success &= dp.packS32(joint_motionp->mRotationCurve.mKeys.size(), "num_rot_keys");
+        const RotationCurve& rot_curve = joint_motionp->mRotationCurve;
+        const PositionCurve& pos_curve = joint_motionp->mPositionCurve;
+        success &= dp.packS32(static_cast<S32>(rot_curve.getNumKeys()), "num_rot_keys");
 
         LL_DEBUGS("BVH") << "Joint " << i
             << " name: " << joint_motionp->mJointName
-            << " Rotation keys: " << joint_motionp->mRotationCurve.mKeys.size()
-            << " Position keys: " << joint_motionp->mPositionCurve.mKeys.size() << LL_ENDL;
-        for (RotationCurve::key_map_t::value_type& rot_pair : joint_motionp->mRotationCurve.mKeys)
+            << " Rotation keys: " << rot_curve.getNumKeys()
+            << " Position keys: " << pos_curve.getNumKeys() << LL_ENDL;
+        // Keys are rounded to the nearest step, once. Flooring -- and before
+        // that flooring a second time through quantize16 -- sends a value
+        // read from a file a hair under its own step back one step lower,
+        // which float error does to between an eighth and a quarter of the
+        // codes depending on how the build contracts and reassociates. A
+        // rounded step reads back as itself, so saving what was loaded
+        // changes nothing.
+        for (U32 k = 0; k < rot_curve.getNumKeys(); ++k)
         {
-            RotationKey& rot_key = rot_pair.second;
-            U16 time_short = F32_to_U16(rot_key.mTime, 0.f, mJointMotionList->mDuration);
+            const F32 key_time = rot_curve.getKeyTime(k);
+            U16 time_short = F32_to_U16_ROUND(key_time, 0.f, mJointMotionList->mDuration);
             success &= dp.packU16(time_short, "time");
 
-            LLVector3 rot_angles = rot_key.mValue.packToVector3();
+            LLQuaternion key_rotation;
+            rot_curve.getKeyValue(k).store(key_rotation);
+            LLVector3 rot_angles = key_rotation.packToVector3();
 
             U16 x, y, z;
-            rot_angles.quantize16(-1.f, 1.f, -1.f, 1.f);
-            x = F32_to_U16(rot_angles.mV[VX], -1.f, 1.f);
-            y = F32_to_U16(rot_angles.mV[VY], -1.f, 1.f);
-            z = F32_to_U16(rot_angles.mV[VZ], -1.f, 1.f);
+            x = F32_to_U16_ROUND(rot_angles.mV[VX], -1.f, 1.f);
+            y = F32_to_U16_ROUND(rot_angles.mV[VY], -1.f, 1.f);
+            z = F32_to_U16_ROUND(rot_angles.mV[VZ], -1.f, 1.f);
             success &= dp.packU16(x, "rot_angle_x");
             success &= dp.packU16(y, "rot_angle_y");
             success &= dp.packU16(z, "rot_angle_z");
 
-            LL_DEBUGS("BVH") << "  rot: t " << rot_key.mTime << " angles " << rot_angles.mV[VX] <<","<< rot_angles.mV[VY] <<","<< rot_angles.mV[VZ] << LL_ENDL;
+            LL_DEBUGS("BVH") << "  rot: t " << key_time << " angles " << rot_angles.mV[VX] <<","<< rot_angles.mV[VY] <<","<< rot_angles.mV[VZ] << LL_ENDL;
         }
 
-        success &= dp.packS32(joint_motionp->mPositionCurve.mKeys.size(), "num_pos_keys");
-        for (PositionCurve::key_map_t::value_type& pos_pair : joint_motionp->mPositionCurve.mKeys)
+        success &= dp.packS32(static_cast<S32>(pos_curve.getNumKeys()), "num_pos_keys");
+        for (U32 k = 0; k < pos_curve.getNumKeys(); ++k)
         {
-            PositionKey& pos_key = pos_pair.second;
-            U16 time_short = F32_to_U16(pos_key.mTime, 0.f, mJointMotionList->mDuration);
+            const F32 key_time = pos_curve.getKeyTime(k);
+            U16 time_short = F32_to_U16_ROUND(key_time, 0.f, mJointMotionList->mDuration);
             success &= dp.packU16(time_short, "time");
 
             U16 x, y, z;
-            pos_key.mValue.quantize16(-LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET, -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
-            x = F32_to_U16(pos_key.mValue.mV[VX], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
-            y = F32_to_U16(pos_key.mValue.mV[VY], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
-            z = F32_to_U16(pos_key.mValue.mV[VZ], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
+            LLVector3 position(pos_curve.getKeyValue(k).getF32ptr());
+            x = F32_to_U16_ROUND(position.mV[VX], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
+            y = F32_to_U16_ROUND(position.mV[VY], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
+            z = F32_to_U16_ROUND(position.mV[VZ], -LL_MAX_PELVIS_OFFSET, LL_MAX_PELVIS_OFFSET);
             success &= dp.packU16(x, "pos_x");
             success &= dp.packU16(y, "pos_y");
             success &= dp.packU16(z, "pos_z");
 
-            LL_DEBUGS("BVH") << "  pos: t " << pos_key.mTime << " pos " << pos_key.mValue.mV[VX] <<","<< pos_key.mValue.mV[VY] <<","<< pos_key.mValue.mV[VZ] << LL_ENDL;
+            LL_DEBUGS("BVH") << "  pos: t " << key_time << " pos " << position.mV[VX] <<","<< position.mV[VY] <<","<< position.mV[VZ] << LL_ENDL;
         }
     }
 
-    success &= dp.packS32(mJointMotionList->mConstraints.size(), "num_constraints");
+    success &= dp.packS32(static_cast<S32>(mJointMotionList->mConstraints.size()), "num_constraints");
     LL_DEBUGS("BVH") << "num_constraints " << mJointMotionList->mConstraints.size() << LL_ENDL;
     for (JointConstraintSharedData* shared_constraintp : mJointMotionList->mConstraints)
     {
@@ -1924,24 +2231,30 @@ bool LLKeyframeMotion::dumpToFile(const std::string& name)
         {
             outfilename = outfile_base;
         }
-        /*if (LLFile::isfile(outfilename))
+        if (LLFile::isfile(outfilename))
         {
             LL_WARNS() << outfilename << " already exists, write failed" << LL_ENDL;
             return false;
-        }*/
+        }
 
         S32 file_size = getFileSize();
-        U8* buffer = new U8[file_size];
+        U8* buffer = new(std::nothrow) U8[file_size];
+        if (!buffer)
+        {
+            LLError::LLUserWarningMsg::showOutOfMemory();
+            LL_ERRS() << "Bad memory allocation for buffer, file: " << name << " " << file_size << LL_ENDL;
+        }
 
         LL_DEBUGS("BVH") << "Dumping " << outfilename << LL_ENDL;
         LLDataPackerBinaryBuffer dp(buffer, file_size);
         if (serialize(dp))
         {
-            LLAPRFile outfile;
-            outfile.open(outfilename, LL_APR_WPB);
-            if (outfile.getFileHandle())
+            std::error_code ec;
+            LLFile outfile;
+            outfile.open(outfilename, LLFile::in|LLFile::out|LLFile::trunc|LLFile::binary, ec);
+            if (outfile && !ec)
             {
-                S32 wrote_bytes = outfile.write(buffer, file_size);
+                S32 wrote_bytes = narrow(outfile.write(buffer, file_size, ec));
                 succ = (wrote_bytes == file_size);
             }
         }
@@ -1990,10 +2303,12 @@ void LLKeyframeMotion::setEmote(const LLUUID& emote_id)
     if (emote_name)
     {
         mJointMotionList->mEmoteName = emote_name;
+        mJointMotionList->mEmoteID = emote_id;
     }
     else
     {
         mJointMotionList->mEmoteName.clear();
+        mJointMotionList->mEmoteID.setNull();
     }
 }
 
@@ -2025,19 +2340,43 @@ void LLKeyframeMotion::setEaseOut(F32 ease_in)
 //-----------------------------------------------------------------------------
 void LLKeyframeMotion::flushKeyframeCache()
 {
-    // TODO: Make this safe to do
-//  LLKeyframeDataCache::clear();
+    // Safe now: the cache holds a reference rather than the animation itself,
+    // so letting go of one still being played leaves it playing.
+    LLKeyframeDataCache::clear();
 }
 
 //-----------------------------------------------------------------------------
 // setLoop()
 //-----------------------------------------------------------------------------
-void LLKeyframeMotion::setLoop(BOOL loop)
+void LLKeyframeMotion::setLoop(bool loop)
 {
     if (mJointMotionList)
     {
         mJointMotionList->mLoop = loop;
         mSendStopTimestamp = F32_MAX;
+        setupLoopSeams();
+    }
+}
+
+//-----------------------------------------------------------------------------
+// setupLoopSeams()
+//-----------------------------------------------------------------------------
+void LLKeyframeMotion::setupLoopSeams()
+{
+    if (!mJointMotionList)
+    {
+        return;
+    }
+
+    for (U32 i = 0; i < mJointMotionList->getNumJointMotions(); i++)
+    {
+        JointMotion* joint_motion = mJointMotionList->getJointMotion(i);
+        joint_motion->mPositionCurve.setLoopSeam(mJointMotionList->mLoop,
+            mJointMotionList->mLoopInPoint, mJointMotionList->mLoopOutPoint);
+        joint_motion->mRotationCurve.setLoopSeam(mJointMotionList->mLoop,
+            mJointMotionList->mLoopInPoint, mJointMotionList->mLoopOutPoint);
+        joint_motion->mScaleCurve.setLoopSeam(mJointMotionList->mLoop,
+            mJointMotionList->mLoopInPoint, mJointMotionList->mLoopOutPoint);
     }
 }
 
@@ -2050,24 +2389,7 @@ void LLKeyframeMotion::setLoopIn(F32 in_point)
     if (mJointMotionList)
     {
         mJointMotionList->mLoopInPoint = in_point;
-
-        // set up loop keys
-        for (U32 i = 0; i < mJointMotionList->getNumJointMotions(); i++)
-        {
-            JointMotion* joint_motion = mJointMotionList->getJointMotion(i);
-
-            PositionCurve* pos_curve = &joint_motion->mPositionCurve;
-            RotationCurve* rot_curve = &joint_motion->mRotationCurve;
-            ScaleCurve* scale_curve = &joint_motion->mScaleCurve;
-
-            pos_curve->mLoopInKey.mTime = mJointMotionList->mLoopInPoint;
-            rot_curve->mLoopInKey.mTime = mJointMotionList->mLoopInPoint;
-            scale_curve->mLoopInKey.mTime = mJointMotionList->mLoopInPoint;
-
-            pos_curve->mLoopInKey.mValue = pos_curve->getValue(mJointMotionList->mLoopInPoint, mJointMotionList->mDuration);
-            rot_curve->mLoopInKey.mValue = rot_curve->getValue(mJointMotionList->mLoopInPoint, mJointMotionList->mDuration);
-            scale_curve->mLoopInKey.mValue = scale_curve->getValue(mJointMotionList->mLoopInPoint, mJointMotionList->mDuration);
-        }
+        setupLoopSeams();
     }
 }
 
@@ -2079,24 +2401,7 @@ void LLKeyframeMotion::setLoopOut(F32 out_point)
     if (mJointMotionList)
     {
         mJointMotionList->mLoopOutPoint = out_point;
-
-        // set up loop keys
-        for (U32 i = 0; i < mJointMotionList->getNumJointMotions(); i++)
-        {
-            JointMotion* joint_motion = mJointMotionList->getJointMotion(i);
-
-            PositionCurve* pos_curve = &joint_motion->mPositionCurve;
-            RotationCurve* rot_curve = &joint_motion->mRotationCurve;
-            ScaleCurve* scale_curve = &joint_motion->mScaleCurve;
-
-            pos_curve->mLoopOutKey.mTime = mJointMotionList->mLoopOutPoint;
-            rot_curve->mLoopOutKey.mTime = mJointMotionList->mLoopOutPoint;
-            scale_curve->mLoopOutKey.mTime = mJointMotionList->mLoopOutPoint;
-
-            pos_curve->mLoopOutKey.mValue = pos_curve->getValue(mJointMotionList->mLoopOutPoint, mJointMotionList->mDuration);
-            rot_curve->mLoopOutKey.mValue = rot_curve->getValue(mJointMotionList->mLoopOutPoint, mJointMotionList->mDuration);
-            scale_curve->mLoopOutKey.mValue = scale_curve->getValue(mJointMotionList->mLoopOutPoint, mJointMotionList->mDuration);
-        }
+        setupLoopSeams();
     }
 }
 
@@ -2109,13 +2414,10 @@ void LLKeyframeMotion::onLoadComplete(const LLUUID& asset_uuid,
 {
     LLUUID* id = (LLUUID*)user_data;
 
-    std::vector<LLCharacter* >::iterator char_iter = LLCharacter::sInstances.begin();
-
-    while(char_iter != LLCharacter::sInstances.end() &&
-            (*char_iter)->getID() != *id)
-    {
-        ++char_iter;
-    }
+    auto char_iter = std::find_if(LLCharacter::sInstances.begin(), LLCharacter::sInstances.end(), [&](LLCharacter* c)
+        {
+            return c->getID() == *id;
+        });
 
     delete id;
 
@@ -2127,9 +2429,15 @@ void LLKeyframeMotion::onLoadComplete(const LLUUID& asset_uuid,
     LLCharacter* character = *char_iter;
 
     // look for an existing instance of this motion
-    LLKeyframeMotion* motionp = static_cast<LLKeyframeMotion*> (character->findMotion(asset_uuid));
-    if (motionp)
+    if (LLMotion* asset = character->findMotion(asset_uuid))
     {
+        LLKeyframeMotion* motionp = dynamic_cast<LLKeyframeMotion*>(asset);
+        if (!motionp)
+        {
+            // This motion is not LLKeyframeMotion (e.g., LLEmote)
+            return;
+        }
+
         if (0 == status)
         {
             if (motionp->mAssetStatus == ASSET_LOADED)
@@ -2140,7 +2448,12 @@ void LLKeyframeMotion::onLoadComplete(const LLUUID& asset_uuid,
             LLFileSystem file(asset_uuid, type, LLFileSystem::READ);
             S32 size = file.getSize();
 
-            U8* buffer = new U8[size];
+            U8* buffer = new(std::nothrow) U8[size];
+            if (!buffer)
+            {
+                LLError::LLUserWarningMsg::showOutOfMemory();
+                LL_ERRS() << "Bad memory allocation for buffer of size: " << size << LL_ENDL;
+            }
             file.read((U8*)buffer, size);   /*Flawfinder: ignore*/
 
             LL_DEBUGS("Animation") << "Loading keyframe data for: " << motionp->getName() << ":" << motionp->getID() << " (" << size << " bytes)" << LL_ENDL;
@@ -2160,7 +2473,7 @@ void LLKeyframeMotion::onLoadComplete(const LLUUID& asset_uuid,
         }
         else
         {
-            LL_WARNS() << "Failed to load asset for animation " << motionp->getName() << ": " << motionp->getID() << LL_ENDL;
+            LL_WARNS() << "Failed to load asset for animation " << motionp->getName() << ":" << motionp->getID() << LL_ENDL;
             motionp->mAssetStatus = ASSET_FETCH_FAILED;
         }
     }
@@ -2215,16 +2528,35 @@ void LLKeyframeDataCache::addKeyframeData(const LLUUID& id, LLKeyframeMotion::Jo
 }
 
 //--------------------------------------------------------------------
+// LLKeyframeDataCache::purge()
+//--------------------------------------------------------------------
+void LLKeyframeDataCache::purge()
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_AVATAR;
+    const size_t before = sKeyframeDataMap.size();
+
+    // One reference is this map's own, so an entry with only that one is an
+    // animation no character is able to play any more.
+    boost::unordered::erase_if(sKeyframeDataMap, [](const keyframe_data_map_t::value_type& entry)
+    {
+        return entry.second.isNull() || entry.second->getNumRefs() == 1;
+    });
+
+    LL_PROFILE_ZONE_NUM(before);
+    LL_PROFILE_ZONE_NUM(sKeyframeDataMap.size());
+    if (before != sKeyframeDataMap.size())
+    {
+        LL_DEBUGS("Animation") << "keyframe cache " << before << " -> "
+                               << sKeyframeDataMap.size() << LL_ENDL;
+    }
+}
+
+//--------------------------------------------------------------------
 // LLKeyframeDataCache::removeKeyframeData()
 //--------------------------------------------------------------------
 void LLKeyframeDataCache::removeKeyframeData(const LLUUID& id)
 {
-    keyframe_data_map_t::iterator found_data = sKeyframeDataMap.find(id);
-    if (found_data != sKeyframeDataMap.end())
-    {
-        delete found_data->second;
-        sKeyframeDataMap.erase(found_data);
-    }
+    sKeyframeDataMap.erase(id);
 }
 
 //--------------------------------------------------------------------
@@ -2240,20 +2572,11 @@ LLKeyframeMotion::JointMotionList* LLKeyframeDataCache::getKeyframeData(const LL
     return found_data->second;
 }
 
-//--------------------------------------------------------------------
-// ~LLKeyframeDataCache::LLKeyframeDataCache()
-//--------------------------------------------------------------------
-LLKeyframeDataCache::~LLKeyframeDataCache()
-{
-    clear();
-}
-
 //-----------------------------------------------------------------------------
 // clear()
 //-----------------------------------------------------------------------------
 void LLKeyframeDataCache::clear()
 {
-    std::for_each(sKeyframeDataMap.begin(), sKeyframeDataMap.end(), DeletePairedPointer());
     sKeyframeDataMap.clear();
 }
 
@@ -2264,7 +2587,7 @@ LLKeyframeMotion::JointConstraint::JointConstraint(JointConstraintSharedData* sh
 {
     mWeight = 0.f;
     mTotalLength = 0.f;
-    mActive = FALSE;
+    mActive = false;
     mSourceVolume = NULL;
     mTargetVolume = NULL;
     mFixupDistanceRMS = 0.f;
@@ -2274,6 +2597,13 @@ LLKeyframeMotion::JointConstraint::JointConstraint(JointConstraintSharedData* sh
         mJointLengths[i] = 0.f;
         mJointLengthFractions[i] = 0.f;
     }
+}
+
+//-----------------------------------------------------------------------------
+// ~JointConstraint()
+//-----------------------------------------------------------------------------
+LLKeyframeMotion::JointConstraint::~JointConstraint()
+{
 }
 
 // End

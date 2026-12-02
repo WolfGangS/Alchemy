@@ -31,11 +31,11 @@
 #include "llerror.h"
 
 #include <iomanip>
+#include <set>
 //#include <memory>
-#include <tuple>
 
 #if LL_WINDOWS
-#   include "llwin32headerslean.h"
+#   include "llwin32headers.h"
 #   define _interlockedbittestandset _renamed_interlockedbittestandset
 #   define _interlockedbittestandreset _renamed_interlockedbittestandreset
 #   include <intrin.h>
@@ -90,7 +90,10 @@ namespace
         eL2Associativity,
         eCacheSizeK,
         eFeatureBits,
-        eExtFeatureBits
+        eExtFeatureBits,
+        eMicrocode,
+        ePhysicalCores,
+        eLogicalProcessors
     };
 
     const char* cpu_config_names[] =
@@ -103,7 +106,10 @@ namespace
         "L2 Associativity",
         "Cache Size",
         "Feature Bits",
-        "Ext. Feature Bits"
+        "Ext. Feature Bits",
+        "Microcode",
+        "Physical Cores",
+        "Logical Processors"
     };
 
 
@@ -124,6 +130,13 @@ namespace
         eSSE4_1_Features = 38,
         eSSE4_2_Features = 39,
         eSSE4a_Features = 40,
+        eAVX_Features = 41,
+        eAVX2_Features = 42,
+        eAVX512F_Features = 43,
+        eNEON_Features = 44,
+        eNEON_DotProd_Features = 45,
+        eNEON_FP16_Features = 46,
+        eSVE_Features = 47,
     };
 
     const char* cpu_feature_names[] =
@@ -171,8 +184,16 @@ namespace
         "SSE4.1 Instructions",
         "SSE4.2 Instructions",
         "SSE4a Instructions",
+        "AVX Instructions",   // 41
+        "AVX2 Instructions",  // 42
+        "AVX-512F Instructions", // 43
+        "NEON Instructions", // 44
+        "NEON Dot Product", // 45
+        "NEON FP16", // 46
+        "SVE Instructions", // 47
     };
 
+#ifndef LL_ARM64
     std::string intel_CPUFamilyName(int composed_family)
     {
         switch(composed_family)
@@ -185,7 +206,7 @@ namespace
         case 0xF: return "Intel Pentium 4";
         case 0x10: return "Intel Itanium 2 (IA-64)";
         }
-        return STRINGIZE("Intel <unknown 0x" << std::hex << composed_family << std::dec << ">");
+        return STRINGIZE("Intel <unknown 0x" << std::hex << composed_family << ">");
     }
 
     std::string amd_CPUFamilyName(int composed_family)
@@ -207,7 +228,7 @@ namespace
         case 0x18: return "AMD Hygon Dhyana";
         case 0x19: return "AMD Zen 3";
         }
-        return STRINGIZE("AMD <unknown 0x" << std::hex << composed_family << std::dec << ">");
+        return STRINGIZE("AMD <unknown 0x" << std::hex << composed_family << ">");
     }
 
     std::string compute_CPUFamilyName(const char* cpu_vendor, int family, int ext_family)
@@ -228,7 +249,7 @@ namespace
         }
         return STRINGIZE("Unrecognized CPU vendor <" << cpu_vendor << ">");
     }
-
+#endif
 } // end unnamed namespace
 
 // The base class for implementations.
@@ -242,7 +263,7 @@ public:
         mProcessorInfo["config"] = LLSD::emptyMap();
         mProcessorInfo["extension"] = LLSD::emptyMap();
     }
-    virtual ~LLProcessorInfoImpl() = default;
+    virtual ~LLProcessorInfoImpl() {}
 
     F64 getCPUFrequency() const
     {
@@ -282,6 +303,41 @@ public:
     bool hasSSE4a() const
     {
         return hasExtension(cpu_feature_names[eSSE4a_Features]);
+    }
+
+    bool hasAVX() const
+    {
+        return hasExtension(cpu_feature_names[eAVX_Features]);
+    }
+
+    bool hasAVX2() const
+    {
+        return hasExtension(cpu_feature_names[eAVX2_Features]);
+    }
+
+    bool hasAVX512F() const
+    {
+        return hasExtension(cpu_feature_names[eAVX512F_Features]);
+    }
+
+    bool hasNEON() const
+    {
+        return hasExtension(cpu_feature_names[eNEON_Features]);
+    }
+
+    bool hasNEONDotProd() const
+    {
+        return hasExtension(cpu_feature_names[eNEON_DotProd_Features]);
+    }
+
+    bool hasNEONFP16() const
+    {
+        return hasExtension(cpu_feature_names[eNEON_FP16_Features]);
+    }
+
+    bool hasSVE() const
+    {
+        return hasExtension(cpu_feature_names[eSVE_Features]);
     }
 
     bool hasAltivec() const
@@ -325,9 +381,9 @@ public:
         out << "// CPU Extensions" << std::endl;
         out << "//////////////////////////" << std::endl;
 
-        for(const auto& llsd_pair : mProcessorInfo["extension"].asMap())
+        for(LLSD::map_const_iterator itr = mProcessorInfo["extension"].beginMap(); itr != mProcessorInfo["extension"].endMap(); ++itr)
         {
-            out << "  " << llsd_pair.first << std::endl;
+            out << "  " << itr->first << std::endl;
         }
         return out.str();
     }
@@ -384,6 +440,7 @@ private:
 // LL_MSVC and not LLWINDOWS because some of the following code
 // uses the MSVC compiler intrinsics __cpuid() and __rdtsc().
 
+#ifndef LL_ARM64
 // Delays for the specified amount of milliseconds
 static void _Delay(unsigned int ms)
 {
@@ -476,6 +533,16 @@ static F64 calculate_cpu_frequency(U32 measure_msecs)
     // member var uqwFrequency - converted to MHz
     return frequency  / (F64)1000000;
 }
+#else
+// Feature numbers newer than some of the SDKs this builds with. A Windows
+// older than the feature reports FALSE for it.
+#ifndef PF_ARM_SVE_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_SVE_INSTRUCTIONS_AVAILABLE 46
+#endif
+#ifndef PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE 67
+#endif
+#endif // !LL_ARM64
 
 // Windows implementation
 class LLProcessorInfoWindowsImpl : public LLProcessorInfoImpl
@@ -484,64 +551,118 @@ public:
     LLProcessorInfoWindowsImpl()
     {
         getCPUIDInfo();
+#ifndef LL_ARM64
         setInfo(eFrequency, calculate_cpu_frequency(50));
+#endif
     }
 
 private:
-    typedef std::tuple<int, int, int, int> familyModelTuple;
-    familyModelTuple computeFamilyAndModel(
-        const std::string& vendor,
-        int signature) {
-        int family = (signature >> 8) & 0xf;
-        int model = (signature >> 4) & 0xf;
-        int ext_family = 0;
-        int ext_model = 0;
-        // The "Intel 64 and IA-32 Architectures Developer's Manual: Vol. 2A"
-        // specifies the Extended Model is defined only when the Base Family is
-        // 06h or 0Fh.
-        // The "AMD CPUID Specification" specifies that the Extended Model is
-        // defined only when Base Family is 0Fh.
-        // Both manuals define the display model as
-        // {ExtendedModel[3:0],BaseModel[3:0]} in that case.
-        if (family == 0xf || (family == 0x6 && vendor == "GenuineIntel")) {
-            ext_model = (signature >> 16) & 0xf;
-            model += ext_model << 4;
-        }
-        // Both the "Intel 64 and IA-32 Architectures Developer's Manual: Vol. 2A"
-        // and the "AMD CPUID Specification" specify that the Extended Family is
-        // defined only when the Base Family is 0Fh.
-        // Both manuals define the display family as {0000b,BaseFamily[3:0]} +
-        // ExtendedFamily[7:0] in that case.
-        if (family == 0xf) {
-            ext_family = (signature >> 20) & 0xff;
-            family += ext_family;
-        }
-        return familyModelTuple(family, model, ext_family, ext_model);
-    }
-
+#if LL_ARM64
+    // Windows on Arm has no CPUID. Windows describes each processor under
+    // this registry key, and reports the instruction set extensions through
+    // IsProcessorFeaturePresent.
     void getCPUIDInfo()
     {
-        //// http://msdn.microsoft.com/en-us/library/hskdteyh(VS.80).aspx
+        const wchar_t* cpu_key = L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0";
 
-        //// __cpuid with an InfoType argument of 0 returns the number of
-        //// valid Ids in cpu_info[0] and the CPU identification string in
-        //// the other three array elements. The CPU identification string is
-        //// not in linear order. The code below arranges the information
-        //// in a human readable form.
+        std::string vendor = getRegistryString(cpu_key, L"VendorIdentifier");
+        if (vendor.empty())
+        {
+            vendor = "ARM64";
+        }
+        const std::string brand = getRegistryString(cpu_key, L"ProcessorNameString");
+        setInfo(eVendor, vendor);
+        setInfo(eBrandName, brand.empty() ? vendor + " ARM64" : brand);
+        setInfo(eFamilyName, vendor + " ARMv8");
+        setInfo(eType, 0);
 
-        int cpu_info[4] = { -1 };
+        // The rated clock Windows records for the part, where x86 times its TSC
+        DWORD mhz = 0;
+        DWORD size = sizeof(mhz);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, cpu_key, L"~MHz", RRF_RT_REG_DWORD, nullptr, &mhz, &size) == ERROR_SUCCESS
+            && mhz != 0)
+        {
+            setInfo(eFrequency, (F64)mhz);
+        }
+
+        // The Windows ARM64 ABI presumes AdvSIMD, so every machine it runs on
+        // has it.
+        setExtension(cpu_feature_names[eNEON_Features]);
+        if (IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE))
+        {
+            setExtension(cpu_feature_names[eNEON_DotProd_Features]);
+        }
+        if (IsProcessorFeaturePresent(PF_ARM_V82_FP16_INSTRUCTIONS_AVAILABLE))
+        {
+            setExtension(cpu_feature_names[eNEON_FP16_Features]);
+        }
+        if (IsProcessorFeaturePresent(PF_ARM_SVE_INSTRUCTIONS_AVAILABLE))
+        {
+            setExtension(cpu_feature_names[eSVE_Features]);
+        }
+
+        // Level 1 data cache line, and the largest level 2: big and little
+        // cores' level 2 caches differ.
+        DWORD bytes = 0;
+        GetLogicalProcessorInformation(nullptr, &bytes);
+        std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> infos(bytes / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
+        if (!infos.empty() && GetLogicalProcessorInformation(infos.data(), &bytes))
+        {
+            DWORD l2_size = 0;
+            for (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION& info : infos)
+            {
+                if (info.Relationship != RelationCache)
+                {
+                    continue;
+                }
+                if (info.Cache.Level == 1 && info.Cache.Type == CacheData)
+                {
+                    setConfig(eCacheLineSize, (S32)info.Cache.LineSize);
+                }
+                else if (info.Cache.Level == 2)
+                {
+                    l2_size = llmax(l2_size, info.Cache.Size);
+                }
+            }
+            if (l2_size != 0)
+            {
+                setConfig(eCacheSizeK, (S32)(l2_size / 1024));
+            }
+        }
+    }
+
+    static std::string getRegistryString(const wchar_t* key, const wchar_t* value)
+    {
+        wchar_t buffer[256] = {};
+        DWORD size = sizeof(buffer);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, key, value, RRF_RT_REG_SZ, nullptr, buffer, &size) != ERROR_SUCCESS)
+        {
+            return std::string();
+        }
+        std::string result = ll_convert_wide_to_string(buffer);
+        LLStringUtil::trim(result);
+        return result;
+    }
+#else
+    void getCPUIDInfo()
+    {
+        // http://msdn.microsoft.com/en-us/library/hskdteyh(VS.80).aspx
+
+        // __cpuid with an InfoType argument of 0 returns the number of
+        // valid Ids in cpu_info[0] and the CPU identification string in
+        // the other three array elements. The CPU identification string is
+        // not in linear order. The code below arranges the information
+        // in a human readable form.
+        int cpu_info[4] = {-1};
         __cpuid(cpu_info, 0);
+        unsigned int ids = (unsigned int)cpu_info[0];
+        setConfig(eMaxID, (S32)ids);
 
-        const int ids = cpu_info[0];
-        setConfig(eMaxID, LLSD::Integer(ids));
-
-        std::swap(cpu_info[2], cpu_info[3]);
-        char cpu_string[sizeof(cpu_info) * 3 + 1];
-        static const size_t kVendorNameSize = 3 * sizeof(cpu_info[1]);
-        static_assert(kVendorNameSize < sizeof(cpu_string), "cpu_string too small");
-        memcpy(cpu_string, &cpu_info[1], kVendorNameSize);
-        cpu_string[kVendorNameSize] = '\0';
-        std::string cpu_vendor(cpu_string);
+        char cpu_vendor[0x20];
+        memset(cpu_vendor, 0, sizeof(cpu_vendor));
+        *((int*)cpu_vendor) = cpu_info[1];
+        *((int*)(cpu_vendor+4)) = cpu_info[3];
+        *((int*)(cpu_vendor+8)) = cpu_info[2];
         setInfo(eVendor, cpu_vendor);
         std::string cmp_vendor(cpu_vendor);
         bool is_amd = false;
@@ -550,110 +671,151 @@ private:
             is_amd = true;
         }
 
-        if (ids > 0)
+        // Get the information associated with each valid Id
+        for(unsigned int i=0; i<=ids; ++i)
         {
-            __cpuid(cpu_info, 1);
-            const int signature = cpu_info[0];
+            __cpuid(cpu_info, i);
 
-            setInfo(eStepping, cpu_info[0] & 0xf);
-            setInfo(eType, (cpu_info[0] >> 12) & 0x3);
-            setInfo(eBrandID, cpu_info[1] & 0xff);
-
-            int family, model, ext_family, ext_model;
-            std::tie(family, model, ext_family, ext_model) = computeFamilyAndModel(cpu_vendor, signature);
-            setInfo(eFamily, family);
-            setInfo(eModel, model);
-            setInfo(eExtendedFamily, ext_family);
-            setInfo(eExtendedModel, ext_model);
-
-            setInfo(eFamilyName, compute_CPUFamilyName(cpu_string, family, ext_family));
-
-            setConfig(eCLFLUSHCacheLineSize, ((cpu_info[1] >> 8) & 0xff) * 8);
-            setConfig(eAPICPhysicalID, (cpu_info[1] >> 24) & 0xff);
-
-            if (cpu_info[2] & 0x1)
+            // Interpret CPU feature information.
+            if  (i == 1)
             {
-                setExtension(cpu_feature_names[eSSE3_Features]);
-            }
+                setInfo(eStepping, cpu_info[0] & 0xf);
+                setInfo(eModel, (cpu_info[0] >> 4) & 0xf);
+                int family = (cpu_info[0] >> 8) & 0xf;
+                setInfo(eFamily, family);
+                setInfo(eType, (cpu_info[0] >> 12) & 0x3);
+                setInfo(eExtendedModel, (cpu_info[0] >> 16) & 0xf);
+                int ext_family = (cpu_info[0] >> 20) & 0xff;
+                setInfo(eExtendedFamily, ext_family);
+                setInfo(eBrandID, cpu_info[1] & 0xff);
 
-            if (cpu_info[2] & 0x8)
-            {
-                    // intel specific SSE3 suplements
-                setExtension(cpu_feature_names[eMONTIOR_MWAIT]);
-            }
+                setInfo(eFamilyName, compute_CPUFamilyName(cpu_vendor, family, ext_family));
 
-            if (cpu_info[2] & 0x10)
-            {
-                setExtension(cpu_feature_names[eCPLDebugStore]);
-            }
+                setConfig(eCLFLUSHCacheLineSize, ((cpu_info[1] >> 8) & 0xff) * 8);
+                setConfig(eAPICPhysicalID, (cpu_info[1] >> 24) & 0xff);
 
-            if (cpu_info[2] & 0x100)
-            {
-                setExtension(cpu_feature_names[eThermalMonitor2]);
-            }
-
-            if (cpu_info[2] & 0x200)
-            {
-                setExtension(cpu_feature_names[eSSE3S_Features]);
-            }
-
-            if (is_amd)
-            {
-                setExtension(cpu_feature_names[eSSE4a_Features]);
-            }
-
-            if (cpu_info[2] & 0x80000)
-            {
-                setExtension(cpu_feature_names[eSSE4_1_Features]);
-            }
-
-            if (cpu_info[2] & 0x100000)
-            {
-                setExtension(cpu_feature_names[eSSE4_2_Features]);
-            }
-
-            int feature_info = cpu_info[3];
-            for (int index = 0, bit = 1; index < eSSE3_Features; ++index, bit <<= 1)
-            {
-                if (feature_info & bit)
+                if(cpu_info[2] & 0x1)
                 {
-                    setExtension(cpu_feature_names[index]);
+                    setExtension(cpu_feature_names[eSSE3_Features]);
+                }
+
+                if(cpu_info[2] & 0x8)
+                {
+                    // intel specific SSE3 suplements
+                    setExtension(cpu_feature_names[eMONTIOR_MWAIT]);
+                }
+
+                if(cpu_info[2] & 0x10)
+                {
+                    setExtension(cpu_feature_names[eCPLDebugStore]);
+                }
+
+                if(cpu_info[2] & 0x100)
+                {
+                    setExtension(cpu_feature_names[eThermalMonitor2]);
+                }
+
+                if (cpu_info[2] & 0x200)
+                {
+                    setExtension(cpu_feature_names[eSSE3S_Features]);
+                }
+
+                if (cpu_info[2] & 0x80000)
+                {
+                    setExtension(cpu_feature_names[eSSE4_1_Features]);
+                }
+
+                if (cpu_info[2] & 0x100000)
+                {
+                    setExtension(cpu_feature_names[eSSE4_2_Features]);
+                }
+
+                // AVX: CPUID leaf 1, ECX bit 28, OSXSAVE + XCR0[1:2] enabled
+                if ((cpu_info[2] & 0x18000000) == 0x18000000 && ((_xgetbv(0) & 0x6) == 0x6))
+                {
+                    setExtension(cpu_feature_names[eAVX_Features]);
+                }
+
+                unsigned int feature_info = (unsigned int) cpu_info[3];
+                for(unsigned int index = 0, bit = 1; index < eSSE3_Features; ++index, bit <<= 1)
+                {
+                    if(feature_info & bit)
+                    {
+                        setExtension(cpu_feature_names[index]);
+                    }
+                }
+            }
+            else if (i == 7)
+            {
+                // AVX2/AVX-512* require AVX to be usable (OSXSAVE + XCR0 state)
+                if (hasExtension(cpu_feature_names[eAVX_Features]))
+                {
+                    int cpu_info7[4] = { -1 };
+                    __cpuidex(cpu_info7, 7, 0);
+                    // AVX2: EBX bit 5
+                    if (cpu_info7[1] & 0x20)
+                    {
+                        setExtension(cpu_feature_names[eAVX2_Features]);
+                    }
+
+                    // AVX-512F: EBX bit 16; ZMM state in XCR0 (bits 5-7)
+                    const unsigned long long xcr0 = _xgetbv(0);
+                    if ((cpu_info7[1] & 0x10000) && ((xcr0 & 0xE6) == 0xE6))
+                    {
+                        setExtension(cpu_feature_names[eAVX512F_Features]);
+                    }
                 }
             }
         }
 
-        // Get the brand string of the cpu.
+        // Calling __cpuid with 0x80000000 as the InfoType argument
+        // gets the number of valid extended IDs.
         __cpuid(cpu_info, 0x80000000);
-        const int max_parameter = cpu_info[0];
+        unsigned int ext_ids = cpu_info[0];
+        setConfig(eMaxExtID, 0);
 
-        static const int paramStart = 0x80000002;
-        static const int paramEnd = 0x80000004;
-        static const int kParameterSize = paramEnd - paramStart + 1;
-        static_assert(kParameterSize * sizeof(cpu_info) + 1 == sizeof(cpu_string), "cpu_string has wrong size");
-        if (max_parameter >= paramEnd) {
-            size_t i = 0;
-            for (int parameter = paramStart; parameter <= paramEnd;
-                ++parameter) {
-                __cpuid(cpu_info, parameter);
-                memcpy(&cpu_string[i], cpu_info, sizeof(cpu_info));
-                i += sizeof(cpu_info);
-            }
-            cpu_string[i] = '\0';
-            setInfo(eBrandName, std::string(cpu_string));
-        }
+        char cpu_brand_string[0x40];
+        memset(cpu_brand_string, 0, sizeof(cpu_brand_string));
 
-        if (max_parameter >= 0x80000006)
+        // Get the information associated with each extended ID.
+        for(unsigned int i=0x80000000; i<=ext_ids; ++i)
         {
-            __cpuid(cpu_info, 0x80000006);
-            setConfig(eCacheLineSize, cpu_info[2] & 0xff);
-            setConfig(eL2Associativity, (cpu_info[2] >> 12) & 0xf);
-            setConfig(eCacheSizeK, (cpu_info[2] >> 16) & 0xffff);
+            __cpuid(cpu_info, i);
+
+            // Interpret CPU brand string and cache information.
+            if (i == 0x80000001)
+            {
+                if (is_amd)
+                {
+                    setExtension(cpu_feature_names[eSSE4a_Features]);
+                }
+            }
+            else if (i == 0x80000002)
+            {
+                memcpy(cpu_brand_string, cpu_info, sizeof(cpu_info));
+            }
+            else if  (i == 0x80000003)
+                memcpy(cpu_brand_string + 16, cpu_info, sizeof(cpu_info));
+            else if  (i == 0x80000004)
+            {
+                memcpy(cpu_brand_string + 32, cpu_info, sizeof(cpu_info));
+                setInfo(eBrandName, cpu_brand_string);
+            }
+            else if  (i == 0x80000006)
+            {
+                setConfig(eCacheLineSize, cpu_info[2] & 0xff);
+                setConfig(eL2Associativity, (cpu_info[2] >> 12) & 0xf);
+                setConfig(eCacheSizeK, (cpu_info[2] >> 16) & 0xffff);
+            }
         }
     }
+#endif // LL_ARM64
 };
 
 #elif LL_DARWIN
 
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <mach/machine.h>
 #include <sys/sysctl.h>
 
@@ -664,6 +826,10 @@ public:
     {
         getCPUIDInfo();
         uint64_t frequency = getSysctlInt64("hw.cpufrequency");
+        if (frequency == 0) // fallback to clockrate and tbfrequency
+        {
+            frequency = getSysctlClockrate() * getSysctlInt64("hw.tbfrequency");
+        }
         setInfo(eFrequency, (F64)frequency  / (F64)1000000);
     }
 
@@ -674,7 +840,7 @@ private:
     {
         int result = 0;
         size_t len = sizeof(int);
-        int error = sysctlbyname(name, (void*)&result, &len, NULL, 0);
+        int error = sysctlbyname(name, (void*)&result, &len, nullptr, 0);
         return error == -1 ? 0 : result;
     }
 
@@ -682,7 +848,7 @@ private:
     {
         uint64_t value = 0;
         size_t size = sizeof(value);
-        int result = sysctlbyname(name, (void*)&value, &size, NULL, 0);
+        int result = sysctlbyname(name, (void*)&value, &size, nullptr, 0);
         if ( result == 0 )
         {
             if ( size == sizeof( uint64_t ) )
@@ -702,6 +868,14 @@ private:
         return result == -1 ? 0 : value;
     }
 
+    uint64_t getSysctlClockrate()
+    {
+        struct clockinfo clockrate{};
+        size_t size = sizeof(clockrate);
+        int error = sysctlbyname("kern.clockrate", &clockrate, &size, nullptr, 0);
+        return error == -1 ? 0 : clockrate.hz;
+    }
+
     void getCPUIDInfo()
     {
         size_t len = 0;
@@ -713,6 +887,33 @@ private:
         cpu_brand_string[0x3f] = 0;
         setInfo(eBrandName, cpu_brand_string);
 
+#if LL_ARM64
+        // Apple silicon: the brand string is the part's name, and the
+        // instruction set is reported as hw.optional keys, each one when
+        // present and nonzero. AdvSIMD is every ARMv8-A machine's; the rest
+        // are the extensions the ops layer may one day take a path for.
+        setInfo(eVendor, "Apple");
+        setInfo(eFamilyName, cpu_brand_string[0] != '\0' ? cpu_brand_string : "Apple silicon");
+        setInfo(eType, 0);
+        setConfig(eCacheLineSize, (S32)getSysctlInt64("hw.cachelinesize"));
+        setConfig(eCacheSizeK, (S32)(getSysctlInt64("hw.l2cachesize") / 1024));
+        if (getSysctlInt("hw.optional.AdvSIMD"))
+        {
+            setExtension(cpu_feature_names[eNEON_Features]);
+        }
+        if (getSysctlInt("hw.optional.arm.FEAT_DotProd"))
+        {
+            setExtension(cpu_feature_names[eNEON_DotProd_Features]);
+        }
+        if (getSysctlInt("hw.optional.arm.FEAT_FP16"))
+        {
+            setExtension(cpu_feature_names[eNEON_FP16_Features]);
+        }
+        if (getSysctlInt("hw.optional.arm.FEAT_SVE"))
+        {
+            setExtension(cpu_feature_names[eSVE_Features]);
+        }
+#else
         char cpu_vendor[0x20];
         len = sizeof(cpu_vendor);
         memset(cpu_vendor, 0, len);
@@ -750,32 +951,7 @@ private:
             }
         }
 
-        // *NOTE:Mani - I didn't find any docs that assure me that machdep.cpu.feature_bits will always be
-        // The feature bits I think it is. Here's a test:
-#ifndef LL_RELEASE_FOR_DOWNLOAD
-    #if defined(__i386__) && defined(__PIC__)
-            /* %ebx may be the PIC register.  */
-        #define __cpuid(level, a, b, c, d)          \
-        __asm__ ("xchgl\t%%ebx, %1\n\t"         \
-                "cpuid\n\t"                 \
-                "xchgl\t%%ebx, %1\n\t"          \
-                : "=a" (a), "=r" (b), "=c" (c), "=d" (d)    \
-                : "0" (level))
-    #else
-        #define __cpuid(level, a, b, c, d)          \
-        __asm__ ("cpuid\n\t"                    \
-                 : "=a" (a), "=b" (b), "=c" (c), "=d" (d)   \
-                 : "0" (level))
-    #endif
-
-        unsigned int eax, ebx, ecx, edx;
-        __cpuid(0x1, eax, ebx, ecx, edx);
-        if(feature_infos[0] != (S32)edx)
-        {
-            LL_WARNS() << "machdep.cpu.feature_bits doesn't match expected cpuid result!" << LL_ENDL;
-        }
-#endif // LL_RELEASE_FOR_DOWNLOAD
-
+        // @TODO: Audit our usage of machdep.cpu.feature_bits.
 
         uint64_t ext_feature_info = getSysctlInt64("machdep.cpu.extfeature_bits");
         S32 *ext_feature_infos = (S32*)(&ext_feature_info);
@@ -815,56 +991,34 @@ private:
             // Not supposed to happen?
             setExtension(cpu_feature_names[eSSE4a_Features]);
         }
+        if (cpu_features_str.find(" AVX1.0 ") != std::string::npos)
+        {
+            setExtension(cpu_feature_names[eAVX_Features]);
+        }
+
+        // AVX2 and AVX-512F are reported in machdep.cpu.leaf7_features on macOS
+        char cpu_leaf7_features[1024];
+        len = sizeof(cpu_leaf7_features);
+        memset(cpu_leaf7_features, 0, len);
+        sysctlbyname("machdep.cpu.leaf7_features", (void*)cpu_leaf7_features, &len, NULL, 0);
+
+        std::string cpu_leaf7_str(cpu_leaf7_features);
+        cpu_leaf7_str = " " + cpu_leaf7_str + " ";
+
+        if (cpu_leaf7_str.find(" AVX2 ") != std::string::npos)
+        {
+            setExtension(cpu_feature_names[eAVX2_Features]);
+        }
+
+        if (cpu_leaf7_str.find(" AVX512F ") != std::string::npos)
+        {
+            setExtension(cpu_feature_names[eAVX512F_Features]);
+        }
+#endif // LL_ARM64
     }
 };
 
 #elif LL_LINUX
-const char CPUINFO_FILE[] = "/proc/cpuinfo";
-
-class LLProcessorInfoLinuxImpl : public LLProcessorInfoImpl
-{
-public:
-    LLProcessorInfoLinuxImpl()
-    {
-        get_proc_cpuinfo();
-    }
-
-    virtual ~LLProcessorInfoLinuxImpl() = default;
-private:
-
-    void get_proc_cpuinfo()
-    {
-        std::map< std::string, std::string > cpuinfo;
-        LLFILE* cpuinfo_fp = LLFile::fopen(CPUINFO_FILE, "rb");
-        if(cpuinfo_fp)
-        {
-            char line[MAX_STRING];
-            memset(line, 0, MAX_STRING);
-            while(fgets(line, MAX_STRING, cpuinfo_fp))
-            {
-                // /proc/cpuinfo on Linux looks like:
-                // name\t*: value\n
-                char* tabspot = strchr( line, '\t' );
-                if (tabspot == NULL)
-                    continue;
-                char* colspot = strchr( tabspot, ':' );
-                if (colspot == NULL)
-                    continue;
-                char* spacespot = strchr( colspot, ' ' );
-                if (spacespot == NULL)
-                    continue;
-                char* nlspot = strchr( line, '\n' );
-                if (nlspot == NULL)
-                    nlspot = line + strlen( line ); // Fallback to terminating NUL
-                std::string linename( line, tabspot );
-                std::string llinename(linename);
-                LLStringUtil::toLower(llinename);
-                std::string lineval( spacespot + 1, nlspot );
-                cpuinfo[ llinename ] = lineval;
-            }
-            fclose(cpuinfo_fp);
-        }
-# if LL_X86
 
 // *NOTE:Mani - eww, macros! srry.
 #define LLPI_SET_INFO_STRING(llpi_id, cpuinfo_id) \
@@ -879,11 +1033,181 @@ private:
             { setInfo(llpi_id, result);} \
         }
 
-        F64 mhz;
-        if (LLStringUtil::convertToF64(cpuinfo["cpu mhz"], mhz)
-            && 200.0 < mhz && mhz < 10000.0)
+const char CPUINFO_FILE[] = "/proc/cpuinfo";
+
+class LLProcessorInfoLinuxImpl : public LLProcessorInfoImpl
+{
+public:
+    LLProcessorInfoLinuxImpl()
+    {
+        get_proc_cpuinfo();
+    }
+
+    virtual ~LLProcessorInfoLinuxImpl() {}
+
+private:
+
+    F64 getCPUMaxMHZ()
+    {
+        // Nicky: We just look into cpu0. In theory we could iterate over all cores
+        // "/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_max_freq"
+        // But those should not fluctuate that much?
+        llifstream fIn{ "/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq" };
+
+        if( !fIn.is_open() )
+            return 0.0;
+
+        std::string strLine;
+        fIn >> strLine;
+        if( strLine.empty() )
+            return 0.0l;
+
+        F64 mhz {};
+        if( !LLStringUtil::convertToF64(strLine, mhz ) )
+            return 0.0;
+
+        mhz = mhz / 1000.0;
+        return mhz;
+    }
+
+#if LL_ARM64
+    // A virtual machine, and a kernel without a cpufreq driver for its
+    // board, leave sysfs with no clock at all, and an arm64 cpuinfo has no
+    // MHz line to fall back on. Every ARMv8 core retires one dependent
+    // integer add a cycle, so a timed chain of them reads the clock the core
+    // runs at. The fastest of ten short passes is kept, which is the core
+    // after it has woken up and without a pass the scheduler interrupted.
+    // Timed on the generic timer, read directly: a 2.6 GHz Neoverse V1
+    // under a hypervisor measured 2592 MHz this way.
+    static F64 measureCPUMHz()
+    {
+        constexpr U64 ADDS_PER_PASS = 1u << 22;
+        U64 frequency = 0;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+        if (frequency == 0)
         {
-            setInfo(eFrequency,(F64)(mhz));
+            return 0.0;
+        }
+
+        U64 fastest = 0;
+        for (int pass = 0; pass < 10; ++pass)
+        {
+            U64 count = ADDS_PER_PASS / 8;
+            U64 chain = 0;
+            U64 start = 0;
+            U64 end = 0;
+            asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(start));
+            asm volatile(
+                "1:\n\t"
+                "add %[chain], %[chain], #1\n\t"
+                "add %[chain], %[chain], #1\n\t"
+                "add %[chain], %[chain], #1\n\t"
+                "add %[chain], %[chain], #1\n\t"
+                "add %[chain], %[chain], #1\n\t"
+                "add %[chain], %[chain], #1\n\t"
+                "add %[chain], %[chain], #1\n\t"
+                "add %[chain], %[chain], #1\n\t"
+                "subs %[count], %[count], #1\n\t"
+                "b.ne 1b"
+                : [chain] "+r"(chain), [count] "+r"(count)
+                :
+                : "cc");
+            asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(end));
+            if (end > start && (fastest == 0 || end - start < fastest))
+            {
+                fastest = end - start;
+            }
+        }
+        return fastest ? (F64)ADDS_PER_PASS * (F64)frequency / (F64)fastest / 1e6 : 0.0;
+    }
+#endif
+
+    void get_proc_cpuinfo()
+    {
+        // Lines are read whole. A fixed buffer kept the first 254 bytes of
+        // an x86 flags line, which on a current part ends before pni, the
+        // SSE4s and AVX, and the rest of it went as lines of no name.
+        std::map< std::string, std::string > cpuinfo;
+        std::vector<std::string> processors;
+        bool first_block = true;
+        llifstream cpuinfo_file{ CPUINFO_FILE };
+        std::string line;
+        while (std::getline(cpuinfo_file, line))
+        {
+            // The first logical processor's block, up to the blank line
+            // that ends it
+            if (first_block)
+            {
+                if (line.empty())
+                {
+                    first_block = mFirstProcessor.empty();
+                }
+                else
+                {
+                    mFirstProcessor += line + "\n";
+                }
+            }
+
+            // /proc/cpuinfo on Linux looks like:
+            // name\t*: value
+            // though arm64 writes "CPU architecture: 8" with no tab, so the
+            // name is what comes before the colon, less the space after it.
+            const size_t colon = line.find(':');
+            if (colon == std::string::npos || colon == 0)
+            {
+                continue;
+            }
+            const size_t name_end = line.find_last_not_of(" \t", colon - 1);
+            if (name_end == std::string::npos)
+            {
+                continue;
+            }
+            std::string name = line.substr(0, name_end + 1);
+            LLStringUtil::toLower(name);
+            const size_t value = line.find_first_not_of(' ', colon + 1);
+            cpuinfo[name] = value == std::string::npos ? std::string() : line.substr(value);
+            if (name == "processor")
+            {
+                processors.push_back(cpuinfo[name]);
+            }
+        }
+
+        // Every logical processor has a block. The kernel gives each of a
+        // core's hardware threads the same list of them, so the distinct
+        // lists count the cores, a hybrid or arm64 part's as well.
+        if (!processors.empty())
+        {
+            setConfig(eLogicalProcessors, (S32)processors.size());
+            std::set<std::string> cores;
+            for (const std::string& processor : processors)
+            {
+                llifstream siblings{ "/sys/devices/system/cpu/cpu" + processor + "/topology/thread_siblings_list" };
+                std::string list;
+                if (!(siblings >> list))
+                {
+                    cores.clear();
+                    break;
+                }
+                cores.insert(list);
+            }
+            if (!cores.empty())
+            {
+                setConfig(ePhysicalCores, (S32)cores.size());
+            }
+        }
+# if LL_X86
+
+        F64 mhzFromSys = getCPUMaxMHZ();
+        F64 mhzFromProc {};
+        if( !LLStringUtil::convertToF64(cpuinfo["cpu mhz"], mhzFromProc ) )
+            mhzFromProc = 0.0;
+        if (mhzFromSys > 1.0 && mhzFromSys > mhzFromProc )
+        {
+            setInfo( eFrequency, mhzFromSys );
+        }
+        else if (  200.0 < mhzFromProc && mhzFromProc < 10000.0)
+        {
+            setInfo(eFrequency,(F64)(mhzFromProc));
         }
 
         LLPI_SET_INFO_STRING(eBrandName, "model name");
@@ -893,7 +1217,7 @@ private:
         LLPI_SET_INFO_INT(eModel, "model");
 
 
-        S32 family = 0;
+        S32 family{};
         if (!cpuinfo["cpu family"].empty()
             && LLStringUtil::convertToS32(cpuinfo["cpu family"], family))
         {
@@ -901,6 +1225,13 @@ private:
         }
 
         setInfo(eFamilyName, compute_CPUFamilyName(cpuinfo["vendor_id"].c_str(), family, 0));
+
+        // The microcode revision, which some crashes turn on, as Raptor
+        // Lake's instability did
+        if (!cpuinfo["microcode"].empty())
+        {
+            setConfig(eMicrocode, cpuinfo["microcode"]);
+        }
 
         // setInfo(eExtendedModel, getSysctlInt("machdep.cpu.extmodel"));
         // setInfo(eBrandID, getSysctlInt("machdep.cpu.brand"));
@@ -951,35 +1282,91 @@ private:
             setExtension(cpu_feature_names[eSSE4a_Features]);
         }
 
-# endif // LL_X86
-    }
-
-    std::string getCPUFeatureDescription() const
-    {
-        std::ostringstream s;
-
-        // *NOTE:Mani - This is for linux only.
-        LLFILE* cpuinfo = LLFile::fopen(CPUINFO_FILE, "rb");
-        if(cpuinfo)
+        if (flags.find(" avx ") != std::string::npos)
         {
-            char line[MAX_STRING];
-            memset(line, 0, MAX_STRING);
-            while(fgets(line, MAX_STRING, cpuinfo))
-            {
-                line[strlen(line)-1] = ' ';
-                s << line;
-                s << std::endl;
-            }
-            fclose(cpuinfo);
-            s << std::endl;
+            setExtension(cpu_feature_names[eAVX_Features]);
+        }
+
+        if (flags.find(" avx2 ") != std::string::npos)
+        {
+            setExtension(cpu_feature_names[eAVX2_Features]);
+        }
+
+        if (flags.find(" avx512f ") != std::string::npos)
+        {
+            setExtension(cpu_feature_names[eAVX512F_Features]);
+        }
+
+# elif LL_ARM64
+
+        F64 mhz = getCPUMaxMHZ();
+        if (mhz <= 1.0)
+        {
+            mhz = measureCPUMHz();
+        }
+        if (mhz > 1.0)
+        {
+            setInfo(eFrequency, mhz);
+        }
+
+        // An arm64 cpuinfo names the part by implementer and part number,
+        // and a few kernels add a model name; the features line lists the
+        // instruction set the way an x86 flags line does.
+        if (!cpuinfo["model name"].empty())
+        {
+            setInfo(eBrandName, cpuinfo["model name"]);
         }
         else
         {
-            s << "Unable to collect processor information" << std::endl;
+            setInfo(eBrandName, "implementer " + cpuinfo["cpu implementer"] + " part " + cpuinfo["cpu part"]);
         }
-        return s.str();
+        const std::string& implementer = cpuinfo["cpu implementer"];
+        const char* vendor = implementer == "0x41" ? "Arm"
+                           : implementer == "0x51" ? "Qualcomm"
+                           : implementer == "0x61" ? "Apple"
+                           : implementer == "0x4e" ? "NVIDIA"
+                           : implementer == "0xc0" ? "Ampere"
+                           : implementer == "0x48" ? "HiSilicon"
+                           : "ARM64";
+        setInfo(eVendor, vendor);
+        setInfo(eFamilyName, std::string(vendor) + " ARMv" + cpuinfo["cpu architecture"]);
+
+        std::string features = " " + cpuinfo["features"] + " ";
+        LLStringUtil::toLower(features);
+        if (features.find(" asimd ") != std::string::npos)
+        {
+            setExtension(cpu_feature_names[eNEON_Features]);
+        }
+        if (features.find(" asimddp ") != std::string::npos)
+        {
+            setExtension(cpu_feature_names[eNEON_DotProd_Features]);
+        }
+        if (features.find(" asimdhp ") != std::string::npos)
+        {
+            setExtension(cpu_feature_names[eNEON_FP16_Features]);
+        }
+        if (features.find(" sve ") != std::string::npos)
+        {
+            setExtension(cpu_feature_names[eSVE_Features]);
+        }
+
+# endif // LL_X86
     }
 
+public:
+    // The summary the other platforms give. The whole of /proc/cpuinfo was
+    // here, a block for each logical processor, which on 28 threads was
+    // over half the log; the blocks repeat but for their IDs and momentary
+    // clock. The first one goes to the debug log, for the full flag and bug
+    // lists, cache and address widths.
+    std::string getCPUFeatureDescription() const override
+    {
+        LL_DEBUGS("SystemInfo") << "First processor in " << CPUINFO_FILE << ":\n" << mFirstProcessor << LL_ENDL;
+        return LLProcessorInfoImpl::getCPUFeatureDescription();
+    }
+
+private:
+    std::string mFirstProcessor;
 };
 
 
@@ -1006,6 +1393,7 @@ LLProcessorInfo::LLProcessorInfo() : mImpl(NULL)
 }
 
 
+LLProcessorInfo::~LLProcessorInfo() {}
 F64MegahertzImplicit LLProcessorInfo::getCPUFrequency() const { return mImpl->getCPUFrequency(); }
 bool LLProcessorInfo::hasSSE() const { return mImpl->hasSSE(); }
 bool LLProcessorInfo::hasSSE2() const { return mImpl->hasSSE2(); }
@@ -1014,6 +1402,13 @@ bool LLProcessorInfo::hasSSE3S() const { return mImpl->hasSSE3S(); }
 bool LLProcessorInfo::hasSSE41() const { return mImpl->hasSSE41(); }
 bool LLProcessorInfo::hasSSE42() const { return mImpl->hasSSE42(); }
 bool LLProcessorInfo::hasSSE4a() const { return mImpl->hasSSE4a(); }
+bool LLProcessorInfo::hasAVX() const { return mImpl->hasAVX(); }
+bool LLProcessorInfo::hasAVX2() const { return mImpl->hasAVX2(); }
+bool LLProcessorInfo::hasAVX512F() const { return mImpl->hasAVX512F(); }
+bool LLProcessorInfo::hasNEON() const { return mImpl->hasNEON(); }
+bool LLProcessorInfo::hasNEONDotProd() const { return mImpl->hasNEONDotProd(); }
+bool LLProcessorInfo::hasNEONFP16() const { return mImpl->hasNEONFP16(); }
+bool LLProcessorInfo::hasSVE() const { return mImpl->hasSVE(); }
 bool LLProcessorInfo::hasAltivec() const { return mImpl->hasAltivec(); }
 std::string LLProcessorInfo::getCPUFamilyName() const { return mImpl->getCPUFamilyName(); }
 std::string LLProcessorInfo::getCPUBrandName() const { return mImpl->getCPUBrandName(); }

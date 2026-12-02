@@ -26,6 +26,8 @@
 
 #pragma once
 
+#include "alprobeeclipse.h"
+#include "alquerypool.h"
 #include "llcubemaparray.h"
 #include "llmemory.h"
 
@@ -34,7 +36,6 @@ class LLViewerObject;
 
 class alignas(16) LLReflectionMap : public LLRefCount
 {
-    LL_ALIGN_NEW
 public:
 
     enum class ProbeType
@@ -58,16 +59,35 @@ public:
     void autoAdjustOrigin();
 
     // return true if given Reflection Map's influence volume intersect's with this one's
-    bool intersects(LLReflectionMap* other);
+    bool intersects(LLReflectionMap* other) const;
+
+    // Adds this probe's influence volume to `eclipse`, as a box or a sphere, for the automatic probes it may swallow
+    // (ALProbeEclipse says what swallowing means for each shape). False, and nothing added, for a probe with no live
+    // viewer object.
+    bool addEclipser(ALProbeEclipse& eclipse) const;
+
+    // Refresh origin and radius from the viewer object this probe is attached to, if any.
+    // Manual probes ride on objects that move and resize, and several passes derive depths,
+    // sort order and influence volumes from these two values.
+    void syncToViewerObject();
+
+    // Called by the spatial group, viewer object or region this probe was registered for when it
+    // lets go of the probe. Clears any pointer back to it, and takes the probe out of relevance for
+    // the time the manager keeps it before deleting it.
+    void orphan();
+
+    // True if this probe's influence volume has moved or resized enough since its neighbour
+    // list was built that the list may no longer describe it.
+    bool neighborsAreStale() const;
 
     // Get the ambiance value to use for this probe
-    F32 getAmbiance();
+    F32 getAmbiance() const;
 
     // Get the near clip plane distance to use for this probe
-    F32 getNearClip();
+    F32 getNearClip() const;
 
     // Return true if this probe should include avatars in its reflection map
-    bool getIsDynamic();
+    bool getIsDynamic() const;
 
     // get the encoded bounding box of this probe's influence volume
     // will only return a box if this probe is associated with a VOVolume
@@ -76,13 +96,21 @@ public:
     bool getBox(LLMatrix4& box);
 
     // return true if this probe is active for rendering
-    bool isActive();
+    bool isActive() const;
 
     // perform occlusion query/readback
     void doOcclusion(const LLVector4a& eye);
 
+    // In view, and the query out forgotten unread: what it says was asked of a view this state no longer follows.
+    void clearOcclusion()
+    {
+        mOccluded       = false;
+        mOutOfView      = false;
+        mOcclusionQuery = {};
+    }
+
     // return false if this probe isn't currently relevant (for example, disabled due to graphics preferences)
-    bool isRelevant();
+    bool isRelevant() const;
 
     // point at which environment map was last generated from (in agent space)
     LLVector4a mOrigin;
@@ -98,10 +126,7 @@ public:
     F32 mRadius = 16.f;
 
     // last time this probe was updated (or when its update timer got reset)
-    F32 mLastUpdateTime = 0.f;
-
-    // last time this probe was bound for rendering
-    F32 mLastBindTime = 0.f;
+    F64 mLastUpdateTime = 0.0;
 
     // cube map used to sample this environment map
     LLPointer<LLCubeMapArray> mCubeArray;
@@ -109,6 +134,18 @@ public:
 
     // probe has had at least one full update and is ready to render
     bool mComplete = false;
+
+    // automatic probe whose influence volume a manual probe completely swallows, so it can no
+    // longer affect any pixel (maintained by LLReflectionMapManager, consulted by isRelevant)
+    bool mInsideManualProbe = false;
+
+    // whatever registered this probe has let go of it (see orphan). Without this a probe with
+    // neither a group nor a viewer object is indistinguishable from a live terrain probe, and
+    // would be treated as one until the manager deletes it.
+    bool mOrphaned = false;
+
+    // its influence sphere comes within draw distance of the camera (ALProbeReach), as the manager found this frame
+    bool mInReach = true;
 
     // fade in parameter for this probe
     F32 mFadeIn = 0.f;
@@ -120,22 +157,34 @@ public:
     // set of any LLReflectionMaps that intersect this map (maintained by LLReflectionMapManager
     std::vector<LLReflectionMap*> mNeighbors;
 
+    // the influence volume mNeighbors was built against, so drift away from it can be detected
+    // (negative radius means the list has never been built)
+    LLVector4a mNeighborOrigin;
+    F32 mNeighborRadius = -1.f;
+
     // spatial group this probe is tracking (if any)
     LLSpatialGroup* mGroup = nullptr;
 
     // viewer object this probe is tracking (if any)
-    LLViewerObject* mViewerObject = nullptr;
+    LLPointer<LLViewerObject> mViewerObject;
 
     // what priority should this probe have (higher is higher priority)
     // currently only 0 or 1
     // 0 - automatic probe
     // 1 - manual probe
+    //
+    // Set once, by whichever registration created the probe, and never derived again: it says
+    // what kind of probe this is, which is fixed the moment it exists. The one exception is
+    // orphan(), which drops it to 0 so a probe on its way out sorts behind every live one.
     U32 mPriority = 0;
 
-    // occlusion culling state
-    GLuint mOcclusionQuery = 0;
+    // occlusion culling state: the last query of gGL's pool, and what the last one read said
+    ALQueryTicket mOcclusionQuery;
     bool mOccluded = false;
-    U32 mOcclusionPendingFrames = 0;
+
+    // outside the main view when its occlusion was last asked, which takes no query: the update scheduler passes it
+    // over as it does an occluded probe, and getReflectionMaps judges the view on its own frame instead
+    bool mOutOfView = false;
 
     ProbeType mType;
 };

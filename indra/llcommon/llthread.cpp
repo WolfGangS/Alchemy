@@ -24,10 +24,8 @@
  */
 
 #include "linden_common.h"
-#include "llapr.h"
 
-#include "apr_portable.h"
-
+#include "llapp.h"
 #include "llthread.h"
 #include "llmutex.h"
 
@@ -35,10 +33,21 @@
 #include "lltrace.h"
 #include "lltracethreadrecorder.h"
 #include "llexception.h"
+#include "workqueue.h"
+#include "lockstatic.h"
+
+#include <string>
+#include <unordered_map>
 
 #if LL_LINUX
 #include <sched.h>
 #endif
+
+#if LL_DARWIN || LL_LINUX
+#include <pthread.h>
+#endif
+
+#include "alsimd.h"
 
 
 #ifdef LL_WINDOWS
@@ -54,25 +63,57 @@ typedef struct tagTHREADNAME_INFO
     DWORD dwFlags; // Reserved for future use, must be zero.
 } THREADNAME_INFO;
 #pragma pack(pop)
+#endif
 
 void set_thread_name(const char* threadName)
 {
+#if LL_WINDOWS
     THREADNAME_INFO info;
-    info.dwType = 0x1000;
-    info.szName = threadName;
-    info.dwThreadID = (DWORD)-1;
-    info.dwFlags = 0;
+    info.dwType     = 0x1000;
+    info.szName     = threadName;
+    info.dwThreadID = GetCurrentThreadId();
+    info.dwFlags    = 0;
 
     __try
     {
-        ::RaiseException( MS_VC_EXCEPTION, 0, sizeof(info)/sizeof(DWORD), (ULONG_PTR*)&info );
+        ::RaiseException(MS_VC_EXCEPTION, 0, sizeof(info) / sizeof(DWORD), (ULONG_PTR*)&info);
     }
-    __except(EXCEPTION_CONTINUE_EXECUTION)
+    __except (EXCEPTION_CONTINUE_EXECUTION)
     {
     }
-}
+#elif LL_DARWIN
+    std::string truncated_name(std::string_view(threadName).substr(0, 15));
+    pthread_setname_np(truncated_name.c_str());
+#elif LL_LINUX
+    std::string truncated_name(std::string_view(threadName).substr(0, 15));
+    pthread_setname_np(pthread_self(), truncated_name.c_str());
 #endif
+}
 
+// Denormals flushed to zero on the way in and out, rounding to nearest. On
+// x86-64 those are three fields of MXCSR; on aarch64 the FZ bit of FPCR
+// covers both directions and RMode of zero is nearest.
+void set_thread_fp_mode()
+{
+#if AL_SIMD_X86
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+    _MM_SET_ROUNDING_MODE(_MM_ROUND_NEAREST);
+#else
+    constexpr uint64_t FPCR_FZ = 1ull << 24;
+    constexpr uint64_t FPCR_RMODE = 3ull << 22;
+    #if defined(_MSC_VER)
+    uint64_t fpcr = static_cast<uint64_t>(_ReadStatusReg(ARM64_FPCR));
+    fpcr = (fpcr | FPCR_FZ) & ~FPCR_RMODE;
+    _WriteStatusReg(ARM64_FPCR, static_cast<__int64>(fpcr));
+    #else
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    fpcr = (fpcr | FPCR_FZ) & ~FPCR_RMODE;
+    __asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+    #endif
+#endif
+}
 
 //----------------------------------------------------------------------------
 // Usage:
@@ -106,6 +147,27 @@ namespace
         return s_thread_id;
     }
 
+#if LL_WINDOWS
+
+    static const U32 STATUS_MSC_EXCEPTION = 0xE06D7363; // compiler specific
+
+    U32 exception_filter(U32 code, struct _EXCEPTION_POINTERS* exception_infop)
+    {
+        if (LLApp::instance()->reportCrash((void*)exception_infop))
+        {
+            // Handled
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        else if (code == STATUS_MSC_EXCEPTION)
+        {
+            // C++ exception, go on
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        // handle it, convert to std::exception
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+#endif // LL_WINDOWS
 } // anonymous namespace
 
 LL_COMMON_API bool on_main_thread()
@@ -125,77 +187,188 @@ LL_COMMON_API bool assert_main_thread()
     return false;
 }
 
+namespace llthread
+{
+void* getCanonicalStatic(const char* name, void* (*factory)())
+{
+    // The canonical per-type statics live here, in a single translation unit --
+    // hence a single module even in a multi-DLL build -- so every module that
+    // instantiates LockStatic<Static> for a given Static resolves the SAME
+    // instance. Keyed by the mangled name string (typeid(Static).name()) rather
+    // than std::type_index: under -fvisibility=hidden each module has its own
+    // type_info object, so identity comparison would treat the same type as a
+    // different key per module and re-introduce the duplication we are removing.
+    // The mangled name string is identical across modules for one ABI.
+    //
+    // Heap-allocated and intentionally never freed so the statics outlive every
+    // user (LockStatic consumers' own statics may be torn down at process exit).
+    static std::mutex* sMutex = new std::mutex();
+    static auto* sRegistry = new std::unordered_map<std::string, void*>();
+    std::lock_guard<std::mutex> lk(*sMutex);
+    void*& slot = (*sRegistry)[name];
+    if (! slot)
+    {
+        slot = factory();
+    }
+    return slot;
+}
+
+// ---- DLL-safe thread-local slots (see lockstatic.h) ----
+namespace
+{
+    constexpr size_t MAX_THREAD_LOCAL_SLOTS = 256;
+    // The one and only thread_local store, owned by this module. Reached from
+    // every module through the exported accessors below, so all modules share a
+    // single per-thread value per slot.
+    thread_local void* sThreadLocalSlots[MAX_THREAD_LOCAL_SLOTS] = {};
+}
+
+size_t allocThreadLocalSlot(const char* name)
+{
+    // Assign a stable slot index per type name, once, shared across all modules.
+    // (The mangled name string is identical across modules for one ABI -- see
+    // getCanonicalStatic() above for the hidden-visibility rationale.)
+    static std::mutex* sMutex = new std::mutex();
+    static auto* sIndices = new std::unordered_map<std::string, size_t>();
+    std::lock_guard<std::mutex> lk(*sMutex);
+    auto it = sIndices->find(name);
+    if (it != sIndices->end())
+        return it->second;
+    size_t index = sIndices->size();
+    if (index >= MAX_THREAD_LOCAL_SLOTS)
+    {
+        LL_ERRS() << "Exceeded MAX_THREAD_LOCAL_SLOTS (" << MAX_THREAD_LOCAL_SLOTS
+                  << ") allocating thread-local slot for " << name << LL_ENDL;
+    }
+    (*sIndices)[name] = index;
+    return index;
+}
+
+void* getThreadLocalSlot(size_t slot)
+{
+    return sThreadLocalSlots[slot];
+}
+
+void setThreadLocalSlot(size_t slot, void* value)
+{
+    sThreadLocalSlots[slot] = value;
+}
+} // namespace llthread
+
 //
-// Handed to the thread creation function
+// Handed to the APR thread creation function
 //
 void LLThread::threadRun()
 {
-    // Set thread state to running
-    mStatus = RUNNING;
-
-#ifdef LL_WINDOWS
     set_thread_name(mName.c_str());
-
-#if 0 // probably a bad idea, see usage of SetThreadIdealProcessor in LLWindowWin32)
-    HANDLE hThread = GetCurrentThread();
-    if (hThread)
-    {
-        SetThreadAffinityMask(hThread, (DWORD_PTR) 0xFFFFFFFFFFFFFFFE);
-    }
-#endif
-
-#endif
+    set_thread_fp_mode();
     LL_PROFILER_SET_THREAD_NAME( mName.c_str() );
 
-#ifdef SHOW_ASSERT
+    // this is the first point at which we're actually running in the new thread
+    mID = currentID();
+
     // for now, hard code all LLThreads to report to single master thread recorder, which is known to be running on main thread
-    mRecorder = std::make_unique<LLTrace::ThreadRecorder>(*LLTrace::get_master_thread_recorder());
-#endif
+    mRecorder = new LLTrace::ThreadRecorder(*LLTrace::get_master_thread_recorder());
 
     // Run the user supplied function
     do
     {
-        try
-        {
-            LL_PROFILER_THREAD_BEGIN(mName.c_str());
-            run();
-            LL_PROFILER_THREAD_END(mName.c_str());
-        }
-        catch (const LLContinueError &e)
-        {
-            LL_WARNS("THREAD") << "ContinueException on thread '" << mName <<
-                "' reentering run(). Error what is: '" << e.what() << "'" << LL_ENDL;
-            //output possible call stacks to log file.
-            LLError::LLCallStacks::print();
-
-            LOG_UNHANDLED_EXCEPTION("LLThread");
-            continue;
-        }
+#ifdef LL_WINDOWS
+        sehHandle(); // Structured Exception Handling
+#else
+        tryRun();
+#endif
         break;
 
     } while (true);
 
     //LL_INFOS() << "LLThread::staticRun() Exiting: " << threadp->mName << LL_ENDL;
 
-#ifdef SHOW_ASSERT
-    mRecorder.reset();
-#endif
+
+    delete mRecorder;
+    mRecorder = NULL;
 
     // We're done with the run function, this thread is done executing now.
-    //NB: we are using this flag to sync across threads...we really need memory barriers here
-    // Todo: add LLMutex per thread instead of flag?
-    // We are using "while (mStatus != STOPPED) {ms_sleep();}" everywhere.
+    // mStatus is atomic: a thread that reads it stopped, as shutdown() and
+    // "while (mStatus != STOPPED) {ms_sleep();}" do, sees all this one did
+    // before it.
     mStatus = STOPPED;
 }
 
-LLThread::LLThread(const std::string& name, apr_pool_t *poolp) :
-    mPaused(FALSE),
-    mName(name),
-    mStatus(STOPPED)
+void LLThread::tryRun()
 {
-    mRunCondition = std::make_unique<LLCondition>();
-    mDataLock = std::make_unique<LLMutex>();
-    mLocalAPRFilePoolp = NULL ;
+    try
+    {
+        run();
+    }
+    catch (const LLContinueError& e)
+    {
+        LL_WARNS("THREAD") << "ContinueException on thread '" << mName <<
+            "'. Error what is: '" << e.what() << "'" << LL_ENDL;
+
+        LOG_UNHANDLED_EXCEPTION("LLThread");
+    }
+    catch (std::bad_alloc&)
+    {
+        // Todo: improve this, this is going to have a different callstack
+        // instead of showing where it crashed
+        LL_WARNS("THREAD") << "Out of memory in a thread: " << mName << LL_ENDL;
+
+        LL::WorkQueue::ptr_t main_queue = LL::WorkQueue::getInstance("mainloop");
+        main_queue->post(
+            // Bind the current exception, rethrow it in main loop.
+            []() {
+            LLError::LLUserWarningMsg::showOutOfMemory();
+            LL_ERRS("THREAD") << "Out of memory in a thread" << LL_ENDL;
+        });
+    }
+#ifndef LL_WINDOWS
+    catch (...)
+    {
+        // Stash any other kind of uncaught exception to be rethrown by main thread.
+        LL_WARNS("THREAD") << "Capturing and rethrowing uncaught exception in LLThread "
+            << mName << LL_ENDL;
+
+        LL::WorkQueue::ptr_t main_queue = LL::WorkQueue::getInstance("mainloop");
+        main_queue->post(
+            // Bind the current exception, rethrow it in main loop.
+            [exc = std::current_exception(), name = mName]()
+        {
+            LL_INFOS("THREAD") << "Rethrowing exception from thread " << name << LL_ENDL;
+            std::rethrow_exception(exc);
+        });
+    }
+#endif // else LL_WINDOWS
+}
+
+#ifdef LL_WINDOWS
+void LLThread::sehHandle()
+{
+    __try
+    {
+        // handle stop and continue exceptions first
+        tryRun();
+    }
+    __except (exception_filter(GetExceptionCode(), GetExceptionInformation()))
+    {
+        // convert to C++ styled exception
+        // Note: it might be better to use _se_set_translator
+        // if you want exception to inherit full callstack
+        char integer_string[512];
+        sprintf(integer_string, "SEH, code: %lu\n", GetExceptionCode());
+        throw std::exception(integer_string);
+    }
+}
+#endif
+
+LLThread::LLThread(const std::string& name) :
+    mPaused(false),
+    mName(name),
+    mThreadp(NULL),
+    mStatus(STOPPED),
+    mRecorder(NULL)
+{
+    mRunCondition = new LLCondition();
 }
 
 
@@ -206,12 +379,6 @@ LLThread::~LLThread()
     if (isCrashed())
     {
         LL_WARNS("THREAD") << "Destroying crashed thread named '" << mName << "'" << LL_ENDL;
-    }
-
-    if(mLocalAPRFilePoolp)
-    {
-        delete mLocalAPRFilePoolp ;
-        mLocalAPRFilePoolp = NULL ;
     }
 }
 
@@ -231,11 +398,13 @@ void LLThread::shutdown()
             // The thread isn't already stopped
             // First, set the flag that indicates that we're ready to die
             setQuitting();
+            if (!isStopped())
+            {
+                // Give the thread a chance to update status.
+                yield();
+            }
 
             //LL_INFOS() << "LLThread::~LLThread() Killing thread " << mName << " Status: " << mStatus << LL_ENDL;
-            // Now wait a bit for the thread to exit
-            // It's unclear whether I should even bother doing this - this destructor
-            // should never get called unless we're already stopped, really...
             S32 counter = 0;
             const S32 MAX_WAIT = 600;
             while (counter < MAX_WAIT)
@@ -244,9 +413,9 @@ void LLThread::shutdown()
                 {
                     break;
                 }
-                // Sleep for a tenth of a second
-                ms_sleep(100);
-                yield();
+                // Sleep for 10ms, 6 seconds total, then give up and kill the thread
+                // Warning: This can be called from the main thread
+                ms_sleep(10);
                 counter++;
             }
         }
@@ -254,59 +423,55 @@ void LLThread::shutdown()
         if (!isStopped())
         {
             // This thread just wouldn't stop, even though we gave it time
-            LL_WARNS() << "LLThread::~LLThread() exiting thread: " << mName << " before clean exit!" << LL_ENDL;
+            //LL_WARNS() << "LLThread::~LLThread() exiting thread before clean exit!" << LL_ENDL;
             // Put a stake in its heart. (A very hostile method to force a thread to quit)
 #if     LL_WINDOWS
             TerminateThread(mNativeHandle, 0);
 #else
             pthread_cancel(mNativeHandle);
 #endif
-#ifdef SHOW_ASSERT
-            mRecorder.reset();
-#endif
+
+            delete mRecorder;
+            mRecorder = NULL;
             mStatus = STOPPED;
             return;
         }
+        delete mThreadp;
+        mThreadp = NULL;
     }
 
-    mThreadp.reset();
-    mRunCondition.reset();
-    mDataLock.reset();
-#ifdef SHOW_ASSERT
+    delete mRunCondition;
+    mRunCondition = NULL;
+
     if (mRecorder)
     {
         // missed chance to properly shut down recorder (needs to be done in thread context)
         // probably due to abnormal thread termination
         // so just leak it and remove it from parent
-        LLTrace::get_master_thread_recorder()->removeChildRecorder(mRecorder.release());
+        LLTrace::get_master_thread_recorder()->removeChildRecorder(mRecorder);
     }
-#endif
 }
+
 
 void LLThread::start()
 {
     llassert(isStopped());
+
+    // Set thread state to running
+    mStatus = RUNNING;
+
     try
     {
-        mThreadp = std::make_unique<std::thread>(std::bind(&LLThread::threadRun, this));
+        mThreadp = new std::thread(std::bind(&LLThread::threadRun, this));
         mNativeHandle = mThreadp->native_handle();
         mThreadp->detach();
     }
-    catch (const std::system_error& err)
+    catch (std::system_error& ex)
     {
         mStatus = STOPPED;
-        LL_WARNS() << "Failed to start thread: \"" << mName << "\" due to error: " << err.what() << LL_ENDL;
+        LL_WARNS() << "failed to start thread " << mName << " " << ex.what() << LL_ENDL;
     }
-    catch (const std::bad_alloc& err)
-    {
-        mStatus = CRASHED;
-        LL_WARNS() << "Failed to allocate thread: \"" << mName << "\" due to error: " << err.what() << LL_ENDL;
-    }
-}
 
-LLThread::id_t LLThread::getID() const
-{
-    return mThreadp ? mThreadp->get_id() : std::thread::id();
 }
 
 //============================================================================
@@ -316,21 +481,16 @@ LLThread::id_t LLThread::getID() const
 // The thread will pause when (and if) it calls checkPause()
 void LLThread::pause()
 {
-    if (!mPaused)
-    {
-        // this will cause the thread to stop execution as soon as checkPause() is called
-        mPaused = 1;        // Does not need to be atomic since this is only set/unset from the main thread
-    }
+    // this will cause the thread to stop execution as soon as checkPause() is called
+    LLMutexLock lock(mRunCondition);
+    mPaused = true;
 }
 
 void LLThread::unpause()
 {
-    if (mPaused)
-    {
-        mPaused = 0;
-    }
-
-    wake(); // wake up the thread if necessary
+    LLMutexLock lock(mRunCondition);
+    mPaused = false;
+    wakeLocked(); // wake up the thread if necessary
 }
 
 // virtual predicate function -- returns true if the thread should wake up, false if it should sleep.
@@ -345,63 +505,58 @@ bool LLThread::runCondition(void)
 // Stop thread execution if requested until unpaused.
 void LLThread::checkPause()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD
-    mDataLock->lock();
-
-    // This is in a while loop because the pthread API allows for spurious wakeups.
-    while(shouldSleep())
-    {
-        mDataLock->unlock();
-        mRunCondition->wait(); // unlocks mRunCondition
-        mDataLock->lock();
-        // mRunCondition is locked when the thread wakes up
-    }
-
-    mDataLock->unlock();
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD;
+    // shouldSleep() is answered under the lock that wake() and unpause() change its
+    // answer under, and the wait gives that lock up only once asleep, so a wake cannot
+    // land between the check and the sleep.
+    mRunCondition->wait([this]() { return !shouldSleep(); });
 }
 
 //============================================================================
 
 void LLThread::setQuitting()
 {
-    mDataLock->lock();
-    if (mStatus == RUNNING)
+    // shutdown() frees mRunCondition once the worker is joined. A later
+    // setQuitting() has nothing left to signal, and dereferencing it here
+    // would fault rather than report the double call.
+    if (!mRunCondition)
     {
-        mStatus = QUITTING;
+        return;
     }
+
+    LLMutexLock lock(mRunCondition);
+    // Only a running thread is told to quit. The thread marks itself stopped
+    // without this lock as it ends, and a check then a store could mark it
+    // quitting after that, which shutdown() would wait out.
+    EThreadStatus running = RUNNING;
+    mStatus.compare_exchange_strong(running, QUITTING);
     // It's only safe to remove mRunCondition if all locked threads were notified
     mRunCondition->broadcast();
-    mDataLock->unlock();
 }
 
 // static
 LLThread::id_t LLThread::currentID()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD
     return std::this_thread::get_id();
 }
 
 // static
 void LLThread::yield()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD;
     std::this_thread::yield();
 }
 
 void LLThread::wake()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD
-    mDataLock->lock();
-    if(!shouldSleep())
-    {
-        mRunCondition->signal();
-    }
-    mDataLock->unlock();
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD;
+    LLMutexLock lock(mRunCondition);
+    wakeLocked();
 }
 
 void LLThread::wakeLocked()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD;
     if(!shouldSleep())
     {
         mRunCondition->signal();
@@ -410,19 +565,15 @@ void LLThread::wakeLocked()
 
 void LLThread::lockData()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD
-    mDataLock->lock();
+    mRunCondition->lock();
 }
 
 void LLThread::unlockData()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD
-    mDataLock->unlock();
+    mRunCondition->unlock();
 }
 
 //============================================================================
-
-//----------------------------------------------------------------------------
 
 LLThreadSafeRefCount::LLThreadSafeRefCount() :
     mRef(0)
@@ -431,15 +582,22 @@ LLThreadSafeRefCount::LLThreadSafeRefCount() :
 
 LLThreadSafeRefCount::LLThreadSafeRefCount(const LLThreadSafeRefCount& src)
 {
-    mRef = 0;
+    mRef.store(0, std::memory_order_relaxed);
 }
 
 LLThreadSafeRefCount::~LLThreadSafeRefCount()
 {
-    if (mRef != 0)
+    const S32 refs = getNumRefs();
+    if (refs != 0)
     {
-        LL_ERRS() << "deleting referenced object mRef = " << mRef << LL_ENDL;
+        LL_ERRS() << "deleting referenced object mRef = " << refs << LL_ENDL;
     }
+}
+
+//============================================================================
+
+LLResponder::~LLResponder()
+{
 }
 
 //============================================================================

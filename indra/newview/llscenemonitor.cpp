@@ -42,6 +42,8 @@
 #include "llviewerparcelmgr.h"
 #include "llviewerpartsim.h"
 
+#include <optional>
+
 LLSceneMonitorView* gSceneMonitorView = NULL;
 
 //
@@ -63,7 +65,6 @@ LLSceneMonitor::LLSceneMonitor() :
     mDiffTolerance(0.1f),
     mDiffState(WAITING_FOR_NEXT_DIFF),
     mDebugViewerVisible(false),
-    mQueryObject(0),
     mDiffPixelRatio(0.5f)
 {
     mFrames[0] = NULL;
@@ -94,11 +95,7 @@ void LLSceneMonitor::reset()
 
     unfreezeScene();
 
-    if(mQueryObject > 0)
-    {
-        LLOcclusionCullingGroup::releaseOcclusionQueryObjectName(mQueryObject);
-        mQueryObject = 0;
-    }
+    mQuery = {};
 }
 
 void LLSceneMonitor::generateDitheringTexture(S32 width, S32 height)
@@ -154,9 +151,7 @@ void LLSceneMonitor::generateDitheringTexture(S32 width, S32 height)
         }
     }
 
-    mDitheringTexture = LLViewerTextureManager::getLocalTexture(image_raw.get(), FALSE) ;
-    mDitheringTexture->setAddressMode(LLTexUnit::TAM_WRAP);
-    mDitheringTexture->setFilteringOption(LLTexUnit::TFO_POINT);
+    mDitheringTexture = LLViewerTextureManager::getLocalTexture(image_raw.get(), false) ;
 
     mDitherScaleS = (F32)width / mDitherMatrixWidth;
     mDitherScaleT = (F32)height / mDitherMatrixWidth;
@@ -177,20 +172,16 @@ LLRenderTarget& LLSceneMonitor::getCaptureTarget()
     if(!mFrames[0])
     {
         mFrames[0] = new LLRenderTarget();
-        mFrames[0]->allocate(width, height, GL_RGB);
-        gGL.getTexUnit(0)->bind(mFrames[0]);
-        gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_POINT);
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+        mFrames[0]->setLabel("scenemonitor.frame.a");
+        mFrames[0]->allocate(width, height, GL_RGB8);
 
         cur_target = mFrames[0];
     }
     else if(!mFrames[1])
     {
         mFrames[1] = new LLRenderTarget();
-        mFrames[1]->allocate(width, height, GL_RGB);
-        gGL.getTexUnit(0)->bind(mFrames[1]);
-        gGL.getTexUnit(0)->setTextureFilteringOption(LLTexUnit::TFO_POINT);
-        gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+        mFrames[1]->setLabel("scenemonitor.frame.b");
+        mFrames[1]->allocate(width, height, GL_RGB8);
 
         cur_target = mFrames[1];
     }
@@ -225,15 +216,14 @@ void LLSceneMonitor::freezeScene()
         return;
     }
 
-    //freeze all avatars
-    for (std::vector<LLCharacter*>::iterator iter = LLCharacter::sInstances.begin();
-        iter != LLCharacter::sInstances.end(); ++iter)
+    // freeze all avatars
+    for (LLCharacter* character : LLCharacter::sInstances)
     {
-        freezeAvatar((LLCharacter*)(*iter));
+        freezeAvatar((LLCharacter*)character);
     }
 
     // freeze everything else
-    gSavedSettings.setBOOL("FreezeTime", TRUE);
+    gSavedSettings.setBOOL("FreezeTime", true);
 
     //disable sky, water and clouds
     gPipeline.clearRenderTypeMask(LLPipeline::RENDER_TYPE_SKY, LLPipeline::RENDER_TYPE_WL_SKY,
@@ -254,7 +244,7 @@ void LLSceneMonitor::unfreezeScene()
     }
 
     // thaw everything else
-    gSavedSettings.setBOOL("FreezeTime", FALSE);
+    gSavedSettings.setBOOL("FreezeTime", false);
 
     //enable sky, water and clouds
     gPipeline.setRenderTypeMask(LLPipeline::RENDER_TYPE_SKY, LLPipeline::RENDER_TYPE_WL_SKY,
@@ -298,10 +288,13 @@ void LLSceneMonitor::capture()
         force_capture = true;
     }
 
+    // Not while the last capture's difference is still being counted: a capture starts another, whose query would
+    // replace that one before it is read.
     if(mEnabled
         && (mRecordingTimer.getElapsedTimeF32() > scene_load_sample_time()
             || force_capture)
-        && last_capture_frame != gFrameCount)
+        && last_capture_frame != gFrameCount
+        && mDiffState != WAIT_ON_RESULT)
     {
         force_capture = false;
 
@@ -311,17 +304,7 @@ void LLSceneMonitor::capture()
         last_capture_frame = gFrameCount;
 
         LLRenderTarget& cur_target = getCaptureTarget();
-
-        U32 old_FBO = LLRenderTarget::sCurFBO;
-
-        gGL.getTexUnit(0)->bind(&cur_target);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0); //point to the main frame buffer.
-
-        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, cur_target.getWidth(), cur_target.getHeight()); //copy the content
-
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBindFramebuffer(GL_FRAMEBUFFER, old_FBO);
+        cur_target.copyFromWindow(0, 0, cur_target.getWidth(), cur_target.getHeight());
 
         mDiffState = NEED_DIFF;
     }
@@ -331,10 +314,6 @@ bool LLSceneMonitor::needsUpdate() const
 {
     return mDiffState == NEED_DIFF;
 }
-
-static LLStaticHashedString sDitherScale("dither_scale");
-static LLStaticHashedString sDitherScaleS("dither_scale_s");
-static LLStaticHashedString sDitherScaleT("dither_scale_t");
 
 void LLSceneMonitor::compare()
 {
@@ -360,7 +339,8 @@ void LLSceneMonitor::compare()
     if(!mDiff)
     {
         mDiff = new LLRenderTarget();
-        mDiff->allocate(width, height, GL_RGBA);
+        mDiff->setLabel("scenemonitor.diff");
+        mDiff->allocate(width, height, GL_RGBA8);
 
         generateDitheringTexture(width, height);
     }
@@ -375,24 +355,19 @@ void LLSceneMonitor::compare()
 
     gTwoTextureCompareProgram.bind();
 
-    gTwoTextureCompareProgram.uniform1f(sDitherScale, mDitherScale);
-    gTwoTextureCompareProgram.uniform1f(sDitherScaleS, mDitherScaleS);
-    gTwoTextureCompareProgram.uniform1f(sDitherScaleT, mDitherScaleT);
+    gTwoTextureCompareProgram.uniform1f(LLShaderMgr::DITHER_SCALE, mDitherScale);
+    gTwoTextureCompareProgram.uniform1f(LLShaderMgr::DITHER_SCALE_S, mDitherScaleS);
+    gTwoTextureCompareProgram.uniform1f(LLShaderMgr::DITHER_SCALE_T, mDitherScaleT);
 
-    gGL.getTexUnit(0)->activate();
-    gGL.getTexUnit(0)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(0)->bind(mFrames[0]);
-    gGL.getTexUnit(0)->activate();
+    // Point sampling: this is a per-pixel frame difference, so interpolation would blur
+    // exactly the discrepancies it exists to measure.
+    gGL.getTextureSlot(0)->bind(mFrames[0], false,
+                            gGL.getSampler(ALSamplers::PointClamp));
 
-    gGL.getTexUnit(1)->activate();
-    gGL.getTexUnit(1)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(1)->bind(mFrames[1]);
-    gGL.getTexUnit(1)->activate();
+    gGL.getTextureSlot(1)->bind(mFrames[1], false,
+                            gGL.getSampler(ALSamplers::PointClamp));
 
-    gGL.getTexUnit(2)->activate();
-    gGL.getTexUnit(2)->enable(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(2)->bind(mDitheringTexture);
-    gGL.getTexUnit(2)->activate();
+    gGL.getTextureSlot(2)->bindSampled(mDitheringTexture, ALSamplers::PointWrap);
 
     gl_rect_2d_simple_tex(width, height);
 
@@ -400,12 +375,9 @@ void LLSceneMonitor::compare()
 
     gTwoTextureCompareProgram.unbind();
 
-    gGL.getTexUnit(0)->disable();
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(1)->disable();
-    gGL.getTexUnit(1)->unbind(LLTexUnit::TT_TEXTURE);
-    gGL.getTexUnit(2)->disable();
-    gGL.getTexUnit(2)->unbind(LLTexUnit::TT_TEXTURE);
+    gGL.getTextureSlot(0)->unbind();
+    gGL.getTextureSlot(1)->unbind();
+    gGL.getTextureSlot(2)->unbind();
 
     if (!mDebugViewerVisible)
     {
@@ -413,8 +385,6 @@ void LLSceneMonitor::compare()
     }
 #endif
 }
-
-static LLStaticHashedString sTolerance("tolerance");
 
 //calculate Diff aggregate information in GPU, and enable gl occlusion query to capture it.
 void LLSceneMonitor::calcDiffAggregate()
@@ -426,34 +396,34 @@ void LLSceneMonitor::calcDiffAggregate()
         return;
     }
 
-    if(!mQueryObject)
-    {
-        mQueryObject = LLOcclusionCullingGroup::getNewOcclusionQueryObjectName();
-    }
-
     LLGLDepthTest depth(true, false, GL_ALWAYS);
+    std::optional<LLGLSColorMask> no_color;
     if(!mDebugViewerVisible)
     {
-        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        no_color.emplace(false, false);
     }
 
     LLGLSLShader* cur_shader = NULL;
 
     cur_shader = LLGLSLShader::sCurBoundShaderPtr;
     gOneTextureFilterProgram.bind();
-    gOneTextureFilterProgram.uniform1f(sTolerance, mDiffTolerance);
+    gOneTextureFilterProgram.uniform1f(LLShaderMgr::TOLERANCE, mDiffTolerance);
 
+    ALQueryTicket query;
     if(mDiffState == EXECUTE_DIFF)
     {
-        glBeginQuery(GL_SAMPLES_PASSED, mQueryObject);
+        query = gGL.queries().begin(ALQueryKind::Samples);
     }
 
     gl_draw_scaled_target(0, 0, S32(mDiff->getWidth() * mDiffPixelRatio), S32(mDiff->getHeight() * mDiffPixelRatio), mDiff);
 
     if(mDiffState == EXECUTE_DIFF)
     {
-        glEndQuery(GL_SAMPLES_PASSED);
-        mDiffState = WAIT_ON_RESULT;
+        // end() draws the quad still batched in gGL first, so the query counts it. One the pool refused, its
+        // target held, leaves nothing to wait on.
+        gGL.queries().end(query);
+        mQuery = query;
+        mDiffState = query.isValid() ? WAIT_ON_RESULT : WAITING_FOR_NEXT_DIFF;
     }
 
     gOneTextureFilterProgram.unbind();
@@ -462,40 +432,37 @@ void LLSceneMonitor::calcDiffAggregate()
     {
         cur_shader->bind();
     }
-
-    if(!mDebugViewerVisible)
-    {
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    }
 #endif
 }
 
 static LLTrace::EventStatHandle<> sFramePixelDiff("FramePixelDifference");
 void LLSceneMonitor::fetchQueryResult()
 {
+    // also throttle timing here, to avoid going below sample time due to phasing with frame capture
+    static LLCachedControl<F32>  scene_load_sample_time_control(gSavedSettings, "SceneLoadingMonitorSampleTime");
+    F32Seconds scene_load_sample_time = (F32Seconds)scene_load_sample_time_control();
+
     if(mDiffState == WAIT_ON_RESULT
         && !LLAppViewer::instance()->quitRequested())
     {
+        // In once the pool has read the frame the diff was drawn in, a frame or two on; one expired unread is dropped.
+        U64 count = 0;
+        const ALQueryPool::Status status = gGL.queries().result(mQuery, count);
+        if (status == ALQueryPool::Status::Pending)
+        {
+            return;
+        }
         mDiffState = WAITING_FOR_NEXT_DIFF;
 
-        GLuint available = 0;
-        glGetQueryObjectuiv(mQueryObject, GL_QUERY_RESULT_AVAILABLE, &available);
-        if(available)
+        if (status == ALQueryPool::Status::Ready)
         {
-            GLuint count = 0;
-            glGetQueryObjectuiv(mQueryObject, GL_QUERY_RESULT, &count);
-
-            mDiffResult = sqrtf(count * 0.5f / (mDiff->getWidth() * mDiff->getHeight() * mDiffPixelRatio * mDiffPixelRatio)); //0.5 -> (front face + back face)
+            mDiffResult = sqrtf((F32)count * 0.5f / (mDiff->getWidth() * mDiff->getHeight() * mDiffPixelRatio * mDiffPixelRatio)); //0.5 -> (front face + back face)
 
             LL_DEBUGS("SceneMonitor") << "Frame difference: " << mDiffResult << LL_ENDL;
             record(sFramePixelDiff, mDiffResult);
 
             static LLCachedControl<F32> diff_threshold(gSavedSettings,"SceneLoadingMonitorPixelDiffThreshold");
             F32Seconds elapsed_time = mRecordingTimer.getElapsedTimeF32();
-
-            // also throttle timing here, to avoid going below sample time due to phasing with frame capture
-            static LLCachedControl<F32>  scene_load_sample_time_control(gSavedSettings, "SceneLoadingMonitorSampleTime");
-            F32Seconds scene_load_sample_time = (F32Seconds)scene_load_sample_time_control();
 
             if (elapsed_time > scene_load_sample_time)
             {
@@ -527,7 +494,7 @@ void LLSceneMonitor::dumpToFile(const std::string &file_name)
         os << std::setprecision(10);
 
         LLTrace::PeriodicRecording& scene_load_recording = mSceneLoadRecording.getResults();
-        const U32 frame_count = scene_load_recording.getNumRecordedPeriods();
+        const auto frame_count = scene_load_recording.getNumRecordedPeriods();
 
         F64Seconds frame_time;
 
@@ -673,7 +640,7 @@ LLSceneMonitorView::LLSceneMonitorView(const LLRect& rect)
     :   LLFloater(LLSD())
 {
     setRect(rect);
-    setVisible(FALSE);
+    setVisible(false);
 
     setCanMinimize(false);
     setCanCollapse(false);
@@ -705,13 +672,24 @@ void LLSceneMonitorView::onTeleportFinished()
     }
 }
 
-void LLSceneMonitorView::onVisibilityChange(BOOL visible)
+void LLSceneMonitorView::onVisibilityChange(bool visible)
 {
-    LLSceneMonitor::getInstance()->setDebugViewerVisible(visible);
+    // Showing the view makes the monitor if it has to, since the view is what turns its capture on. Hiding it tells
+    // only a monitor that exists: a new one starts hidden, and a disconnect deletes it.
+    if (visible || LLSceneMonitor::instanceExists())
+    {
+        LLSceneMonitor::getInstance()->setDebugViewerVisible(visible);
+    }
 }
 
 void LLSceneMonitorView::draw()
 {
+    // A disconnect deletes the monitor; drawing it would make a new one.
+    if (!LLSceneMonitor::instanceExists())
+    {
+        return;
+    }
+
     const LLRenderTarget* target = LLSceneMonitor::getInstance()->getDiffTarget();
     if(!target)
     {
@@ -727,7 +705,7 @@ void LLSceneMonitorView::draw()
     setRect(new_rect);
 
     //draw background
-    gGL.getTexUnit(0)->unbind(LLTexUnit::TT_TEXTURE);
+    gGL.getTextureSlot(0)->unbind();
     gl_rect_2d(0, getRect().getHeight(), getRect().getWidth(), 0, LLColor4(0.f, 0.f, 0.f, 0.25f));
 
     LLSceneMonitor::getInstance()->calcDiffAggregate();

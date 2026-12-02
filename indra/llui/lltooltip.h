@@ -36,28 +36,32 @@
 //
 // Classes
 //
-class LLToolTipView : public LLView
+class LLToolTipView final : public LLView
 {
 public:
+    AL_VIEW_TYPE(LLToolTipView, LLView);
+
     struct Params : public LLInitParam::Block<Params, LLView::Params>
     {
         Params();
     };
     LLToolTipView(const LLToolTipView::Params&);
-    /*virtual*/ BOOL handleHover(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL handleMouseDown(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL handleMiddleMouseDown(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL handleRightMouseDown(S32 x, S32 y, MASK mask);
-    /*virtual*/ BOOL handleScrollWheel( S32 x, S32 y, S32 clicks );
+    bool handleHover(S32 x, S32 y, MASK mask) override;
+    bool handleMouseDown(S32 x, S32 y, MASK mask) override;
+    bool handleMiddleMouseDown(S32 x, S32 y, MASK mask) override;
+    bool handleRightMouseDown(S32 x, S32 y, MASK mask) override;
+    bool handleScrollWheel( S32 x, S32 y, LLScrollDelta delta ) override;
+    bool handleScrollHWheel(S32 x, S32 y, LLScrollDelta delta) override;
 
     void drawStickyRect();
 
-    /*virtual*/ void draw();
+    void draw() override;
 };
 
 class LLToolTip : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLToolTip, LLPanel);
 
     struct StyledText : public LLInitParam::Block<StyledText>
     {
@@ -67,8 +71,8 @@ public:
 
     struct Params : public LLInitParam::Block<Params, LLPanel::Params>
     {
-        typedef boost::function<void(void)> click_callback_t;
-        typedef boost::function<LLToolTip*(LLToolTip::Params)> create_callback_t;
+        typedef std::function<void(void)> click_callback_t;
+        typedef std::function<LLToolTip*(LLToolTip::Params)> create_callback_t;
 
         Optional<std::string>       message;
         Multiple<StyledText>        styled_message;
@@ -98,20 +102,20 @@ public:
 
         Params();
     };
-    /*virtual*/ void draw();
-    /*virtual*/ BOOL handleHover(S32 x, S32 y, MASK mask);
-    /*virtual*/ void onMouseLeave(S32 x, S32 y, MASK mask);
-    /*virtual*/ void setVisible(BOOL visible);
+    void draw() override;
+    bool handleHover(S32 x, S32 y, MASK mask) override;
+    void onMouseLeave(S32 x, S32 y, MASK mask) override;
+    void setVisible(bool visible) override;
 
-    bool isFading();
-    F32 getVisibleTime();
-    bool hasClickCallback();
+    bool isFading() const;
+    F32 getVisibleTime() const;
+    bool hasClickCallback() const;
 
     LLToolTip(const Params& p);
     virtual void initFromParams(const LLToolTip::Params& params);
 
-    void getToolTipMessage(std::string & message);
-    bool isTooltipPastable() { return mIsTooltipPastable; }
+    void getToolTipMessage(std::string & message) const;
+    bool isTooltipPastable() const { return mIsTooltipPastable; }
 
 protected:
     void updateTextBox();
@@ -133,14 +137,16 @@ protected:
 };
 
 // used for the inspector tooltips which need different background images etc.
-class LLInspector : public LLToolTip
+class LLInspector final : public LLToolTip
 {
 public:
+    AL_VIEW_TYPE(LLInspector, LLToolTip);
+
     struct Params : public LLInitParam::Block<Params, LLToolTip::Params>
     {};
 };
 
-class LLToolTipMgr final : public LLSingleton<LLToolTipMgr>
+class LLToolTipMgr : public LLSingleton<LLToolTipMgr>
 {
     LLSINGLETON(LLToolTipMgr);
     LOG_CLASS(LLToolTipMgr);

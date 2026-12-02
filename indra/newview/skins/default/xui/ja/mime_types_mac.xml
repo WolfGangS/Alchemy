@@ -1,11 +1,5 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
 <mimetypes name="default">
-	<defaultlabel>
-		（不明）
-	</defaultlabel>
-	<defaultwidget>
-		なし
-	</defaultwidget>
 	<widgetset name="web">
 		<label name="web_label">
 			Webコンテンツ
@@ -63,24 +57,14 @@
 			リアルタイム・ストリーミング
 		</label>
 	</scheme>
-	<scheme name="example">
-		<label name="example_label">
-			プラグインスキームトリガーの例
-		</label>
-	</scheme>
-	<scheme name="libvlc">
-		<label name="libvlc_label">
-			LibVLCがサポートしているメディア
-		</label>
-	</scheme>
 	<mimetype name="blank">
 		<label name="blank_label">
-			‐なし‐
+			－なし－
 		</label>
 	</mimetype>
 	<mimetype name="none/none">
 		<label name="none/none_label">
-			‐なし‐
+			－なし－
 		</label>
 	</mimetype>
 	<mimetype name="audio/*">

@@ -7,7 +7,7 @@
 #include "alfloaterexploresounds.h"
 
 #include "alassetblocklist.h"
-#include "llfloaterblocked.h"
+#include "alfloaterblocked.h"
 #include "llcheckboxctrl.h"
 #include "llscrolllistctrl.h"
 #include "llagent.h"
@@ -18,6 +18,8 @@
 #include "llstring.h"
 #include "lltrans.h"
 #include "rlvhandler.h"
+
+#include <fmt/format.h>
 
 static const size_t num_collision_sounds = 28;
 const LLUUID collision_sounds[num_collision_sounds] =
@@ -71,7 +73,7 @@ ALFloaterExploreSounds::~ALFloaterExploreSounds()
     mLocalPlayingAudioSourceIDs.clear();
 }
 
-BOOL ALFloaterExploreSounds::postBuild()
+bool ALFloaterExploreSounds::postBuild()
 {
     getChild<LLButton>("play_locally_btn")->setClickedCallback(boost::bind(&ALFloaterExploreSounds::handlePlayLocally, this));
     getChild<LLButton>("look_at_btn")->setClickedCallback(boost::bind(&ALFloaterExploreSounds::handleLookAt, this));
@@ -84,7 +86,7 @@ BOOL ALFloaterExploreSounds::postBuild()
     mHistoryScroller = getChild<LLScrollListCtrl>("sound_list");
     mHistoryScroller->setCommitCallback(boost::bind(&ALFloaterExploreSounds::handleSelection, this));
     mHistoryScroller->setDoubleClickCallback(boost::bind(&ALFloaterExploreSounds::handlePlayLocally, this));
-    mHistoryScroller->sortByColumn("playing", TRUE);
+    mHistoryScroller->sortByColumn("playing", true);
 
     mCollisionSounds = getChild<LLCheckBoxCtrl>("collision_chk");
     mRepeatedAssets = getChild<LLCheckBoxCtrl>("repeated_asset_chk");
@@ -165,7 +167,7 @@ public:
     }
 };
 
-BOOL ALFloaterExploreSounds::tick()
+bool ALFloaterExploreSounds::tick()
 {
     static const std::string str_playing =  getString("Playing");
     static LLUIString str_not_playing = getString("NotPlaying");
@@ -265,7 +267,7 @@ BOOL ALFloaterExploreSounds::tick()
         else
         {
             LLStringUtil::format_map_t format_args;
-            format_args["TIME"] = llformat("%.1f", static_cast<F32>((LLTimer::getElapsedSeconds() - item.mTimeStopped) / 60.0));
+            format_args["TIME"] = llformat("%.1f", static_cast<F32>((LLTimer::getUptimeSeconds() - item.mTimeStopped) / 60.0));
             str_not_playing.setArgs(format_args);
             playing_column["value"] = str_not_playing.getString();
         }
@@ -355,7 +357,7 @@ BOOL ALFloaterExploreSounds::tick()
 
     mStopLocalButton->setEnabled(mLocalPlayingAudioSourceIDs.size() > 0);
 
-    return FALSE;
+    return false;
 }
 
 void ALFloaterExploreSounds::handlePlayLocally()
@@ -415,9 +417,9 @@ void ALFloaterExploreSounds::handleLookAt()
     cam += pos_global;
     cam += LLVector3d(0.0, 0.0, 3.0);
 
-    gAgentCamera.setFocusOnAvatar(FALSE, FALSE);
+    gAgentCamera.setFocusOnAvatar(false, false);
     gAgentCamera.setCameraPosAndFocusGlobal(cam, pos_global, item.mSourceID);
-    gAgentCamera.setCameraAnimating(FALSE);
+    gAgentCamera.setCameraAnimating(false);
 }
 
 void ALFloaterExploreSounds::handleStop()
@@ -448,7 +450,7 @@ void ALFloaterExploreSounds::handleStop()
                 if (iter != sound_log.end())
                 {
                     iter->second->mPlaying = false;
-                    iter->second->mTimeStopped = LLTimer::getElapsedSeconds();
+                    iter->second->mTimeStopped = LLTimer::getUptimeSeconds();
                 }
                 else
                 {
@@ -457,7 +459,7 @@ void ALFloaterExploreSounds::handleStop()
                         if (histItem.mID == item.mID)
                         {
                             histItem.mPlaying = false;
-                            histItem.mTimeStopped = LLTimer::getElapsedSeconds();
+                            histItem.mTimeStopped = LLTimer::getUptimeSeconds();
                             break;
                         }
                     }

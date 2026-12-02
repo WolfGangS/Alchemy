@@ -74,6 +74,10 @@
 #include "llviewerparcelmgr.h"
 #include "llviewerregion.h"
 #include "llviewerwindow.h"
+// [RLVa:KB]
+#include "rlvactions.h"
+#include "rlvhandler.h"
+// [/RLVa:KB]
 
 // Constants
 static const F32 PLACE_INFO_UPDATE_INTERVAL = 3.0;
@@ -84,6 +88,7 @@ static const std::string LANDMARK_INFO_TYPE         = "landmark";
 static const std::string REMOTE_PLACE_INFO_TYPE     = "remote_place";
 static const std::string TELEPORT_HISTORY_INFO_TYPE = "teleport_history";
 static const std::string LANDMARK_TAB_INFO_TYPE     = "open_landmark_tab";
+static const std::string TELEPORT_HISTORY_TAB_INFO_TYPE = "open_teleport_history_tab";
 
 // Support for secondlife:///app/parcel/{UUID}/about SLapps
 class LLParcelHandler : public LLCommandHandler
@@ -108,7 +113,7 @@ public:
         }
 
         LLUUID parcel_id;
-        if (!parcel_id.set(params[0].asStringRef(), FALSE))
+        if (!parcel_id.set(params[0], false))
         {
             return false;
         }
@@ -221,7 +226,7 @@ public:
     }
     /*virtual*/ void setErrorStatus(S32 status, const std::string& reason)
     {
-        LL_ERRS() << "Can't complete remote parcel request. Http Status: "
+        LL_WARNS() << "Can't complete remote parcel request. Http Status: "
                << status << ". Reason : " << reason << LL_ENDL;
     }
 
@@ -275,7 +280,7 @@ LLPanelPlaces::~LLPanelPlaces()
     }
 }
 
-BOOL LLPanelPlaces::postBuild()
+bool LLPanelPlaces::postBuild()
 {
     mTeleportBtn = getChild<LLButton>("teleport_btn");
     mTeleportBtn->setClickedCallback(boost::bind(&LLPanelPlaces::onTeleportButtonClicked, this));
@@ -309,7 +314,7 @@ BOOL LLPanelPlaces::postBuild()
 
     LLDragAndDropButton* trash_btn = (LLDragAndDropButton*)mRemoveSelectedBtn;
     trash_btn->setDragAndDropHandler(boost::bind(&LLPanelPlaces::handleDragAndDropToTrash, this
-        , _4 // BOOL drop
+        , _4 // bool drop
         , _5 // EDragAndDropType cargo_type
         , _6 // void* cargo_data
         , _7 // EAcceptance* accept
@@ -323,7 +328,7 @@ BOOL LLPanelPlaces::postBuild()
     mPlaceMenu = LLUICtrlFactory::getInstance()->createFromFile<LLToggleableMenu>("menu_place.xml", gMenuHolder, LLViewerMenuHolderGL::child_registry_t::instance());
     if (mPlaceMenu)
     {
-        mPlaceMenu->setAlwaysShowMenu(TRUE);
+        mPlaceMenu->setAlwaysShowMenu(true);
     }
     else
     {
@@ -343,7 +348,7 @@ BOOL LLPanelPlaces::postBuild()
     }
 
     mButtonsContainer = getChild<LLPanel>("button_layout_panel");
-    mButtonsContainer->setVisible(FALSE);
+    mButtonsContainer->setVisible(false);
     mFilterContainer = getChild<LLLayoutStack>("top_menu_panel");
 
     mFilterEditor = getChild<LLFilterEditor>("Filter");
@@ -360,7 +365,7 @@ BOOL LLPanelPlaces::postBuild()
     mPlaceProfile = findChild<LLPanelPlaceProfile>("panel_place_profile");
     mLandmarkInfo = findChild<LLPanelLandmarkInfo>("panel_landmark_info");
     if (!mPlaceProfile || !mLandmarkInfo)
-        return FALSE;
+        return false;
 
     mPlaceProfileBackBtn = mPlaceProfile->getChild<LLButton>("back_btn");
     mPlaceProfileBackBtn->setClickedCallback(boost::bind(&LLPanelPlaces::onBackButtonClicked, this));
@@ -379,16 +384,10 @@ BOOL LLPanelPlaces::postBuild()
     LLButton* edit_btn = mLandmarkInfo->getChild<LLButton>("edit_btn");
     edit_btn->setCommitCallback(boost::bind(&LLPanelPlaces::onEditButtonClicked, this));
 
-    mOptionLP = getChild<LLLayoutPanel>("lp_options");
-    mLayoutPanel2 = getChild<LLLayoutPanel>("lp2");
-
-    mAddBtnPanel = getChild<LLUICtrl>("add_btn_panel");
-    mTrashBtnPanel = getChild<LLUICtrl>("trash_btn_panel");
-
     createTabs();
     updateVerbs();
 
-    return TRUE;
+    return true;
 }
 
 void LLPanelPlaces::onOpen(const LLSD& key)
@@ -409,12 +408,21 @@ void LLPanelPlaces::onOpen(const LLSD& key)
             // The second toggle forces the list to be set to Landmark.
             // This avoids extracting and duplicating all the state logic from togglePlaceInfoPanel()
             // here or some specific private method
-            togglePlaceInfoPanel(FALSE);
+            togglePlaceInfoPanel(false);
             mPlaceInfoType = key_type;
-            togglePlaceInfoPanel(FALSE);
+            togglePlaceInfoPanel(false);
             // Update the active tab
             onTabSelected();
             // Update the buttons at the bottom of the panel
+            updateVerbs();
+        }
+        else if (key_type == TELEPORT_HISTORY_TAB_INFO_TYPE)
+        {
+            // toggle twice, similar to LANDMARK_TAB_INFO_TYPE
+            togglePlaceInfoPanel(false);
+            mPlaceInfoType = key_type;
+            togglePlaceInfoPanel(false);
+            onTabSelected();
             updateVerbs();
         }
         else if (key_type == CREATE_PICK_TYPE)
@@ -422,7 +430,7 @@ void LLPanelPlaces::onOpen(const LLSD& key)
             LLUUID item_id = key["item_id"];
 
             LLLandmarksPanel* landmarks_panel =
-                dynamic_cast<LLLandmarksPanel*>(mTabContainer->getPanelByName("Landmarks"));
+                ALViewType::as<LLLandmarksPanel>(mTabContainer->getPanelByName("Landmarks"));
             if (landmarks_panel && item_id.notNull())
             {
                 LLLandmark* landmark = LLLandmarkActions::getLandmark(item_id, boost::bind(&LLLandmarksPanel::doCreatePick, landmarks_panel, _1, item_id));
@@ -441,7 +449,7 @@ void LLPanelPlaces::onOpen(const LLSD& key)
             mPosGlobal.setZero();
             mItem = NULL;
             mRegionId.setNull();
-            togglePlaceInfoPanel(TRUE);
+            togglePlaceInfoPanel(true);
 
             if (mPlaceInfoType == AGENT_INFO_TYPE)
             {
@@ -456,7 +464,6 @@ void LLPanelPlaces::onOpen(const LLSD& key)
                 LLUUID dest_folder = key["dest_folder"];
                 mLandmarkInfo->setInfoAndCreateLandmark(dest_folder);
 
-                LLVector3 local_pos;
                 if (key.has("x") && key.has("y") && key.has("z"))
                 {
                     mPosGlobal = LLVector3d(key["x"].asReal(),
@@ -466,12 +473,11 @@ void LLPanelPlaces::onOpen(const LLSD& key)
                 else
                 {
                     mPosGlobal = gAgent.getPositionGlobal();
-                    local_pos = gAgent.getPositionAgent();
                 }
 
-                mLandmarkInfo->displayParcelInfo(LLUUID(), local_pos, mPosGlobal);
+                mLandmarkInfo->displayParcelInfo(LLUUID(), mPosGlobal);
 
-                mSaveBtn->setEnabled(FALSE);
+                mSaveBtn->setEnabled(false);
             }
             else if (mPlaceInfoType == LANDMARK_INFO_TYPE)
             {
@@ -482,7 +488,7 @@ void LLPanelPlaces::onOpen(const LLSD& key)
                 if (!item)
                     return;
 
-                BOOL is_editable = gInventory.isObjectDescendentOf(id, gInventory.getRootFolderID())
+                bool is_editable = gInventory.isObjectDescendentOf(id, gInventory.getRootFolderID())
                                    && item->getPermissions().allowModifyBy(gAgent.getID());
                 mLandmarkInfo->setCanEdit(is_editable);
 
@@ -504,7 +510,7 @@ void LLPanelPlaces::onOpen(const LLSD& key)
                     mPosGlobal = LLVector3d(key["x"].asReal(),
                                             key["y"].asReal(),
                                             key["z"].asReal());
-                    mPlaceProfile->displayParcelInfo(LLUUID(), LLVector3(), mPosGlobal);
+                    mPlaceProfile->displayParcelInfo(LLUUID(), mPosGlobal);
                 }
 
                 mPlaceProfile->setInfoType(LLPanelPlaceInfo::PLACE);
@@ -519,7 +525,7 @@ void LLPanelPlaces::onOpen(const LLSD& key)
                 mPosGlobal = hist_items[index].mGlobalPos;
 
                 mPlaceProfile->setInfoType(LLPanelPlaceInfo::TELEPORT_HISTORY);
-                mPlaceProfile->displayParcelInfo(LLUUID(), hist_items[index].mLocalPos, mPosGlobal);
+                mPlaceProfile->displayParcelInfo(LLUUID(), mPosGlobal);
             }
 
             updateVerbs();
@@ -582,7 +588,7 @@ void LLPanelPlaces::setItem(LLInventoryItem* item)
     }
 
     // Check if item is in agent's inventory and he has the permission to modify it.
-    BOOL is_landmark_editable = gInventory.isObjectDescendentOf(mItem->getUUID(), gInventory.getRootFolderID()) &&
+    bool is_landmark_editable = gInventory.isObjectDescendentOf(mItem->getUUID(), gInventory.getRootFolderID()) &&
                                 mItem->getPermissions().allowModifyBy(gAgent.getID());
 
     mSaveBtn->setEnabled(is_landmark_editable);
@@ -635,7 +641,7 @@ void LLPanelPlaces::onLandmarkLoaded(LLLandmark* landmark)
     LLUUID region_id;
     landmark->getRegionID(region_id);
     landmark->getGlobalPos(mPosGlobal);
-    mLandmarkInfo->displayParcelInfo(region_id, landmark->getRegionPos(), mPosGlobal);
+    mLandmarkInfo->displayParcelInfo(region_id, mPosGlobal);
 
     updateVerbs();
 }
@@ -658,8 +664,8 @@ void LLPanelPlaces::onFilterEdit(const std::string& search_string, bool force_fi
 
 void LLPanelPlaces::onTabSelected()
 {
-    mActivePanel = dynamic_cast<LLPanelPlacesTab*>(mTabContainer->getCurrentPanel());
-    if (!mActivePanel)
+    mActivePanel = ALViewType::as<LLPanelPlacesTab>(mTabContainer->getCurrentPanel());
+    if (!mActivePanel || !mTabsCreated)
         return;
 
     onFilterEdit(mActivePanel->getFilterSubString(), true);
@@ -668,10 +674,10 @@ void LLPanelPlaces::onTabSelected()
     // History panel does not support deletion nor creation
     // Hide menus
     bool supports_create = mActivePanel->getCreateMenu() != NULL;
-    mAddBtnPanel->setVisible(supports_create);
+    childSetVisible("add_btn_panel", supports_create);
 
     // favorites and inventory can remove items, history can clear history
-    mTrashBtnPanel->setVisible(TRUE);
+    childSetVisible("trash_btn_panel", true);
 
     if (supports_create)
     {
@@ -792,7 +798,7 @@ void LLPanelPlaces::onEditButtonClicked()
 
     isLandmarkEditModeOn = true;
 
-    mLandmarkInfo->toggleLandmarkEditMode(TRUE);
+    mLandmarkInfo->toggleLandmarkEditMode(true);
 
     updateVerbs();
 }
@@ -839,7 +845,7 @@ void LLPanelPlaces::onSaveButtonClicked()
         gInventory.accountForUpdate(update);
 
         new_item->setParent(folder_id);
-        new_item->updateParentOnServer(FALSE);
+        new_item->updateParentOnServer(false);
     }
 
     gInventory.updateItem(new_item);
@@ -859,7 +865,7 @@ void LLPanelPlaces::onCancelButtonClicked()
     }
     else
     {
-        mLandmarkInfo->toggleLandmarkEditMode(FALSE);
+        mLandmarkInfo->toggleLandmarkEditMode(false);
         isLandmarkEditModeOn = false;
 
         updateVerbs();
@@ -906,7 +912,7 @@ void LLPanelPlaces::onOverflowButtonClicked()
     {
         menu = mLandmarkMenu;
 
-        BOOL is_landmark_removable = FALSE;
+        bool is_landmark_removable = false;
         if (mItem.notNull())
         {
             const LLUUID& item_id = mItem->getUUID();
@@ -986,7 +992,7 @@ void LLPanelPlaces::onOverflowMenuItemClicked(const LLSD& param)
 
 void LLPanelPlaces::onBackButtonClicked()
 {
-    togglePlaceInfoPanel(FALSE);
+    togglePlaceInfoPanel(false);
 
     // Resetting mPlaceInfoType when Place Info panel is closed.
     mPlaceInfoType = LLStringUtil::null;
@@ -1031,7 +1037,7 @@ void LLPanelPlaces::onRemoveButtonClicked()
     }
 }
 
-bool LLPanelPlaces::handleDragAndDropToTrash(BOOL drop, EDragAndDropType cargo_type, void* cargo_data, EAcceptance* accept)
+bool LLPanelPlaces::handleDragAndDropToTrash(bool drop, EDragAndDropType cargo_type, void* cargo_data, EAcceptance* accept)
 {
     if (mActivePanel)
     {
@@ -1040,7 +1046,7 @@ bool LLPanelPlaces::handleDragAndDropToTrash(BOOL drop, EDragAndDropType cargo_t
     return false;
 }
 
-void LLPanelPlaces::togglePlaceInfoPanel(BOOL visible)
+void LLPanelPlaces::togglePlaceInfoPanel(bool visible)
 {
     if (!mPlaceProfile || !mLandmarkInfo)
         return;
@@ -1063,7 +1069,7 @@ void LLPanelPlaces::togglePlaceInfoPanel(BOOL visible)
             // to avoid text blinking.
             mResetInfoTimer.setTimerExpirySec(PLACE_INFO_UPDATE_INTERVAL);
 
-            mLandmarkInfo->setVisible(FALSE);
+            mLandmarkInfo->setVisible(false);
         }
         else if (mPlaceInfoType == AGENT_INFO_TYPE)
         {
@@ -1079,7 +1085,7 @@ void LLPanelPlaces::togglePlaceInfoPanel(BOOL visible)
              mPlaceInfoType == LANDMARK_TAB_INFO_TYPE)
     {
         mLandmarkInfo->setVisible(visible);
-        mPlaceProfile->setVisible(FALSE);
+        mPlaceProfile->setVisible(false);
         if (visible)
         {
             mLandmarkInfo->resetLocation();
@@ -1095,7 +1101,7 @@ void LLPanelPlaces::togglePlaceInfoPanel(BOOL visible)
                 }
             }
 
-            LLLandmarksPanel* landmarks_panel = dynamic_cast<LLLandmarksPanel*>(mTabContainer->getPanelByName(tab_panel_name));
+            LLLandmarksPanel* landmarks_panel = ALViewType::as<LLLandmarksPanel>(mTabContainer->getPanelByName(tab_panel_name));
             if (landmarks_panel)
             {
                 // If a landmark info is being closed we open the landmarks tab
@@ -1103,7 +1109,7 @@ void LLPanelPlaces::togglePlaceInfoPanel(BOOL visible)
                 mTabContainer->selectTabPanel(landmarks_panel);
                 if (mItem.notNull())
                 {
-                    landmarks_panel->setItemSelected(mItem->getUUID(), TRUE);
+                    landmarks_panel->setItemSelected(mItem->getUUID(), true);
                 }
                 else
                 {
@@ -1112,10 +1118,22 @@ void LLPanelPlaces::togglePlaceInfoPanel(BOOL visible)
             }
         }
     }
+    else if (mPlaceInfoType == TELEPORT_HISTORY_TAB_INFO_TYPE)
+    {
+        mLandmarkInfo->setVisible(false);
+        mPlaceProfile->setVisible(false);
+        if (!visible)
+        {
+            if (LLPanel* teleport_history_panel = mTabContainer->getPanelByName("Teleport History"))
+            {
+                mTabContainer->selectTabPanel(teleport_history_panel);
+            }
+        }
+    }
 }
 
 // virtual
-void LLPanelPlaces::onVisibilityChange(BOOL new_visibility)
+void LLPanelPlaces::onVisibilityChange(bool new_visibility)
 {
     LLPanel::onVisibilityChange(new_visibility);
 
@@ -1208,7 +1226,7 @@ void LLPanelPlaces::createTabs()
 
     mTabContainer->selectFirstTab();
 
-    mActivePanel = dynamic_cast<LLPanelPlacesTab*>(mTabContainer->getCurrentPanel());
+    mActivePanel = ALViewType::as<LLPanelPlacesTab>(mTabContainer->getCurrentPanel());
 
     if (mActivePanel)
     {
@@ -1218,10 +1236,10 @@ void LLPanelPlaces::createTabs()
         // History panel does not support deletion nor creation
         // Hide menus
         bool supports_create = mActivePanel->getCreateMenu() != NULL;
-        mAddBtnPanel->setVisible(supports_create);
+        childSetVisible("add_btn_panel", supports_create);
 
         // favorites and inventory can remove items, history can clear history
-        mTrashBtnPanel->setVisible(TRUE);
+        childSetVisible("trash_btn_panel", true);
 
         if (supports_create)
         {
@@ -1299,9 +1317,8 @@ void LLPanelPlaces::updateVerbs()
 
     bool show_options_btn = is_place_info_visible && !is_create_landmark_visible && !isLandmarkEditModeOn;
     mOverflowBtn->setVisible(show_options_btn);
-
-    mOptionLP->setVisible(show_options_btn);
-    mLayoutPanel2->setVisible(!show_options_btn);
+    getChild<LLLayoutPanel>("lp_options")->setVisible(show_options_btn);
+    getChild<LLLayoutPanel>("lp2")->setVisible(!show_options_btn);
 
     if (is_place_info_visible)
     {
@@ -1314,10 +1331,20 @@ void LLPanelPlaces::updateVerbs()
             mTeleportBtn->setEnabled(have_3d_pos &&
                                      !LLViewerParcelMgr::getInstance()->inAgentParcel(mPosGlobal));
         }
-        else if (mPlaceInfoType == LANDMARK_INFO_TYPE || mPlaceInfoType == REMOTE_PLACE_INFO_TYPE)
+// [RLVa:KB]
+        else if (mPlaceInfoType == LANDMARK_INFO_TYPE)
         {
-            mTeleportBtn->setEnabled(have_3d_pos);
+            mTeleportBtn->setEnabled(have_3d_pos && !gRlvHandler.hasBehaviour(RLV_BHVR_TPLM));
         }
+        else if (mPlaceInfoType == REMOTE_PLACE_INFO_TYPE)
+        {
+            mTeleportBtn->setEnabled(have_3d_pos && RlvActions::canTeleportToLocation());
+        }
+// [/RLVa:KB]
+//      else if (mPlaceInfoType == LANDMARK_INFO_TYPE || mPlaceInfoType == REMOTE_PLACE_INFO_TYPE)
+//      {
+//          mTeleportBtn->setEnabled(have_3d_pos);
+//      }
     }
     else
     {
@@ -1344,6 +1371,13 @@ LLPanelPlaceInfo* LLPanelPlaces::getCurrentInfoPanel()
     return NULL;
 }
 
+void LLPanelPlaces::hideBackBtn()
+{
+    mPlaceProfileBackBtn->setVisible(false);
+    setBackgroundVisible(false);
+    mPlaceProfile->setBackgroundVisible(false);
+}
+
 static bool is_agent_in_selected_parcel(LLParcel* parcel)
 {
     LLViewerParcelMgr* parcel_mgr = LLViewerParcelMgr::getInstance();
@@ -1358,7 +1392,13 @@ static bool is_agent_in_selected_parcel(LLParcel* parcel)
 
 static void onSLURLBuilt(std::string& slurl)
 {
-    LLView::getWindow()->copyTextToClipboard(utf8str_to_wstring(slurl));
+    if (slurl.empty())
+    {
+        LLNotificationsUtil::add("LandmarkLocationUnknown");
+        return;
+    }
+
+    LLView::getWindow()->copyTextToClipboard(slurl);
 
     LLSD args;
     args["SLURL"] = slurl;

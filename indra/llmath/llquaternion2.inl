@@ -32,9 +32,20 @@ inline LLQuaternion2::LLQuaternion2( const LLQuaternion& quat )
     mQ.set(quat.mQ[VX], quat.mQ[VY], quat.mQ[VZ], quat.mQ[VW]);
 }
 
+inline const LLQuaternion2& LLQuaternion2::identity()
+{
+    static const LLQuaternion2 ident(LLVector4a(0.f, 0.f, 0.f, 1.f));
+    return ident;
+}
+
 //////////////////////////
 // Get/Set
 //////////////////////////
+
+inline void LLQuaternion2::store( LLQuaternion& dst ) const
+{
+    alsimd::storeu( dst.mQ, mQ );
+}
 
 // Return the internal LLVector4a representation of the quaternion
 inline const LLVector4a& LLQuaternion2::getVector4a() const
@@ -47,48 +58,129 @@ inline LLVector4a& LLQuaternion2::getVector4aRw()
     return mQ;
 }
 
-inline void LLQuaternion2::mul(const LLQuaternion2& b)
-{
-    static LL_ALIGN_16(const unsigned int signMask[4]) = { 0x0, 0x0, 0x0, 0x80000000 };
-
-    LLVector4a sum1, sum2, prod1, prod2, prod3, prod4;
-    const LLVector4a& va = mQ;
-    const LLVector4a& vb = b.getVector4a();
-
-    //          [VX] [VY] [VZ] [VW]
-    //prod1:    +wx  +wy  +wz  +ww  Bwwww*Axyzw
-    //prod2:    +xw  +yw  +zw  -xx  Bxyzx*Awwwx     [VW] sign flip
-    //prod3:    +yz  +zx  +xy  -yy  Byzxy*Azxyy     [VW] sign flip
-    //prod4:    -zy  -xz  -yx  -zz  Bzxyz*Ayzzz
-
-    const LLVector4a Bwwww = _mm_shuffle_ps(vb,vb,_MM_SHUFFLE(3,3,3,3));
-    const LLVector4a Bxyzx = _mm_shuffle_ps(vb,vb,_MM_SHUFFLE(0,2,1,0));
-    const LLVector4a Awwwx = _mm_shuffle_ps(va,va,_MM_SHUFFLE(0,3,3,3));
-    const LLVector4a Byzxy = _mm_shuffle_ps(vb,vb,_MM_SHUFFLE(1,0,2,1));
-    const LLVector4a Azxyy = _mm_shuffle_ps(va,va,_MM_SHUFFLE(1,1,0,2));
-    const LLVector4a Bzxyz = _mm_shuffle_ps(vb,vb,_MM_SHUFFLE(2,1,0,2));
-    const LLVector4a Ayzxz = _mm_shuffle_ps(va,va,_MM_SHUFFLE(2,0,2,1));
-
-    prod1.setMul(Bwwww,va);
-    prod2.setMul(Bxyzx,Awwwx);
-    prod3.setMul(Byzxy,Azxyy);
-    prod4.setMul(Bzxyz,Ayzxz);
-
-    sum1.setAdd(prod2,prod3);
-    sum1 = _mm_xor_ps(sum1, _mm_load_ps((const float*)signMask));
-    sum2.setSub(prod1,prod4);
-    mQ.setAdd(sum1,sum2);
-}
-
 /////////////////////////
 // Quaternion modification
 /////////////////////////
 
+inline void LLQuaternion2::setAxisAngle(const LLVector4a& axis, F32 radians)
+{
+    const F32 mag = axis.getLength3().getF32();
+    if (mag > FP_MAG_THRESHOLD)
+    {
+        const F32 half = radians * 0.5f;
+        const F32 s = std::sin(half) / mag;
+        mQ = alsimd::select(alsimd::mask_xyz(), alsimd::mul(axis, alsimd::set1(s)), alsimd::set1(std::cos(half)));
+    }
+    else
+    {
+        mQ = alsimd::set(0.f, 0.f, 0.f, 1.f);
+    }
+}
+
 // Set this quaternion to the conjugate of src
 inline void LLQuaternion2::setConjugate(const LLQuaternion2& src)
 {
-    static LL_ALIGN_16( const U32 F_QUAT_INV_MASK_4A[4] ) = { 0x80000000, 0x80000000, 0x80000000, 0x00000000 };
-    mQ = _mm_xor_ps(src.mQ, *reinterpret_cast<const LLQuad*>(&F_QUAT_INV_MASK_4A));
+    // flip the sign of x, y and z; leave w. alsimd::flip_signs flips them as
+    // integer bits, which /fp:fast cannot fold away as MSVC does a float-typed
+    // sign mask (alsimd::neg).
+    mQ = alsimd::flip_signs<true, true, true, false>(src.mQ);
+}
+
+// Set this quaternion to the inverse of src
+inline void LLQuaternion2::setInverse(const LLQuaternion2& src)
+{
+    LLVector4a length_squared;
+    length_squared.setAllDot4(src.mQ, src.mQ);
+
+    setConjugate(src);
+    mQ.div(length_squared);
+}
+
+// Set this to a * b, in LLQuaternion's order
+inline void LLQuaternion2::setMul(const LLQuaternion2& a, const LLQuaternion2& b)
+{
+    // LLQuaternion's a * b is the Hamilton product of b with a. Written out,
+    // each component is one term from b's scalar part times a, plus a cyclic
+    // triple, which is four multiplies of four shuffled operands rather than
+    // the sixteen the component form does one at a time.
+    //
+    //   r.x = b.w*a.x + b.x*a.w + b.y*a.z - b.z*a.y
+    //   r.y = b.w*a.y + b.y*a.w + b.z*a.x - b.x*a.z
+    //   r.z = b.w*a.z + b.z*a.w + b.x*a.y - b.y*a.x
+    //   r.w = b.w*a.w - b.x*a.x - b.y*a.y - b.z*a.z
+    //
+    // The last column of the second and third terms is the odd one out --
+    // subtracted where the others are added -- so it is folded in by flipping
+    // the sign bit of w on one factor rather than by a separate operation,
+    // and each term after the first is a fused multiply-add onto the sum.
+    const LLQuad p = b.mQ;
+    const LLQuad q = a.mQ;
+
+    // w's sign bit flipped as setConjugate flips its signs
+    const LLQuad q_wwwx = alsimd::flip_signs<false, false, false, true>(alsimd::shuffle<3, 3, 3, 0>(q));
+    const LLQuad q_zxyy = alsimd::flip_signs<false, false, false, true>(alsimd::shuffle<2, 0, 1, 1>(q));
+
+    LLQuad r = alsimd::mul(alsimd::splat<3>(p), q);
+    r = alsimd::fmadd(alsimd::shuffle<0, 1, 2, 0>(p), q_wwwx, r);
+    r = alsimd::fmadd(alsimd::shuffle<1, 2, 0, 1>(p), q_zxyy, r);
+    mQ = alsimd::fnmadd(alsimd::shuffle<2, 0, 1, 2>(p), alsimd::shuffle<1, 2, 0, 2>(q), r);
+}
+
+// Set this to the normalized lerp from a to b over the shorter way round
+inline void LLQuaternion2::setLerp(const LLQuaternion2& a, const LLQuaternion2& b, F32 u)
+{
+    // A rotation and its negation are the same rotation, so the end that is
+    // more than half a turn away is brought round to the near side first --
+    // otherwise the interpolation takes the long way and passes through
+    // rotations neither end asked for.
+    LLVector4a cos_half_angle;
+    cos_half_angle.setAllDot4(a.mQ, b.mQ);
+
+    LLVector4a near_b;
+    near_b.setNeg(b.mQ);
+    near_b.setSelectWithMask(cos_half_angle.lessThan(LLVector4a::getZero()), near_b, b.mQ);
+
+    mQ.setLerp(a.mQ, near_b, u);
+    mQ.normalize4();
+}
+
+// Set this to the interpolation from a to b over the shorter way round, along
+// the arc rather than the chord where the two are far enough apart to tell.
+inline void LLQuaternion2::setSlerp(const LLQuaternion2& a, const LLQuaternion2& b, F32 u)
+{
+    // A lerp cuts the chord and an slerp follows the arc, so a lerp arrives
+    // early in the middle of the move and late at the ends. How early depends
+    // on how far apart the two are: a hundredth of a degree over a twenty
+    // degree turn, a fifth of a degree over fifty, and eight degrees over a
+    // half turn. Past this the difference is worth the trigonometry; short of
+    // it nothing can see it, and most pairs are short of it.
+    constexpr F32 SLERP_WORTH_IT = 0.9f;
+
+    LLVector4a cos_half_angle;
+    cos_half_angle.setAllDot4(a.mQ, b.mQ);
+
+    LLVector4a near_b;
+    near_b.setNeg(b.mQ);
+    near_b.setSelectWithMask(cos_half_angle.lessThan(LLVector4a::getZero()), near_b, b.mQ);
+
+    const F32 cos_t = fabsf(cos_half_angle.getScalarAt<0>().getF32());
+    if (cos_t >= SLERP_WORTH_IT)
+    {
+        mQ.setLerp(a.mQ, near_b, u);
+        mQ.normalize4();
+        return;
+    }
+
+    const F32 half_angle = acosf(llmin(cos_t, 1.f));
+    const F32 sin_half_angle = sinf(half_angle);
+    const F32 from = sinf((1.f - u) * half_angle) / sin_half_angle;
+    const F32 to = sinf(u * half_angle) / sin_half_angle;
+
+    LLVector4a scaled_a = a.mQ;
+    scaled_a.mul(from);
+    near_b.mul(to);
+    mQ.setAdd(scaled_a, near_b);
+    mQ.normalize4();
 }
 
 // Renormalizes the quaternion. Assumes it has nonzero length.
@@ -100,14 +192,14 @@ inline void LLQuaternion2::normalize()
 // Quantize this quaternion to 8 bit precision
 inline void LLQuaternion2::quantize8()
 {
-    mQ.quantize8(_mm_set1_ps(-1.f), _mm_set1_ps(1.f));
+    mQ.quantize8(LLVector4a(-1.f), LLVector4a(1.f));
     normalize();
 }
 
 // Quantize this quaternion to 16 bit precision
 inline void LLQuaternion2::quantize16()
 {
-    mQ.quantize16(_mm_set1_ps(-1.f), _mm_set1_ps(1.f));
+    mQ.quantize16(LLVector4a(-1.f), LLVector4a(1.f));
     normalize();
 }
 
@@ -115,6 +207,39 @@ inline void LLQuaternion2::quantize16()
 /////////////////////////
 // Quaternion inspection
 /////////////////////////
+
+// Rotate a vector by this quaternion
+inline void LLQuaternion2::rotate(const LLVector4a& v, LLVector4a& result) const
+{
+    // q (x) v (x) conj(q), written out in full rather than through the
+    // cross-product identity. That identity is a rotation only for a
+    // quaternion of unit length, and this is what LLVector3's operator* does
+    // for whatever it is handed -- a rotation that has drifted off unit
+    // scales the vector, and callers rely on getting the same answer.
+    const LLVector4Logical scalar_lane = alsimd::mask_lane<3>();
+
+    LLQuaternion2 vector_as_quaternion;
+    vector_as_quaternion.mQ.setSelectWithMask(scalar_lane, LLVector4a::getZero(), v);
+
+    // setMul(a, b) composes as LLQuaternion's a * b does, which is the
+    // Hamilton product of b with a, so the operands read backwards here.
+    LLQuaternion2 rotated;
+    rotated.setMul(vector_as_quaternion, *this);
+
+    LLQuaternion2 conjugate;
+    conjugate.setConjugate(*this);
+
+    LLQuaternion2 restored;
+    restored.setMul(conjugate, rotated);
+
+    // the w handed in comes back, so a caller carrying something there keeps it
+    result.setSelectWithMask(scalar_lane, v, restored.mQ);
+}
+
+inline LLSimdScalar LLQuaternion2::dot(const LLQuaternion2& rhs) const
+{
+    return mQ.dot4(rhs.mQ);
+}
 
 // Return true if this quaternion is equal to 'rhs'.
 // Note! Quaternions exhibit "double-cover", so any rotation has two equally valid

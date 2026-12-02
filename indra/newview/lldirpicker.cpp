@@ -34,22 +34,21 @@
 #include "llframetimer.h"
 #include "lltrans.h"
 #include "llwindow.h"   // beforeDialog()
-#include "llviewercontrol.h"
-#include "llwin32headerslean.h"
 
-#if LL_NFD
-#include "nfd.hpp"
+#if LL_SDL_WINDOW
+#include "llwindowsdl.h"  // LLWindowSDL::getMainSDLWindow()
+#include "llsdlfiledialog.h"
+#endif
+#include "llviewercontrol.h"
+#include "llwin32headers.h"
+
+#if LL_SDL_WINDOW
+#include "SDL3/SDL.h"
 #endif
 
 #if LL_LINUX || LL_DARWIN
 # include "llfilepicker.h"
 #endif
-
-//
-// Globals
-//
-
-LLDirPicker LLDirPicker::sInstance;
 
 #if LL_WINDOWS
 #include <shlobj.h>
@@ -75,7 +74,8 @@ bool LLDirPicker::check_local_file_access_enabled()
     return true;
 }
 
-#if LL_NFD
+#if LL_SDL_WINDOW
+
 LLDirPicker::LLDirPicker() :
     mFileName(NULL),
     mLocked(false)
@@ -87,64 +87,60 @@ LLDirPicker::~LLDirPicker()
 {
 }
 
-
 void LLDirPicker::reset()
 {
-    mDir.clear();
 }
 
-BOOL LLDirPicker::getDir(std::string* filename, bool blocking)
+namespace
 {
-    if( mLocked )
+    struct BlockingDirContext
     {
-        return FALSE;
+        bool mDone = false;
+        bool mOk = false;
+        std::string mDir;
+    };
+
+    void blocking_dir_callback(bool ok, std::string& dir, void* userdata)
+    {
+        auto* ctx = static_cast<BlockingDirContext*>(userdata);
+        ctx->mOk = ok;
+        ctx->mDir = dir;
+        ctx->mDone = true;
+    }
+}
+
+bool LLDirPicker::getDir(std::string* filename, bool blocking)
+{
+    if (!blocking)
+    {
+        // Use getDirModeless for the async API.
+        return false;
     }
 
-    // if local file browsing is turned off, return without opening dialog
-    if ( check_local_file_access_enabled() == false )
+    BlockingDirContext ctx;
+    if (!getDirModeless(filename, &blocking_dir_callback, &ctx))
     {
-        return FALSE;
+        return false;
     }
-
-    BOOL success = FALSE;
-
-    if (blocking)
+    // Spin SDL events until the async dialog completes — same pattern as
+    // LLFilePicker's blocking variants; see the comment there for the
+    // rationale (legacy callers want blocking semantics that the Win32 and
+    // macOS backends get from their native dialog APIs).
+    while (!ctx.mDone)
     {
-        // Modal, so pause agent
-        send_agent_pause();
+        SDL_PumpEvents();
+        SDL_Delay(16);
     }
-
-    // initialize NFD
-    NFD::Guard nfdGuard;
-
-    // auto-freeing memory
-    NFD::UniquePath outPath;
-
-    // show the dialog
-    nfdresult_t result = NFD::PickFolder(outPath);
-    if (result == NFD_OKAY)
+    if (ctx.mOk && !ctx.mDir.empty())
     {
-        mDir = std::string(outPath.get());
-        success = true;
+        mDir = ctx.mDir;
+        if (filename)
+        {
+            *filename = ctx.mDir;
+        }
+        return true;
     }
-    else if (result == NFD_CANCEL)
-    {
-        LL_INFOS() << "User pressed cancel." << LL_ENDL;
-    }
-    else
-    {
-        LL_INFOS() << "DirPicker Error: " << NFD::GetError() << LL_ENDL;
-    }
-
-    if (blocking)
-    {
-        send_agent_resume();
-
-        // Account for the fact that the app has been stalled.
-        LLFrameTimer::updateFrameTime();
-    }
-
-    return success;
+    return false;
 }
 
 std::string LLDirPicker::getDirName()
@@ -152,105 +148,144 @@ std::string LLDirPicker::getDirName()
     return mDir;
 }
 
+bool LLDirPicker::getDirModeless(std::string* filename,
+    void (*callback)(bool, std::string&, void*),
+    void* userdata)
+{
+    if (mLocked)
+    {
+        return false;
+    }
+
+    // if local file browsing is turned off, return without opening dialog
+    if (!check_local_file_access_enabled())
+    {
+        return false;
+    }
+
+    // Caller can seed the starting folder via *filename — matches what the
+    // Win32 IFileDialog and Cocoa NSOpenPanel paths do on the non-SDL
+    // backends.
+    std::string start_dir;
+    if (filename && !filename->empty())
+    {
+        start_dir = *filename;
+    }
+
+    auto* ctx = new LLSDLFileDialogContext<std::string>(callback, userdata);
+    LLSDLFileDialog::show(SDL_FILEDIALOG_OPENFOLDER, ctx, /*allow_many=*/false, start_dir);
+
+    return true;
+}
+
+
 #elif LL_WINDOWS
 
 LLDirPicker::LLDirPicker() :
     mFileName(NULL),
-    mLocked(false)
+    mLocked(false),
+    pDialog(NULL)
 {
-    bi.hwndOwner = NULL;
-    bi.pidlRoot = NULL;
-    bi.pszDisplayName = NULL;
-    bi.lpszTitle = NULL;
-    bi.ulFlags = BIF_USENEWUI;
-    bi.lpfn = NULL;
-    bi.lParam = NULL;
-    bi.iImage = 0;
 }
 
 LLDirPicker::~LLDirPicker()
 {
-    // nothing
+    mEventListener.disconnect();
 }
 
-template <typename T>
-struct Release_Guard {
-    T* data;
-    Release_Guard(T* releasable) noexcept : data(releasable) {}
-    ~Release_Guard() { data->Release(); }
-};
-
-BOOL LLDirPicker::getDir(std::string* filename, bool blocking)
+void LLDirPicker::reset()
 {
-    if( mLocked )
+    if (pDialog)
     {
-        return FALSE;
+        IFileDialog* p_file_dialog = (IFileDialog*)pDialog;
+        p_file_dialog->Close(S_FALSE);
+        pDialog = NULL;
+    }
+}
+
+bool LLDirPicker::getDir(std::string* filename, bool blocking)
+{
+    if (mLocked)
+    {
+        return false;
     }
 
     // if local file browsing is turned off, return without opening dialog
-    if ( check_local_file_access_enabled() == false )
+    if (!check_local_file_access_enabled())
     {
-        return FALSE;
+        return false;
     }
 
-    BOOL success = FALSE;
-
+    bool success = false;
 
     if (blocking)
     {
         // Modal, so pause agent
         send_agent_pause();
     }
-
-    CoInitialize(0);
-
-    ::IFileOpenDialog* fileOpenDialog;
-
-    // Create dialog
-    if (SUCCEEDED(::CoCreateInstance(::CLSID_FileOpenDialog,
-        nullptr,
-        CLSCTX_ALL,
-        ::IID_IFileOpenDialog,
-        reinterpret_cast<void**>(&fileOpenDialog))))
+    else if (!mEventListener.connected())
     {
-        Release_Guard<::IFileOpenDialog> fileOpenDialogGuard(fileOpenDialog);
-
-        FILEOPENDIALOGOPTIONS existingOptions;
-        if (SUCCEEDED(fileOpenDialog->GetOptions(&existingOptions)))
-        {
-            if (SUCCEEDED(fileOpenDialog->SetOptions(existingOptions | (::FOS_FORCEFILESYSTEM | ::FOS_PICKFOLDERS))))
+        mEventListener = LLEventPumps::instance().obtain("LLApp").listen(
+            "DirPicker",
+            [this](const LLSD& stat)
             {
-                // Show the dialog to the user
-                const HRESULT result = fileOpenDialog->Show(nullptr);
-                if (result != HRESULT_FROM_WIN32(ERROR_CANCELLED) && SUCCEEDED(result))
+                std::string status(stat["status"]);
+                if (status != "running")
                 {
-                    // Get the shell item result
-                    ::IShellItem* psiResult;
-                    if (SUCCEEDED(fileOpenDialog->GetResult(&psiResult)))
-                    {
-                        Release_Guard<::IShellItem> psiResultGuard(psiResult);
-                        wchar_t* filePath;
-                        if (SUCCEEDED(psiResult->GetDisplayName(::SIGDN_FILESYSPATH, &filePath)))
-                        {
-                            mDir = ll_convert_wide_to_string(std::wstring(filePath));
-                            success = TRUE;
-                        }
-                    }
+                    reset();
                 }
-            }
-        }
+                return false;
+            });
     }
 
-    CoUninitialize();
+    ::OleInitialize(NULL);
+
+    IFileDialog* p_file_dialog;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&p_file_dialog))))
+    {
+        DWORD dwOptions;
+        if (SUCCEEDED(p_file_dialog->GetOptions(&dwOptions)))
+        {
+            p_file_dialog->SetOptions(dwOptions | FOS_PICKFOLDERS);
+        }
+        HWND owner = (HWND)gViewerWindow->getPlatformWindow();
+        pDialog = p_file_dialog;
+        if (SUCCEEDED(p_file_dialog->Show(owner)))
+        {
+            IShellItem* psi;
+            if (SUCCEEDED(p_file_dialog->GetResult(&psi)))
+            {
+                wchar_t* pwstr = NULL;
+                if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &pwstr)))
+                {
+                    mDir = ll_convert_wide_to_string(pwstr);
+                    CoTaskMemFree(pwstr);
+                    success = true;
+                }
+                psi->Release();
+            }
+        }
+        pDialog = NULL;
+        p_file_dialog->Release();
+    }
+
+    ::OleUninitialize();
 
     if (blocking)
     {
         send_agent_resume();
+        // Account for the fact that the app has been stalled.
+        LLFrameTimer::updateFrameTime();
     }
 
-    // Account for the fact that the app has been stalled.
-    LLFrameTimer::updateFrameTime();
     return success;
+}
+
+bool LLDirPicker::getDirModeless(std::string* filename,
+    void (*callback)(bool, std::string&, void*),
+    void* userdata)
+{
+    return false;
 }
 
 std::string LLDirPicker::getDirName()
@@ -259,7 +294,7 @@ std::string LLDirPicker::getDirName()
 }
 
 /////////////////////////////////////////////DARWIN
-#elif LL_DARWIN
+#elif LL_DARWIN && !LL_SDL_WINDOW
 
 LLDirPicker::LLDirPicker() :
 mFileName(NULL),
@@ -281,12 +316,18 @@ void LLDirPicker::reset()
 }
 
 
-//static
-BOOL LLDirPicker::getDir(std::string* filename, bool blocking)
+bool LLDirPicker::getDir(std::string* filename, bool blocking)
 {
     LLFilePicker::ELoadFilter filter=LLFilePicker::FFLOAD_DIRECTORY;
 
     return mFilePicker->getOpenFile(filter, true);
+}
+
+bool LLDirPicker::getDirModeless(std::string* filename,
+    void (*callback)(bool, std::string&, void*),
+    void* userdata)
+{
+    return false;
 }
 
 std::string LLDirPicker::getDirName()
@@ -316,24 +357,24 @@ void LLDirPicker::reset()
         mFilePicker->reset();
 }
 
-BOOL LLDirPicker::getDir(std::string* filename, bool blocking)
+bool LLDirPicker::getDir(std::string* filename, bool blocking)
 {
     reset();
 
     // if local file browsing is turned off, return without opening dialog
-    if ( check_local_file_access_enabled() == false )
+    if (!check_local_file_access_enabled())
     {
-        return FALSE;
+        return false;
     }
 
-#if !LL_MESA_HEADLESS
+    return false;
+}
 
-    if (mFilePicker)
-    {
-    }
-#endif // !LL_MESA_HEADLESS
-
-    return FALSE;
+bool LLDirPicker::getDirModeless(std::string* filename,
+    void (*callback)(bool, std::string&, void*),
+    void* userdata)
+{
+    return false;
 }
 
 std::string LLDirPicker::getDirName()
@@ -361,9 +402,16 @@ void LLDirPicker::reset()
 {
 }
 
-BOOL LLDirPicker::getDir(std::string* filename, bool blocking)
+bool LLDirPicker::getDir(std::string* filename, bool blocking)
 {
-    return FALSE;
+    return false;
+}
+
+bool LLDirPicker::getDirModeless(std::string* filename,
+    void (*callback)(bool, std::string&, void*),
+    void* userdata)
+{
+    return false;
 }
 
 std::string LLDirPicker::getDirName()
@@ -379,7 +427,9 @@ std::queue<LLDirPickerThread*> LLDirPickerThread::sDeadQ;
 
 void LLDirPickerThread::getFile()
 {
-#if (LL_WINDOWS && !LL_NFD) || (LL_LINUX && LL_NFD)
+#if LL_SDL_WINDOW
+    runModeless();
+#elif LL_WINDOWS
     start();
 #else
     run();
@@ -389,7 +439,7 @@ void LLDirPickerThread::getFile()
 //virtual
 void LLDirPickerThread::run()
 {
-#if (LL_WINDOWS && !LL_NFD) || (LL_LINUX && LL_NFD)
+#if LL_WINDOWS
     bool blocking = false;
 #else
     bool blocking = true; // modal
@@ -407,6 +457,32 @@ void LLDirPickerThread::run()
         sDeadQ.push(this);
     }
 
+}
+
+void LLDirPickerThread::runModeless()
+{
+    LLDirPicker picker;
+    bool result = picker.getDirModeless(&mProposedName, modelessStringCallback, this);
+    if (!result)
+    {
+        LLMutexLock lock(sMutex);
+        sDeadQ.push(this);
+    }
+}
+
+void LLDirPickerThread::modelessStringCallback(bool success,
+    std::string& response,
+    void* user_data)
+{
+    LLDirPickerThread* picker = (LLDirPickerThread*)user_data;
+    {
+        LLMutexLock lock(sMutex);
+        if (success)
+        {
+            picker->mResponses.push_back(response);
+        }
+        sDeadQ.push(picker);
+    }
 }
 
 //static

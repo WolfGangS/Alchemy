@@ -27,6 +27,7 @@
 #ifndef LL_LLVIEWERTEXTURE_H
 #define LL_LLVIEWERTEXTURE_H
 
+#include "altextureboost.h"
 #include "llatomic.h"
 #include "llgltexture.h"
 #include "lltimer.h"
@@ -34,15 +35,12 @@
 #include "llhost.h"
 #include "llgltypes.h"
 #include "llrender.h"
-#include "llmetricperformancetester.h"
 #include "httpcommon.h"
 #include "workqueue.h"
+#include "gltf/common.h"
 
 #include <map>
 #include <list>
-
-extern const S32Megabytes gMinVideoRam;
-extern const S32Megabytes gMaxVideoRam;
 
 class LLFace;
 class LLImageGL ;
@@ -51,11 +49,10 @@ class LLViewerObject;
 class LLViewerTexture;
 class LLViewerFetchedTexture ;
 class LLViewerMediaTexture ;
-class LLTexturePipelineTester ;
 
+typedef void    (*loaded_callback_func)( bool success, LLViewerFetchedTexture *src_vi, LLImageRaw* src, LLImageRaw* src_aux, S32 discard_level, bool final, void* userdata );
 
-typedef void    (*loaded_callback_func)( BOOL success, LLViewerFetchedTexture *src_vi, LLImageRaw* src, LLImageRaw* src_aux, S32 discard_level, BOOL final, void* userdata );
-
+class LLFileSystem;
 class LLMessageSystem;
 class LLViewerMediaImpl ;
 class LLVOVolume ;
@@ -69,19 +66,19 @@ public:
 public:
     LLLoadedCallbackEntry(loaded_callback_func cb,
                           S32 discard_level,
-                          BOOL need_imageraw, // Needs image raw for the callback
+                          bool need_imageraw, // Needs image raw for the callback
                           void* userdata,
                           source_callback_list_t* src_callback_list,
                           LLViewerFetchedTexture* target,
-                          BOOL pause);
+                          bool pause);
     ~LLLoadedCallbackEntry();
     void removeTexture(LLViewerFetchedTexture* tex) ;
 
     loaded_callback_func    mCallback;
     S32                     mLastUsedDiscard;
     S32                     mDesiredDiscard;
-    BOOL                    mNeedsImageRaw;
-    BOOL                    mPaused;
+    bool                    mNeedsImageRaw;
+    bool                    mPaused;
     void*                   mUserData;
     source_callback_list_t* mSourceCallbackList;
 
@@ -101,7 +98,6 @@ public:
         DYNAMIC_TEXTURE,
         FETCHED_TEXTURE,
         LOD_TEXTURE,
-        ATLAS_TEXTURE,
         INVALID_TEXTURE_TYPE
     };
 
@@ -116,14 +112,16 @@ protected:
 public:
     static void initClass();
     static void updateClass();
+    static bool isSystemMemoryLow();
+    static bool isSystemMemoryCritical();
 
-    LLViewerTexture(BOOL usemipmaps = TRUE);
-    LLViewerTexture(const LLUUID& id, BOOL usemipmaps) ;
-    LLViewerTexture(const LLImageRaw* raw, BOOL usemipmaps) ;
-    LLViewerTexture(const U32 width, const U32 height, const U8 components, BOOL usemipmaps) ;
+    LLViewerTexture(bool usemipmaps = true);
+    LLViewerTexture(const LLUUID& id, bool usemipmaps) ;
+    LLViewerTexture(const LLImageRaw* raw, bool usemipmaps) ;
+    LLViewerTexture(const U32 width, const U32 height, const U8 components, bool usemipmaps) ;
 
     virtual S8 getType() const;
-    virtual BOOL isMissingAsset() const ;
+    virtual bool isMissingAsset() const ;
     virtual void dump();    // debug info to LL_INFOS()
 
     virtual bool isViewerMediaTexture() const { return false; }
@@ -134,12 +132,24 @@ public:
     /*virtual*/ bool isActiveFetching();
 
     /*virtual*/ const LLUUID& getID() const { return mID; }
-    virtual void setBoostLevel(S32 level);
+
+    // The texture's own boost level: what it is for (a UI image, a bump or sculpt map, a baked texture), as whoever
+    // made it for that says. Its boost (getBoostLevel) is the highest of this, the levels holders keep on it and one
+    // asked for frame by frame (ALTextureBoostLevels).
+    void setBoostLevel(S32 level);
     S32  getBoostLevel() { return mBoostLevel; }
+
+    // A level kept on the texture while a holder holds it, counted by holder (ALTextureBoost is the holder).
+    void addBoostHold(S32 level);
+    void removeBoostHold(S32 level);
+
+    // A level asked for every frame, as selection asks for its objects' textures and a swatch for the texture it
+    // draws: it lasts until the texture's stats are updated a frame after its last asking.
+    void boostThisFrame(S32 level);
     void setTextureListType(S32 tex_type) { mTextureListType = tex_type; }
     S32 getTextureListType() { return mTextureListType; }
 
-    void addTextureStats(F32 virtual_size, BOOL needs_gltexture = TRUE) const;
+    void addTextureStats(F32 virtual_size, bool needs_gltexture = true) const;
     void resetTextureStats();
     void setMaxVirtualSizeResetInterval(S32 interval)const {mMaxVirtualSizeResetInterval = interval;}
     void resetMaxVirtualSizeResetCounter()const {mMaxVirtualSizeResetCounter = mMaxVirtualSizeResetInterval;}
@@ -147,7 +157,7 @@ public:
 
     virtual F32  getMaxVirtualSize() ;
 
-    LLFrameTimer* getLastReferencedTimer() {return &mLastReferencedTimer ;}
+    LLFrameTimer* getLastReferencedTimer() { return &mLastReferencedTimer; }
 
     S32 getFullWidth() const { return mFullWidth; }
     S32 getFullHeight() const { return mFullHeight; }
@@ -164,31 +174,38 @@ public:
     S32 getNumVolumes(U32 channel) const;
     const ll_volume_list_t* getVolumeList(U32 channel) const { return &mVolumeList[channel]; }
 
+    // Whether a face or a volume in the world uses the texture.
+    bool hasWorldUse() const;
 
-    virtual void setCachedRawImage(S32 discard_level, LLImageRaw* imageraw) ;
-    BOOL isLargeImage() ;
+    bool isLargeImage() ;
 
     void setParcelMedia(LLViewerMediaTexture* media) {mParcelMedia = media;}
-    BOOL hasParcelMedia() const { return mParcelMedia != NULL;}
+    bool hasParcelMedia() const { return mParcelMedia != NULL;}
     LLViewerMediaTexture* getParcelMedia() const { return mParcelMedia;}
 
-    /*virtual*/ void updateBindStatsForTester() ;
 protected:
     void cleanup() ;
     void init(bool firstinit) ;
     void reorganizeFaceList() ;
     void reorganizeVolumeList();
 
+    // Called as the texture gains its first face or volume in the world, and as it loses its last.
+    virtual void onWorldUseChanged() {}
+
+    // Lets go of a level asked for frame by frame that was not asked for in the last frame. Called as the texture's
+    // stats are updated.
+    void lapseFrameBoost();
+    // Makes the boost again of its levels, after one of them changed.
+    void updateBoost();
+    // Called after the boost is made again of its levels, whether or not it changed.
+    virtual void onBoostUpdated() {}
+
 private:
     friend class LLBumpImageList;
     friend class LLUIImageList;
 
-    virtual void switchToCachedImage();
+    static U32Megabytes getFreeSystemMemory();
 
-    static void getGPUMemoryForTextures(S32Megabytes &gpu, S32Megabytes &physical);
-
-public:
-    static bool isMemoryForTextureLow();
 protected:
     friend class LLViewerTextureList;
     LLUUID mID;
@@ -199,8 +216,13 @@ protected:
     mutable S32  mMaxVirtualSizeResetInterval;
     LLFrameTimer mLastReferencedTimer;
 
+    ALTextureBoostLevels mBoostLevels; // what mBoostLevel is the highest of
+
     ll_face_list_t    mFaceList[LLRender::NUM_TEXTURE_CHANNELS]; //reverse pointer pointing to the faces using this image as texture
     U32               mNumFaces[LLRender::NUM_TEXTURE_CHANNELS];
+    U32               mFaceWalkCursor = 0; // where the update window's next visit starts in mFaceList, counted across channels
+    F32               mFaceWalkMax = 0.f;         // largest face stat seen so far in the current rotation of the walk
+    F32               mFaceWalkRotationMax = 0.f; // the same over the last completed rotation
     LLFrameTimer      mLastFaceListUpdateTimer ;
 
     ll_volume_list_t  mVolumeList[LLRender::NUM_VOLUME_TEXTURE_CHANNELS];
@@ -220,12 +242,15 @@ public:
     static S32 sAuxCount;
     static LLFrameTimer sEvaluationTimer;
     static F32 sDesiredDiscardBias;
-    static F32 sDesiredDiscardScale;
+    static U32 sBiasTexturesUpdated;
     static S32 sMaxSculptRez ;
     static U32 sMinLargeImageSize ;
     static U32 sMaxSmallImageSize ;
     static bool sFreezeImageUpdates;
-    static F32  sCurrentTime ;
+    static F64  sCurrentTime ;
+
+    // The video memory budget, and the target the bias keeps used (ALVRAMUsage's total) under, in MB.
+    static void getVRAMBudget(F32& budget, F32& target);
 
     enum EDebugTexels
     {
@@ -268,9 +293,9 @@ class LLViewerFetchedTexture : public LLViewerTexture
 protected:
     /*virtual*/ ~LLViewerFetchedTexture();
 public:
-    LLViewerFetchedTexture(const LLUUID& id, FTType f_type, const LLHost& host = LLHost(), BOOL usemipmaps = TRUE);
-    LLViewerFetchedTexture(const LLImageRaw* raw, FTType f_type, BOOL usemipmaps);
-    LLViewerFetchedTexture(const std::string& url, FTType f_type, const LLUUID& id, BOOL usemipmaps = TRUE);
+    LLViewerFetchedTexture(const LLUUID& id, FTType f_type, const LLHost& host = LLHost(), bool usemipmaps = true);
+    LLViewerFetchedTexture(const LLImageRaw* raw, FTType f_type, bool usemipmaps);
+    LLViewerFetchedTexture(const std::string& url, FTType f_type, const LLUUID& id, bool usemipmaps = true);
 
 public:
 
@@ -302,11 +327,9 @@ public:
     // Set callbacks to get called when the image gets updated with higher
     // resolution versions.
     void setLoadedCallback(loaded_callback_func cb,
-                           S32 discard_level, BOOL keep_imageraw, BOOL needs_aux,
-                           void* userdata, LLLoadedCallbackEntry::source_callback_list_t* src_callback_list, BOOL pause = FALSE);
-    void setLoadedCallbackNoAux(loaded_callback_func cb, S32 discard_level, BOOL keep_imageraw, BOOL needs_aux, void* userdata,
-                           LLLoadedCallbackEntry::source_callback_list_t* src_callback_list, BOOL pause = FALSE);
-    bool hasCallbacks() { return mLoadedCallbackList.empty() ? false : true; }
+                           S32 discard_level, bool keep_imageraw, bool needs_aux,
+                           void* userdata, LLLoadedCallbackEntry::source_callback_list_t* src_callback_list, bool pause = false);
+    bool hasCallbacks() { return !mLoadedCallbackList.empty(); }
     void pauseLoadedCallbacks(const LLLoadedCallbackEntry::source_callback_list_t* callback_list);
     void unpauseLoadedCallbacks(const LLLoadedCallbackEntry::source_callback_list_t* callback_list);
     bool doLoadedCallbacks();
@@ -316,17 +339,37 @@ public:
     void addToCreateTexture();
 
     //call to determine if createTexture is necessary
-    BOOL preCreateTexture(S32 usename = 0);
+    bool preCreateTexture(S32 usename = 0);
      // ONLY call from LLViewerTextureList or ImageGL background thread
-    BOOL createTexture(S32 usename = 0);
+    bool createTexture(S32 usename = 0);
+    // With the category taken on the main thread, as an upload posted to LLImageGLThread
+    // must: the boost level it is is the main thread's, and changes while the upload runs.
+    bool createTexture(S32 usename, S32 category);
     void postCreateTexture();
     void scheduleCreateTexture();
 
     void destroyTexture() ;
 
+    // An object showing it died with its region (LLViewerObjectList::noteReleasedTextures): once unreferenced, soon
+    // after, the lazy flush takes it without its wait.
+    void noteReleasedWithRegion() { mReleasedWithRegion = (F64)LLFrameTimer::getUptimeSeconds(); }
+    bool releasedWithRegionWithin(F64 seconds) const
+    {
+        return mReleasedWithRegion >= 0.0 && (F64)LLFrameTimer::getUptimeSeconds() - mReleasedWithRegion < seconds;
+    }
+    // Still referenced a while after the mark, by something other than the dead objects that set it and are destroyed
+    // within seconds: a later release is an ordinary one.
+    void forgetReleasedWithRegion(F64 after_seconds)
+    {
+        if (mReleasedWithRegion >= 0.0 && (F64)LLFrameTimer::getUptimeSeconds() - mReleasedWithRegion >= after_seconds)
+        {
+            mReleasedWithRegion = -1.0;
+        }
+    }
+
     virtual void processTextureStats() ;
 
-    BOOL needsAux() const { return mNeedsAux; }
+    bool needsAux() const { return mNeedsAux; }
 
     // Host we think might have this image, used for baked av textures.
     void setTargetHost(LLHost host)         { mTargetHost = host; }
@@ -337,13 +380,10 @@ public:
     S32  getDesiredDiscardLevel()            { return mDesiredDiscardLevel; }
     void setMinDiscardLevel(S32 discard)    { mMinDesiredDiscardLevel = llmin(mMinDesiredDiscardLevel,(S8)discard); }
 
-    void setBoostLevel(S32 level) override;
     bool updateFetch();
-    bool setDebugFetching(S32 debug_level);
-    bool isInDebug() const { return mInDebug; }
 
-    void setUnremovable(BOOL value) { mUnremovable = value; }
-    bool isUnremovable() const { return mUnremovable; }
+    // Rebuilds the groups of faces built into a mask or a blend pass by another answer than the analysis now gives.
+    void onAlphaMaskChanged() override;
 
     void clearFetchedResults(); //clear all fetched results, for debug use.
 
@@ -356,57 +396,69 @@ public:
     // to the specified text
     void setDebugText(const std::string& text);
 
-    void setIsMissingAsset(BOOL is_missing = true);
-    /*virtual*/ BOOL isMissingAsset() const override { return mIsMissingAsset; }
+    void setIsMissingAsset(bool is_missing = true);
+    /*virtual*/ bool isMissingAsset() const override { return mIsMissingAsset; }
 
     // returns dimensions of original image for local files (before power of two scaling)
     // and returns 0 for all asset system images
     S32 getOriginalWidth() { return mOrigWidth; }
     S32 getOriginalHeight() { return mOrigHeight; }
 
-    BOOL isInImageList() const {return mInImageList ;}
-    void setInImageList(BOOL flag) {mInImageList = flag ;}
+    bool isInImageList() const { return mListIndex >= 0; }
+    // Position in the texture list's table, -1 when not in it. The table writes it.
+    S32  getListIndex() const { return mListIndex; }
+    void setListIndex(S32 index) { mListIndex = index; }
 
     LLFrameTimer* getLastPacketTimer() {return &mLastPacketTimer;}
 
     U32 getFetchPriority() const { return mFetchPriority ;}
     F32 getDownloadProgress() const {return mDownloadProgress ;}
 
-    LLImageRaw* reloadRawImage(S8 discard_level) ;
     void destroyRawImage();
     bool needsToSaveRawImage();
 
     const std::string& getUrl() const {return mUrl;}
     //---------------
-    BOOL isDeleted() ;
-    BOOL isInactive() ;
-    BOOL isDeletionCandidate();
-    void setDeletionCandidate() ;
-    void setInactive() ;
-    BOOL getUseDiscard() const { return mUseMipMaps && !mDontDiscard; }
+    bool isDeleted() ;
+    bool getUseDiscard() const { return mUseMipMaps && !mDontDiscard; }
     //---------------
 
     void setForSculpt();
-    BOOL forSculpt() const {return mForSculpt;}
-    BOOL isForSculptOnly() const;
+    bool forSculpt() const {return mForSculpt;}
+    bool isForSculptOnly() const;
+    // Marks every volume this texture sculpts to build again: its pixels, or its size, changed.
+    void rebuildSculptVolumes();
+    // The volumes this texture sculpts build from a copy on the CPU, kept within the pixels they are known to need at
+    // the map's own proportions (saveRawImage). getSculptCopySize gives the size of the copy the texture on screen
+    // makes: no larger than it, nor than that budget. Where the texture holds more than the copy, requestSculptReadback
+    // reads it back without waiting on the GPU (LLImageGL::requestReadBack), the level of that size where the texture
+    // has it: whether a read is on its way. updateSculptReadback, every frame a sculpt is drawn (setForSculpt), takes
+    // the read in once the GPU has written it, scaled to that size, as the copy, and marks the sculpts to build again.
+    void getSculptCopySize(S32& width, S32& height, S32& discard) const;
+    bool requestSculptReadback();
+    void updateSculptReadback();
 
     //raw image management
-    void        checkCachedRawSculptImage() ;
     LLImageRaw* getRawImage()const { return mRawImage ;}
     S32         getRawImageLevel() const {return mRawDiscardLevel;}
-    LLImageRaw* getCachedRawImage() const { return mCachedRawImage ;}
-    S32         getCachedRawImageLevel() const {return mCachedRawDiscardLevel;}
-    BOOL        isCachedRawImageReady() const {return mCachedRawImageReady ;}
-    BOOL        isRawImageValid()const { return mIsRawImageValid ; }
+    bool        isRawImageValid()const { return mIsRawImageValid ; }
     void        forceToSaveRawImage(S32 desired_discard = 0, F32 kept_time = 0.f) ;
-    /*virtual*/ void setCachedRawImage(S32 discard_level, LLImageRaw* imageraw) override;
+
+    // readback the raw image from OpenGL if mRawImage is not valid: asked for at one call and taken in at a later one,
+    // once the GPU has written it
+    void        readbackRawImage();
+
     void        destroySavedRawImage() ;
     LLImageRaw* getSavedRawImage() ;
-    BOOL        hasSavedRawImage() const ;
-    F32         getElapsedLastReferencedSavedRawImageTime() const ;
-    BOOL        isFullyLoaded() const;
+    S32         getSavedRawImageLevel() const {return mSavedRawDiscardLevel; }
 
-    BOOL        hasFetcher() const { return mHasFetcher;}
+    const LLImageRaw* getSavedRawImage() const;
+    const LLImageRaw* getAuxRawImage() const { return mAuxRawImage; }
+    bool        hasSavedRawImage() const ;
+    F32         getElapsedLastReferencedSavedRawImageTime() const ;
+    bool        isFullyLoaded() const;
+
+    bool        hasFetcher() const { return mHasFetcher;}
     bool        isFetching() const { return mIsFetching;}
     void        setCanUseHTTP(bool can_use_http) {mCanUseHTTP = can_use_http;}
 
@@ -417,37 +469,38 @@ public:
 
     /*virtual*/bool  isActiveFetching() override; //is actively in fetching by the fetching pipeline.
 
+    virtual bool scaleDown() { return false; };
+
+    bool mCreatePending = false;    // if true, this is in gTextureList.mCreateTextureList
+    mutable bool mDownScalePending = false; // if true, this is in gTextureList.mDownScaleQueue
+
     LLUUID      getUploader();
     LLDate      getUploadTime();
     std::string getComment();
 
 protected:
-    /*virtual*/ void switchToCachedImage() override;
     S32 getCurrentDiscardLevelForFetching() ;
     void forceToRefetchTexture(S32 desired_discard = 0, F32 kept_time = 60.f);
+    void onWorldUseChanged() override;
+    void onBoostUpdated() override;
 
 private:
     void init(bool firstinit) ;
     void cleanup() ;
 
-    void saveRawImage() ;
-    void setCachedRawImage() ;
+    // Count the storage as the source, the boost and the world's use of it say (vram_class_of).
+    void updateVRAMClass();
 
-    //for atlas
-    void resetFaceAtlas() ;
-    void invalidateAtlas(BOOL rebuild_geom) ;
-    BOOL insertToAtlas() ;
+    bool processFetchResults(S32& desired_discard, S32 current_discard, S32 fetch_discard, F32 decode_priority);
+
+    void saveRawImage() ;
 
 private:
-    BOOL  mFullyLoaded;
-    BOOL  mInDebug;
-    BOOL  mUnremovable;
-    BOOL  mInFastCacheList;
-    BOOL  mForceCallbackFetch;
+    bool  mFullyLoaded;
+    bool  mInFastCacheList;
+    bool  mForceCallbackFetch;
 
 protected:
-    std::string mLocalFileName;
-
     S32 mOrigWidth;
     S32 mOrigHeight;
 
@@ -455,9 +508,10 @@ protected:
     // Used for UI textures to not decode, even if we have more data.
     S32 mKnownDrawWidth;
     S32 mKnownDrawHeight;
-    BOOL mKnownDrawSizeChanged ;
+    bool mKnownDrawSizeChanged ;
     std::string mUrl;
 
+    S32 mLastWorkerDiscardLevel;
     S32 mRequestedDiscardLevel;
     F32 mRequestedDownloadPriority;
     S32 mFetchState;
@@ -469,24 +523,25 @@ protected:
     S32 mMinDiscardLevel;
     S8  mDesiredDiscardLevel;           // The discard level we'd LIKE to have - if we have it and there's space
     S8  mMinDesiredDiscardLevel;    // The minimum discard level we'd like to have
+    F64 mReleasedWithRegion = -1.0; // LLFrameTimer::getUptimeSeconds() when noteReleasedWithRegion last ran, or -1
 
-    S8  mNeedsAux;                  // We need to decode the auxiliary channels
-    S8  mHasAux;                    // We have aux channels
-    S8  mDecodingAux;               // Are we decoding high components
-    S8  mIsRawImageValid;
-    S8  mHasFetcher;                // We've made a fecth request
-    S8  mIsFetching;                // Fetch request is active
+    bool mNeedsAux;                 // We need to decode the auxiliary channels
+    bool mHasAux;                    // We have aux channels
+    bool mDecodingAux;              // Are we decoding high components
+    bool mIsRawImageValid;
+    bool mHasFetcher;               // We've made a fecth request
+    bool mIsFetching;               // Fetch request is active
     bool mCanUseHTTP;              //This texture can be fetched through http if true.
     LLCore::HttpStatus mLastHttpGetStatus; // Result of the most recently completed http request for this texture.
 
     FTType mFTType; // What category of image is this - map tile, server bake, etc?
-    mutable S8 mIsMissingAsset;     // True if we know that there is no image asset with this image id in the database.
+    mutable bool mIsMissingAsset;       // True if we know that there is no image asset with this image id in the database.
 
     typedef std::list<LLLoadedCallbackEntry*> callback_list_t;
     S8              mLoadedCallbackDesiredDiscardLevel;
-    BOOL            mPauseLoadedCallBacks;
+    bool            mPauseLoadedCallBacks;
     callback_list_t mLoadedCallbackList;
-    F32             mLastCallBackActiveTime;
+    F64             mLastCallBackActiveTime;
 
     LLPointer<LLImageRaw> mRawImage;
     S32 mRawDiscardLevel = -1;
@@ -497,18 +552,14 @@ protected:
 
     //keep a copy of mRawImage for some special purposes
     //when mForceToSaveRawImage is set.
-    BOOL mForceToSaveRawImage ;
-    BOOL mSaveRawImage;
+    bool mForceToSaveRawImage ;
+    bool mSaveRawImage;
     LLPointer<LLImageRaw> mSavedRawImage;
     S32 mSavedRawDiscardLevel;
     S32 mDesiredSavedRawDiscardLevel;
-    F32 mLastReferencedSavedRawImageTime ;
+    bool mSavedRawFetchFailed; // a fetch for the copy brought nothing: the GL level, mMinDiscardLevel, is the best
+    F64 mLastReferencedSavedRawImageTime ;
     F32 mKeptSavedRawImageTime ;
-
-    //a small version of the copy of the raw image (<= 64 * 64)
-    LLPointer<LLImageRaw> mCachedRawImage;
-    S32 mCachedRawDiscardLevel;
-    BOOL mCachedRawImageReady; //the rez of the mCachedRawImage reaches the upper limit.
 
     LLHost mTargetHost; // if invalid, just request from agent's simulator
 
@@ -516,13 +567,13 @@ protected:
     LLFrameTimer mLastPacketTimer;      // Time since last packet.
     LLFrameTimer mStopFetchingTimer;    // Time since mDecodePriority == 0.f.
 
-    BOOL  mInImageList;             // TRUE if image is in list (in which case don't reset priority!)
+    S32   mListIndex;               // position in gTextureList's table, -1 when not in it (in which case don't reset priority!)
     // This needs to be atomic, since it is written both in the main thread
     // and in the GL image worker thread... HB
-    LLAtomicBool mNeedsCreateTexture;
+    LLAtomicBool  mNeedsCreateTexture;
 
-    BOOL   mForSculpt ; //a flag if the texture is used as sculpt data.
-    BOOL   mIsFetched ; //is loaded from remote or from cache, not generated locally.
+    bool   mForSculpt ; //a flag if the texture is used as sculpt data.
+    bool   mIsFetched ; //is loaded from remote or from cache, not generated locally.
 
     std::map<S8, std::string> mComment;
 
@@ -533,14 +584,14 @@ public:
     static LLPointer<LLViewerFetchedTexture> sDefaultImagep; // "Default" texture for error cases, the only case of fetched texture which is generated in local.
     static LLPointer<LLViewerFetchedTexture> sFlatNormalImagep; // Flat normal map denoting no bumpiness on a surface
     static LLPointer<LLViewerFetchedTexture> sDefaultIrradiancePBRp; // PBR: irradiance
+    static LLPointer<LLViewerFetchedTexture> sDefaultParticleImagep; // Default particle texture
+// [SL:KB] - Patch: Render-TextureToggle (Catznip-4.0)
+    static LLPointer<LLViewerFetchedTexture> sDefaultDiffuseImagep;
+// [/SL:KB]
 
     // not sure why, but something is iffy about the loading of this particular texture, use the accessor instead of accessing directly
     static LLPointer<LLViewerFetchedTexture> sSmokeImagep; // Old "Default" translucent texture
     static LLViewerFetchedTexture* getSmokeImage();
-    static LLPointer<LLViewerFetchedTexture> sPixieSmallImagep; // Small pixmap for default particle tex
-// [SL:KB] - Patch: Render-TextureToggle (Catznip-4.0)
-    static LLPointer<LLViewerFetchedTexture> sDefaultDiffuseImagep;
-// [/SL:KB]
 };
 
 //
@@ -553,21 +604,18 @@ protected:
     /*virtual*/ ~LLViewerLODTexture(){}
 
 public:
-    LLViewerLODTexture(const LLUUID& id, FTType f_type, const LLHost& host = LLHost(), BOOL usemipmaps = TRUE);
-    LLViewerLODTexture(const std::string& url, FTType f_type, const LLUUID& id, BOOL usemipmaps = TRUE);
+    LLViewerLODTexture(const LLUUID& id, FTType f_type, const LLHost& host = LLHost(), bool usemipmaps = true);
+    LLViewerLODTexture(const std::string& url, FTType f_type, const LLUUID& id, bool usemipmaps = true);
 
-    /*virtual*/ S8 getType() const;
+    S8 getType() const override;
     // Process image stats to determine priority/quality requirements.
-    /*virtual*/ void processTextureStats();
+    void processTextureStats() override;
     bool isUpdateFrozen() ;
+
+    bool scaleDown() override;
 
 private:
     void init(bool firstinit) ;
-    bool scaleDown() ;
-
-private:
-    F32 mDiscardVirtualSize;        // Virtual size used to calculate desired discard
-    F32 mCalculatedDiscardLevel;    // Last calculated discard level
 };
 
 //
@@ -580,16 +628,16 @@ protected:
     /*virtual*/ ~LLViewerMediaTexture() ;
 
 public:
-    LLViewerMediaTexture(const LLUUID& id, BOOL usemipmaps = TRUE, LLImageGL* gl_image = NULL) ;
+    LLViewerMediaTexture(const LLUUID& id, bool usemipmaps = true, LLImageGL* gl_image = NULL) ;
 
     /*virtual*/ S8 getType() const;
-    void reinit(BOOL usemipmaps = TRUE);
+    void reinit(bool usemipmaps = true);
 
-    BOOL  getUseMipMaps() {return mUseMipMaps ; }
-    void  setUseMipMaps(BOOL mipmap) ;
+    bool  getUseMipMaps() {return mUseMipMaps ; }
+    void  setUseMipMaps(bool mipmap) ;
 
-    void setPlaying(BOOL playing) ;
-    BOOL isPlaying() const {return mIsPlaying;}
+    void setPlaying(bool playing) ;
+    bool isPlaying() const {return mIsPlaying;}
     void setMediaImpl() ;
 
     virtual bool isViewerMediaTexture() const { return true; }
@@ -603,10 +651,11 @@ public:
     /*virtual*/ void addFace(U32 ch, LLFace* facep) ;
     /*virtual*/ void removeFace(U32 ch, LLFace* facep) ;
 
-    /*virtual*/ F32  getMaxVirtualSize() ;
+    /*virtual*/ F32  getMaxVirtualSize();
+
 private:
     void switchTexture(U32 ch, LLFace* facep) ;
-    BOOL findFaces() ;
+    bool findFaces() ;
     void stopPlaying() ;
 
 private:
@@ -621,7 +670,7 @@ private:
     std::list< LLPointer<LLViewerTexture> > mTextureList ;
 
     LLViewerMediaImpl* mMediaImplp ;
-    BOOL mIsPlaying ;
+    bool mIsPlaying ;
     U32  mUpdateVirtualSizeTime ;
 
 public:
@@ -644,11 +693,8 @@ private:
     LLViewerTextureManager(){}
 
 public:
-    //texture pipeline tester
-    static LLTexturePipelineTester* sTesterp ;
-
     //returns NULL if tex is not a LLViewerFetchedTexture nor derived from LLViewerFetchedTexture.
-    static LLViewerFetchedTexture*    staticCastToFetchedTexture(LLTexture* tex, BOOL report_error = FALSE) ;
+    static LLViewerFetchedTexture*    staticCastToFetchedTexture(LLTexture* tex, bool report_error = false) ;
 
     //
     //"find-texture" just check if the texture exists, if yes, return it, otherwise return null.
@@ -658,23 +704,23 @@ public:
     static LLViewerFetchedTexture*    findFetchedTexture(const LLUUID& id, S32 tex_type);
     static LLViewerMediaTexture*      findMediaTexture(const LLUUID& id) ;
 
-    static LLViewerMediaTexture*      createMediaTexture(const LLUUID& id, BOOL usemipmaps = TRUE, LLImageGL* gl_image = NULL) ;
+    static LLViewerMediaTexture*      createMediaTexture(const LLUUID& id, bool usemipmaps = true, LLImageGL* gl_image = NULL) ;
 
     //
     //"get-texture" will create a new texture if the texture does not exist.
     //
-    static LLViewerMediaTexture*      getMediaTexture(const LLUUID& id, BOOL usemipmaps = TRUE, LLImageGL* gl_image = NULL) ;
+    static LLViewerMediaTexture*      getMediaTexture(const LLUUID& id, bool usemipmaps = true, LLImageGL* gl_image = NULL) ;
 
-    static LLPointer<LLViewerTexture> getLocalTexture(BOOL usemipmaps = TRUE, BOOL generate_gl_tex = TRUE);
-    static LLPointer<LLViewerTexture> getLocalTexture(const LLUUID& id, BOOL usemipmaps, BOOL generate_gl_tex = TRUE) ;
-    static LLPointer<LLViewerTexture> getLocalTexture(const LLImageRaw* raw, BOOL usemipmaps) ;
-    static LLPointer<LLViewerTexture> getLocalTexture(const U32 width, const U32 height, const U8 components, BOOL usemipmaps, BOOL generate_gl_tex = TRUE) ;
+    static LLPointer<LLViewerTexture> getLocalTexture(bool usemipmaps = true, bool generate_gl_tex = true);
+    static LLPointer<LLViewerTexture> getLocalTexture(const LLUUID& id, bool usemipmaps, bool generate_gl_tex = true) ;
+    static LLPointer<LLViewerTexture> getLocalTexture(const LLImageRaw* raw, bool usemipmaps) ;
+    static LLPointer<LLViewerTexture> getLocalTexture(const U32 width, const U32 height, const U8 components, bool usemipmaps, bool generate_gl_tex = true) ;
 
     static LLViewerFetchedTexture* getFetchedTexture(const LLImageRaw* raw, FTType type, bool usemipmaps);
 
     static LLViewerFetchedTexture* getFetchedTexture(const LLUUID &image_id,
                                      FTType f_type = FTT_DEFAULT,
-                                     BOOL usemipmap = TRUE,
+                                     bool usemipmap = true,
                                      LLViewerTexture::EBoostLevel boost_priority = LLGLTexture::BOOST_NONE,     // Get the requested level immediately upon creation.
                                      S8 texture_type = LLViewerTexture::FETCHED_TEXTURE,
                                      LLGLint internal_format = 0,
@@ -682,9 +728,9 @@ public:
                                      LLHost request_from_host = LLHost()
                                      );
 
-    static LLViewerFetchedTexture* getFetchedTextureFromFile(const std::string& filename,
+    static LLViewerFetchedTexture* getFetchedTextureFromFile(std::string_view filename,
                                      FTType f_type = FTT_LOCAL_FILE,
-                                     BOOL usemipmap = TRUE,
+                                     bool usemipmap = true,
                                      LLViewerTexture::EBoostLevel boost_priority = LLGLTexture::BOOST_NONE,
                                      S8 texture_type = LLViewerTexture::FETCHED_TEXTURE,
                                      LLGLint internal_format = 0,
@@ -694,7 +740,7 @@ public:
 
     static LLViewerFetchedTexture* getFetchedTextureFromUrl(const std::string& url,
                                      FTType f_type,
-                                     BOOL usemipmap = TRUE,
+                                     bool usemipmap = true,
                                      LLViewerTexture::EBoostLevel boost_priority = LLGLTexture::BOOST_NONE,
                                      S8 texture_type = LLViewerTexture::FETCHED_TEXTURE,
                                      LLGLint internal_format = 0,
@@ -704,101 +750,16 @@ public:
 
     static LLViewerFetchedTexture* getFetchedTextureFromHost(const LLUUID& image_id, FTType f_type, LLHost host) ;
 
+    // decode a given image data according to given mime type
+    // WARNING: caller is responsible for deleting the returned raw image
+    static LLImageRaw* getRawImageFromMemory(const U8* data, U32 size, std::string_view mimetype);
+
+    // decode given image data according to given mime type
+    // WARNING: caller is responsible for deleting the returned image
+    static LLViewerFetchedTexture* getFetchedTextureFromMemory(const U8* data, U32 size, std::string_view mimetype);
+
     static void init() ;
     static void cleanup() ;
-};
-//
-//this class is used for test/debug only
-//it tracks the activities of the texture pipeline
-//records them, and outputs them to log files
-//
-class LLTexturePipelineTester : public LLMetricPerformanceTesterWithSession
-{
-    enum
-    {
-        MIN_LARGE_IMAGE_AREA = 262144  //512 * 512
-    };
-public:
-    LLTexturePipelineTester() ;
-    ~LLTexturePipelineTester() ;
-
-    void update();
-    void updateTextureBindingStats(const LLViewerTexture* imagep) ;
-    void updateTextureLoadingStats(const LLViewerFetchedTexture* imagep, const LLImageRaw* raw_imagep, BOOL from_cache) ;
-    void updateGrayTextureBinding() ;
-    void setStablizingTime() ;
-
-private:
-    void reset() ;
-    void updateStablizingTime() ;
-
-    /*virtual*/ void outputTestRecord(LLSD* sd) ;
-
-private:
-    BOOL mPause ;
-private:
-    BOOL mUsingDefaultTexture;            //if set, some textures are still gray.
-
-    U32Bytes mTotalBytesUsed ;                     //total bytes of textures bound/used for the current frame.
-    U32Bytes mTotalBytesUsedForLargeImage ;        //total bytes of textures bound/used for the current frame for images larger than 256 * 256.
-    U32Bytes mLastTotalBytesUsed ;                 //total bytes of textures bound/used for the previous frame.
-    U32Bytes mLastTotalBytesUsedForLargeImage ;    //total bytes of textures bound/used for the previous frame for images larger than 256 * 256.
-
-    //
-    //data size
-    //
-    U32Bytes mTotalBytesLoaded ;               //total bytes fetched by texture pipeline
-    U32Bytes mTotalBytesLoadedFromCache ;      //total bytes fetched by texture pipeline from local cache
-    U32Bytes mTotalBytesLoadedForLargeImage ;  //total bytes fetched by texture pipeline for images larger than 256 * 256.
-    U32Bytes mTotalBytesLoadedForSculpties ;   //total bytes fetched by texture pipeline for sculpties
-
-    //
-    //time
-    //NOTE: the error tolerances of the following timers is one frame time.
-    //
-    F32 mStartFetchingTime ;
-    F32 mTotalGrayTime ;                  //total loading time when no gray textures.
-    F32 mTotalStablizingTime ;            //total stablizing time when texture memory overflows
-    F32 mStartTimeLoadingSculpties ;      //the start moment of loading sculpty images.
-    F32 mEndTimeLoadingSculpties ;        //the end moment of loading sculpty images.
-    F32 mStartStablizingTime ;
-    F32 mEndStablizingTime ;
-
-private:
-    //
-    //The following members are used for performance analyzing
-    //
-    class LLTextureTestSession : public LLTestSession
-    {
-    public:
-        LLTextureTestSession() ;
-        /*virtual*/ ~LLTextureTestSession() ;
-
-        void reset() ;
-
-        F32 mTotalGrayTime ;
-        F32 mTotalStablizingTime ;
-        F32 mStartTimeLoadingSculpties ;
-        F32 mTotalTimeLoadingSculpties ;
-
-        S32 mTotalBytesLoaded ;
-        S32 mTotalBytesLoadedFromCache ;
-        S32 mTotalBytesLoadedForLargeImage ;
-        S32 mTotalBytesLoadedForSculpties ;
-
-        typedef struct _texture_instant_preformance_t
-        {
-            S32 mAverageBytesUsedPerSecond ;
-            S32 mAverageBytesUsedForLargeImagePerSecond ;
-            F32 mAveragePercentageBytesUsedPerSecond ;
-            F32 mTime ;
-        }texture_instant_preformance_t ;
-        std::vector<texture_instant_preformance_t> mInstantPerformanceList ;
-        S32 mInstantPerformanceListCounter ;
-    };
-
-    /*virtual*/ LLMetricPerformanceTesterWithSession::LLTestSession* loadTestSession(LLSD* log) ;
-    /*virtual*/ void compareTestSessions(llofstream* os) ;
 };
 
 #endif

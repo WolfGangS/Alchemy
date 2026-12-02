@@ -1,8 +1,4 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
-<!-- This file contains strings that used to be hardcoded in the source.
-     It is only for those strings which do not belong in a floater.
-     For example, the strings used in avatar chat bubbles, and strings
-     that are returned from one component and may appear in many places-->
 <strings>
 	<string name="SECOND_LIFE">
 		第二人生
@@ -18,9 +14,6 @@
 	</string>
 	<string name="SUPPORT_SITE">
 		第二人生支援入口
-	</string>
-	<string name="StartupDetectingHardware">
-		硬體偵測中...
 	</string>
 	<string name="StartupLoading">
 		[APP_NAME] 載入中...
@@ -42,7 +35,7 @@
 		建製設置 [BUILD_CONFIG]
 	</string>
 	<string name="AboutPosition">
-		你的方位是 [POSITION_LOCAL_0,number,1], [POSITION_LOCAL_1,number,1], [POSITION_LOCAL_2,number,1]，地區名：[REGION]，主機：&lt;nolink&gt;[HOSTNAME]&lt;/nolink&gt; ([HOSTIP])
+		你的方位是 [POSITION_LOCAL_0,number,1], [POSITION_LOCAL_1,number,1], [POSITION_LOCAL_2,number,1]，地區名：[REGION]，主機：&lt;nolink&gt;[HOSTNAME]&lt;/nolink&gt;
 第二人生URL：&lt;nolink&gt;[SLURL]&lt;/nolink&gt;
 （全域坐標：[POSITION_0,number,1], [POSITION_1,number,1], [POSITION_2,number,1]）
 [SERVER_VERSION]
@@ -69,8 +62,7 @@
 頻寬：[NET_BANDWITH]千位元/秒
 細節層次率：[LOD_FACTOR]
 呈像品質：[RENDER_QUALITY]
-進階照明模型：[GPU_SHADERS]
-材質記憶體：[TEXTURE_MEMORY]MB
+顯示記憶體：[VIDEO_MEMORY]MB
 	</string>
 	<string name="AboutOSXHiDPI">
 		HiDPI顯示模式：[HIDPI]
@@ -78,7 +70,7 @@
 	<string name="AboutLibs">
 		J2C 解碼器版本： [J2C_VERSION]
 音效驅動程式版本： [AUDIO_DRIVER_VERSION]
-[CEF_VERSION]
+[LIBCEF_VERSION]
 LibVLC版本：[LIBVLC_VERSION]N]
 語音伺服器版本： [VOICE_VERSION]
 	</string>
@@ -352,60 +344,6 @@ http://secondlife.com/viewer-access-faq
 	</string>
 	<string name="TestingDisconnect">
 		測試瀏覽器斷線
-	</string>
-	<string name="SocialFacebookConnecting">
-		連通臉書中…
-	</string>
-	<string name="SocialFacebookPosting">
-		發佈中…
-	</string>
-	<string name="SocialFacebookDisconnecting">
-		臉書連通中斷中…
-	</string>
-	<string name="SocialFacebookErrorConnecting">
-		連通臉書時出問題
-	</string>
-	<string name="SocialFacebookErrorPosting">
-		發佈到臉書時出問題
-	</string>
-	<string name="SocialFacebookErrorDisconnecting">
-		試圖中斷臉書連通時出問題
-	</string>
-	<string name="SocialFlickrConnecting">
-		連通 Flickr 中…
-	</string>
-	<string name="SocialFlickrPosting">
-		發佈中…
-	</string>
-	<string name="SocialFlickrDisconnecting">
-		Flickr 連通中斷中…
-	</string>
-	<string name="SocialFlickrErrorConnecting">
-		連通臉書時出問題
-	</string>
-	<string name="SocialFlickrErrorPosting">
-		發佈到 Flickr 時出問題
-	</string>
-	<string name="SocialFlickrErrorDisconnecting">
-		試圖中斷 Flickr 連通時出問題
-	</string>
-	<string name="SocialTwitterConnecting">
-		連通推特中…
-	</string>
-	<string name="SocialTwitterPosting">
-		發佈中…
-	</string>
-	<string name="SocialTwitterDisconnecting">
-		推特連通中斷中…
-	</string>
-	<string name="SocialTwitterErrorConnecting">
-		連通推特時出問題
-	</string>
-	<string name="SocialTwitterErrorPosting">
-		發佈到推特時出問題
-	</string>
-	<string name="SocialTwitterErrorDisconnecting">
-		試圖中斷推特連通時出問題
 	</string>
 	<string name="BlackAndWhite">
 		黑白
@@ -1104,10 +1042,10 @@ http://secondlife.com/support 求助解決問題。
 		現在你將重新聯接到附近的語音聊天
 	</string>
 	<string name="ScriptQuestionCautionChatGranted">
-		物件「[OBJECTNAME]&apos;」（所有人「[OWNERNAME]」，位於「[REGIONNAME]」，方位「[REGIONPOS]」）已獲得下列權限：[PERMISSIONS]。
+		物件「[OBJECTNAME]'」（所有人「[OWNERNAME]」，位於「[REGIONNAME]」，方位「[REGIONPOS]」）已獲得下列權限：[PERMISSIONS]。
 	</string>
 	<string name="ScriptQuestionCautionChatDenied">
-		物件「[OBJECTNAME]&apos;」（所有人「[OWNERNAME]」，位於「[REGIONNAME]」，方位「[REGIONPOS]」）已被撤除下列權限：[PERMISSIONS]。
+		物件「[OBJECTNAME]'」（所有人「[OWNERNAME]」，位於「[REGIONNAME]」，方位「[REGIONPOS]」）已被撤除下列權限：[PERMISSIONS]。
 	</string>
 	<string name="AdditionalPermissionsRequestHeader">
 		你如果打開帳戶權限，也將一併允許該物件：
@@ -1160,7 +1098,6 @@ http://secondlife.com/support 求助解決問題。
 	<string name="AgentNameSubst">
 		（你）
 	</string>
-	<string name="JoinAnExperience"/>
 	<string name="SilentlyManageEstateAccess">
 		管理領出入許可名單時，不顯示警示
 	</string>
@@ -1533,14 +1470,12 @@ http://secondlife.com/support 求助解決問題。
 	<string name="InventoryOutboxNotMerchantTitle">
 		任何人都可在第二人生購物市集出售物品。
 	</string>
-	<string name="InventoryOutboxNotMerchantTooltip"/>
 	<string name="InventoryOutboxNotMerchant">
 		如果你想成為商家，你需要在第二人生購物市集[[MARKETPLACE_CREATE_STORE_URL]開設一間商店]。
 	</string>
 	<string name="InventoryOutboxNoItemsTitle">
 		你的發件匣目前是空的。
 	</string>
-	<string name="InventoryOutboxNoItemsTooltip"/>
 	<string name="InventoryOutboxNoItems">
 		將資料夾拖曳到這個區域，再點按「送往第二人生購物市集」，即可在[[MARKETPLACE_DASHBOARD_URL]第二人生購物市集]登列出售。
 	</string>
@@ -2201,15 +2136,6 @@ http://secondlife.com/support 求助解決問題。
 	<string name="SaveComplete">
 		儲存完畢。
 	</string>
-	<string name="UploadFailed">
-		檔案上傳失敗：
-	</string>
-	<string name="ObjectOutOfRange">
-		腳本（物件超出範圍）
-	</string>
-	<string name="ScriptWasDeleted">
-		腳本（已從收納區刪除）
-	</string>
 	<string name="GodToolsObjectOwnedBy">
 		物件 [OBJECT] 為 [OWNER] 所擁有
 	</string>
@@ -2497,9 +2423,6 @@ http://secondlife.com/support 求助解決問題。
 	<string name="ATTACH_HIND_RFOOT">
 		右後腳
 	</string>
-	<string name="CursorPos">
-		橫行 [LINE]，縱列 [COLUMN]
-	</string>
 	<string name="PanelDirCountFound">
 		找到 [COUNT]
 	</string>
@@ -2659,9 +2582,6 @@ http://secondlife.com/support 求助解決問題。
 	<string name="GroupMoneyDebits">
 		借記
 	</string>
-	<string name="GroupMoneyDate">
-		[weekday,datetime,utc] [mth,datetime,utc] [day,datetime,utc], [year,datetime,utc]
-	</string>
 	<string name="AcquiredItems">
 		取得物品
 	</string>
@@ -2670,9 +2590,6 @@ http://secondlife.com/support 求助解決問題。
 	</string>
 	<string name="UploadingCosts">
 		上傳 [NAME] 費用 L$ [AMOUNT]
-	</string>
-	<string name="BuyingCosts">
-		購買這個需要 L$ [AMOUNT]
 	</string>
 	<string name="UnknownFileExtension">
 		未知的副檔名 .%s
@@ -2864,8 +2781,8 @@ http://secondlife.com/support 求助解決問題。
 	<string name=".">
 		.
 	</string>
-	<string name="&apos;">
-		&apos;
+	<string name="'">
+		'
 	</string>
 	<string name="---">
 		---
@@ -2875,15 +2792,6 @@ http://secondlife.com/support 求助解決問題。
 	</string>
 	<string name="Play Media">
 		播放/暫停媒體
-	</string>
-	<string name="IntelDriverPage">
-		http://www.intel.com/p/en_US/support/detect/graphics
-	</string>
-	<string name="NvidiaDriverPage">
-		http://www.nvidia.com/Download/index.aspx?lang=tw
-	</string>
-	<string name="AMDDriverPage">
-		http://support.amd.com/us/Pages/AMDSupportHub.aspx
 	</string>
 	<string name="MBCmdLineError">
 		解析命令列時發現錯誤。
@@ -2956,16 +2864,6 @@ http://secondlife.com/support 求助解決問題。
 	<string name="MBPixelFmtDescErr">
 		無法取得像素格式描述
 	</string>
-	<string name="MBTrueColorWindow">
-		[APP_NAME] 需要全彩（32位元）才能執行。
-請到電腦的顯示設定，將色彩模式設為 32 位元。
-	</string>
-	<string name="MBAlpha">
-		[APP_NAME] 無法執行，無法取得 8 位元 alpha 頻道。  這通常是因為顯示卡驅動程式出問題。
-請確定你安裝了最新的顯示卡驅動程式。
-請到控制台 &gt; 顯示 &gt; 設定處將螢幕設為全彩（32 位元）。
-如果你繼續看到此訊息，請聯絡 [SUPPORT_SITE]。
-	</string>
 	<string name="MBPixelFmtSetErr">
 		無法設定像素格式
 	</string>
@@ -2980,7 +2878,7 @@ http://secondlife.com/support 求助解決問題。
 
 如果你繼續看到此訊息，請聯絡 [SUPPORT_SITE]。
 	</string>
-	<string name="5 O&apos;Clock Shadow">
+	<string name="5 O'Clock Shadow">
 		下午五點的新鬍渣
 	</string>
 	<string name="All White">
@@ -4568,22 +4466,17 @@ http://secondlife.com/support 求助解決問題。
 		和 [AGENT_NAME] 多方通話
 	</string>
 	<string name="inventory_item_offered-im">
-		收納區物品&apos;[ITEM_NAME]&apos;已向人提供
+		收納區物品'[ITEM_NAME]'已向人提供
 	</string>
 	<string name="inventory_folder_offered-im">
-		收納區資料夾&apos;[ITEM_NAME]&apos;已向人提供
+		收納區資料夾'[ITEM_NAME]'已向人提供
+	</string>
+	<string name="bot_warning">
+		您正在与人工智能机器人 [NAME] 聊天。请勿分享任何个人信息。
+了解更多：https://second.life/scripted-agents。
 	</string>
 	<string name="share_alert">
 		將收納區物品拖曳到這裡
-	</string>
-	<string name="facebook_post_success">
-		成功發佈到臉書。
-	</string>
-	<string name="flickr_post_success">
-		成功發佈到 Flickr。
-	</string>
-	<string name="twitter_post_success">
-		已成功發佈到推特。
 	</string>
 	<string name="no_session_message">
 		（IM 會話不存在）
@@ -5025,9 +4918,6 @@ http://secondlife.com/support 求助解決問題。
 	<string name="dance8">
 		跳舞8
 	</string>
-	<string name="AvatarBirthDateFormat">
-		[mthnum,datetime,slt]/[day,datetime,slt]/[year,datetime,slt]
-	</string>
 	<string name="DefaultMimeType">
 		無/無
 	</string>
@@ -5131,7 +5021,7 @@ http://secondlife.com/support 求助解決問題。
 	<string name="ExternalEditorNotFound">
 		找不到你指定的外部編輯器。
 請嘗試在編輯器路經前後加上英文雙括號。
-（例：&quot;/path to my/editor&quot; &quot;%s&quot;）
+（例："/path to my/editor" "%s"）
 	</string>
 	<string name="ExternalEditorCommandParseError">
 		解析外部編輯器指令時出錯。
@@ -5520,20 +5410,11 @@ http://secondlife.com/support 求助解決問題。
 	<string name="Command_Environments_Label">
 		我的環境
 	</string>
-	<string name="Command_Facebook_Label">
-		臉書
-	</string>
-	<string name="Command_Flickr_Label">
-		Flickr
-	</string>
 	<string name="Command_Gestures_Label">
 		姿勢
 	</string>
 	<string name="Command_Grid_Status_Label">
 		網格狀態
-	</string>
-	<string name="Command_HowTo_Label">
-		簡易教學
 	</string>
 	<string name="Command_Inventory_Label">
 		收納區
@@ -5552,9 +5433,6 @@ http://secondlife.com/support 求助解決問題。
 	</string>
 	<string name="Command_Move_Label">
 		行走 / 跑步 / 飛行
-	</string>
-	<string name="Command_Outbox_Label">
-		商家發件匣
 	</string>
 	<string name="Command_People_Label">
 		人群
@@ -5582,9 +5460,6 @@ http://secondlife.com/support 求助解決問題。
 	</string>
 	<string name="Command_Speak_Label">
 		說話
-	</string>
-	<string name="Command_Twitter_Label">
-		推特
 	</string>
 	<string name="Command_View_Label">
 		攝影機控制
@@ -5619,20 +5494,11 @@ http://secondlife.com/support 求助解決問題。
 	<string name="Command_Environments_Tooltip">
 		我的環境
 	</string>
-	<string name="Command_Facebook_Tooltip">
-		發佈到臉書
-	</string>
-	<string name="Command_Flickr_Tooltip">
-		上傳到 Flickr
-	</string>
 	<string name="Command_Gestures_Tooltip">
 		你化身可用的姿勢
 	</string>
 	<string name="Command_Grid_Status_Tooltip">
 		顯示當前網格狀態
-	</string>
-	<string name="Command_HowTo_Tooltip">
-		如何完成常用的動作
 	</string>
 	<string name="Command_Inventory_Tooltip">
 		察看並使用你擁有的物件
@@ -5651,9 +5517,6 @@ http://secondlife.com/support 求助解決問題。
 	</string>
 	<string name="Command_Move_Tooltip">
 		移動化身
-	</string>
-	<string name="Command_Outbox_Tooltip">
-		將物項轉移到第二人生購物市集待售
 	</string>
 	<string name="Command_People_Tooltip">
 		朋友、群組和附近的人
@@ -5681,9 +5544,6 @@ http://secondlife.com/support 求助解決問題。
 	</string>
 	<string name="Command_Speak_Tooltip">
 		用麥克風和附近人們交談
-	</string>
-	<string name="Command_Twitter_Tooltip">
-		推特
 	</string>
 	<string name="Command_View_Tooltip">
 		調整攝影機角度

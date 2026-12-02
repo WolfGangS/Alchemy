@@ -27,29 +27,28 @@
 #ifndef LL_LLMODEL_H
 #define LL_LLMODEL_H
 
+#include "almeshfacepack.h"
 #include "llpointer.h"
 #include "llvolume.h"
 #include "v4math.h"
 #include "m4math.h"
 #include <queue>
-
-#include <boost/align/aligned_allocator.hpp>
+#include <unordered_map>
 
 class daeElement;
 class domMesh;
 
 #define MAX_MODEL_FACES 8
 
-LL_ALIGN_PREFIX(16)
-class LLMeshSkinInfo : public LLRefCount
+// Thread-safe refcount because the mesh repository shares one instance between the main
+// thread and the mesh worker threads rather than mirroring it -- see mFrozen below.
+class alignas(16) LLMeshSkinInfo : public LLThreadSafeRefCount
 {
-    LL_ALIGN_NEW
 public:
     LLMeshSkinInfo();
-    LLMeshSkinInfo(const LLSD& data);
-    LLMeshSkinInfo(const LLUUID& mesh_id, const LLSD& skin);
-    ~LLMeshSkinInfo() = default;
-    void fromLLSD(const LLSD& data);
+    LLMeshSkinInfo(LLSD& data);
+    LLMeshSkinInfo(const LLUUID& mesh_id, LLSD& data);
+    void fromLLSD(LLSD& data);
     LLSD asLLSD(bool include_joints, bool lock_scale_if_joint_position) const;
     void updateHash();
     U32 sizeBytes() const;
@@ -57,26 +56,36 @@ public:
     LLUUID mMeshID;
     std::vector<std::string> mJointNames;
     mutable std::vector<S32> mJointNums;
-    typedef std::vector<LLMatrix4a, boost::alignment::aligned_allocator<LLMatrix4a, 16>> matrix_list_t;
+    typedef std::vector<LLMatrix4a> matrix_list_t;
     matrix_list_t mInvBindMatrix;
 
     // bones/joints position overrides
     matrix_list_t mAlternateBindMatrix;
-    matrix_list_t mInvBindShapeMatrix;
 
-    LL_ALIGN_16(LLMatrix4a mBindShapeMatrix);
+    // cached multiply of mBindShapeMatrix and mInvBindMatrix
+    matrix_list_t mBindPoseMatrix;
+
+    LLMatrix4a mBindShapeMatrix;
 
     float mPelvisOffset;
     bool mLockScaleIfJointPosition;
     bool mInvalidJointsScrubbed;
     bool mJointNumsInitialized;
     U64 mHash = 0;
-} LL_ALIGN_POSTFIX(16);
 
-LL_ALIGN_PREFIX(16)
-class LLModel final : public LLVolume
+    // Set before this skin is handed to more than one thread. mJointNums and
+    // mJointNumsInitialized are the only fields written after construction, by
+    // LLSkinningUtil::initJointNums(); freezing resolves them once against the skeleton
+    // and makes that function a no-op, so a frozen skin has no mutable state left and
+    // the same instance can be shared instead of copied.
+    //
+    // It says nothing about who currently holds the skin. Do not read it as a proxy for
+    // membership of any cache.
+    bool mFrozen = false;
+};
+
+class alignas(16) LLModel : public LLVolume
 {
-    LL_ALIGN_NEW
 public:
 
     enum
@@ -124,8 +133,8 @@ public:
         U32 sizeBytes() const
         {
             U32 res = sizeof(std::vector<LLVector3>) * 2;
-            res += sizeof(LLVector3) * mPositions.size();
-            res += sizeof(LLVector3) * mNormals.size();
+            res += sizeof(LLVector3) * static_cast<U32>(mPositions.size());
+            res += sizeof(LLVector3) * static_cast<U32>(mNormals.size());
             return res;
         }
     };
@@ -133,7 +142,7 @@ public:
     class Decomposition
     {
     public:
-        Decomposition() = default;
+        Decomposition() { }
         Decomposition(LLSD& data);
         ~Decomposition() { }
         void fromLLSD(LLSD& data);
@@ -159,6 +168,28 @@ public:
     bool loadSkinInfo(LLSD& header, std::istream& is);
     bool loadDecomposition(LLSD& header, std::istream& is);
 
+    enum EWriteModelMode
+    {
+        WRITE_NO = 0,
+        WRITE_BINARY,
+        WRITE_HUMAN,
+    };
+
+    // How the asset's blocks are packed: each zipped by zip_llsd; or, for
+    // smaller LOD blocks and so a lower download weight for an upload, each
+    // LOD face repacked to draw the same (ALMeshFacePack) and every block
+    // zipped by zip_llsd_model, which takes longer; or that with the faces'
+    // normals snapped to 12 or 10 bits as well. Packed other than plain, the
+    // LOD faces' skin weights may also be rounded (ALMeshFacePack::Weights).
+    enum EBlockPacking
+    {
+        PACK_PLAIN = 0,
+        PACK_SMALL,
+        PACK_SMALL_NORMALS_12,
+        PACK_SMALL_NORMALS_10,
+        PACK_COUNT
+    };
+
     static LLSD writeModel(
         std::ostream& ostr,
         LLModel* physics,
@@ -167,17 +198,22 @@ public:
         LLModel* low,
         LLModel* imposotr,
         const LLModel::Decomposition& decomp,
-        BOOL upload_skin,
-        BOOL upload_joints,
-        BOOL lock_scale_if_joint_position,
-        BOOL nowrite = FALSE,
-        BOOL as_slm = FALSE,
-        int submodel_id = 0);
+        bool upload_skin,
+        bool upload_joints,
+        bool lock_scale_if_joint_position,
+        EWriteModelMode write_mode = WRITE_BINARY,
+        bool as_slm = false,
+        int submodel_id = 0,
+        EBlockPacking packing = PACK_PLAIN,
+        ALMeshFacePack::Weights weights = ALMeshFacePack::Weights::KEEP,
+        const LLVector3& position_offset = LLVector3::zero); // <SK:Nexii> Mesh uploader pivot: shifts the stored domains off the prim's origin
 
     static LLSD writeModelToStream(
         std::ostream& ostr,
         LLSD& mdl,
-        BOOL nowrite = FALSE, BOOL as_slm = FALSE);
+        EWriteModelMode write_mode = WRITE_BINARY, bool as_slm = false,
+        EBlockPacking packing = PACK_PLAIN,
+        ALMeshFacePack::Weights weights = ALMeshFacePack::Weights::KEEP);
 
     void ClearFacesAndMaterials() { mVolumeFaces.clear(); mMaterialList.clear(); }
 
@@ -201,11 +237,11 @@ public:
 
     void sortVolumeFacesByMaterialName();
     void normalizeVolumeFaces();
+    void normalizeVolumeFacesAndWeights();
     void trimVolumeFacesToSize(U32 new_count = LL_SCULPT_MESH_MAX_FACES, LLVolume::face_list_t* remainder = NULL);
     void remapVolumeFaces();
-    void optimizeVolumeFaces();
     void offsetMesh( const LLVector3& pivotPoint );
-    void getNormalizedScaleTranslation(LLVector3& scale_out, LLVector3& translation_out);
+    void getNormalizedScaleTranslation(LLVector3& scale_out, LLVector3& translation_out) const;
     LLVector3 getTransformedCenter(const LLMatrix4& mat);
 
     //reorder face list based on mMaterialList in this and reference so
@@ -258,17 +294,18 @@ public:
         }
     };
 
-
     //Are the doubles the same w/in epsilon specified tolerance
     bool areEqual( double a, double b )
     {
         const float epsilon = 1e-5f;
-        return (fabs((a - b)) < epsilon) ? true : false ;
+        return fabs(a - b) < epsilon;
     }
+
     //Make sure that we return false for any values that are within the tolerance for equivalence
     bool jointPositionalLookup( const LLVector3& a, const LLVector3& b )
     {
-         return ( areEqual( a[0],b[0]) && areEqual( a[1],b[1] ) && areEqual( a[2],b[2]) ) ? true : false;
+        const float epsilon = 1e-5f;
+        return (a - b).length() < epsilon;
     }
 
     //copy of position array for this model -- mPosition[idx].mV[X,Y,Z]
@@ -283,6 +320,42 @@ public:
     //get list of weight influences closest to given position
     weight_list& getJointInfluences(const LLVector3& pos);
 
+    // O(1) accelerator for getJointInfluences(). That function linearly scans
+    // mSkinWeights, so calling it once per vertex (writeModel, LOD vertex-buffer
+    // fill, local-mesh preview) is O(V^2) and stalls the main thread for seconds
+    // on a dense rigged mesh. Build one of these once before a per-vertex loop,
+    // then call influences() per vertex for an O(1) lookup -- making the weight
+    // pass O(V). It snapshots pointers into the model's current mSkinWeights, so
+    // construct it after the weights are final and do not mutate mSkinWeights
+    // while it is alive. A position with no key within the weld epsilon falls
+    // back to getJointInfluences() (preserving its exact-find / closest-point
+    // path), so results are identical to calling that function directly.
+    class JointWeightCache
+    {
+    public:
+        explicit JointWeightCache(LLModel& model);
+        const weight_list& influences(const LLVector3& pos) const;
+
+    private:
+        static constexpr F32 WELD_EPSILON = 1e-5f; // == jointPositionalLookup()'s tolerance
+        struct CellKey
+        {
+            S32 x, y, z;
+            bool operator==(const CellKey& o) const { return x == o.x && y == o.y && z == o.z; }
+        };
+        struct CellHash
+        {
+            size_t operator()(const CellKey& k) const
+            {
+                return (size_t)(((U32)k.x * 73856093u) ^ ((U32)k.y * 19349663u) ^ ((U32)k.z * 83492791u));
+            }
+        };
+        static CellKey cellKey(const LLVector3& p);
+
+        LLModel& mModel;
+        std::unordered_map<CellKey, std::vector<const weight_map::value_type*>, CellHash> mCells;
+    };
+
     LLMeshSkinInfo mSkinInfo;
 
     std::string mRequestedLabel; // name requested in UI, if any.
@@ -296,7 +369,8 @@ public:
     S32 mDecompID;
 
     void setConvexHullDecomposition(
-        const convex_hull_decomposition& decomp);
+        const convex_hull_decomposition& decomp,
+        const std::vector<LLModel::PhysicsMesh>& decomp_mesh);
     void updateHullCenters();
 
     LLVector3 mCenterOfHullCenters;
@@ -313,7 +387,7 @@ public:
     // A model/object can only have 8 faces, spillover faces will
     // be moved to new model/object and assigned a submodel id.
     int mSubmodelID;
-} LL_ALIGN_POSTFIX(16);
+};
 
 typedef std::vector<LLPointer<LLModel> >    model_list;
 typedef std::queue<LLPointer<LLModel> > model_queue;
@@ -334,7 +408,7 @@ public:
     }
 };
 
-class LLImportMaterial final : public LLModelMaterialBase
+class LLImportMaterial : public LLModelMaterialBase
 {
 public:
     friend class LLMeshUploadThread;
@@ -348,7 +422,7 @@ public:
     }
 
     LLImportMaterial(LLSD& data);
-    virtual ~LLImportMaterial() = default;
+    virtual ~LLImportMaterial();
 
     LLSD asLLSD();
 
@@ -358,7 +432,7 @@ public:
 protected:
 
     LLUUID      mDiffuseMapID;
-    void*       mOpaqueData = nullptr;  // allow refs to viewer/platform-specific structs for each material
+    void*       mOpaqueData{ nullptr };    // allow refs to viewer/platform-specific structs for each material
     // currently only stores an LLPointer< LLViewerFetchedTexture > > to
     // maintain refs to textures associated with each material for free
     // ref counting.
@@ -398,7 +472,7 @@ public:
 
 typedef std::vector<LLModelInstanceBase> model_instance_list;
 
-class LLModelInstance final : public LLModelInstanceBase
+class LLModelInstance : public LLModelInstanceBase
 {
 public:
     std::string mLabel;

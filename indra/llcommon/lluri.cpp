@@ -62,8 +62,8 @@ void LLURI::encodeCharacter(std::ostream& ostr, std::string::value_type val)
 
 // static
 std::string LLURI::escape(
-    const std::string_view str,
-    const std::string_view allowed,
+    const std::string& str,
+    const std::string& allowed,
     bool is_allowed_sorted)
 {
     // *NOTE: This size determination feels like a good value to
@@ -80,13 +80,13 @@ std::string LLURI::escape(
     }
 
     std::ostringstream ostr;
-    auto it = str.begin();
-    auto end = str.end();
+    std::string::const_iterator it = str.begin();
+    std::string::const_iterator end = str.end();
     std::string::value_type c;
     if(is_allowed_sorted)
     {
-        auto allowed_begin(allowed.begin());
-        auto allowed_end(allowed.end());
+        std::string::const_iterator allowed_begin(allowed.begin());
+        std::string::const_iterator allowed_end(allowed.end());
         for(; it != end; ++it)
         {
             c = *it;
@@ -119,41 +119,19 @@ std::string LLURI::escape(
 }
 
 // static
-std::string LLURI::unescape(const std::string_view str)
+std::string LLURI::unescape(const std::string& str)
 {
     std::ostringstream ostr;
-    auto it = str.begin();
-    auto end = str.end();
+    std::string::const_iterator it = str.begin();
+    std::string::const_iterator end = str.end();
     for(; it != end; ++it)
     {
-        if((*it) == '%')
+        // Only a '%' and two hex digits is an escape. Any other '%' stays as
+        // it is, and what follows it is read as text.
+        if((*it) == '%' && (end - it) > 2 && is_char_hex(it[1]) && is_char_hex(it[2]))
         {
-            ++it;
-            if(it == end) break;
-
-            if(is_char_hex(*it))
-            {
-                U8 c = hex_as_nybble(*it++);
-
-                c = c << 4;
-                if (it == end) break;
-
-                if(is_char_hex(*it))
-                {
-                    c |= hex_as_nybble(*it);
-                    ostr.put((char)c);
-                }
-                else
-                {
-                    ostr.put((char)c);
-                    ostr.put(*it);
-                }
-            }
-            else
-            {
-                ostr.put('%');
-                ostr.put(*it);
-            }
+            ostr.put((char)((hex_as_nybble(it[1]) << 4) | hex_as_nybble(it[2])));
+            it += 2;
         }
         else
         {
@@ -192,37 +170,54 @@ namespace
         return s;
     }
 
-    std::string escapeHostAndPort(const std::string_view s)
+    std::string escapeHostAndPort(const std::string& s)
         { return LLURI::escape(s, unreserved() + sub_delims() +":"); }
-    std::string escapePathComponent(const std::string_view s)
+    std::string escapePathComponent(const std::string& s)
         { return LLURI::escape(s, unreserved() + sub_delims() + ":@"); }
-    std::string escapeQueryVariable(const std::string_view s)
+    std::string escapeQueryVariable(const std::string& s)
         { return LLURI::escape(s, unreserved() + ":@!$'()*+,"); }    // sub_delims - "&;=" + ":@"
-    std::string escapeQueryValue(const std::string_view s)
+    std::string escapeQueryValue(const std::string& s)
         { return LLURI::escape(s, unreserved() + ":@!$'()*+,="); }  // sub_delims - "&;" + ":@"
-    std::string escapeUriQuery(const std::string_view s)
+    std::string escapeUriQuery(const std::string& s)
         { return LLURI::escape(s, unreserved() + ":@?&$;*+=%/"); }
-    std::string escapeUriData(const std::string_view s)
+    std::string escapeUriData(const std::string& s)
         { return LLURI::escape(s, unreserved() + "%"); }
-    std::string escapeUriPath(const std::string_view s)
+    std::string escapeUriPath(const std::string& s)
         { return LLURI::escape(s, path()); }
 }
 
 //static
-std::string LLURI::escape(const std::string_view str)
+std::string LLURI::escape(const std::string& str)
 {
-    static std::string default_allowed = unreserved();
-    static bool initialized = false;
-    if(!initialized)
+    // sorted as it is made, which no second thread can see half done
+    static const std::string default_allowed = []
     {
-        std::sort(default_allowed.begin(), default_allowed.end());
-        initialized = true;
-    }
+        std::string allowed = unreserved();
+        std::sort(allowed.begin(), allowed.end());
+        return allowed;
+    }();
     return escape(str, default_allowed, true);
 }
 
 //static
-std::string LLURI::escapePathAndData(const std::string_view str)
+std::string LLURI::escape(const std::string& str, EscapeSet set)
+{
+    switch (set)
+    {
+    case EscapeSet::HOST_AND_PORT:  return escapeHostAndPort(str);
+    case EscapeSet::PATH_COMPONENT: return escapePathComponent(str);
+    case EscapeSet::QUERY_VARIABLE: return escapeQueryVariable(str);
+    case EscapeSet::QUERY_VALUE:    return escapeQueryValue(str);
+    case EscapeSet::URI_QUERY:      return escapeUriQuery(str);
+    case EscapeSet::URI_DATA:       return escapeUriData(str);
+    case EscapeSet::URI_PATH:       return escapeUriPath(str);
+    case EscapeSet::UNRESERVED:
+    default:                        return escape(str);
+    }
+}
+
+//static
+std::string LLURI::escapePathAndData(const std::string &str)
 {
     std::string result;
 
@@ -236,7 +231,7 @@ std::string LLURI::escapePathAndData(const std::string_view str)
         if (separator != std::string::npos)
         {
             size_t header_size = separator + 1;
-            std::string_view header = str.substr(0, header_size);
+            std::string header = str.substr(0, header_size);
             // base64 is url-safe
             if (header.find("base64") != std::string::npos)
             {
@@ -245,7 +240,7 @@ std::string LLURI::escapePathAndData(const std::string_view str)
             }
             else
             {
-                auto data = str.substr(header_size, str.length() - header_size);
+                std::string data = str.substr(header_size, str.length() - header_size);
 
                 // Notes: File can be partially pre-escaped, that's why escaping ignores '%'
                 // It somewhat limits user from displaying strings like "%20" in text
@@ -253,8 +248,7 @@ std::string LLURI::escapePathAndData(const std::string_view str)
 
 
                 // Header doesn't need escaping
-                result = header;
-                result += escapeUriData(data);
+                result = header + escapeUriData(data);
             }
         }
     }
@@ -273,8 +267,8 @@ std::string LLURI::escapePathAndData(const std::string_view str)
         if (delim_pos != std::string::npos)
         {
             size_t path_size = delim_pos + 1;
-            std::string_view query;
-            std::string_view fragment;
+            std::string query;
+            std::string fragment;
 
             size_t fragment_pos = str.find('#');
             if ((fragment_pos != std::string::npos) && (fragment_pos > delim_pos))
@@ -287,11 +281,9 @@ std::string LLURI::escapePathAndData(const std::string_view str)
                 query = str.substr(path_size);
             }
 
-            auto path = str.substr(0, path_size);
+            std::string path = str.substr(0, path_size);
 
-            result = escapeUriPath(path);
-            result += escapeUriQuery(query);
-            result += escapeUriPath(fragment);
+            result = escapeUriPath(path) + escapeUriQuery(query) + escapeUriPath(fragment);
         }
     }
 
@@ -303,13 +295,19 @@ std::string LLURI::escapePathAndData(const std::string_view str)
     return result;
 }
 
-LLURI::LLURI(const std::string_view escaped_str)
+LLURI::LLURI()
+{
+}
+
+LLURI::LLURI(const std::string& escaped_str)
 {
     std::string::size_type delim_pos;
     delim_pos = escaped_str.find(':');
-    if (delim_pos == std::string::npos)
+    std::string temp;
+    // A scheme is never empty, so a colon at the start does not end one.
+    if (delim_pos == std::string::npos || delim_pos == 0)
     {
-        mScheme.clear();
+        mScheme = "";
         mEscapedOpaque = escaped_str;
     }
     else
@@ -328,7 +326,7 @@ LLURI::LLURI(const std::string_view escaped_str)
     }
 }
 
-static BOOL isDefault(const std::string_view scheme, U16 port)
+static bool isDefault(const std::string& scheme, U16 port)
 {
     if (scheme == "http")
         return port == 80;
@@ -337,15 +335,14 @@ static BOOL isDefault(const std::string_view scheme, U16 port)
     if (scheme == "ftp")
         return port == 21;
 
-    return FALSE;
+    return false;
 }
 
 void LLURI::parseAuthorityAndPathUsingOpaque()
 {
     if (mScheme == "http" || mScheme == "https" ||
         mScheme == "ftp" || mScheme == "secondlife" ||
-        mScheme == "x-grid-info" ||
-        mScheme == "x-grid-location-info") // legacy
+        mScheme == "x-grid-location-info")
     {
         if (mEscapedOpaque.substr(0,2) != "//")
         {
@@ -360,7 +357,7 @@ void LLURI::parseAuthorityAndPathUsingOpaque()
             delim_pos2 == std::string::npos)
         {
             mEscapedAuthority = mEscapedOpaque.substr(2);
-            mEscapedPath.clear();
+            mEscapedPath = "";
         }
         // path exist, no query
         else if (delim_pos2 == std::string::npos)
@@ -390,13 +387,13 @@ void LLURI::parseAuthorityAndPathUsingOpaque()
     }
 }
 
-LLURI::LLURI(const std::string_view scheme,
-             const std::string_view userName,
-             const std::string_view password,
-             const std::string_view hostName,
+LLURI::LLURI(const std::string& scheme,
+             const std::string& userName,
+             const std::string& password,
+             const std::string& hostName,
              U16 port,
-             const std::string_view escapedPath,
-             const std::string_view escapedQuery)
+             const std::string& escapedPath,
+             const std::string& escapedQuery)
     : mScheme(scheme),
       mEscapedPath(escapedPath),
       mEscapedQuery(escapedQuery)
@@ -427,8 +424,12 @@ LLURI::LLURI(const std::string_view scheme,
     mEscapedOpaque = opaque.str();
 }
 
+LLURI::~LLURI()
+{
+}
+
 // static
-LLURI LLURI::buildHTTP(const std::string_view prefix,
+LLURI LLURI::buildHTTP(const std::string& prefix,
                        const LLSD& path)
 {
     LLURI result;
@@ -449,11 +450,12 @@ LLURI LLURI::buildHTTP(const std::string_view prefix,
     if (path.isArray())
     {
         // break out and escape each path component
-        for (const auto& llsd_val : path.asArray())
+        for (LLSD::array_const_iterator it = path.beginArray();
+             it != path.endArray();
+             ++it)
         {
-            const std::string& str = llsd_val.asStringRef();
-            LL_DEBUGS() << "PATH: inserting " << str << LL_ENDL;
-            result.mEscapedPath += "/" + escapePathComponent(str);
+            LL_DEBUGS() << "PATH: inserting " << it->asString() << LL_ENDL;
+            result.mEscapedPath += "/" + escapePathComponent(it->asString());
         }
     }
     else if (path.isString())
@@ -501,7 +503,7 @@ LLURI LLURI::buildHTTP(const std::string_view prefix,
 }
 
 // static
-LLURI LLURI::buildHTTP(const std::string_view prefix,
+LLURI LLURI::buildHTTP(const std::string& prefix,
                        const LLSD& path,
                        const LLSD& query)
 {
@@ -514,29 +516,20 @@ LLURI LLURI::buildHTTP(const std::string_view prefix,
 }
 
 // static
-LLURI LLURI::buildHTTP(const std::string_view scheme,
-    const std::string_view prefix,
-    const LLSD& path,
-    const LLSD& query)
-{
-    return buildHTTP(fmt::format(FMT_STRING("{:s}://{:s}"), scheme, prefix), path, query);
-}
-
-// static
-LLURI LLURI::buildHTTP(const std::string_view host,
+LLURI LLURI::buildHTTP(const std::string& host,
                        const U32& port,
                        const LLSD& path)
 {
-    return LLURI::buildHTTP(fmt::format(FMT_STRING("{:s}:{:d}"), host, port), path);
+    return LLURI::buildHTTP(llformat("%s:%u", host.c_str(), port), path);
 }
 
 // static
-LLURI LLURI::buildHTTP(const std::string_view host,
+LLURI LLURI::buildHTTP(const std::string& host,
                        const U32& port,
                        const LLSD& path,
                        const LLSD& query)
 {
-    return LLURI::buildHTTP(fmt::format(FMT_STRING("{:s}:{:d}"), host, port), path, query);
+    return LLURI::buildHTTP(llformat("%s:%u", host.c_str(), port), path, query);
 }
 
 std::string LLURI::asString() const
@@ -568,7 +561,7 @@ std::string LLURI::authority() const
 
 
 namespace {
-    void findAuthorityParts(const std::string_view authority,
+    void findAuthorityParts(const std::string& authority,
                             std::string& user,
                             std::string& host,
                             std::string& port)
@@ -576,7 +569,7 @@ namespace {
         std::string::size_type start_pos = authority.find('@');
         if (start_pos == std::string::npos)
         {
-            user.clear();
+            user = "";
             start_pos = 0;
         }
         else
@@ -589,7 +582,7 @@ namespace {
         if (end_pos == std::string::npos)
         {
             host = authority.substr(start_pos);
-            port.clear();
+            port = "";
         }
         else
         {
@@ -605,14 +598,6 @@ std::string LLURI::hostName() const
     findAuthorityParts(mEscapedAuthority, user, host, port);
     return unescape(host);
 }
-
-std::string LLURI::hostNameAndPort() const
-{
-    std::string user, host, port;
-    findAuthorityParts(mEscapedAuthority, user, host, port);
-    return port.empty() ? unescape(host) : unescape(host + ":" + port);
-}
-
 
 std::string LLURI::userName() const
 {
@@ -638,7 +623,7 @@ std::string LLURI::password() const
     return unescape(pass);
 }
 
-BOOL LLURI::defaultPort() const
+bool LLURI::defaultPort() const
 {
     return isDefault(mScheme, hostPort());
 }
@@ -669,8 +654,12 @@ LLSD LLURI::pathArray() const
 {
     typedef boost::tokenizer<boost::char_separator<char> > tokenizer;
     boost::char_separator<char> sep("/", "", boost::drop_empty_tokens);
+    tokenizer tokens(mEscapedPath, sep);
+    tokenizer::iterator it = tokens.begin();
+    tokenizer::iterator end = tokens.end();
+
     LLSD params;
-    for (const std::string& str : tokenizer(mEscapedPath, sep))
+    for (const std::string& str : tokens)
     {
         params.append(str);
     }
@@ -692,7 +681,7 @@ LLSD LLURI::queryMap(std::string escaped_query_string)
 {
     LL_DEBUGS() << "LLURI::queryMap query params: " << escaped_query_string << LL_ENDL;
 
-    LLSD result = LLSD::emptyArray();
+    LLSD result = LLSD::emptyMap();
     while(!escaped_query_string.empty())
     {
         // get tuple first
@@ -705,8 +694,8 @@ LLSD LLURI::queryMap(std::string escaped_query_string)
         }
         else
         {
-            tuple = std::move(escaped_query_string);
-            escaped_query_string.clear();
+            tuple = escaped_query_string;
+            escaped_query_string = "";
         }
         if (tuple.empty()) continue;
 
@@ -734,9 +723,8 @@ std::string LLURI::mapToQueryString(const LLSD& queryMap)
     if (queryMap.isMap())
     {
         bool first_element = true;
-        std::map<std::string_view, LLSD> oMap(queryMap.beginMap(), queryMap.endMap());
-        auto iter = oMap.cbegin();
-        auto end = oMap.cend();
+        LLSD::map_const_iterator iter = queryMap.beginMap();
+        LLSD::map_const_iterator end = queryMap.endMap();
         std::ostringstream ostr;
         for (; iter != end; ++iter)
         {
@@ -760,7 +748,7 @@ std::string LLURI::mapToQueryString(const LLSD& queryMap)
     return query_string;
 }
 
-bool operator!=(const LLURI& first, const LLURI& second)
+bool operator==(const LLURI& first, const LLURI& second)
 {
-    return (first.asString() != second.asString());
+    return first.asString() == second.asString();
 }

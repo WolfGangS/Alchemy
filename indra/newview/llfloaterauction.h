@@ -46,9 +46,11 @@ class LLFloaterAuction final : public LLFloater
 {
     friend class LLFloaterReg;
 public:
+    AL_VIEW_TYPE(LLFloaterAuction, LLFloater);
+
     // LLFloater interface
-    /*virtual*/ void onOpen(const LLSD& key);
-    /*virtual*/ void draw();
+    void onOpen(const LLSD& key) override;
+    void draw() override;
 
 private:
 
@@ -63,7 +65,7 @@ private:
     bool onSellToAnyoneConfirmed(const LLSD& notification, const LLSD& response);   // Sell confirmation clicked
     static void onClickStartAuction(void* data);
 
-    /*virtual*/ BOOL postBuild();
+    bool postBuild() override;
 
     void doResetParcel();
     void doSellToAnyone();

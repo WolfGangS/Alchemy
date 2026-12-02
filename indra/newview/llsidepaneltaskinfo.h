@@ -42,16 +42,17 @@ class LLComboBox;
 class LLNameBox;
 class LLViewerObject;
 class LLTextBase;
-class LLTextBox;
 
-class LLSidepanelTaskInfo : public LLPanel
+class LLSidepanelTaskInfo final : public LLPanel
 {
 public:
+    AL_VIEW_TYPE(LLSidepanelTaskInfo, LLPanel);
+
     LLSidepanelTaskInfo();
     virtual ~LLSidepanelTaskInfo();
 
-    BOOL postBuild() override;
-    void onVisibilityChange ( BOOL new_visibility ) override;
+    bool postBuild() override;
+    void onVisibilityChange (bool new_visibility) override;
 
     void setObjectSelection(LLObjectSelectionHandle selection);
 
@@ -101,7 +102,7 @@ protected:
     void disablePermissions();
 
 private:
-    LLTextBox*      mLabelGroupName;        // group name
+    LLNameBox*      mLabelGroupName;        // group name
 
     LLUUID          mCreatorID;
     LLUUID          mOwnerID;

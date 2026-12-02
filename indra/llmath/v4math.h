@@ -38,116 +38,109 @@ class LLQuaternion;
 
 //  LLVector4 = |x y z w|
 
-static const U32 LENGTHOFVECTOR4 = 4;
+static constexpr U32 LENGTHOFVECTOR4 = 4;
 
 class LLVector4
 {
-    public:
-        F32 mV[LENGTHOFVECTOR4];
+public:
+    F32 mV[LENGTHOFVECTOR4] { 0.f, 0.f, 0.f, 1.f };
+    constexpr LLVector4() noexcept = default;                  // Initializes LLVector4 to (0, 0, 0, 1)
+    constexpr explicit LLVector4(const F32 *vec) noexcept;     // Initializes LLVector4 to (vec[0]. vec[1], vec[2], vec[3])
+    constexpr explicit LLVector4(const F64 *vec) noexcept;     // Initialized LLVector4 to ((F32) vec[0], (F32) vec[1], (F32) vec[3], (F32) vec[4]);
+    constexpr explicit LLVector4(const LLVector2 &vec) noexcept;
+    constexpr explicit LLVector4(const LLVector2 &vec, F32 z, F32 w) noexcept;
+    constexpr explicit LLVector4(const LLVector3 &vec) noexcept;           // Initializes LLVector4 to (vec, 1)
+    constexpr explicit LLVector4(const LLVector3 &vec, F32 w) noexcept;    // Initializes LLVector4 to (vec, w)
+    explicit LLVector4(const LLSD &sd);
+    constexpr LLVector4(F32 x, F32 y, F32 z) noexcept;     // Initializes LLVector4 to (x. y, z, 1)
+    constexpr LLVector4(F32 x, F32 y, F32 z, F32 w) noexcept;
 
-        const static LLVector4 zero;
+    LLSD getValue() const
+    {
+        LLSD ret;
+        ret[VX] = mV[VX];
+        ret[VY] = mV[VY];
+        ret[VZ] = mV[VZ];
+        ret[VW] = mV[VW];
+        return ret;
+    }
 
-        LLVector4();                        // Initializes LLVector4 to (0, 0, 0, 1)
-        explicit LLVector4(const F32 *vec);         // Initializes LLVector4 to (vec[0]. vec[1], vec[2], vec[3])
-        explicit LLVector4(const F64 *vec);         // Initialized LLVector4 to ((F32) vec[0], (F32) vec[1], (F32) vec[3], (F32) vec[4]);
-        explicit LLVector4(const LLVector2 &vec);
-        explicit LLVector4(const LLVector2 &vec, F32 z, F32 w);
-        explicit LLVector4(const LLVector3 &vec);           // Initializes LLVector4 to (vec, 1)
-        explicit LLVector4(const LLVector3 &vec, F32 w);    // Initializes LLVector4 to (vec, w)
-        explicit LLVector4(const LLSD &sd);
-        LLVector4(F32 x, F32 y, F32 z);     // Initializes LLVector4 to (x. y, z, 1)
-        LLVector4(F32 x, F32 y, F32 z, F32 w);
+    void setValue(const LLSD& sd)
+    {
+        mV[VX] = (F32)sd[VX].asReal();
+        mV[VY] = (F32)sd[VY].asReal();
+        mV[VZ] = (F32)sd[VZ].asReal();
+        mV[VW] = (F32)sd[VW].asReal();
+    }
 
-        LLSD getValue() const
-        {
-            LLSD ret;
-            ret[0] = mV[0];
-            ret[1] = mV[1];
-            ret[2] = mV[2];
-            ret[3] = mV[3];
-            return ret;
-        }
+    inline bool isFinite() const;                                   // checks to see if all values of LLVector3 are finite
 
-        void setValue(const LLSD& sd)
-        {
-            mV[0] = sd[0].asReal();
-            mV[1] = sd[1].asReal();
-            mV[2] = sd[2].asReal();
-            mV[3] = sd[3].asReal();
-        }
+    constexpr void clear() noexcept;        // Clears LLVector4 to (0, 0, 0, 1)
+    constexpr void clearVec() noexcept;     // deprecated
+    constexpr void zeroVec() noexcept;      // deprecated
 
+    constexpr void set(F32 x, F32 y, F32 z) noexcept;           // Sets LLVector4 to (x, y, z, 1)
+    constexpr void set(F32 x, F32 y, F32 z, F32 w) noexcept;    // Sets LLVector4 to (x, y, z, w)
+    constexpr void set(const LLVector4 &vec) noexcept;          // Sets LLVector4 to vec
+    constexpr void set(const LLVector3 &vec, F32 w = 1.f) noexcept; // Sets LLVector4 to LLVector3 vec
+    constexpr void set(const F32 *vec) noexcept;                // Sets LLVector4 to vec
 
-        inline BOOL isFinite() const;                                   // checks to see if all values of LLVector3 are finite
+    constexpr void setVec(F32 x, F32 y, F32 z) noexcept;        // deprecated
+    constexpr void setVec(F32 x, F32 y, F32 z, F32 w) noexcept; // deprecated
+    constexpr void setVec(const LLVector4 &vec) noexcept;       // deprecated
+    constexpr void setVec(const LLVector3 &vec, F32 w = 1.f) noexcept; // deprecated
+    constexpr void setVec(const F32 *vec) noexcept;             // deprecated
 
-        inline void clear();        // Clears LLVector4 to (0, 0, 0, 1)
-        inline void clearVec();     // deprecated
-        inline void zeroVec();      // deprecated
+    F32 length() const;             // Returns magnitude of LLVector4
+    constexpr F32 lengthSquared() const noexcept;      // Returns magnitude squared of LLVector4
+    F32 normalize();                // Normalizes and returns the magnitude of LLVector4
 
-        inline void set(F32 x, F32 y, F32 z);           // Sets LLVector4 to (x, y, z, 1)
-        inline void set(F32 x, F32 y, F32 z, F32 w);    // Sets LLVector4 to (x, y, z, w)
-        inline void set(const LLVector4 &vec);          // Sets LLVector4 to vec
-        inline void set(const LLVector3 &vec, F32 w = 1.f); // Sets LLVector4 to LLVector3 vec
-        inline void set(const F32 *vec);                // Sets LLVector4 to vec
+    F32 magVec() const;             // deprecated
+    F32 magVecSquared() const;      // deprecated
+    F32 normVec();                  // deprecated
 
-        inline void setVec(F32 x, F32 y, F32 z);        // deprecated
-        inline void setVec(F32 x, F32 y, F32 z, F32 w); // deprecated
-        inline void setVec(const LLVector4 &vec);       // deprecated
-        inline void setVec(const LLVector3 &vec, F32 w = 1.f); // deprecated
-        inline void setVec(const F32 *vec);             // deprecated
+    // Sets all values to absolute value of their original values
+    // Returns true if data changed
+    bool abs();
 
-        F32 length() const;             // Returns magnitude of LLVector4
-        F32 lengthSquared() const;      // Returns magnitude squared of LLVector4
-        F32 normalize();                // Normalizes and returns the magnitude of LLVector4
+    constexpr bool isExactlyClear() const noexcept { return (mV[VW] == 1.0f) && !mV[VX] && !mV[VY] && !mV[VZ]; }
+    constexpr bool isExactlyZero() const noexcept  { return !mV[VW] && !mV[VX] && !mV[VY] && !mV[VZ]; }
 
-        F32         magVec() const;             // deprecated
-        F32         magVecSquared() const;      // deprecated
-        F32         normVec();                  // deprecated
+    const LLVector4& rotVec(const LLMatrix4 &mat);               // Rotates by MAT4 mat
+    const LLVector4& rotVec(const LLQuaternion &q);              // Rotates by QUAT q
 
-        // Sets all values to absolute value of their original values
-        // Returns TRUE if data changed
-        BOOL abs();
+    const LLVector4&    scaleVec(const LLVector4& vec); // Scales component-wise by vec
 
-        BOOL isExactlyClear() const     { return (mV[VW] == 1.0f) && !mV[VX] && !mV[VY] && !mV[VZ]; }
-        BOOL isExactlyZero() const      { return !mV[VW] && !mV[VX] && !mV[VY] && !mV[VZ]; }
+    constexpr F32 operator[](int idx) const noexcept { return mV[idx]; }
+    constexpr F32 &operator[](int idx) noexcept { return mV[idx]; }
 
-        const LLVector4&    rotVec(F32 angle, const LLVector4 &vec);    // Rotates about vec by angle radians
-        const LLVector4&    rotVec(F32 angle, F32 x, F32 y, F32 z);     // Rotates about x,y,z by angle radians
-        const LLVector4&    rotVec(const LLMatrix4 &mat);               // Rotates by MAT4 mat
-        const LLVector4&    rotVec(const LLQuaternion &q);              // Rotates by QUAT q
+    friend std::ostream&     operator<<(std::ostream& s, const LLVector4 &a);       // Print a
+    friend constexpr LLVector4 operator+(const LLVector4 &a, const LLVector4 &b) noexcept; // Return vector a + b
+    friend constexpr LLVector4 operator-(const LLVector4 &a, const LLVector4 &b) noexcept; // Return vector a minus b
+    friend constexpr F32  operator*(const LLVector4 &a, const LLVector4 &b) noexcept;      // Return a dot b
+    friend constexpr LLVector4 operator%(const LLVector4 &a, const LLVector4 &b) noexcept; // Return a cross b
+    friend constexpr LLVector4 operator/(const LLVector4 &a, F32 k) noexcept;              // Return a divided by scaler k
+    friend constexpr LLVector4 operator*(const LLVector4 &a, F32 k) noexcept;              // Return a times scaler k
+    friend constexpr LLVector4 operator*(F32 k, const LLVector4 &a) noexcept;              // Return a times scaler k
+    friend constexpr bool operator==(const LLVector4 &a, const LLVector4 &b) noexcept;     // Return a == b
+    friend constexpr bool operator!=(const LLVector4 &a, const LLVector4 &b) noexcept;     // Return a != b
 
-        const LLVector4&    scaleVec(const LLVector4& vec); // Scales component-wise by vec
+    friend constexpr const LLVector4& operator+=(LLVector4 &a, const LLVector4 &b) noexcept;   // Return vector a + b
+    friend constexpr const LLVector4& operator-=(LLVector4 &a, const LLVector4 &b) noexcept;   // Return vector a minus b
+    friend constexpr const LLVector4& operator%=(LLVector4 &a, const LLVector4 &b) noexcept;   // Return a cross b
+    friend constexpr const LLVector4& operator*=(LLVector4 &a, F32 k) noexcept;                // Return a times scaler k
+    friend constexpr const LLVector4& operator/=(LLVector4 &a, F32 k) noexcept;                // Return a divided by scaler k
 
-        F32 operator[](int idx) const { return mV[idx]; }
-        F32 &operator[](int idx) { return mV[idx]; }
-
-        friend std::ostream&     operator<<(std::ostream& s, const LLVector4 &a);       // Print a
-        friend LLVector4 operator+(const LLVector4 &a, const LLVector4 &b); // Return vector a + b
-        friend LLVector4 operator-(const LLVector4 &a, const LLVector4 &b); // Return vector a minus b
-        friend F32  operator*(const LLVector4 &a, const LLVector4 &b);      // Return a dot b
-        friend LLVector4 operator%(const LLVector4 &a, const LLVector4 &b); // Return a cross b
-        friend LLVector4 operator/(const LLVector4 &a, F32 k);              // Return a divided by scaler k
-        friend LLVector4 operator*(const LLVector4 &a, F32 k);              // Return a times scaler k
-        friend LLVector4 operator*(F32 k, const LLVector4 &a);              // Return a times scaler k
-        friend bool operator==(const LLVector4 &a, const LLVector4 &b);     // Return a == b
-        friend bool operator!=(const LLVector4 &a, const LLVector4 &b);     // Return a != b
-
-        friend const LLVector4& operator+=(LLVector4 &a, const LLVector4 &b);   // Return vector a + b
-        friend const LLVector4& operator-=(LLVector4 &a, const LLVector4 &b);   // Return vector a minus b
-        friend const LLVector4& operator%=(LLVector4 &a, const LLVector4 &b);   // Return a cross b
-        friend const LLVector4& operator*=(LLVector4 &a, F32 k);                // Return a times scaler k
-        friend const LLVector4& operator/=(LLVector4 &a, F32 k);                // Return a divided by scaler k
-
-        friend LLVector4 operator-(const LLVector4 &a);                 // Return vector -a
-
-        static BOOL parseVector4(const std::string& buf, LLVector4* value);
+    friend constexpr LLVector4 operator-(const LLVector4 &a) noexcept;                 // Return vector -a
 };
-static_assert(std::is_trivially_copyable<LLVector4>::value, "LLVector4 must be trivially copyable");
-static_assert(std::is_trivially_destructible<LLVector4>::value, "LLVector4 must be trivially destructible");
+
+static_assert(std::is_trivially_copyable<LLVector4>::value, "LLVector4 must be trivial copy");
+static_assert(std::is_trivially_move_assignable<LLVector4>::value, "LLVector4 must be trivial move");
 static_assert(std::is_standard_layout<LLVector4>::value, "LLVector4 must be a standard layout type");
 
 // Non-member functions
 F32 angle_between(const LLVector4 &a, const LLVector4 &b);      // Returns angle (radians) between a and b
-BOOL are_parallel(const LLVector4 &a, const LLVector4 &b, F32 epsilon=F_APPROXIMATELY_ZERO);        // Returns TRUE if a and b are very close to parallel
+bool are_parallel(const LLVector4 &a, const LLVector4 &b, F32 epsilon = F_APPROXIMATELY_ZERO);      // Returns true if a and b are very close to parallel
 F32 dist_vec(const LLVector4 &a, const LLVector4 &b);           // Returns distance between a and b
 F32 dist_vec_squared(const LLVector4 &a, const LLVector4 &b);   // Returns distance squared between a and b
 LLVector3   vec4to3(const LLVector4 &vec);
@@ -156,39 +149,22 @@ LLVector4 lerp(const LLVector4 &a, const LLVector4 &b, F32 u); // Returns a vect
 
 // Constructors
 
-inline LLVector4::LLVector4(void)
+constexpr LLVector4::LLVector4(F32 x, F32 y, F32 z) noexcept
 {
-    mV[VX] = 0.f;
-    mV[VY] = 0.f;
-    mV[VZ] = 0.f;
-    mV[VW] = 1.f;
+    set(x, y, z, 1.f);
 }
 
-inline LLVector4::LLVector4(F32 x, F32 y, F32 z)
+constexpr LLVector4::LLVector4(F32 x, F32 y, F32 z, F32 w) noexcept
 {
-    mV[VX] = x;
-    mV[VY] = y;
-    mV[VZ] = z;
-    mV[VW] = 1.f;
+    set(x, y, z, w);
 }
 
-inline LLVector4::LLVector4(F32 x, F32 y, F32 z, F32 w)
+constexpr LLVector4::LLVector4(const F32 *vec) noexcept
 {
-    mV[VX] = x;
-    mV[VY] = y;
-    mV[VZ] = z;
-    mV[VW] = w;
+    set(vec);
 }
 
-inline LLVector4::LLVector4(const F32 *vec)
-{
-    mV[VX] = vec[VX];
-    mV[VY] = vec[VY];
-    mV[VZ] = vec[VZ];
-    mV[VW] = vec[VW];
-}
-
-inline LLVector4::LLVector4(const F64 *vec)
+constexpr LLVector4::LLVector4(const F64 *vec) noexcept
 {
     mV[VX] = (F32) vec[VX];
     mV[VY] = (F32) vec[VY];
@@ -196,7 +172,7 @@ inline LLVector4::LLVector4(const F64 *vec)
     mV[VW] = (F32) vec[VW];
 }
 
-inline LLVector4::LLVector4(const LLVector2 &vec)
+constexpr LLVector4::LLVector4(const LLVector2 &vec) noexcept
 {
     mV[VX] = vec[VX];
     mV[VY] = vec[VY];
@@ -204,7 +180,7 @@ inline LLVector4::LLVector4(const LLVector2 &vec)
     mV[VW] = 0.f;
 }
 
-inline LLVector4::LLVector4(const LLVector2 &vec, F32 z, F32 w)
+constexpr LLVector4::LLVector4(const LLVector2 &vec, F32 z, F32 w) noexcept
 {
     mV[VX] = vec[VX];
     mV[VY] = vec[VY];
@@ -212,20 +188,14 @@ inline LLVector4::LLVector4(const LLVector2 &vec, F32 z, F32 w)
     mV[VW] = w;
 }
 
-inline LLVector4::LLVector4(const LLVector3 &vec)
+constexpr LLVector4::LLVector4(const LLVector3 &vec) noexcept
 {
-    mV[VX] = vec.mV[VX];
-    mV[VY] = vec.mV[VY];
-    mV[VZ] = vec.mV[VZ];
-    mV[VW] = 1.f;
+    set(vec, 1.f);
 }
 
-inline LLVector4::LLVector4(const LLVector3 &vec, F32 w)
+constexpr LLVector4::LLVector4(const LLVector3 &vec, F32 w) noexcept
 {
-    mV[VX] = vec.mV[VX];
-    mV[VY] = vec.mV[VY];
-    mV[VZ] = vec.mV[VZ];
-    mV[VW] = w;
+    set(vec, w);
 }
 
 inline LLVector4::LLVector4(const LLSD &sd)
@@ -233,49 +203,36 @@ inline LLVector4::LLVector4(const LLSD &sd)
     setValue(sd);
 }
 
-
-inline BOOL LLVector4::isFinite() const
+inline bool LLVector4::isFinite() const
 {
-    return (llfinite(mV[VX]) && llfinite(mV[VY]) && llfinite(mV[VZ]) && llfinite(mV[VW]));
+    return llfinite(mV[VX]) && llfinite(mV[VY]) && llfinite(mV[VZ]) && llfinite(mV[VW]);
 }
 
 // Clear and Assignment Functions
 
-inline void LLVector4::clear(void)
+constexpr void LLVector4::clear() noexcept
 {
-    mV[VX] = 0.f;
-    mV[VY] = 0.f;
-    mV[VZ] = 0.f;
-    mV[VW] = 1.f;
+    set(0.f, 0.f, 0.f, 1.f);
 }
 
 // deprecated
-inline void LLVector4::clearVec(void)
+constexpr void LLVector4::clearVec() noexcept
 {
-    mV[VX] = 0.f;
-    mV[VY] = 0.f;
-    mV[VZ] = 0.f;
-    mV[VW] = 1.f;
+    clear();
 }
 
 // deprecated
-inline void LLVector4::zeroVec(void)
+constexpr void LLVector4::zeroVec() noexcept
 {
-    mV[VX] = 0.f;
-    mV[VY] = 0.f;
-    mV[VZ] = 0.f;
-    mV[VW] = 0.f;
+    set(0.f, 0.f, 0.f, 0.f);
 }
 
-inline void LLVector4::set(F32 x, F32 y, F32 z)
+constexpr void LLVector4::set(F32 x, F32 y, F32 z) noexcept
 {
-    mV[VX] = x;
-    mV[VY] = y;
-    mV[VZ] = z;
-    mV[VW] = 1.f;
+    set(x, y, z, 1.f);
 }
 
-inline void LLVector4::set(F32 x, F32 y, F32 z, F32 w)
+constexpr void LLVector4::set(F32 x, F32 y, F32 z, F32 w) noexcept
 {
     mV[VX] = x;
     mV[VY] = y;
@@ -283,15 +240,12 @@ inline void LLVector4::set(F32 x, F32 y, F32 z, F32 w)
     mV[VW] = w;
 }
 
-inline void LLVector4::set(const LLVector4 &vec)
+constexpr void LLVector4::set(const LLVector4& vec) noexcept
 {
-    mV[VX] = vec.mV[VX];
-    mV[VY] = vec.mV[VY];
-    mV[VZ] = vec.mV[VZ];
-    mV[VW] = vec.mV[VW];
+    set(vec.mV);
 }
 
-inline void LLVector4::set(const LLVector3 &vec, F32 w)
+constexpr void LLVector4::set(const LLVector3& vec, F32 w) noexcept
 {
     mV[VX] = vec.mV[VX];
     mV[VY] = vec.mV[VY];
@@ -299,7 +253,7 @@ inline void LLVector4::set(const LLVector3 &vec, F32 w)
     mV[VW] = w;
 }
 
-inline void LLVector4::set(const F32 *vec)
+constexpr void LLVector4::set(const F32* vec) noexcept
 {
     mV[VX] = vec[VX];
     mV[VY] = vec[VY];
@@ -307,123 +261,111 @@ inline void LLVector4::set(const F32 *vec)
     mV[VW] = vec[VW];
 }
 
-
 // deprecated
-inline void LLVector4::setVec(F32 x, F32 y, F32 z)
+constexpr void LLVector4::setVec(F32 x, F32 y, F32 z) noexcept
 {
-    mV[VX] = x;
-    mV[VY] = y;
-    mV[VZ] = z;
-    mV[VW] = 1.f;
+    set(x, y, z);
 }
 
 // deprecated
-inline void LLVector4::setVec(F32 x, F32 y, F32 z, F32 w)
+constexpr void LLVector4::setVec(F32 x, F32 y, F32 z, F32 w) noexcept
 {
-    mV[VX] = x;
-    mV[VY] = y;
-    mV[VZ] = z;
-    mV[VW] = w;
+    set(x, y, z, w);
 }
 
 // deprecated
-inline void LLVector4::setVec(const LLVector4 &vec)
+constexpr void LLVector4::setVec(const LLVector4& vec) noexcept
 {
-    mV[VX] = vec.mV[VX];
-    mV[VY] = vec.mV[VY];
-    mV[VZ] = vec.mV[VZ];
-    mV[VW] = vec.mV[VW];
+    set(vec);
 }
 
 // deprecated
-inline void LLVector4::setVec(const LLVector3 &vec, F32 w)
+constexpr void LLVector4::setVec(const LLVector3& vec, F32 w) noexcept
 {
-    mV[VX] = vec.mV[VX];
-    mV[VY] = vec.mV[VY];
-    mV[VZ] = vec.mV[VZ];
-    mV[VW] = w;
+    set(vec, w);
 }
 
 // deprecated
-inline void LLVector4::setVec(const F32 *vec)
+constexpr void LLVector4::setVec(const F32* vec) noexcept
 {
-    mV[VX] = vec[VX];
-    mV[VY] = vec[VY];
-    mV[VZ] = vec[VZ];
-    mV[VW] = vec[VW];
+    set(vec);
 }
 
 // LLVector4 Magnitude and Normalization Functions
 
-inline F32      LLVector4::length(void) const
+inline F32 LLVector4::length() const
 {
-    return (F32) sqrt(mV[VX]*mV[VX] + mV[VY]*mV[VY] + mV[VZ]*mV[VZ]);
+    return sqrt(lengthSquared());
 }
 
-inline F32      LLVector4::lengthSquared(void) const
+constexpr F32 LLVector4::lengthSquared() const noexcept
 {
     return mV[VX]*mV[VX] + mV[VY]*mV[VY] + mV[VZ]*mV[VZ];
 }
 
-inline F32      LLVector4::magVec(void) const
+inline F32 LLVector4::magVec() const
 {
-    return (F32) sqrt(mV[VX]*mV[VX] + mV[VY]*mV[VY] + mV[VZ]*mV[VZ]);
+    return length();
 }
 
-inline F32      LLVector4::magVecSquared(void) const
+inline F32 LLVector4::magVecSquared() const
 {
-    return mV[VX]*mV[VX] + mV[VY]*mV[VY] + mV[VZ]*mV[VZ];
+    return lengthSquared();
 }
 
 // LLVector4 Operators
 
-inline LLVector4 operator+(const LLVector4 &a, const LLVector4 &b)
+inline constexpr LLVector4 operator+(const LLVector4& a, const LLVector4& b) noexcept
 {
     LLVector4 c(a);
     return c += b;
 }
 
-inline LLVector4 operator-(const LLVector4 &a, const LLVector4 &b)
+inline constexpr LLVector4 operator-(const LLVector4& a, const LLVector4& b) noexcept
 {
     LLVector4 c(a);
     return c -= b;
 }
 
-inline F32  operator*(const LLVector4 &a, const LLVector4 &b)
+inline constexpr F32 operator*(const LLVector4& a, const LLVector4& b) noexcept
 {
-    return (a.mV[VX]*b.mV[VX] + a.mV[VY]*b.mV[VY] + a.mV[VZ]*b.mV[VZ]);
+    return a.mV[VX]*b.mV[VX] + a.mV[VY]*b.mV[VY] + a.mV[VZ]*b.mV[VZ];
 }
 
-inline LLVector4 operator%(const LLVector4 &a, const LLVector4 &b)
+inline constexpr LLVector4 operator%(const LLVector4& a, const LLVector4& b) noexcept
 {
     return LLVector4(a.mV[VY]*b.mV[VZ] - b.mV[VY]*a.mV[VZ], a.mV[VZ]*b.mV[VX] - b.mV[VZ]*a.mV[VX], a.mV[VX]*b.mV[VY] - b.mV[VX]*a.mV[VY]);
 }
 
-inline LLVector4 operator/(const LLVector4 &a, F32 k)
+inline constexpr LLVector4 operator/(const LLVector4& a, F32 k) noexcept
 {
     F32 t = 1.f / k;
     return LLVector4( a.mV[VX] * t, a.mV[VY] * t, a.mV[VZ] * t );
 }
 
 
-inline LLVector4 operator*(const LLVector4 &a, F32 k)
+inline constexpr LLVector4 operator*(const LLVector4& a, F32 k) noexcept
 {
     return LLVector4( a.mV[VX] * k, a.mV[VY] * k, a.mV[VZ] * k );
 }
 
-inline LLVector4 operator*(F32 k, const LLVector4 &a)
+inline constexpr LLVector4 operator*(F32 k, const LLVector4& a) noexcept
 {
     return LLVector4( a.mV[VX] * k, a.mV[VY] * k, a.mV[VZ] * k );
 }
 
-inline bool operator==(const LLVector4 &a, const LLVector4 &b)
+inline constexpr bool operator==(const LLVector4& a, const LLVector4& b) noexcept
 {
+    // operator!= checks all four components; this used to check only xyz, so
+    // (a == b) and (a != b) could both be true when xyz matched but W
+    // differed. Match operator!= and check all four.
     return (  (a.mV[VX] == b.mV[VX])
             &&(a.mV[VY] == b.mV[VY])
-            &&(a.mV[VZ] == b.mV[VZ]));
+            &&(a.mV[VZ] == b.mV[VZ])
+            &&(a.mV[VW] == b.mV[VW]));
 }
 
-inline bool operator!=(const LLVector4 &a, const LLVector4 &b)
+inline constexpr bool operator!=(const LLVector4& a, const LLVector4& b) noexcept
 {
     return (  (a.mV[VX] != b.mV[VX])
             ||(a.mV[VY] != b.mV[VY])
@@ -431,7 +373,7 @@ inline bool operator!=(const LLVector4 &a, const LLVector4 &b)
             ||(a.mV[VW] != b.mV[VW]) );
 }
 
-inline const LLVector4& operator+=(LLVector4 &a, const LLVector4 &b)
+inline constexpr const LLVector4& operator+=(LLVector4& a, const LLVector4& b) noexcept
 {
     a.mV[VX] += b.mV[VX];
     a.mV[VY] += b.mV[VY];
@@ -439,7 +381,7 @@ inline const LLVector4& operator+=(LLVector4 &a, const LLVector4 &b)
     return a;
 }
 
-inline const LLVector4& operator-=(LLVector4 &a, const LLVector4 &b)
+inline constexpr const LLVector4& operator-=(LLVector4& a, const LLVector4& b) noexcept
 {
     a.mV[VX] -= b.mV[VX];
     a.mV[VY] -= b.mV[VY];
@@ -447,14 +389,14 @@ inline const LLVector4& operator-=(LLVector4 &a, const LLVector4 &b)
     return a;
 }
 
-inline const LLVector4& operator%=(LLVector4 &a, const LLVector4 &b)
+inline constexpr const LLVector4& operator%=(LLVector4& a, const LLVector4& b) noexcept
 {
     LLVector4 ret(a.mV[VY]*b.mV[VZ] - b.mV[VY]*a.mV[VZ], a.mV[VZ]*b.mV[VX] - b.mV[VZ]*a.mV[VX], a.mV[VX]*b.mV[VY] - b.mV[VX]*a.mV[VY]);
     a = ret;
     return a;
 }
 
-inline const LLVector4& operator*=(LLVector4 &a, F32 k)
+inline constexpr const LLVector4& operator*=(LLVector4& a, F32 k) noexcept
 {
     a.mV[VX] *= k;
     a.mV[VY] *= k;
@@ -462,40 +404,36 @@ inline const LLVector4& operator*=(LLVector4 &a, F32 k)
     return a;
 }
 
-inline const LLVector4& operator/=(LLVector4 &a, F32 k)
+inline constexpr const LLVector4& operator/=(LLVector4& a, F32 k) noexcept
 {
-    F32 t = 1.f / k;
-    a.mV[VX] *= t;
-    a.mV[VY] *= t;
-    a.mV[VZ] *= t;
-    return a;
+    return a *= 1.f / k;
 }
 
-inline LLVector4 operator-(const LLVector4 &a)
+inline constexpr LLVector4 operator-(const LLVector4& a) noexcept
 {
     return LLVector4( -a.mV[VX], -a.mV[VY], -a.mV[VZ] );
 }
 
 // [RLVa:KB] - RlvBehaviourModifierCompMin/Max
-inline bool operator<(const LLVector4& lhs, const LLVector4& rhs)
+inline constexpr bool operator<(const LLVector4& lhs, const LLVector4& rhs) noexcept
 {
-    return std::tie(lhs.mV[0], lhs.mV[1], lhs.mV[2], lhs.mV[3]) < std::tie(rhs.mV[0], rhs.mV[1], rhs.mV[2], rhs.mV[3]);
+    return std::tie(lhs.mV[0], lhs.mV[1], lhs.mV[2], rhs.mV[3]) < std::tie(rhs.mV[0], rhs.mV[1], rhs.mV[2], rhs.mV[3]);
 }
 // [/RLVa:KB]
 
-inline F32  dist_vec(const LLVector4 &a, const LLVector4 &b)
+inline F32 dist_vec(const LLVector4& a, const LLVector4& b)
 {
     LLVector4 vec = a - b;
-    return (vec.length());
+    return vec.length();
 }
 
-inline F32  dist_vec_squared(const LLVector4 &a, const LLVector4 &b)
+inline F32 dist_vec_squared(const LLVector4& a, const LLVector4& b)
 {
     LLVector4 vec = a - b;
-    return (vec.lengthSquared());
+    return vec.lengthSquared();
 }
 
-inline LLVector4 lerp(const LLVector4 &a, const LLVector4 &b, F32 u)
+inline LLVector4 lerp(const LLVector4& a, const LLVector4& b, F32 u)
 {
     return LLVector4(
         a.mV[VX] + (b.mV[VX] - a.mV[VX]) * u,
@@ -504,59 +442,39 @@ inline LLVector4 lerp(const LLVector4 &a, const LLVector4 &b, F32 u)
         a.mV[VW] + (b.mV[VW] - a.mV[VW]) * u);
 }
 
-inline F32      LLVector4::normalize(void)
+inline F32 LLVector4::normalize()
 {
-    F32 mag = (F32) sqrt(mV[VX]*mV[VX] + mV[VY]*mV[VY] + mV[VZ]*mV[VZ]);
-    F32 oomag;
+    F32 mag = sqrt(mV[VX]*mV[VX] + mV[VY]*mV[VY] + mV[VZ]*mV[VZ]);
 
     if (mag > FP_MAG_THRESHOLD)
     {
-        oomag = 1.f/mag;
-        mV[VX] *= oomag;
-        mV[VY] *= oomag;
-        mV[VZ] *= oomag;
+        *this /= mag;
     }
     else
     {
-        mV[0] = 0.f;
-        mV[1] = 0.f;
-        mV[2] = 0.f;
-        mag = 0;
+        mV[VX] = 0.f;
+        mV[VY] = 0.f;
+        mV[VZ] = 0.f;
+        mag = 0.f;
     }
-    return (mag);
+    return mag;
 }
 
 // deprecated
-inline F32      LLVector4::normVec(void)
+inline F32 LLVector4::normVec()
 {
-    F32 mag = (F32) sqrt(mV[VX]*mV[VX] + mV[VY]*mV[VY] + mV[VZ]*mV[VZ]);
-    F32 oomag;
-
-    if (mag > FP_MAG_THRESHOLD)
-    {
-        oomag = 1.f/mag;
-        mV[VX] *= oomag;
-        mV[VY] *= oomag;
-        mV[VZ] *= oomag;
-    }
-    else
-    {
-        mV[0] = 0.f;
-        mV[1] = 0.f;
-        mV[2] = 0.f;
-        mag = 0;
-    }
-    return (mag);
+    return normalize();
 }
 
 // Because apparently some parts of the viewer use this for color info.
-inline const LLVector4 srgbVector4(const LLVector4 &a) {
+inline const LLVector4 srgbVector4(const LLVector4& a)
+{
     LLVector4 srgbColor;
 
-    srgbColor.mV[0] = linearTosRGB(a.mV[0]);
-    srgbColor.mV[1] = linearTosRGB(a.mV[1]);
-    srgbColor.mV[2] = linearTosRGB(a.mV[2]);
-    srgbColor.mV[3] = a.mV[3];
+    srgbColor.mV[VX] = linearTosRGB(a.mV[VX]);
+    srgbColor.mV[VY] = linearTosRGB(a.mV[VY]);
+    srgbColor.mV[VZ] = linearTosRGB(a.mV[VZ]);
+    srgbColor.mV[VW] = a.mV[VW];
 
     return srgbColor;
 }

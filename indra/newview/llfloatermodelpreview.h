@@ -52,6 +52,7 @@ typedef std::map<std::string, LLJointOverrideData> joint_override_data_map_t;
 class LLFloaterModelPreview final : public LLFloaterModelUploadBase
 {
 public:
+    AL_VIEW_TYPE(LLFloaterModelPreview, LLFloaterModelUploadBase);
 
     class DecompRequest : public LLPhysicsDecomp::Request
     {
@@ -69,19 +70,20 @@ public:
     LLFloaterModelPreview(const LLSD& key);
     virtual ~LLFloaterModelPreview();
 
-    virtual BOOL postBuild();
-    /*virtual*/ void reshape(S32 width, S32 height, BOOL called_from_parent = TRUE);
+    virtual bool postBuild() override;
+    /*virtual*/ void reshape(S32 width, S32 height, bool called_from_parent = true) override;
 
     void initModelPreview();
-    static bool showModelPreview();
+    void setUploadDestination(const LLUUID& dest_folder) { mDestinationFolderId = dest_folder; }
+    static void showModelPreview(const LLUUID& dest_folder = LLUUID::null);
 
-    BOOL handleMouseDown(S32 x, S32 y, MASK mask);
-    BOOL handleMouseUp(S32 x, S32 y, MASK mask);
-    BOOL handleHover(S32 x, S32 y, MASK mask);
-    BOOL handleScrollWheel(S32 x, S32 y, S32 clicks);
+    bool handleMouseDown(S32 x, S32 y, MASK mask) override;
+    bool handleMouseUp(S32 x, S32 y, MASK mask) override;
+    bool handleHover(S32 x, S32 y, MASK mask) override;
+    bool handleScrollWheel(S32 x, S32 y, LLScrollDelta delta) override;
 
-    /*virtual*/ void onOpen(const LLSD& key);
-    /*virtual*/ void onClose(bool app_quitting);
+    /*virtual*/ void onOpen(const LLSD& key) override;
+    /*virtual*/ void onClose(bool app_quitting) override;
 
     static void onMouseCaptureLostModelPreview(LLMouseHandler*);
     static void setUploadAmount(S32 amount) { sUploadAmount = amount; }
@@ -100,7 +102,7 @@ public:
 
     static void onUpload(void* data);
 
-    void refresh();
+    void refresh() override;
 
     void            loadModel(S32 lod);
     void            loadModel(S32 lod, const std::string& file_name, bool force_disable_slm = false);
@@ -119,18 +121,19 @@ public:
     bool isModelLoading();
 
     // shows warning message if agent has no permissions to upload model
-    /*virtual*/ void onPermissionsReceived(const LLSD& result);
+    /*virtual*/ void onPermissionsReceived(const LLSD& result) override;
 
     // called when error occurs during permissions request
-    /*virtual*/ void setPermissonsErrorStatus(S32 status, const std::string& reason);
+    /*virtual*/ void setPermissonsErrorStatus(S32 status, const std::string& reason) override;
 
-    /*virtual*/ void onModelPhysicsFeeReceived(const LLSD& result, std::string upload_url);
+    void onModelAssetsWritten(const std::shared_ptr<const ALMeshUploadAssets>& assets) override;
+    /*virtual*/ void onModelPhysicsFeeReceived(const LLSD& result, std::string upload_url) override;
                 void handleModelPhysicsFeeReceived();
-    /*virtual*/ void setModelPhysicsFeeErrorStatus(S32 status, const std::string& reason, const LLSD& result);
+    /*virtual*/ void setModelPhysicsFeeErrorStatus(S32 status, const std::string& reason, const LLSD& result) override;
 
-    /*virtual*/ void onModelUploadSuccess();
+    /*virtual*/ void onModelUploadSuccess() override;
 
-    /*virtual*/ void onModelUploadFailure();
+    /*virtual*/ void onModelUploadFailure() override;
 
     bool isModelUploadAllowed();
 
@@ -142,6 +145,13 @@ protected:
     void        onDescriptionKeystroke(LLUICtrl*);
 
     static void     onImportScaleCommit(LLUICtrl*, void*);
+    // <SK:Nexii> Mesh uploader pivot: shown in percent of the half-extent or in metres from the centre
+    void            onPivotCommit();
+    void            onPivotUnitsCommit();
+    void            onPivotModeCommit();
+    void            updatePivotControls();
+    LLVector3       getPivotHalfExtents() const;
+    // </SK:Nexii>
     static void     onPelvisOffsetCommit(LLUICtrl*, void*);
 
     static void     onPreviewLODCommit(LLUICtrl*,void*);
@@ -164,11 +174,8 @@ protected:
 
     static void onPhysicsBrowse(LLUICtrl* ctrl, void* userdata);
     static void onPhysicsUseLOD(LLUICtrl* ctrl, void* userdata);
-    static void onPhysicsOptimize(LLUICtrl* ctrl, void* userdata);
-    static void onPhysicsDecomposeBack(LLUICtrl* ctrl, void* userdata);
-    static void onPhysicsSimplifyBack(LLUICtrl* ctrl, void* userdata);
 
-    void            draw();
+    void            draw() override;
 
     void initDecompControls();
 
@@ -200,9 +207,15 @@ protected:
     // See eLoDMode
     S32 mLODMode[4];
 
-    std::unique_ptr<LLMutex> mStatusLock;
+    LLMutex* mStatusLock;
 
     LLSD mModelPhysicsFee;
+
+    // The assets the fee shown was quoted for, while it stands.
+    std::shared_ptr<const ALMeshUploadAssets> mFeeAssets;
+
+    boost::signals2::scoped_connection mPackingConnection;
+    boost::signals2::scoped_connection mRoundWeightsConnection;
 
 private:
     void onClickCalculateBtn();
@@ -225,6 +238,11 @@ private:
 
     void createSmoothComboBox(LLComboBox* combo_box, float min, float max);
 
+    static std::string getBoundingBoxCubePath();
+    typedef std::map<std::string, std::string> lod_sources_map_t;
+    void fillLODSourceStatistics(lod_sources_map_t& lod_sources) const;
+
+    LLUUID mDestinationFolderId;
     LLButton* mUploadBtn;
     LLButton* mCalculateBtn;
     LLViewerTextEditor* mUploadLogText;

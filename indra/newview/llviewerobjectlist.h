@@ -30,18 +30,19 @@
 #include <map>
 #include <set>
 
+#include <boost/signals2/signal.hpp>
+#include <boost/unordered_map.hpp>
+
 // common includes
 #include "llstring.h"
 #include "lltrace.h"
 
 // project includes
 #include "llviewerobject.h"
+#include "alobjectorphans.h"
+#include "alobjectroster.h"
 #include "lleventcoro.h"
 #include "llcoros.h"
-
-// system includes
-#include <boost/unordered/unordered_flat_map.hpp>
-#include <boost/unordered/unordered_map.hpp>
 
 class LLCamera;
 class LLNetMap;
@@ -78,11 +79,25 @@ public:
 
     LLViewerObject *replaceObject(const LLUUID &id, const LLPCode pcode, LLViewerRegion *regionp); // TomY: hack to switch VO instances on the fly
 
-    BOOL killObject(LLViewerObject *objectp);
+    bool killObject(LLViewerObject *objectp);
     void killObjects(LLViewerRegion *regionp); // Kill all objects owned by a particular region.
+    // Marks the textures objectp shows, and with_children its children's, as let go with a region (the lazy flush
+    // takes them at once).
+    void noteReleasedTextures(LLViewerObject* objectp, bool with_children);
+    // The live objects of regionp, for a caller that kills them a few at a time.
+    void getRegionObjects(const LLViewerRegion* regionp, std::vector<LLPointer<LLViewerObject>>& objects) const;
+
+    // An object into the list or out of it, by its id, as it happens, for
+    // whoever follows objects by id to hear of it rather than poll. One
+    // heard arriving is not whole yet -- its parent, its name and the rest
+    // of its update come after -- so a listener reads it a moment later.
+    typedef boost::signals2::signal<void(const LLUUID& id, bool arrived)> presence_signal_t;
+    boost::signals2::connection onPresence(const presence_signal_t::slot_type& slot) { return mPresenceSignal.connect(slot); }
     void killAllObjects();
 
-    void cleanDeadObjects(const BOOL use_timer = TRUE); // Clean up the dead object list.
+    // Destroys dead objects, oldest first, as many as a frame's budget allows, and at least a share of the queue
+    // that grows with it.
+    void cleanDeadObjects();
 
     // Simulator and viewer side object updates...
     void processUpdateCore(LLViewerObject* objectp, void** data, U32 block, const EObjectUpdateType update_type,
@@ -91,6 +106,13 @@ public:
     void processObjectUpdate(LLMessageSystem *mesgsys, void **user_data, EObjectUpdateType update_type, bool compressed=false);
     void processCompressedObjectUpdate(LLMessageSystem *mesgsys, void **user_data, EObjectUpdateType update_type);
     void processCachedObjectUpdate(LLMessageSystem *mesgsys, void **user_data, EObjectUpdateType update_type);
+    // Whether an update of this type names the object it carries by UUID, and so says whose its local ID is now: a
+    // full update, compressed or not. A terse update, and the region's word that it holds an object cached, name only
+    // the local ID and find the object from it.
+    static constexpr bool updateNamesObject(EObjectUpdateType update_type)
+    {
+        return update_type == OUT_FULL || update_type == OUT_FULL_COMPRESSED;
+    }
     void updateApparentAngles(LLAgent &agent);
     void update(LLAgent &agent);
 
@@ -136,6 +158,8 @@ public:
     void updateAvatarVisibility();
 
     inline S32 getNumObjects() { return (S32) mObjects.size(); }
+    // Dead objects still in the list, waiting for cleanDeadObjects.
+    inline S32 getNumDeadObjects() const { return (S32) mObjects.queued(); }
     inline S32 getNumActiveObjects() { return (S32) mActiveObjects.size(); }
 
     void addToMap(LLViewerObject *objectp);
@@ -150,26 +174,15 @@ public:
 
     S32 findReferences(LLDrawable *drawablep) const; // Find references to drawable in all objects, and return value.
 
-    S32 getOrphanParentCount() const { return (S32) mOrphanParents.size(); }
-    S32 getOrphanCount() const { return mNumOrphans; }
+    S32 getOrphanParentCount() const { return mOrphans.parentCount(); }
+    S32 getOrphanCount() const { return mOrphans.childCount(); }
     S32 getAvatarCount() const { return mNumAvatars; }
     void orphanize(LLViewerObject *childp, U32 parent_id, U32 ip, U32 port);
+    // childp waits for no parent any more, an update having named none or one the viewer has.
+    void unorphanize(LLViewerObject* childp);
     void findOrphans(LLViewerObject* objectp, U32 ip, U32 port);
 
 public:
-    // Class for keeping track of orphaned objects
-    class OrphanInfo
-    {
-    public:
-        OrphanInfo();
-        OrphanInfo(const U64 parent_info, const LLUUID child_info);
-        bool operator==(const OrphanInfo &rhs) const;
-        bool operator!=(const OrphanInfo &rhs) const;
-        U64 mParentInfo;
-        LLUUID mChildInfo;
-    };
-
-
     U32 mCurBin; // Current bin we're working on...
 
     // Statistics data (see also LLViewerStats)
@@ -177,7 +190,11 @@ public:
 
     // if we paused in the last frame
     // used to discount stats from this frame
-    BOOL mWasPaused;
+    bool mWasPaused;
+
+    // between send_agent_pause() and send_agent_resume(): every frame is discounted, and so is the
+    // frame after the resume, which the pause stalled
+    bool mAgentPaused;
 
     void getUUIDFromLocal(LLUUID &id,
                                 const U32 local_id,
@@ -186,56 +203,59 @@ public:
     void setUUIDAndLocal(const LLUUID &id,
                                 const U32 local_id,
                                 const U32 ip,
-                                const U32 port); // Requires knowledge of message system info!
+                                const U32 port,
+                                LLViewerObject* objectp); // Requires knowledge of message system info!
 
-    BOOL removeFromLocalIDTable(const LLViewerObject* objectp);
+    bool removeFromLocalIDTable(LLViewerObject* objectp);
+    // Makes way for id to take a local ID of the region at ip and port. An object of another UUID under it goes, as a
+    // kill would take it, since no kill by local ID can reach it once the table has moved on. False where the agent's
+    // avatar has it: the avatar keeps it, and id's update is to be dropped.
+    bool claimLocalID(const LLUUID& id, const U32 local_id, const U32 ip, const U32 port);
+    // Whether a kill leaves objectp alone for the teleport under way: it is one of the agent's own attachments, which
+    // the region left behind kills as the agent goes.
+    static bool killHeldForTeleport(const LLViewerObject* objectp);
     // Used ONLY by the orphaned object code.
     U64 getIndex(const U32 local_id, const U32 ip, const U32 port);
 
     S32 mNumUnknownUpdates;
     S32 mNumDeadObjectUpdates;
-    S32 mNumDeadObjects;
 protected:
-    std::vector<U64>    mOrphanParents; // LocalID/ip,port of orphaned objects
-    std::vector<OrphanInfo> mOrphanChildren;    // UUID's of orphaned objects
-    S32 mNumOrphans;
+    ALObjectOrphans mOrphans;   // Each by the parent's LocalID/ip,port
     S32 mNumAvatars;
 
     typedef std::vector<LLPointer<LLViewerObject> > vobj_list_t;
 
-    vobj_list_t mObjects;
+    // Every object, the dead among them until cleanDeadObjects destroys them.
+    ALObjectRoster<LLViewerObject> mObjects;
     std::vector<LLPointer<LLViewerObject> > mActiveObjects;
 
     vobj_list_t mMapObjects;
 
-
-    using uuid_hash_set_t = boost::unordered_multiset<LLUUID>;
-    uuid_hash_set_t   mDeadObjects;
-
-    boost::unordered_flat_map<LLUUID, LLPointer<LLViewerObject> > mUUIDObjectMap;
+    boost::unordered_map<LLUUID, LLPointer<LLViewerObject>> mUUIDObjectMap;
+    presence_signal_t mPresenceSignal;
 
     //set of objects that need to update their cost
-    uuid_hash_set_t   mStaleObjectCost;
-    uuid_hash_set_t   mPendingObjectCost;
+    uuid_set_t   mStaleObjectCost;
+    uuid_set_t   mPendingObjectCost;
 
     //set of objects that need to update their physics flags
-    uuid_hash_set_t   mStalePhysicsFlags;
-    uuid_hash_set_t   mPendingPhysicsFlags;
+    uuid_set_t   mStalePhysicsFlags;
+    uuid_set_t   mPendingPhysicsFlags;
 
     std::vector<LLDebugBeacon> mDebugBeacons;
 
     S32 mCurLazyUpdateIndex;
 
     static U32 sSimulatorMachineIndex;
-    boost::unordered_flat_map<U64, U32> mIPAndPortToIndex;
+    std::map<U64, U32> mIPAndPortToIndex;
 
-    boost::unordered_flat_map<U64, LLUUID> mIndexAndLocalIDToUUID;
+    boost::unordered_map<U64, LLUUID> mIndexAndLocalIDToUUID;
 
     friend class LLViewerObject;
 
 private:
     static void reportObjectCostFailure(LLSD &objectList);
-    void fetchObjectCostsCoro(std::string url, uuid_hash_set_t staleObjects);
+    void fetchObjectCostsCoro(std::string url);
 
     static void reportPhysicsFlagFailure(LLSD &obejectList);
     void fetchPhisicsFlagsCoro(std::string url);
@@ -268,15 +288,16 @@ extern LLViewerObjectList gObjectList;
  */
 inline LLViewerObject *LLViewerObjectList::findObject(const LLUUID &id)
 {
+    if (id.isNull())
+        return NULL;
+
     auto iter = mUUIDObjectMap.find(id);
-    if(iter != mUUIDObjectMap.end())
+    if (iter != mUUIDObjectMap.end())
     {
         return iter->second;
     }
-    else
-    {
-        return NULL;
-    }
+
+    return NULL;
 }
 
 inline LLViewerObject *LLViewerObjectList::getObject(const S32 index)

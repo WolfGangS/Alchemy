@@ -5,6 +5,9 @@
  * Second Life Viewer Source Code
  * Copyright (C) 2023, Linden Research, Inc.
  *
+ * Alchemy Viewer Source Code
+ * Copyright © 2026, Rye <rye@alchemyviewer.org>
+ *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation;
@@ -31,6 +34,7 @@
 #include <vector>
 
 #include "llavatarappearancedefines.h"
+#include "lldrawpoolalpha.h"
 #include "llenvironment.h"
 #include "llselectmgr.h"
 #include "llviewercamera.h"
@@ -118,12 +122,12 @@ namespace
             }
             else
             {
-                img = LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, TRUE, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
+                img = LLViewerTextureManager::getFetchedTexture(id, FTT_DEFAULT, true, LLGLTexture::BOOST_NONE, LLViewerTexture::LOD_TEXTURE);
             }
         }
         if (img)
         {
-            img->setBoostLevel(LLGLTexture::BOOST_PREVIEW);
+            img->boostThisFrame(LLGLTexture::BOOST_PREVIEW);
             img->forceToSaveRawImage(0);
         }
     };
@@ -184,34 +188,70 @@ namespace
 
 };  // namespace
 
+U32 LLGLTFPreviewTexture::sLiveCount = 0;
+
 LLGLTFPreviewTexture::LLGLTFPreviewTexture(LLPointer<LLFetchedGLTFMaterial> material, S32 width)
-    : LLViewerDynamicTexture(width, width, 4, EOrder::ORDER_MIDDLE, FALSE)
+    : LLViewerDynamicTexture(width, width, 4, EOrder::ORDER_MIDDLE)
     , mGLTFMaterial(material)
 {
+    ++sLiveCount;
+}
+
+LLGLTFPreviewTexture::~LLGLTFPreviewTexture()
+{
+    // The last preview gone, the probe pack's post targets and bloom, there for previews alone, are freed with the next
+    // frame's resources, and with them the pack where reflection probes are off.
+    if (--sLiveCount == 0)
+    {
+        gPipeline.markRenderInputsDirty();
+    }
 }
 
 // static
 LLPointer<LLGLTFPreviewTexture> LLGLTFPreviewTexture::create(LLPointer<LLFetchedGLTFMaterial> material)
 {
-    return new LLGLTFPreviewTexture(material, LLPipeline::MAX_BAKE_WIDTH);
+    // No larger than the probe pack the preview renders through (render()): the probe resolution
+    // times ALProbeSuperSample, which is below MAX_PREVIEW_WIDTH at a supersample under 4, and a
+    // larger viewport would render only the corner of the sphere that fits. That is the size the
+    // pack is planned at whether or not it is built. Its post targets and bloom are planned only
+    // while a preview is alive, and with reflection probes off the rest of it too: they are built
+    // for the previews with the next frame's resources, and needsRender waits for them.
+    const ALRenderResourceInputs& inputs = gPipeline.resourceInputs();
+    const U32 pack_width = inputs.mProbeResolution * inputs.mProbeSuperSample;
+    if (!gPipeline.resourcePlan().wants(ALRenderResourcePlan::Id::ProbePostPing))
+    {
+        gPipeline.markRenderInputsDirty();
+    }
+    const U32 width = llmin(LLPipeline::MAX_PREVIEW_WIDTH, pack_width);
+    return new LLGLTFPreviewTexture(material, (S32)width);
 }
 
-BOOL LLGLTFPreviewTexture::needsRender()
+bool LLGLTFPreviewTexture::needsRender()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
+    // Not before the probe pack it renders through is there, and planned with the post target the
+    // preview takes from the pool; asked again each frame until it is.
+    if (!gPipeline.mAuxillaryRT.screen.isComplete() ||
+        !gPipeline.resourcePlan().wants(ALRenderResourcePlan::Id::ProbePostPing))
+    {
+        return false;
+    }
+
     if (!mShouldRender && mBestLoad.isFullyLoaded()) { return false; }
+    // A material fetched again after a failure (LLGLTFMaterialList::retryFailedMaterials) waits for its asset
+    if (mGLTFMaterial->isFetching()) { return false; }
     MaterialLoadLevels current_load = get_material_load_levels(*mGLTFMaterial.get());
     if (current_load < mBestLoad)
     {
         mShouldRender = true;
-        mBestLoad = current_load;
+        mPendingLoad = current_load;
         return true;
     }
     return false;
 }
 
-void LLGLTFPreviewTexture::preRender(BOOL clear_depth)
+void LLGLTFPreviewTexture::preRender(bool clear_depth)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
@@ -226,7 +266,7 @@ namespace {
 
 struct GLTFPreviewModel
 {
-    GLTFPreviewModel(LLPointer<LLDrawInfo>& info, const LLMatrix4& mat)
+    GLTFPreviewModel(LLPointer<LLDrawInfo>& info, const LLMatrix4a& mat)
     : mDrawInfo(info)
     , mModelMatrix(mat)
     {
@@ -247,11 +287,12 @@ using PreviewSpherePart = std::unique_ptr<GLTFPreviewModel>;
 using PreviewSphere = std::vector<PreviewSpherePart>;
 
 // Like LLVolumeGeometryManager::registerFace but without batching or too-many-indices/vertices checking.
-PreviewSphere create_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, const LLMatrix4& model_matrix)
+PreviewSphere create_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, const LLMatrix4a& model_matrix)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
-    const LLColor4U vertex_color(material->mBaseColor);
+    // sRGB in the attribute, as LLFace stores it; pbralphaV linearises it
+    const LLColor4U vertex_color(srgbColor4(material->mBaseColor));
 
     LLPrimitive prim;
     prim.init_primitive(LL_PCODE_VOLUME);
@@ -346,7 +387,7 @@ void set_preview_sphere_material(PreviewSphere& preview_sphere, LLPointer<LLFetc
     llassert(!preview_sphere.empty());
     if (preview_sphere.empty()) { return; }
 
-    const LLColor4U vertex_color(material->mBaseColor);
+    const LLColor4U vertex_color(srgbColor4(material->mBaseColor));
 
     // See comments about unmapBuffer in llvertexbuffer.h
     for (PreviewSpherePart& part : preview_sphere)
@@ -365,7 +406,7 @@ void set_preview_sphere_material(PreviewSphere& preview_sphere, LLPointer<LLFetc
     }
 }
 
-PreviewSphere& get_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, const LLMatrix4& model_matrix)
+PreviewSphere& get_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, const LLMatrix4a& model_matrix)
 {
     static PreviewSphere preview_sphere;
     if (preview_sphere.empty())
@@ -382,20 +423,21 @@ PreviewSphere& get_preview_sphere(LLPointer<LLFetchedGLTFMaterial>& material, co
 // Final, direct modifications to shader constants, just before render
 void fixup_shader_constants(LLGLSLShader& shader)
 {
-    // Sunlight intensity of 0 no matter what
+    // Lit by the sun, with no haze. Its white light is the Environment block's
+    // (bindEnvironmentUBOLitBy, around the draw).
     shader.uniform1i(LLShaderMgr::SUN_UP_FACTOR, 1);
-    shader.uniform3fv(LLShaderMgr::SUNLIGHT_COLOR, 1, LLColor3::white.mV);
     shader.uniform1f(LLShaderMgr::DENSITY_MULTIPLIER, 0.0f);
 
-    // Ignore sun shadow (if enabled)
-    for (U32 i = 0; i < 6; i++)
-    {
-        const S32 channel = shader.getTextureChannel(LLShaderMgr::DEFERRED_SHADOW0+i);
-        if (channel != -1)
-        {
-            gGL.getTexUnit(channel)->bind(LLViewerFetchedTexture::sWhiteImagep, TRUE);
-        }
-    }
+    // Ignore shadows (if enabled): the preview has none of the maps, the sun's four cascades and the spot pair, so each
+    // reads lit without a sample. Their units keep the depth maps bindShadowMaps put there, under the sampler the
+    // program declares them for, and the next bind through bindShadowMaps hands the program its real set again.
+    constexpr S32 every_shadow_map = (1 << 6) - 1;
+    shader.uniform1i(LLShaderMgr::UNBUILT_SHADOW_MAPS, every_shadow_map);
+
+    // Every alpha mode draws through the alpha pool's program here, and the material's bind sets a
+    // mask or opaque cutoff but leaves a blended one to the pass: without this a blended sphere
+    // would keep the cutoff of whichever preview drew before it.
+    LLDrawPoolAlpha::setCoverageCutoff(&shader);
 }
 
 // Set a variable to a value temporarily, and restor the variable's old value
@@ -419,30 +461,47 @@ struct SetTemporarily
 
 }; // namespace
 
-BOOL LLGLTFPreviewTexture::render()
+bool LLGLTFPreviewTexture::render()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
-    if (!mShouldRender) { return FALSE; }
+    if (!mShouldRender) { return false; }
 
-    glClearColor(0, 0, 0, 0);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    // The probe pack's post target the colour correction writes, from the pool with the bloom
+    // until the preview is drawn; acquired ahead of every bind below.
+    ALTransientTargets    post(gPipeline.mTransientTargets);
+    LLRenderTarget* const post_ping = gPipeline.acquireResource(post, ALRenderResourcePlan::Id::ProbePostPing);
+    if (!post_ping)
+    {
+        return false;
+    }
 
-    LLGLDepthTest(GL_FALSE);
+    // The swatch's alpha is its coverage, drawn over a checkerboard. Without this the
+    // preview takes whatever mask the last frame ended on, and after a HUD pass that leaves
+    // alpha unwritten from the clears through the final blit.
+    LLGLSColorMask color_mask(true, true);
+
+    gGL.setClearColor(LLColor4::transparent);
+    gGL.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    LLGLDepthTest depth(GL_FALSE);
     LLGLDisable stencil(GL_STENCIL_TEST);
     LLGLDisable scissor(GL_SCISSOR_TEST);
     SetTemporarily<bool> no_dof(&LLPipeline::RenderDepthOfField, false);
     SetTemporarily<bool> no_glow(&LLPipeline::sRenderGlow, false);
-    SetTemporarily<bool> no_ssr(&LLPipeline::RenderScreenSpaceReflections, false);
-    SetTemporarily<U32> no_fxaa(&LLPipeline::RenderFSAASamples, U32(0));
     SetTemporarily<LLPipeline::RenderTargetPack*> use_auxiliary_render_target(&gPipeline.mRT, &gPipeline.mAuxillaryRT);
 
-    const LLVector4a light_dir(1.0f, 1.0f, 1.0f, 0.f);
+    LLVector3 light_dir3(1.0f, 1.0f, 1.0f);
+    light_dir3.normalize();
+    const LLVector4 light_dir = LLVector4(light_dir3, 0);
     const S32 old_local_light_count = gSavedSettings.get<S32>("RenderLocalLightCount");
     gSavedSettings.set<S32>("RenderLocalLightCount", 0);
 
     gPipeline.mReflectionMapManager.forceDefaultProbeAndUpdateUniforms();
 
+    // setPerspective makes the preview camera current; the UI draw this
+    // returns into wants the one it was using
+    const LLCamera saved_camera = LLViewerCamera::getCurrent();
     LLViewerCamera camera;
 
     // Calculate the object distance at which the object of a given radius will
@@ -454,30 +513,31 @@ BOOL LLGLTFPreviewTexture::render()
     // Negative coordinate shows the textures on the sphere right-side up, when
     // combined with the UV hacks in create_preview_sphere
     const LLVector3 object_position(0.0, -object_distance, 0.0);
-    LLMatrix4 object_transform;
-    object_transform.translate(object_position);
+    LLMatrix4a object_transform;
+    object_transform.setIdentity();
+    object_transform.setTranslation(object_position);
 
     // Set up camera and viewport
     const LLVector3 origin(0.0, 0.0, 0.0);
     camera.lookAt(origin, object_position);
-    camera.setAspect(mFullHeight / mFullWidth);
+    camera.setAspect((F32)(mFullWidth / mFullHeight));
     const LLRect texture_rect(0, mFullHeight, mFullWidth, 0);
-    camera.setPerspective(NOT_FOR_SELECTION, texture_rect.mLeft, texture_rect.mBottom, texture_rect.getWidth(), texture_rect.getHeight(), FALSE, camera.getNear(), MAX_FAR_CLIP*2.f);
+    camera.setPerspective(NOT_FOR_SELECTION, texture_rect.mLeft, texture_rect.mBottom, texture_rect.getWidth(), texture_rect.getHeight(), false, camera.getNear(), FINITE_PROJECTION_FAR);
 
     // Generate sphere object on-the-fly. Discard afterwards. (Vertex buffer is
     // discarded, but the sphere should be cached in LLVolumeMgr.)
     PreviewSphere& preview_sphere = get_preview_sphere(mGLTFMaterial, object_transform);
 
     gPipeline.setupHWLights();
-    const LLMatrix4a& mat = gGLModelView;
-    LLVector4a transformed_light_dir;
-    mat.rotate4(light_dir, transformed_light_dir);
-    SetTemporarily<LLVector4a> force_sun_direction_high_graphics(&gPipeline.mTransformedSunDir, transformed_light_dir);
+    LLVector4a light_dir_in, transformed_light_dir;
+    light_dir_in.loadua(light_dir.mV);
+    LLViewerCamera::getCurrent().getModelview().transform4(light_dir_in, transformed_light_dir);
+    SetTemporarily<LLVector4> force_sun_direction_high_graphics(&gPipeline.mTransformedSunDir, LLVector4(transformed_light_dir.getF32ptr()));
     // Override lights to ensure the sun is always shining from a certain direction (low graphics)
     // See also force_sun_direction_high_graphics and fixup_shader_constants
     {
         LLLightState* light = gGL.getLight(0);
-        light->setPosition(LLVector4(light_dir.getF32ptr()));
+        light->setPosition(light_dir);
         constexpr bool sun_up = true;
         light->setSunPrimary(sun_up);
     }
@@ -498,17 +558,26 @@ BOOL LLGLTFPreviewTexture::render()
         // Alpha blend rendering
 
         screen.bindTarget();
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        // Colour only: the sphere draws with the depth test off, and depth writes are off
+        // with it, so a depth clear here would do nothing.
+        gGL.clear(GL_COLOR_BUFFER_BIT);
 
-        LLGLSLShader& shader = gDeferredPBRAlphaProgram;
+        LLGLSLShader& shader = *gDeferredPBRAlphaProgram.selectVariant();
 
         gPipeline.bindDeferredShader(shader);
         fixup_shader_constants(shader);
 
+        // A white sun through no atmosphere, whatever the sky's light is.
+        LLEnvironment::instance().bindEnvironmentUBOLitBy(LLColor3::white);
+
+        LLFetchedGLTFMaterial* lastMat = nullptr;
+        LLViewerTexture* lastTex = nullptr;
         for (PreviewSpherePart& part : preview_sphere)
         {
-            LLRenderPass::pushGLTFBatch(*part->mDrawInfo);
+            LLRenderPass::pushGLTFBatch(*part->mDrawInfo, lastMat, lastTex);
         }
+
+        LLEnvironment::instance().bindEnvironmentUBO();
 
         gPipeline.unbindDeferredShader(shader);
 
@@ -518,26 +587,43 @@ BOOL LLGLTFPreviewTexture::render()
     // *HACK: Hide mExposureMap from generateExposure
     gPipeline.mExposureMap.swapFBORefs(gPipeline.mLastExposure);
 
-    gPipeline.copyScreenSpaceReflections(&screen, &gPipeline.mSceneMap);
-    gPipeline.generateLuminance(&screen, &gPipeline.mLuminanceMap);
-    gPipeline.generateExposure(&gPipeline.mLuminanceMap, &gPipeline.mExposureMap, /*use_history = */ false);
-    gPipeline.gammaCorrect(&screen, &gPipeline.mPostMap);
+    const bool hdr = LLPipeline::hdrEnabled();
+    LLPipeline::Bloom bloom;
+    if (hdr)
+    {
+        gPipeline.generateLuminance(&screen, &gPipeline.mLuminanceMap);
+        gPipeline.generateExposure(&gPipeline.mLuminanceMap, &gPipeline.mExposureMap, /*use_history = */ false);
+
+        // Bloom composite is folded into colorCorrect's tonemap variants, so we
+        // only generate the pyramid here.
+        bloom = gPipeline.generateBloomHDR(&screen, post);
+    }
+
+    gPipeline.colorCorrect(&screen, post_ping, true, false, &bloom);
     LLVertexBuffer::unbind();
-    gPipeline.generateGlow(&gPipeline.mPostMap);
-    gPipeline.combineGlow(&gPipeline.mPostMap, &screen);
-    gPipeline.renderDoF(&screen, &gPipeline.mPostMap);
-    gPipeline.applyFXAA(&gPipeline.mPostMap, &screen);
+
+    if (!hdr)
+    {
+        if (LLRenderTarget* glow = gPipeline.generateGlow(post_ping, post))
+        {
+            gPipeline.combineGlow(post_ping, &screen, glow);
+        }
+    }
 
     // *HACK: Restore mExposureMap (it will be consumed by generateExposure next frame)
     gPipeline.mExposureMap.swapFBORefs(gPipeline.mLastExposure);
 
     // Final render
-
+    // Nested post-processing targets restore the full preview target's viewport.
+    gGL.setViewport(mOrigin.mX, mOrigin.mY, mFullWidth, mFullHeight);
     gDeferredPostNoDoFProgram.bind();
 
     // From LLPipeline::renderFinalize: "Whatever is last in the above post processing chain should _always_ be rendered directly here.  If not, expect problems."
-    gDeferredPostNoDoFProgram.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, &screen);
-    gDeferredPostNoDoFProgram.bindTexture(LLShaderMgr::DEFERRED_DEPTH, mBoundTarget, true);
+    // Under HDR that is colorCorrect's output in post_ping; otherwise the glow combine has
+    // written the result back to the screen.
+    LLRenderTarget* last_in_chain = hdr ? post_ping : &screen;
+    gDeferredPostNoDoFProgram.bindTexture(LLShaderMgr::DEFERRED_DIFFUSE, last_in_chain);
+    gDeferredPostNoDoFProgram.bindDepthTexture(LLShaderMgr::DEFERRED_DEPTH, &gPipeline.mAuxillaryRT.deferredScreen);
 
     {
         LLGLDepthTest depth_test(GL_TRUE, GL_TRUE, GL_ALWAYS);
@@ -551,16 +637,21 @@ BOOL LLGLTFPreviewTexture::render()
     gPipeline.setupHWLights();
     gPipeline.mReflectionMapManager.forceDefaultProbeAndUpdateUniforms(false);
     gSavedSettings.set<S32>("RenderLocalLightCount", old_local_light_count);
+    LLViewerCamera::setCurrent(saved_camera);
 
-    return TRUE;
+    return true;
 }
 
-void LLGLTFPreviewTexture::postRender(BOOL success)
+void LLGLTFPreviewTexture::postRender(bool success)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_UI;
 
     if (!mShouldRender) { return; }
     mShouldRender = false;
+    if (success)
+    {
+        mBestLoad = mPendingLoad;
+    }
 
     LLViewerDynamicTexture::postRender(success);
 }
@@ -570,13 +661,6 @@ LLPointer<LLViewerTexture> LLGLTFMaterialPreviewMgr::getPreview(LLPointer<LLFetc
     if (!material)
     {
         return nullptr;
-    }
-
-    static LLCachedControl<bool> sUIPreviewMaterial(gSavedSettings, "UIPreviewMaterial", false);
-    if (!sUIPreviewMaterial)
-    {
-        fetch_texture_for_ui(material->mBaseColorTexture, material->mTextureId[LLGLTFMaterial::GLTF_TEXTURE_INFO_BASE_COLOR]);
-        return material->mBaseColorTexture;
     }
 
     if (!is_material_loaded_enough_for_ui(*material))

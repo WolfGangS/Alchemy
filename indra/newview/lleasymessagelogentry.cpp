@@ -24,12 +24,8 @@
 #include "llviewerregion.h"
 #include "message.h"
 
-#undef XMLCALL //HACK: need to find the expat.h include
-#include <libxml/parser.h>
-#include <libxml/tree.h>
-#include <libxml/HTMLparser.h>
-#include <libxml/HTMLtree.h>
 #include <boost/algorithm/string.hpp>
+#include <pugixml.hpp>
 #include <utility>
 
 LLEasyMessageLogEntry::LLEasyMessageLogEntry(LogPayload entry, LLEasyMessageReader* message_reader)
@@ -75,7 +71,7 @@ LLEasyMessageLogEntry::LLEasyMessageLogEntry(LogPayload entry, LLEasyMessageRead
     }
 }
 
-BOOL LLEasyMessageLogEntry::isOutgoing() const
+bool LLEasyMessageLogEntry::isOutgoing() const
 {
     static const U32 LOCALHOST_ADDR = 16777343;
     return mEntry->mFromHost == LLHost(LOCALHOST_ADDR, gMessageSystem->getListenPort());
@@ -105,7 +101,7 @@ void LLEasyMessageLogEntry::setResponseMessage(const LogPayload& entry)
     mResponseMsg.reset(new LLEasyMessageLogEntry(entry));
 }
 
-std::string LLEasyMessageLogEntry::getFull(BOOL beautify, BOOL show_header) const
+std::string LLEasyMessageLogEntry::getFull(bool beautify, bool show_header) const
 {
     std::ostringstream full;
     switch (mEntry->mType)
@@ -140,7 +136,7 @@ std::string LLEasyMessageLogEntry::getFull(BOOL beautify, BOOL show_header) cons
                     for (auto *variable : block->mMemberVariables)
                     {
                         const char* var_name = variable->getName();
-                        BOOL returned_hex;
+                        bool returned_hex;
                         std::string value = mEasyMessageReader->var2Str(block_name, block_num, variable, returned_hex);
                         if (returned_hex) {
                             full << llformat("    %s =| ", var_name);
@@ -197,45 +193,19 @@ std::string LLEasyMessageLogEntry::getFull(BOOL beautify, BOOL show_header) cons
                 boost::algorithm::to_lower(parsed_content_type); // convert to lowercase
                 if (beautify && (parsed_content_type == HTTP_CONTENT_LLSD_XML || parsed_content_type == HTTP_CONTENT_XML))
                 {
-                    // Use libxml2 instead of expat for safety.
-                    constexpr int parse_opts = XML_PARSE_NONET | XML_PARSE_NOCDATA | XML_PARSE_NOXINCNODE | XML_PARSE_NOBLANKS;
-                    xmlDocPtr doc = xmlReadMemory(reinterpret_cast<char *>(mEntry->mData), mEntry->mDataSize,
-                        "noname.xml", nullptr, parse_opts);
-                    if (doc)
+                    // A logged body is whatever the far end sent. pugixml has
+                    // no document type definition, external entity or network
+                    // machinery at all, so formatting one cannot reach outside
+                    // the bytes being formatted.
+                    pugi::xml_document doc;
+                    if (doc.load_buffer(mEntry->mData, mEntry->mDataSize, pugi::parse_default, pugi::encoding_utf8))
                     {
-                        xmlChar *xmlbuffer = nullptr;
-                        int buffersize = 0;
-                        xmlDocDumpFormatMemory(doc, &xmlbuffer, &buffersize, 1);
-                        full << std::string(reinterpret_cast<char*>(xmlbuffer), buffersize);
-
-                        xmlFree(xmlbuffer);
-                        xmlFreeDoc(doc);
+                        doc.save(full, "  ", pugi::format_indent, pugi::encoding_utf8);
                         data_processed = true;
                     }
                     else
                     {
-                        LL_DEBUGS("EasyMessageReader") << "libxml2 failed to parse xml" << LL_ENDL;
-                    }
-                }
-                else if (beautify && parsed_content_type == HTTP_CONTENT_TEXT_HTML)
-                {
-                    constexpr int parse_opts = HTML_PARSE_NONET | HTML_PARSE_NOERROR | HTML_PARSE_NOIMPLIED | HTML_PARSE_NOBLANKS;
-                    htmlDocPtr doc = htmlReadMemory(reinterpret_cast<char *>(mEntry->mData), mEntry->mDataSize,
-                        "noname.html", nullptr, parse_opts);
-                    if (doc)
-                    {
-                        xmlChar * htmlbuffer = nullptr;
-                        int buffersize = 0;
-                        htmlDocDumpMemoryFormat(doc, &htmlbuffer, &buffersize, 1);
-                        full << std::string(reinterpret_cast<char*>(htmlbuffer), buffersize);
-
-                        xmlFree(htmlbuffer);
-                        xmlFreeDoc(doc);
-                        data_processed = true;
-                    }
-                    else
-                    {
-                        LL_DEBUGS("EasyMessageReader") << "libxml2 failed to parse html" << LL_ENDL;
+                        LL_DEBUGS("EasyMessageReader") << "failed to parse xml" << LL_ENDL;
                     }
                 }
                 else if (parsed_content_type == HTTP_CONTENT_IMAGE_X_J2C
@@ -267,7 +237,7 @@ std::string LLEasyMessageLogEntry::getFull(BOOL beautify, BOOL show_header) cons
     return full.str();
 }
 
-std::string LLEasyMessageLogEntry::getResponseFull(BOOL beautify, BOOL show_header) const
+std::string LLEasyMessageLogEntry::getResponseFull(bool beautify, bool show_header) const
 {
     return mResponseMsg ? mResponseMsg->getFull(beautify, show_header) : LLStringUtil::null;
 }

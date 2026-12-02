@@ -39,13 +39,18 @@ in vec2 vary_texcoord0;
 
 void mirrorClip(vec3 pos);
 
+vec4 encodeNormal(vec3 n, float env, float gbuffer_flag);
+
 void main()
 {
     mirrorClip(vary_position);
 
     vec4 col = texture(diffuseMap, vary_texcoord0.xy) * vertex_color;
 
-    if (col.a < minimum_alpha)
+    // A material's cutoff is an 8-bit value: compared as floats with a texel of that value,
+    // the texel is dropped or kept by how each rounded.
+    float bias = 0.001953125; // 1/512, half an 8-bit quantization
+    if (col.a < minimum_alpha - bias)
     {
         discard;
     }
@@ -53,7 +58,10 @@ void main()
     frag_data[0] = vec4(col.rgb, 0.0);
     frag_data[1] = vec4(0,0,0,0); // spec
     vec3 nvn = normalize(vary_normal);
-    frag_data[2] = vec4(nvn.xyz, GBUFFER_FLAG_HAS_ATMOS);
+    frag_data[2] = encodeNormal(nvn.xyz, 0, GBUFFER_FLAG_HAS_ATMOS);
+
+#if defined(HAS_EMISSIVE)
     frag_data[3] = vec4(0);
+#endif
 }
 

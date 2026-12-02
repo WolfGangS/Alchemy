@@ -27,26 +27,35 @@
 #ifndef LL_LLIMAGEJ2C_H
 #define LL_LLIMAGEJ2C_H
 
+#include "alj2clayout.h"
 #include "llimage.h"
 #include "llassettype.h"
-#include "llmetricperformancetester.h"
 
 // JPEG2000 : compression rate used in j2c conversion.
 const F32 DEFAULT_COMPRESSION_RATE = 1.f/8.f;
 
 class LLImageJ2CImpl;
-class LLImageCompressionTester ;
 
-class LLImageJ2C final : public LLImageFormatted
+// What an image to encode holds, which an encoder may code it by: its colour
+// transform, how its errors are weighted, how it is resized.
+enum class EJ2CContent : U8
+{
+    Colour, // base colour, emissive, any ordinary image
+    Data,   // channels of packed data: metallic and roughness, masks
+    Normal, // a normal map
+};
+
+class LLImageJ2C : public LLImageFormatted
 {
 protected:
-    virtual ~LLImageJ2C() = default;
+    virtual ~LLImageJ2C();
 
 public:
     LLImageJ2C();
 
     // Base class overrides
     /*virtual*/ std::string getExtension() { return std::string("j2c"); }
+    /*virtual*/ void deleteData();
     /*virtual*/ bool updateData();
     /*virtual*/ bool decode(LLImageRaw *raw_imagep, F32 decode_time);
     /*virtual*/ bool decodeChannels(LLImageRaw *raw_imagep, F32 decode_time, S32 first_channel, S32 max_channel_count);
@@ -72,19 +81,33 @@ public:
     void setReversible(const bool reversible); // Use non-lossy?
     void setMaxBytes(S32 max_bytes);
     S32 getMaxBytes() const { return mMaxBytes; }
+    void setEncodeContent(EJ2CContent content) { mEncodeContent = content; }
+    EJ2CContent getEncodeContent() const { return mEncodeContent; }
+
+    // Scales raw_image in place to new_width by new_height for encoding as
+    // this image's content: by the implementation where it resizes by
+    // content, else by LLImageRaw::scale.
+    bool scaleForEncode(LLImageRaw& raw_image, S32 new_width, S32 new_height);
 
     static S32 calcHeaderSizeJ2C();
     static S32 calcDataSizeJ2C(S32 w, S32 h, S32 comp, S32 discard_level, F32 rate = DEFAULT_COMPRESSION_RATE);
+
+    // The codestream's layout, read from the data once it holds the main header and the
+    // first SOT. calcDataSize() and calcDiscardLevelBytes() follow it whenever it is valid.
+    const ALJ2CLayout& getLayout() const { return mLayout; }
 
     static std::string getEngineInfo();
 
 protected:
     friend class LLImageJ2CImpl;
     friend class LLImageJ2COJ;
-    friend class LLImageJ2CKDU;
-    friend class LLImageCompressionTester;
+    friend class ALImageJ2CRS;
     void decodeFailed();
     void updateRawDiscardLevel();
+
+    /*virtual*/ void onDataChanged();
+
+    ALJ2CLayout mLayout;
 
     S32 mMaxBytes; // Maximum number of bytes of data to use...
 
@@ -94,18 +117,16 @@ protected:
     S8  mRawDiscardLevel;
     F32 mRate;
     bool mReversible;
+    EJ2CContent mEncodeContent = EJ2CContent::Colour;
     std::unique_ptr<LLImageJ2CImpl> mImpl;
     std::string mLastError;
-
-    // Image compression/decompression tester
-    static LLImageCompressionTester* sTesterp;
 };
 
 // Derive from this class to implement JPEG2000 decoding
 class LLImageJ2CImpl
 {
 public:
-    virtual ~LLImageJ2CImpl() = default;
+    virtual ~LLImageJ2CImpl();
 protected:
     // Find out the image size and number of channels.
     // Return value:
@@ -123,6 +144,12 @@ protected:
                             bool reversible=false) = 0;
     virtual bool initDecode(LLImageJ2C &base, LLImageRaw &raw_image, int discard_level = -1, int* region = NULL) = 0;
     virtual bool initEncode(LLImageJ2C &base, LLImageRaw &raw_image, int blocks_size = -1, int precincts_size = -1, int levels = 0) = 0;
+    // Scales raw_image in place for encoding as base's content. Returns false
+    // where the implementation leaves resizing to LLImageRaw.
+    virtual bool resizeImpl(LLImageJ2C& base, LLImageRaw& raw_image, S32 new_width, S32 new_height)
+    {
+        return false;
+    }
 
     virtual std::string getEngineInfo() const = 0;
 
@@ -130,43 +157,5 @@ protected:
 };
 
 #define LINDEN_J2C_COMMENT_PREFIX "LL_" // Used by LLAppearanceUtility
-
-//
-// This class is used for performance data gathering only.
-// Tracks the image compression / decompression data,
-// records and outputs them to the log file.
-//
-class LLImageCompressionTester final : public LLMetricPerformanceTesterBasic
-{
-    public:
-        LLImageCompressionTester();
-        ~LLImageCompressionTester();
-
-        void updateDecompressionStats(const F32 deltaTime) ;
-        void updateDecompressionStats(const S32 bytesIn, const S32 bytesOut) ;
-        void updateCompressionStats(const F32 deltaTime) ;
-        void updateCompressionStats(const S32 bytesIn, const S32 bytesOut) ;
-
-    protected:
-        /*virtual*/ void outputTestRecord(LLSD* sd);
-
-    private:
-        //
-        // Data size
-        //
-        U32 mTotalBytesInDecompression;     // Total bytes fed to decompressor
-        U32 mTotalBytesOutDecompression;    // Total bytes produced by decompressor
-        U32 mTotalBytesInCompression;       // Total bytes fed to compressor
-        U32 mTotalBytesOutCompression;      // Total bytes produced by compressor
-        U32 mRunBytesInDecompression;       // Bytes fed to decompressor in this run
-        U32 mRunBytesOutDecompression;      // Bytes produced by the decompressor in this run
-        U32 mRunBytesInCompression;         // Bytes fed to compressor in this run
-        //
-        // Time
-        //
-        F32 mTotalTimeDecompression;        // Total time spent in computing decompression
-        F32 mTotalTimeCompression;          // Total time spent in computing compression
-        F32 mRunTimeDecompression;          // Time in this run (we output every 5 sec in decompress)
-    };
 
 #endif

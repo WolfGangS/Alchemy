@@ -33,13 +33,15 @@
 #include "llmotion.h"
 #include "llframetimer.h"
 
-#define MIN_REQUIRED_PIXEL_AREA_HEAD_ROT 500.f;
-#define MIN_REQUIRED_PIXEL_AREA_EYE 25000.f;
+class LLVisualParam;
+
+constexpr F32 MIN_REQUIRED_PIXEL_AREA_HEAD_ROT = 500.f;
+constexpr F32 MIN_REQUIRED_PIXEL_AREA_EYE = 25000.f;
 
 //-----------------------------------------------------------------------------
 // class LLHeadRotMotion
 //-----------------------------------------------------------------------------
-class LLHeadRotMotion final :
+class LLHeadRotMotion :
     public LLMotion
 {
 public:
@@ -47,7 +49,7 @@ public:
     LLHeadRotMotion(const LLUUID &id);
 
     // Destructor
-    virtual ~LLHeadRotMotion() = default;
+    virtual ~LLHeadRotMotion();
 
 public:
     //-------------------------------------------------------------------------
@@ -64,7 +66,7 @@ public:
     //-------------------------------------------------------------------------
 
     // motions must specify whether or not they loop
-    virtual BOOL getLoop() { return TRUE; }
+    virtual bool getLoop() { return true; }
 
     // motions must report their total duration
     virtual F32 getDuration() { return 0.0; }
@@ -89,14 +91,14 @@ public:
     virtual LLMotionInitStatus onInitialize(LLCharacter *character);
 
     // called when a motion is activated
-    // must return TRUE to indicate success, or else
+    // must return true to indicate success, or else
     // it will be deactivated
-    virtual BOOL onActivate();
+    virtual bool onActivate();
 
     // called per time step
-    // must return TRUE while it is active, and
-    // must return FALSE when the motion is completed.
-    virtual BOOL onUpdate(F32 time, U8* joint_mask);
+    // must return true while it is active, and
+    // must return false when the motion is completed.
+    virtual bool onUpdate(F64 time, U8* joint_mask);
 
     // called when a motion is deactivated
     virtual void onDeactivate();
@@ -130,7 +132,7 @@ public:
     LLEyeMotion(const LLUUID &id);
 
     // Destructor
-    virtual ~LLEyeMotion() = default;
+    virtual ~LLEyeMotion();
 
 public:
     //-------------------------------------------------------------------------
@@ -147,7 +149,7 @@ public:
     //-------------------------------------------------------------------------
 
     // motions must specify whether or not they loop
-    virtual BOOL getLoop() { return TRUE; }
+    virtual bool getLoop() { return true; }
 
     // motions must report their total duration
     virtual F32 getDuration() { return 0.0; }
@@ -172,16 +174,18 @@ public:
     virtual LLMotionInitStatus onInitialize(LLCharacter *character);
 
     // called when a motion is activated
-    // must return TRUE to indicate success, or else
+    // must return true to indicate success, or else
     // it will be deactivated
-    virtual BOOL onActivate();
+    virtual bool onActivate();
 
     void adjustEyeTarget(LLVector3* targetPos, LLJointState& left_eye_state, LLJointState& right_eye_state);
 
+    void setBlinkWeights(F32 left, F32 right);
+
     // called per time step
-    // must return TRUE while it is active, and
-    // must return FALSE when the motion is completed.
-    virtual BOOL onUpdate(F32 time, U8* joint_mask);
+    // must return true while it is active, and
+    // must return false when the motion is completed.
+    virtual bool onUpdate(F64 time, U8* joint_mask);
 
     // called when a motion is deactivated
     virtual void onDeactivate();
@@ -209,7 +213,11 @@ public:
     // eye blinking
     LLFrameTimer        mEyeBlinkTimer;
     F32                 mEyeBlinkTime;
-    BOOL                mEyesClosed;
+    bool                mEyesClosed;
+
+    // resolved once, since the parameters are added when the avatar loads
+    LLVisualParam*      mBlinkLeftParam = nullptr;
+    LLVisualParam*      mBlinkRightParam = nullptr;
 };
 
 #endif // LL_LLHEADROTMOTION_H

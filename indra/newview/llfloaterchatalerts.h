@@ -29,15 +29,18 @@ class LLScrollListCtrl;
 
 class LLFloaterChatAlerts final : public LLFloater
 {
+public:
+    AL_VIEW_TYPE(LLFloaterChatAlerts, LLFloater);
+private:
     friend class LLFloaterReg;
 private:
     LLFloaterChatAlerts(const LLSD& sdKey);
 public:
     ~LLFloaterChatAlerts() override;
-    BOOL canClose() override;
+    bool canClose() override;
     void onOpen(const LLSD& sdKey) override;
     void onClose(bool app_quitting) override;
-    BOOL postBuild() override;
+    bool postBuild() override;
     S32  notifyParent(const LLSD& sdInfo) override;
 
 public:
@@ -58,6 +61,9 @@ protected:
     void refreshEntry(bool fNewEntry);
     void refreshSound();
 
+    /*
+     * Member variables
+     */
 protected:
     LLScrollListCtrl*  m_pAlertList;
     bool               m_fNewEntry;
@@ -65,19 +71,18 @@ protected:
     LLLineEditor*      m_pKeywordEditor;
     LLCheckBoxCtrl*    m_pKeywordCase;
     LLColorSwatchCtrl* m_pColorCtrl;
-
     bool               m_fSoundChanged;
     LLUUID             m_idSoundItem;
     LLIconCtrl*        m_pSoundIconCtrl;
     LLLineEditor*      m_pSoundEditor;
     LLButton*          m_pSoundClearBtn;
-
     LLCheckBoxCtrl*    m_pTriggerChat;
     LLCheckBoxCtrl*    m_pTriggerIM;
     LLCheckBoxCtrl*    m_pTriggerGroup;
+    bool               m_fChatAlertsEnabled;
     bool               m_fPendingSave;
-
-    bool m_fChatAlertsEnabled;
+    bool               m_fPendingSaveNotification; // True while a SaveChanges modal is up — suppress new ones
+    LLHandle<LLFloater> m_FloaterHandle;           // Captured at construction for safe notification callbacks
     boost::signals2::connection mChatAlertsConnection;
 };
 
@@ -88,6 +93,8 @@ protected:
 class LLSoundDropTarget final : public LLView
 {
 public:
+    AL_VIEW_TYPE(LLSoundDropTarget, LLView);
+
     struct Params : public LLInitParam::Block<Params, LLView::Params>
     {
         Params()
@@ -104,14 +111,14 @@ public:
      * Member functions
      */
 public:
-    typedef boost::signals2::signal<void (const LLUUID&)> drop_signal_t;
+    typedef boost::signals2::signal<void (const LLUUID& idItem)> drop_signal_t;
     boost::signals2::connection setDropCallback(const drop_signal_t::slot_type& cb);
 
     /*
      * LLView overrides
      */
 public:
-    BOOL handleDragAndDrop(S32 x, S32 y, MASK mask, BOOL drop, EDragAndDropType cargo_type, void* cargo_data, EAcceptance* accept, std::string& tooltip_msg) override;
+    bool handleDragAndDrop(S32 x, S32 y, MASK mask, bool drop, EDragAndDropType cargo_type, void* cargo_data, EAcceptance* accept, std::string& tooltip_msg) override;
 
     /*
      * Member variables
@@ -122,4 +129,4 @@ protected:
 
 // ============================================================================
 
-#endif  // LLFLOATERCHATALERTS_H
+#endif // LLFLOATERCHATALERTS_H

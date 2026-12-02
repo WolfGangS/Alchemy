@@ -27,6 +27,9 @@
 #include "linden_common.h"
 
 #include "llxfer_vfile.h"
+
+#include <fmt/format.h>
+
 #include "lluuid.h"
 #include "llerror.h"
 #include "llmath.h"
@@ -69,7 +72,7 @@ void LLXfer_VFile::init (const LLUUID &local_id, LLAssetType::EType type)
     std::string id_string;
     mLocalID.toString(id_string);
 
-    mName = llformat("VFile %s:%s", id_string.c_str(), LLAssetType::lookup(mType));
+    mName = fmt::format("VFile {}:{}", id_string, LLAssetType::lookup(mType));
 }
 
 ///////////////////////////////////////////////////////////
@@ -123,7 +126,7 @@ S32 LLXfer_VFile::initializeRequest(U64 xfer_id,
     std::string id_string;
     mLocalID.toString(id_string);
 
-    mName = llformat("VFile %s:%s", id_string.c_str(), LLAssetType::lookup(mType));
+    mName = fmt::format("VFile {}:{}", id_string, LLAssetType::lookup(mType));
 
     LL_INFOS("Xfer") << "Requesting " << mName << LL_ENDL;
 
@@ -138,7 +141,7 @@ S32 LLXfer_VFile::initializeRequest(U64 xfer_id,
     mBufferLength = 0;
     mPacketNum = 0;
     mTempID.generate();
-    mDeleteTempFile = TRUE;
+    mDeleteTempFile = true;
     mStatus = e_LL_XFER_PENDING;
     return retval;
 }
@@ -156,8 +159,8 @@ S32 LLXfer_VFile::startDownload()
     gMessageSystem->addU64Fast(_PREHASH_ID, mID);
     gMessageSystem->addStringFast(_PREHASH_Filename, "");
     gMessageSystem->addU8Fast(_PREHASH_FilePath, (U8) LL_PATH_NONE);
-    gMessageSystem->addBOOLFast(_PREHASH_DeleteOnCompletion, FALSE);
-    gMessageSystem->addBOOLFast(_PREHASH_UseBigPackets, BOOL(mChunkSize == LL_XFER_LARGE_PAYLOAD));
+    gMessageSystem->addBOOLFast(_PREHASH_DeleteOnCompletion, false);
+    gMessageSystem->addBOOLFast(_PREHASH_UseBigPackets, mChunkSize == LL_XFER_LARGE_PAYLOAD);
     gMessageSystem->addUUIDFast(_PREHASH_VFileID, mRemoteID);
     gMessageSystem->addS16Fast(_PREHASH_VFileType, (S16)mType);
 
@@ -345,7 +348,7 @@ S32 LLXfer_VFile::processEOF()
             {
                 // Rename worked: the original file is gone.   Clear mDeleteTempFile
                 // so we don't attempt to delete the file in cleanup()
-                mDeleteTempFile = FALSE;
+                mDeleteTempFile = false;
             }
         }
         else
@@ -367,14 +370,14 @@ S32 LLXfer_VFile::processEOF()
 
 ////////////////////////////////////////////////////////////
 
-BOOL LLXfer_VFile::matchesLocalFile(const LLUUID &id, LLAssetType::EType type)
+bool LLXfer_VFile::matchesLocalFile(const LLUUID &id, LLAssetType::EType type)
 {
     return (id == mLocalID && type == mType);
 }
 
 //////////////////////////////////////////////////////////
 
-BOOL LLXfer_VFile::matchesRemoteFile(const LLUUID &id, LLAssetType::EType type)
+bool LLXfer_VFile::matchesRemoteFile(const LLUUID &id, LLAssetType::EType type)
 {
     return (id == mRemoteID && type == mType);
 }

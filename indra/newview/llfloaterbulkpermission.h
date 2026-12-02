@@ -40,24 +40,26 @@ class LLFloaterBulkPermission final : public LLFloater, public LLVOInventoryList
 {
     friend class LLFloaterReg;
 public:
+    AL_VIEW_TYPE(LLFloaterBulkPermission, LLFloater);
 
-    BOOL postBuild();
+    bool postBuild() override;
+    void onClose(bool app_quitting) override;
 
 private:
 
     LLFloaterBulkPermission(const LLSD& seed);
     virtual ~LLFloaterBulkPermission() {}
 
-    BOOL start(); // returns TRUE if the queue has started, otherwise FALSE.
-    BOOL nextObject();
-    BOOL popNext();
+    bool start(); // returns true if the queue has started, otherwise false.
+    bool nextObject();
+    bool popNext();
 
     // This is the callback method for the viewer object currently
     // being worked on.
     /*virtual*/ void inventoryChanged(LLViewerObject* obj,
                                  LLInventoryObject::object_list_t* inv,
                                  S32 serial_num,
-                                 void* queue);
+                                 void* queue) override;
 
     // This is called by inventoryChanged
     void handleInventory(LLViewerObject* viewer_obj,
@@ -73,25 +75,25 @@ private:
     void onOkBtn();
     void onApplyBtn();
     void onCommitCopy();
-    void onCheckAll() { doCheckUncheckAll(TRUE); }
-    void onUncheckAll() { doCheckUncheckAll(FALSE); }
+    void onCheckAll() { doCheckUncheckAll(true); }
+    void onUncheckAll() { doCheckUncheckAll(false); }
 
     // returns true if this is done
-    BOOL isDone() const { return (mCurrentObjectID.isNull() || (mObjectIDs.size() == 0)); }
+    bool isDone() const { return (mCurrentObjectID.isNull() || (mObjectIDs.size() == 0)); }
 
     //Read the settings and Apply the permissions
     void doApply();
-    void doCheckUncheckAll(BOOL check);
+    void doCheckUncheckAll(bool check);
 
 private:
     // UI
-    LLScrollListCtrl* mMessages;
+    LLScrollListCtrl* mQueueOutputList = nullptr;
     LLButton* mCloseBtn;
 
     // Object Queue
     std::vector<LLUUID> mObjectIDs;
     LLUUID mCurrentObjectID;
-    BOOL mDone;
+    bool mDone;
 
     bool mBulkChangeIncludeAnimations;
     bool mBulkChangeIncludeBodyParts;

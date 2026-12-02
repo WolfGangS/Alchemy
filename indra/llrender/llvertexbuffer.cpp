@@ -26,7 +26,6 @@
 
 #include "linden_common.h"
 
-#include "llfasttimer.h"
 #include "llsys.h"
 #include "llvertexbuffer.h"
 // #include "llrender.h"
@@ -36,6 +35,10 @@
 #include "llshadermgr.h"
 #include "llglslshader.h"
 #include "llmemory.h"
+#include "llthread.h"
+
+#include <atomic>
+#include <boost/unordered_map.hpp>
 
 //Next Highest Power Of Two
 //helper function, returns first number > v that is a power of 2, or v if v is already a power of 2
@@ -74,6 +77,8 @@ struct CompareMappedRegion
 
 #if ENABLE_GL_WORK_QUEUE
 
+#include "llmutex.h"
+
 #define THREAD_COUNT 1
 
 //============================================================================
@@ -108,8 +113,8 @@ public:
     void syncGL();
 
 private:
-    std::mutex mMutex;
-    std::condition_variable mCondition;
+    // Guards mQueue and mClosed, and the workers sleep on it.
+    LLCondition mCondition;
     std::queue<Work> mQueue;
     bool mClosed = false;
 };
@@ -123,7 +128,7 @@ void GLWorkQueue::syncGL()
 {
     /*if (mSync)
     {
-        std::lock_guard<std::mutex> lock(mMutex);
+        LLMutexLock lock(&mCondition);
         glWaitSync(mSync, 0, GL_TIMEOUT_IGNORED);
         mSync = 0;
     }*/
@@ -132,7 +137,7 @@ void GLWorkQueue::syncGL()
 size_t GLWorkQueue::size()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD;
-    std::lock_guard<std::mutex> lock(mMutex);
+    LLMutexLock lock(&mCondition);
     return mQueue.size();
 }
 
@@ -145,42 +150,35 @@ void GLWorkQueue::post(const GLWorkQueue::Work& value)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD;
     {
-        std::lock_guard<std::mutex> lock(mMutex);
+        LLMutexLock lock(&mCondition);
         mQueue.push(std::move(value));
     }
 
-    mCondition.notify_one();
+    mCondition.signal();
 }
 
 // Get the next element from the queue
 GLWorkQueue::Work GLWorkQueue::pop()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD;
-    // Lock the mutex
-    {
-        std::unique_lock<std::mutex> lock(mMutex);
-
-        // Wait for a new element to become available or for the queue to close
-        {
-            mCondition.wait(lock, [=] { return !mQueue.empty() || mClosed; });
-        }
-    }
-
     Work ret;
 
-    {
-        std::lock_guard<std::mutex> lock(mMutex);
+    // Wait for a new element to become available or for the queue to close,
+    // and take the next element under the same hold
+    mCondition.wait([&]
+        {
+            if (mQueue.size() > 0)
+            {
+                ret = mQueue.front();
+                mQueue.pop();
+                return true;
+            }
+            return mClosed;
+        });
 
-        // Get the next element from the queue
-        if (mQueue.size() > 0)
-        {
-            ret = mQueue.front();
-            mQueue.pop();
-        }
-        else
-        {
-            ret = []() {};
-        }
+    if (!ret)
+    {
+        ret = []() {};
     }
 
     return ret;
@@ -206,17 +204,17 @@ void GLWorkQueue::close()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD;
     {
-        std::lock_guard<std::mutex> lock(mMutex);
+        LLMutexLock lock(&mCondition);
         mClosed = true;
     }
 
-    mCondition.notify_all();
+    mCondition.broadcast();
 }
 
 bool GLWorkQueue::isClosed()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_THREAD;
-    std::lock_guard<std::mutex> lock(mMutex);
+    LLMutexLock lock(&mCondition);
     return mClosed;
 }
 
@@ -256,35 +254,58 @@ static GLWorkQueue* sQueue = nullptr;
 //============================================================================
 // Pool of reusable VertexBuffer state
 
+// The GL context the names in a thread's pool were generated on, bumped by cleanupClass when
+// that context's buffers go. A name of the old context is nobody's on the next one -- a core
+// profile refuses to bind it -- and the pool is thread-local, so each thread empties its own
+// the next time it asks. LLImageGL's texture-name pool works the same way.
+static std::atomic<U32> sBufferNameGeneration{ 1 };
+
+// The last content stamp handed out (LLVertexBuffer::getContentStamp).
+static std::atomic<U64> sContentStamps{ 0 };
+
 // batch calls to glGenBuffers
 static GLuint gen_buffer()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
 
     GLuint ret = 0;
-    static constexpr U32 pool_size = 4096;
+    constexpr U32 pool_size = 4096;
 
-#if ENABLE_GL_WORK_QUEUE
-    alignas(16) thread_local static GLuint sNamePool[pool_size];
+    // On the heap: as a thread_local array the pool was 16 KB of static TLS,
+    // which glibc takes out of the stack of every thread, those that never
+    // make a buffer too.
+    thread_local static std::unique_ptr<GLuint[]> sNamePool;
     thread_local static U32 sIndex = 0;
-#else
-    alignas(16) static GLuint sNamePool[pool_size];
-    static U32 sIndex = 0;
-#endif
+    thread_local static U32 sNameGeneration = 0;
+
+    const U32 generation = sBufferNameGeneration.load(std::memory_order_relaxed);
+    if (sNameGeneration != generation)
+    {
+        sIndex = 0;
+        sNameGeneration = generation;
+    }
 
     if (sIndex == 0)
     {
         LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("gen buffer");
-        sIndex = pool_size;
-        if (!gGLManager.mIsAMD)
+        if (!sNamePool)
         {
-            glGenBuffers(pool_size, sNamePool);
+            sNamePool = std::make_unique<GLuint[]>(pool_size);
+        }
+        sIndex = pool_size;
+#if !LL_DARWIN
+        // AMD's own drivers are given the names one at a time. Mesa's radeonsi, which mIsAMD takes in on Linux too, is
+        // not: under glthread each call is one the application waits on, so the pool would refill in pool_size waits.
+        if (!gGLManager.mIsAMD || gGLManager.mIsMesa)
+        {
+            glGenBuffers(pool_size, sNamePool.get());
         }
         else
+#endif
         { // work around for AMD driver bug
             for (U32 i = 0; i < pool_size; ++i)
             {
-                glGenBuffers(1, sNamePool + i);
+                glGenBuffers(1, sNamePool.get() + i);
             }
         }
     }
@@ -293,26 +314,172 @@ static GLuint gen_buffer()
     return ret;
 }
 
+// wait a few frames before actually deleting the buffers to avoid
+// synchronization issues with the GPU
+constexpr U32 BUFFER_FREE_BUCKETS = 4;
+static std::vector<GLuint> sBufferFreeList[BUFFER_FREE_BUCKETS];
+
+static void delete_buffers(S32 count, GLuint* buffers)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
+
+    if (gGLManager.mInited)
+    {
+        // Move current frame to free list
+        U32 idx = LLImageGL::sFrameCount % BUFFER_FREE_BUCKETS;
+
+        for (S32 i = 0; i < count; ++i)
+        {
+            sBufferFreeList[idx].push_back(buffers[i]);
+        }
+
+        // Clear frame -3 (equals +1), this idx will be written over on the next call
+        idx = (LLImageGL::sFrameCount + 1) % BUFFER_FREE_BUCKETS;
+
+        if (!sBufferFreeList[idx].empty())
+        {
+            glDeleteBuffers((GLsizei)sBufferFreeList[idx].size(), sBufferFreeList[idx].data());
+            sBufferFreeList[idx].resize(0);
+        }
+    }
+}
+
+// Delete everything still waiting out its frames, now, while its context is current. Left
+// for the next context, the names would be deleted there -- where the same numbers can
+// belong to buffers that context has since made.
+static void drain_deleted_buffers()
+{
+    for (std::vector<GLuint>& bucket : sBufferFreeList)
+    {
+        if (!bucket.empty())
+        {
+            if (gGLManager.mInited)
+            {
+                glDeleteBuffers((GLsizei)bucket.size(), bucket.data());
+            }
+            bucket.resize(0);
+        }
+    }
+}
+
+
 #define ANALYZE_VBO_POOL 0
 
+// VBO Pool interface
 class LLVBOPool
+{
+    public:
+    virtual ~LLVBOPool() = default;
+    virtual void allocateVBO(GLenum type, U32 size, GLuint& name, U8*& data) = 0;
+    virtual void freeVBO(GLenum type, U32 size, GLuint name, U8* data) = 0;
+    virtual U64 getVramBytesUsed() = 0;
+    // Of those, the stores kept for reuse.
+    virtual U64 getVramBytesPooled() const = 0;
+    virtual LLVertexBuffer::PoolStats getStats() const = 0;
+    // Frees kept stores freed at least `age` ago that the GPU is done with, until LLTimer::getTotalSeconds() reaches
+    // deadline. True while any is kept.
+    virtual bool trim(std::chrono::steady_clock::duration age, F64 deadline) { return false; }
+};
+
+// VBO Pool for Apple GPUs (as in M1/M2 etc, not Intel macs)
+// Effectively disables VBO pooling
+class LLAppleVBOPool final: public LLVBOPool
+{
+public:
+    U64 mAllocated = 0;
+    U32 mMisses = 0;
+
+    U64 getVramBytesUsed() override
+    {
+        return mAllocated;
+    }
+
+    U64 getVramBytesPooled() const override
+    {
+        return 0;
+    }
+
+    LLVertexBuffer::PoolStats getStats() const override
+    {
+        LLVertexBuffer::PoolStats stats;
+        stats.mMisses = mMisses;
+        return stats;
+    }
+
+    void allocateVBO(GLenum type, U32 size, GLuint& name, U8*& data) override
+    {
+        LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
+        STOP_GLERROR;
+        llassert(type == GL_ARRAY_BUFFER || type == GL_ELEMENT_ARRAY_BUFFER);
+        llassert(name == 0); // non zero name indicates a gl name that wasn't freed
+        llassert(data == nullptr);  // non null data indicates a buffer that wasn't freed
+        llassert(size >= 2);  // any buffer size smaller than a single index is nonsensical
+
+        mAllocated += size;
+        ++mMisses;
+
+        { //allocate a new buffer
+            LL_PROFILE_GPU_ZONE("vbo alloc");
+            // ON OS X, we don't allocate a VBO until the last possible moment
+            // in unmapBuffer
+            data = (U8*) ll_aligned_malloc_16(size);
+            STOP_GLERROR;
+        }
+    }
+
+    void freeVBO(GLenum type, U32 size, GLuint name, U8* data) override
+    {
+        LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
+        llassert(type == GL_ARRAY_BUFFER || type == GL_ELEMENT_ARRAY_BUFFER);
+        llassert(size >= 2);
+
+        if (data)
+        {
+            ll_aligned_free_16(data);
+        }
+
+        mAllocated -= size;
+        STOP_GLERROR;
+        if (name)
+        {
+            delete_buffers(1, &name);
+        }
+        STOP_GLERROR;
+    }
+};
+
+// VBO Pool for GPUs that benefit from VBO pooling
+class LLDefaultVBOPool final : public LLVBOPool
 {
 public:
     typedef std::chrono::steady_clock::time_point Time;
-
     struct Entry
     {
         U8* mData;
         GLuint mGLName;
         Time mAge;
+        U32 mFrame; // the frame it was freed in (freed_in_frame())
     };
 
-    ~LLVBOPool()
+    // The frame a buffer freed now may last have been drawn in, as the main context's frame fences count it. Off the
+    // main thread, whose gGL ends no frames, 0: a frame every frame fences take as finished.
+    static U32 freed_in_frame()
+    {
+        return on_main_thread() ? gGL.frameFences().frame() : 0;
+    }
+
+    // Whether the GPU has been shown finished with every draw issued up to `frame`.
+    static bool finished_with(U32 frame)
+    {
+        return frame == 0 || !on_main_thread() || gGL.frameFences().isComplete(frame);
+    }
+
+    ~LLDefaultVBOPool() override
     {
         clear();
     }
 
-    typedef boost::unordered_flat_map<U32, std::list<Entry>> Pool;
+    typedef boost::unordered_map<U32, std::list<Entry>> Pool;
 
     Pool mVBOPool;
     Pool mIBOPool;
@@ -324,10 +491,25 @@ public:
     U64 mReserved = 0;
     U32 mMisses = 0;
     U32 mHits = 0;
+    U32 mOrphans = 0;
 
-    U64 getVramBytesUsed()
+    U64 getVramBytesUsed() override
     {
         return mAllocated + mReserved;
+    }
+
+    U64 getVramBytesPooled() const override
+    {
+        return mReserved;
+    }
+
+    LLVertexBuffer::PoolStats getStats() const override
+    {
+        LLVertexBuffer::PoolStats stats;
+        stats.mMisses  = mMisses;
+        stats.mHits    = mHits;
+        stats.mOrphans = mOrphans;
+        return stats;
     }
 
     // increase the size to some common value (e.g. a power of two) to increase hit rate
@@ -338,10 +520,18 @@ public:
         //(245/276)/385 MB (distributed/allocated)/reserved in VBO Pool. Overhead: 57 percent. Hit rate: 69 percent
         //(187/209)/397 MB (distributed/allocated)/reserved in VBO Pool. Overhead: 112 percent. Hit rate: 76 percent
         U32 block_size = llmax(nhpo2(size) / 8, (U32) 16);
-        size += block_size - (size % block_size);
+        // Round size UP to the next multiple of block_size, but DON'T add a full block
+        // when size is already aligned. The previous "size += block_size - (size %
+        // block_size)" form unconditionally added block_size for aligned inputs, wasting
+        // memory at every bucket boundary.
+        const U32 rem = size % block_size;
+        if (rem != 0)
+        {
+            size += block_size - rem;
+        }
     }
 
-    void allocate(GLenum type, U32 size, GLuint& name, U8*& data)
+    void allocateVBO(GLenum type, U32 size, GLuint& name, U8*& data) override
     {
         LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
         llassert(type == GL_ARRAY_BUFFER || type == GL_ELEMENT_ARRAY_BUFFER);
@@ -386,18 +576,38 @@ public:
             Entry& entry = entries.back();
             name = entry.mGLName;
             data = entry.mData;
+            const bool in_flight = !finished_with(entry.mFrame);
 
             entries.pop_back();
             if (entries.empty())
             {
                 pool.erase(iter);
             }
+
+            if (in_flight)
+            {
+                // Freed in a frame the GPU may still be drawing, the oldest of its size. Written as it is, its store
+                // would make the driver wait for the GPU or copy it; a new store under the same name keeps the name,
+                // and the CPU copy, and waits for neither. The old one goes once the GPU is done with it.
+                LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("vbo pool orphan");
+                mOrphans++;
+                glBindBuffer(type, name);
+                glBufferData(type, size, nullptr, GL_DYNAMIC_DRAW);
+                if (type == GL_ELEMENT_ARRAY_BUFFER)
+                {
+                    LLVertexBuffer::sGLRenderIndices = name;
+                }
+                else
+                {
+                    LLVertexBuffer::sGLRenderBuffer = name;
+                }
+            }
         }
 
         clean();
     }
 
-    void free(GLenum type, U32 size, GLuint name, U8* data)
+    void freeVBO(GLenum type, U32 size, GLuint name, U8* data) override
     {
         LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
         llassert(type == GL_ARRAY_BUFFER || type == GL_ELEMENT_ARRAY_BUFFER);
@@ -418,17 +628,46 @@ public:
 
         Pool::iterator iter = pool.find(size);
 
+        const Entry entry{ data, name, std::chrono::steady_clock::now(), freed_in_frame() };
         if (iter == pool.end())
         {
             std::list<Entry> newlist;
-            newlist.push_front({ data, name, std::chrono::steady_clock::now() });
+            newlist.push_front(entry);
             pool[size] = newlist;
         }
         else
         {
-            iter->second.push_front({ data, name, std::chrono::steady_clock::now() });
+            iter->second.push_front(entry);
         }
 
+    }
+
+    bool trim(std::chrono::steady_clock::duration age, F64 deadline) override
+    {
+        const Time cutoff = std::chrono::steady_clock::now() - age;
+        for (auto* pool : { &mVBOPool, &mIBOPool })
+        {
+            for (Pool::iterator iter = pool->begin(); iter != pool->end(); )
+            {
+                // oldest at the back
+                auto& entries = iter->second;
+                while (!entries.empty() && entries.back().mAge < cutoff && finished_with(entries.back().mFrame))
+                {
+                    if (LLTimer::getTotalSeconds() >= deadline)
+                    {
+                        return true;
+                    }
+                    auto& entry = entries.back();
+                    ll_aligned_free_16(entry.mData);
+                    delete_buffers(1, &entry.mGLName);
+                    llassert(mReserved >= iter->first);
+                    mReserved -= iter->first;
+                    entries.pop_back();
+                }
+                iter = entries.empty() ? pool->erase(iter) : std::next(iter);
+            }
+        }
+        return mReserved > 0;
     }
 
     // clean periodically (clean gets called for every alloc/free)
@@ -443,13 +682,12 @@ public:
 
         LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
 
-        boost::unordered_flat_map<U32, std::list<Entry>>* pools[] = { &mVBOPool, &mIBOPool };
+        boost::unordered_map<U32, std::list<Entry>>* pools[] = { &mVBOPool, &mIBOPool };
 
         using namespace std::chrono_literals;
 
         Time cutoff = std::chrono::steady_clock::now() - 5s;
 
-        std::vector<GLuint> names_to_free;
         for (auto* pool : pools)
         {
             for (Pool::iterator iter = pool->begin(); iter != pool->end(); )
@@ -461,7 +699,7 @@ public:
                     LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("vbo cache timeout");
                     auto& entry = entries.back();
                     ll_aligned_free_16(entry.mData);
-                    names_to_free.push_back(entry.mGLName);
+                    delete_buffers(1, &entry.mGLName);
                     llassert(mReserved >= iter->first);
                     mReserved -= iter->first;
                     entries.pop_back();
@@ -470,7 +708,7 @@ public:
 
                 if (entries.empty())
                 {
-                    pool->erase(iter++);
+                    iter = pool->erase(iter);
                 }
                 else
                 {
@@ -478,7 +716,6 @@ public:
                 }
             }
         }
-        if(!names_to_free.empty()) glDeleteBuffers(names_to_free.size(), names_to_free.data());
 
 #if 0
         LL_INFOS() << llformat("(%d/%d)/%d MB (distributed/allocated)/total in VBO Pool. Overhead: %d percent. Hit rate: %d percent",
@@ -493,13 +730,12 @@ public:
 
     void clear()
     {
-        std::vector<GLuint> names_to_free;
         for (auto& entries : mIBOPool)
         {
             for (auto& entry : entries.second)
             {
                 ll_aligned_free_16(entry.mData);
-                names_to_free.push_back(entry.mGLName);
+                delete_buffers(1, &entry.mGLName);
             }
         }
 
@@ -508,26 +744,128 @@ public:
             for (auto& entry : entries.second)
             {
                 ll_aligned_free_16(entry.mData);
-                names_to_free.push_back(entry.mGLName);
+                delete_buffers(1, &entry.mGLName);
             }
         }
-        if(!names_to_free.empty()) glDeleteBuffers(names_to_free.size(), names_to_free.data());
 
         mReserved = 0;
 
         mIBOPool.clear();
         mVBOPool.clear();
     }
-
-
 };
 
 static LLVBOPool* sVBOPool = nullptr;
+
+void LLVertexBufferData::drawWithMatrix()
+{
+    if (!mVB)
+    {
+        llassert(false);
+        // Not supposed to happen, check buffer generation
+        return;
+    }
+
+    if (mTexName)
+    {
+        gGL.getTextureSlot(0)->bindManual(ALTextureSlot::TT_TEXTURE, mTexName, mTexSampler);
+    }
+    else
+    {
+        gGL.getTextureSlot(0)->unbind();
+    }
+
+    gGL.matrixMode(LLRender::MM_MODELVIEW);
+    gGL.pushMatrix();
+    gGL.loadMatrix(mModelView);
+    gGL.matrixMode(LLRender::MM_PROJECTION);
+    gGL.pushMatrix();
+    gGL.loadMatrix(mProjection);
+    gGL.matrixMode(LLRender::MM_TEXTURE0);
+    gGL.pushMatrix();
+    gGL.loadMatrix(mTexture0);
+
+    mVB->setBuffer();
+    mVB->drawArrays(mMode, 0, mCount);
+
+    gGL.popMatrix();
+    gGL.matrixMode(LLRender::MM_PROJECTION);
+    gGL.popMatrix();
+    gGL.matrixMode(LLRender::MM_MODELVIEW);
+    gGL.popMatrix();
+}
+
+void LLVertexBufferData::draw()
+{
+    if (!mVB)
+    {
+        llassert(false);
+        // Not supposed to happen, check buffer generation
+        return;
+    }
+
+    if (mTexName)
+    {
+        gGL.getTextureSlot(0)->bindManual(ALTextureSlot::TT_TEXTURE, mTexName, mTexSampler);
+    }
+    else
+    {
+        gGL.getTextureSlot(0)->unbind();
+    }
+
+    mVB->setBuffer();
+    mVB->drawArrays(mMode, 0, mCount);
+}
+
+//============================================================================
 
 //static
 U64 LLVertexBuffer::getBytesAllocated()
 {
     return sVBOPool ? sVBOPool->getVramBytesUsed() : 0;
+}
+
+//static
+U64 LLVertexBuffer::getBytesPooled()
+{
+    return sVBOPool ? sVBOPool->getVramBytesPooled() : 0;
+}
+
+//static
+LLVertexBuffer::PoolStats LLVertexBuffer::getPoolStats()
+{
+    return sVBOPool ? sVBOPool->getStats() : PoolStats();
+}
+
+// Until when updatePoolTrim trims the pool, 0 when it does not.
+static F64 sPoolTrimUntil = 0.0;
+
+//static
+void LLVertexBuffer::trimPoolSoon()
+{
+    // A store freed in the first five seconds is a second old before the window closes.
+    constexpr F64 POOL_TRIM_SECONDS = 6.0;
+    sPoolTrimUntil = LLTimer::getTotalSeconds() + POOL_TRIM_SECONDS;
+}
+
+//static
+void LLVertexBuffer::updatePoolTrim()
+{
+    if (sPoolTrimUntil == 0.0 || !sVBOPool)
+    {
+        return;
+    }
+    const F64 now = LLTimer::getTotalSeconds();
+    if (now >= sPoolTrimUntil)
+    {
+        sPoolTrimUntil = 0.0;
+        return;
+    }
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
+    // A store kept less than a second is likely to be taken again, as LODs and rebuilds swap geometry.
+    using namespace std::chrono_literals;
+    constexpr F64 POOL_TRIM_BUDGET = 0.0005;
+    sVBOPool->trim(1s, now + POOL_TRIM_BUDGET);
 }
 
 //============================================================================
@@ -537,7 +875,16 @@ U32 LLVertexBuffer::sGLRenderBuffer = 0;
 U32 LLVertexBuffer::sGLRenderIndices = 0;
 U32 LLVertexBuffer::sLastMask = 0;
 U32 LLVertexBuffer::sVertexCount = 0;
-GLuint LLVertexBuffer::sDummyVAO = 0;
+
+// What the attribute pointers were last set up from: the buffer, the GL name it had, and the
+// attributes the program read. Being bound is not the same thing. An upload binds the buffer it
+// sends and leaves the pointers where the last draw set them, and a pointer keeps the buffer bound
+// when it was set, whatever is bound after. Cleared with the bindings by unbind(), and by a buffer
+// that goes or works out its offsets again, so a buffer made where a gone one was is never taken
+// for it.
+static const LLVertexBuffer* sSetupBuffer = nullptr;
+static U32 sSetupGLBuffer = 0;
+static U32 sSetupMask = 0;
 
 
 //NOTE: each component must be AT LEAST 4 bytes in size to avoid a performance penalty on AMD hardware
@@ -555,6 +902,7 @@ const U32 LLVertexBuffer::sTypeSize[LLVertexBuffer::TYPE_MAX] =
     sizeof(F32),       // TYPE_WEIGHT,
     sizeof(LLVector4), // TYPE_WEIGHT4,
     sizeof(LLVector4), // TYPE_CLOTHWEIGHT,
+    sizeof(U64),       // TYPE_JOINT,
     sizeof(LLVector4), // TYPE_TEXTURE_INDEX (actually exists as position.w), no extra data, but stride is 16 bytes
 };
 
@@ -572,6 +920,7 @@ static const std::string vb_type_name[] =
     "TYPE_WEIGHT",
     "TYPE_WEIGHT4",
     "TYPE_CLOTHWEIGHT",
+    "TYPE_JOINT",
     "TYPE_TEXTURE_INDEX",
     "TYPE_MAX",
     "TYPE_INDEX",
@@ -586,6 +935,7 @@ const U32 LLVertexBuffer::sGLMode[LLRender::NUM_MODES] =
     GL_LINES,
     GL_LINE_STRIP,
     GL_LINE_LOOP,
+    GL_PATCHES,
 };
 
 //static
@@ -638,13 +988,9 @@ void LLVertexBuffer::drawElements(U32 mode, const LLVector4a* pos, const LLVecto
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
     llassert(LLGLSLShader::sCurBoundShaderPtr != NULL);
 
-    gGL.syncMatrices();
+    STOP_GLERROR;
 
-    U32 mask = LLVertexBuffer::MAP_VERTEX;
-    if (tc)
-    {
-        mask = mask | LLVertexBuffer::MAP_TEXCOORD0;
-    }
+    gGL.syncMatrices();
 
     unbind();
 
@@ -652,7 +998,7 @@ void LLVertexBuffer::drawElements(U32 mode, const LLVector4a* pos, const LLVecto
 
     if (tc != nullptr)
     {
-        for (int i = 0; i < num_indices; ++i)
+        for (U32 i = 0; i < num_indices; ++i)
         {
             U16 idx = indicesp[i];
             gGL.texCoord2fv(tc[idx].mV);
@@ -661,7 +1007,7 @@ void LLVertexBuffer::drawElements(U32 mode, const LLVector4a* pos, const LLVecto
     }
     else
     {
-        for (int i = 0; i < num_indices; ++i)
+        for (U32 i = 0; i < num_indices; ++i)
         {
             U16 idx = indicesp[i];
             gGL.vertex3fv(pos[idx].getF32ptr());
@@ -678,24 +1024,23 @@ bool LLVertexBuffer::validateRange(U32 start, U32 end, U32 count, U32 indices_of
         return true;
     }
 
-    llassert(start < (U32)mNumVerts);
-    llassert(end < (U32)mNumVerts);
+    llassert(start < mNumVerts);
+    llassert(end < mNumVerts);
 
-    if (start >= (U32) mNumVerts ||
-        end >= (U32) mNumVerts)
+    if (start >= mNumVerts ||
+        end >= mNumVerts)
     {
         LL_ERRS() << "Bad vertex buffer draw range: [" << start << ", " << end << "] vs " << mNumVerts << LL_ENDL;
     }
 
-    llassert(mNumIndices >= 0);
-
-    if (indices_offset >= (U32) mNumIndices ||
-        indices_offset + count > (U32) mNumIndices)
+    if (indices_offset >= mNumIndices ||
+        indices_offset + count > mNumIndices)
     {
         LL_ERRS() << "Bad index buffer draw range: [" << indices_offset << ", " << indices_offset+count << "]" << LL_ENDL;
     }
 
     {
+#if 0  // not a reliable test for VBOs that are not backed by a CPU buffer
         U16* idx = (U16*) mMappedIndexData+indices_offset;
         for (U32 i = 0; i < count; ++i)
         {
@@ -727,32 +1072,59 @@ bool LLVertexBuffer::validateRange(U32 start, U32 end, U32 count, U32 indices_of
             for (U32 i = start; i < end; i++)
             {
                 U32 idx = (U32) (v[i][3]+0.25f);
-                if (idx >= shader->mFeatures.mIndexedTextureChannels)
+                if (idx >= (U32)shader->mFeatures.mIndexedTextureChannels)
                 {
                     LL_ERRS() << "Bad texture index found in vertex data stream." << LL_ENDL;
                 }
             }
         }
+#endif
     }
 
     return true;
 }
 
-#ifdef LL_PROFILER_ENABLE_RENDER_DOC
+#if LL_PROFILER_ENABLE_RENDER_DOC
 void LLVertexBuffer::setLabel(const char* label) {
     LL_LABEL_OBJECT_GL(GL_BUFFER, mGLBuffer, strlen(label), label);
 }
 #endif
 
+void LLVertexBuffer::clone(LLVertexBuffer& target) const
+{
+    target.mTypeMask = mTypeMask;
+    target.mIndicesType = mIndicesType;
+    target.mIndicesStride = mIndicesStride;
+    if (target.getNumVerts() != getNumVerts() ||
+        target.getNumIndices() != getNumIndices())
+    {
+        target.allocateBuffer(getNumVerts(), getNumIndices());
+    }
+}
+
 void LLVertexBuffer::drawRange(U32 mode, U32 start, U32 end, U32 count, U32 indices_offset) const
 {
     llassert(validateRange(start, end, count, indices_offset));
+    llassert(validate_bound_samplers());
     llassert(mGLBuffer == sGLRenderBuffer);
     llassert(mGLIndices == sGLRenderIndices);
     gGL.syncMatrices();
+    STOP_GLERROR;
     glDrawRangeElements(sGLMode[mode], start, end, count, mIndicesType,
         (GLvoid*) (indices_offset * (size_t) mIndicesStride));
+    STOP_GLERROR;
+    ++LLRender::sDrawCalls;
+    LLRender::sDrawElements += count;
 }
+
+void LLVertexBuffer::drawRangeFast(U32 mode, U32 start, U32 end, U32 count, U32 indices_offset) const
+{
+    glDrawRangeElements(sGLMode[mode], start, end, count, mIndicesType,
+        (GLvoid*)(indices_offset * (size_t)mIndicesStride));
+    ++LLRender::sDrawCalls;
+    LLRender::sDrawElements += count;
+}
+
 
 void LLVertexBuffer::draw(U32 mode, U32 count, U32 indices_offset) const
 {
@@ -763,36 +1135,57 @@ void LLVertexBuffer::draw(U32 mode, U32 count, U32 indices_offset) const
 void LLVertexBuffer::drawArrays(U32 mode, U32 first, U32 count) const
 {
     llassert(first + count <= mNumVerts);
+    llassert(validate_bound_samplers());
     llassert(mGLBuffer == sGLRenderBuffer);
     llassert(mGLIndices == sGLRenderIndices);
 
     gGL.syncMatrices();
+    STOP_GLERROR;
     glDrawArrays(sGLMode[mode], first, count);
+    STOP_GLERROR;
+    ++LLRender::sDrawCalls;
+    LLRender::sDrawElements += count;
+}
+
+void LLVertexBuffer::drawMultiArrays(U32 mode, const S32* first, const S32* count, U32 draws) const
+{
+    llassert(validate_bound_samplers());
+    llassert(mGLBuffer == sGLRenderBuffer);
+    llassert(mGLIndices == sGLRenderIndices);
+    if (draws == 0)
+    {
+        return;
+    }
+
+    gGL.syncMatrices();
+    STOP_GLERROR;
+    glMultiDrawArrays(sGLMode[mode], first, count, draws);
+    STOP_GLERROR;
+    ++LLRender::sDrawCalls;
+    for (U32 i = 0; i < draws; ++i)
+    {
+        llassert(first[i] >= 0 && count[i] >= 0 && (U32)(first[i] + count[i]) <= mNumVerts);
+        LLRender::sDrawElements += count[i];
+    }
 }
 
 //static
 void LLVertexBuffer::initClass(LLWindow* window)
 {
-#ifdef GL_ARB_vertex_array_object
-    if (LLRender::sGLCoreProfile)
-    {
-        if (sDummyVAO != 0)
-        {
-            glBindVertexArray(0);
-            glDeleteVertexArrays(1, &sDummyVAO);
-            sDummyVAO = 0;
-        }
-
-        { //bind a dummy vertex array object so we're core profile compliant
-            glGenVertexArrays(1, &sDummyVAO);
-            glBindVertexArray(sDummyVAO);
-        }
-        stop_glerror();
-    }
-#endif
-
     llassert(sVBOPool == nullptr);
-    sVBOPool = new LLVBOPool();
+
+#if LL_DARWIN || LL_ARM64
+    if (gGLManager.mIsApple)
+    {
+        LL_INFOS() << "VBO Pooling Disabled" << LL_ENDL;
+        sVBOPool = new LLAppleVBOPool();
+    }
+    else
+#endif
+    {
+        LL_INFOS() << "VBO Pooling Enabled" << LL_ENDL;
+        sVBOPool = new LLDefaultVBOPool();
+    }
 
 #if ENABLE_GL_WORK_QUEUE
     sQueue = new GLWorkQueue();
@@ -808,11 +1201,13 @@ void LLVertexBuffer::initClass(LLWindow* window)
 //static
 void LLVertexBuffer::unbind()
 {
+    STOP_GLERROR;
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-
+    STOP_GLERROR;
     sGLRenderBuffer = 0;
     sGLRenderIndices = 0;
+    sSetupBuffer = nullptr;
 }
 
 //static
@@ -820,17 +1215,13 @@ void LLVertexBuffer::cleanupClass()
 {
     unbind();
 
+    // Which attribute arrays are enabled is vertex-array-object state, and the next
+    // context's VAO starts with none. Left as it was, setupClientArrays would take its first
+    // draw's arrays for enabled already and skip the glEnableVertexAttribArray they need.
+    sLastMask = 0;
+
     delete sVBOPool;
     sVBOPool = nullptr;
-
-    if (sDummyVAO != 0)
-    {
-#ifdef GL_ARB_vertex_array_object
-        glBindVertexArray(0);
-        glDeleteVertexArrays(1, &sDummyVAO);
-#endif
-        sDummyVAO = 0;
-    }
 
 #if ENABLE_GL_WORK_QUEUE
     sQueue->close();
@@ -844,6 +1235,12 @@ void LLVertexBuffer::cleanupClass()
     delete sQueue;
     sQueue = nullptr;
 #endif
+
+    // Last: the pool's teardown above queued its buffers for deletion.
+    drain_deleted_buffers();
+
+    // What follows is a new context, whose names these were not.
+    sBufferNameGeneration.fetch_add(1, std::memory_order_relaxed);
 }
 
 //----------------------------------------------------------------------------
@@ -857,6 +1254,29 @@ LLVertexBuffer::LLVertexBuffer(U32 typemask)
     {
         mOffsets[i] = 0;
     }
+}
+
+void LLVertexBuffer::touchContents()
+{
+    mContentStamp = sContentStamps.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+// list of mapped buffers
+// NOTE: must not be LLPointer<LLVertexBuffer> to avoid breaking non-ref-counted LLVertexBuffer instances
+static std::vector<LLVertexBuffer*> sMappedBuffers;
+
+//static
+void LLVertexBuffer::flushBuffers()
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
+    // must only be called from main thread
+    for (auto& buffer : sMappedBuffers)
+    {
+        buffer->_unmapBuffer();
+        buffer->mMapped = false;
+    }
+
+    sMappedBuffers.resize(0);
 }
 
 //static
@@ -902,6 +1322,17 @@ U32 LLVertexBuffer::calcVertexSize(const U32& typemask)
 //virtual
 LLVertexBuffer::~LLVertexBuffer()
 {
+    if (sSetupBuffer == this)
+    {
+        sSetupBuffer = nullptr;
+    }
+
+    if (mMapped)
+    { // is on the mapped buffer list but doesn't need to be flushed
+        mMapped = false;
+        unmapBuffer();
+    }
+
     destroyGLBuffer();
     destroyGLIndices();
 
@@ -929,7 +1360,7 @@ void LLVertexBuffer::genBuffer(U32 size)
         llassert(mMappedData == nullptr);
 
         mSize = size;
-        sVBOPool->allocate(GL_ARRAY_BUFFER, mSize, mGLBuffer, mMappedData);
+        sVBOPool->allocateVBO(GL_ARRAY_BUFFER, mSize, mGLBuffer, mMappedData);
     }
 }
 
@@ -944,7 +1375,7 @@ void LLVertexBuffer::genIndices(U32 size)
         llassert(mGLIndices == 0);
         llassert(mMappedIndexData == nullptr);
         mIndicesSize = size;
-        sVBOPool->allocate(GL_ELEMENT_ARRAY_BUFFER, mIndicesSize, mGLIndices, mMappedIndexData);
+        sVBOPool->allocateVBO(GL_ELEMENT_ARRAY_BUFFER, mIndicesSize, mGLIndices, mMappedIndexData);
     }
 }
 
@@ -1002,7 +1433,7 @@ void LLVertexBuffer::destroyGLBuffer()
         //llassert(sVBOPool);
         if (sVBOPool)
         {
-            sVBOPool->free(GL_ARRAY_BUFFER, mSize, mGLBuffer, mMappedData);
+            sVBOPool->freeVBO(GL_ARRAY_BUFFER, mSize, mGLBuffer, mMappedData);
         }
 
         mSize = 0;
@@ -1019,7 +1450,7 @@ void LLVertexBuffer::destroyGLIndices()
         //llassert(sVBOPool);
         if (sVBOPool)
         {
-            sVBOPool->free(GL_ELEMENT_ARRAY_BUFFER, mIndicesSize, mGLIndices, mMappedIndexData);
+            sVBOPool->freeVBO(GL_ELEMENT_ARRAY_BUFFER, mIndicesSize, mGLIndices, mMappedIndexData);
         }
 
         mIndicesSize = 0;
@@ -1034,10 +1465,10 @@ bool LLVertexBuffer::updateNumVerts(U32 nverts)
 
     bool success = true;
 
-    if (nverts > 65536)
+    // The offsets are worked out again, and the attribute pointers were set from the old ones.
+    if (sSetupBuffer == this)
     {
-        LL_WARNS() << "Vertex buffer overflow!" << LL_ENDL;
-        nverts = 65536;
+        sSetupBuffer = nullptr;
     }
 
     U32 needed_size = calcOffsets(mTypeMask, mOffsets, nverts);
@@ -1072,8 +1503,7 @@ bool LLVertexBuffer::updateNumIndices(U32 nindices)
 
 bool LLVertexBuffer::allocateBuffer(U32 nverts, U32 nindices)
 {
-    if (nverts < 0 || nindices < 0 ||
-        nverts > 65536)
+    if (nverts < 0 || nindices < 0)
     {
         LL_ERRS() << "Bad vertex buffer allocation: " << nverts << " : " << nindices << LL_ENDL;
     }
@@ -1082,6 +1512,7 @@ bool LLVertexBuffer::allocateBuffer(U32 nverts, U32 nindices)
 
     success &= updateNumVerts(nverts);
     success &= updateNumIndices(nindices);
+    touchContents();
 
     return success;
 }
@@ -1110,33 +1541,46 @@ bool expand_region(LLVertexBuffer::MappedRegion& region, U32 start, U32 end)
 U8* LLVertexBuffer::mapVertexBuffer(LLVertexBuffer::AttributeType type, U32 index, S32 count)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
+    _mapBuffer();
+    touchContents();
 
     if (count == -1)
     {
         count = mNumVerts - index;
     }
 
-    U32 start = mOffsets[type] + sTypeSize[type] * index;
-    U32 end = start + sTypeSize[type] * count-1;
-
-    bool flagged = false;
-    // flag region as mapped
-    for (U32 i = 0; i < mMappedVertexRegions.size(); ++i)
+#if LL_DARWIN || LL_ARM64
+    // Apple's path gives GL whole stores, never ranges (see _unmapBuffer), so it marks only that
+    // the vertices were written. While mIsApple can be encountered under windows, this is a
+    // macOS OpenGL behavior workaround. LL_ARM64 check might be not needed
+    if (gGLManager.mIsApple)
     {
-        MappedRegion& region = mMappedVertexRegions[i];
-        if (expand_region(region, start, end))
+        mVerticesWritten = true;
+    }
+    else
+#endif
+    {
+        U32 start = mOffsets[type] + sTypeSize[type] * index;
+        U32 end = start + sTypeSize[type] * count-1;
+
+        bool flagged = false;
+        // flag region as mapped
+        for (U32 i = 0; i < mMappedVertexRegions.size(); ++i)
         {
-            flagged = true;
-            break;
+            MappedRegion& region = mMappedVertexRegions[i];
+            if (expand_region(region, start, end))
+            {
+                flagged = true;
+                break;
+            }
+        }
+
+        if (!flagged)
+        {
+            //didn't expand an existing region, make a new one
+            mMappedVertexRegions.push_back({ start, end });
         }
     }
-
-    if (!flagged)
-    {
-        //didn't expand an existing region, make a new one
-        mMappedVertexRegions.push_back({ start, end });
-    }
-
     return mMappedData+mOffsets[type]+sTypeSize[type]*index;
 }
 
@@ -1144,31 +1588,42 @@ U8* LLVertexBuffer::mapVertexBuffer(LLVertexBuffer::AttributeType type, U32 inde
 U8* LLVertexBuffer::mapIndexBuffer(U32 index, S32 count)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_VERTEX;
+    _mapBuffer();
+    touchContents();
 
     if (count == -1)
     {
         count = mNumIndices-index;
     }
 
-    U32 start = sizeof(U16) * index;
-    U32 end = start + sizeof(U16) * count-1;
-
-    bool flagged = false;
-    // flag region as mapped
-    for (U32 i = 0; i < mMappedIndexRegions.size(); ++i)
+#if LL_DARWIN || LL_ARM64
+    if (gGLManager.mIsApple)
     {
-        MappedRegion& region = mMappedIndexRegions[i];
-        if (expand_region(region, start, end))
-        {
-            flagged = true;
-            break;
-        }
+        mIndicesWritten = true;
     }
-
-    if (!flagged)
+    else
+#endif
     {
-        //didn't expand an existing region, make a new one
-        mMappedIndexRegions.push_back({ start, end });
+        U32 start = sizeof(U16) * index;
+        U32 end = start + sizeof(U16) * count-1;
+
+        bool flagged = false;
+        // flag region as mapped
+        for (U32 i = 0; i < mMappedIndexRegions.size(); ++i)
+        {
+            MappedRegion& region = mMappedIndexRegions[i];
+            if (expand_region(region, start, end))
+            {
+                flagged = true;
+                break;
+            }
+        }
+
+        if (!flagged)
+        {
+            //didn't expand an existing region, make a new one
+            mMappedIndexRegions.push_back({ start, end });
+        }
     }
 
     return mMappedIndexData + sizeof(U16)*index;
@@ -1178,31 +1633,80 @@ U8* LLVertexBuffer::mapIndexBuffer(U32 index, S32 count)
 //  target -- "target" parameter for glBufferSubData
 //  start -- first byte to copy
 //  end -- last byte to copy (NOT last byte + 1)
-//  data -- mMappedData or mMappedIndexData
-static void flush_vbo(GLenum target, U32 start, U32 end, void* data)
+//  data -- data to be flushed
+//  dst -- mMappedData or mMappedIndexData
+void LLVertexBuffer::flush_vbo(GLenum target, U32 start, U32 end, void* data, U8* dst)
 {
-    if (end != 0)
+    // Callers compute end = start + size - 1; when size == 0 this underflows to
+    // (start - 1), which then passes the "end != 0" test below and issues a
+    // glBufferSubData with a nonsense size.
+    if (end + 1 == start)
+        return;
+
+    touchContents();
+
+#if LL_DARWIN || LL_ARM64
+    if (gGLManager.mIsApple)
     {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("glBufferSubData");
-        LL_PROFILE_ZONE_NUM(start);
-        LL_PROFILE_ZONE_NUM(end);
-        LL_PROFILE_ZONE_NUM(end-start);
-
-        constexpr U32 block_size = 8192;
-
-        for (U32 i = start; i <= end; i += block_size)
+        // on OS X, flush_vbo doesn't actually write to the GL buffer, so be sure to call
+        // _mapBuffer to tag the buffer for flushing to GL
+        _mapBuffer();
+        if (target == GL_ELEMENT_ARRAY_BUFFER)
         {
-            LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("glBufferSubData block");
-            //LL_PROFILE_GPU_ZONE("glBufferSubData");
-            U32 tend = llmin(i + block_size, end);
-            U32 size = tend - i + 1;
-            glBufferSubData(target, i, size, (U8*) data + (i-start));
+            mIndicesWritten = true;
+        }
+        else
+        {
+            mVerticesWritten = true;
+        }
+        LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("vb memcpy");
+        STOP_GLERROR;
+        // copy into mapped buffer
+        memcpy(dst+start, data, end-start+1);
+    }
+    else
+#endif
+    {
+        llassert(target == GL_ARRAY_BUFFER ? sGLRenderBuffer == mGLBuffer : sGLRenderIndices == mGLIndices);
+
+        // skip mapped data and stream to GPU via glBufferSubData
+        if (end != 0)
+        {
+            LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("glBufferSubData");
+            LL_PROFILE_ZONE_NUM(start);
+            LL_PROFILE_ZONE_NUM(end);
+            LL_PROFILE_ZONE_NUM(end-start);
+
+            // Issue a single glBufferSubData; modern drivers handle internal
+            // chunking better than user-space loops, and the chunked loop is
+            // a relic that fragments DMA scheduling.
+            glBufferSubData(target, start, end - start + 1, data);
         }
     }
 }
 
 void LLVertexBuffer::unmapBuffer()
 {
+    flushBuffers();
+}
+
+void LLVertexBuffer::_mapBuffer()
+{
+    if (!mMapped)
+    {
+        mMapped = true;
+        sMappedBuffers.push_back(this);
+    }
+}
+
+void LLVertexBuffer::_unmapBuffer()
+{
+    STOP_GLERROR;
+    if (!mMapped)
+    {
+        return;
+    }
+
     struct SortMappedRegion
     {
         bool operator()(const MappedRegion& lhs, const MappedRegion& rhs)
@@ -1211,72 +1715,122 @@ void LLVertexBuffer::unmapBuffer()
         }
     };
 
-    if (!mMappedVertexRegions.empty())
+#if LL_DARWIN || LL_ARM64
+    if (gGLManager.mIsApple)
     {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("unmapBuffer - vertex");
-        if (sGLRenderBuffer != mGLBuffer)
+        // Apple's GL-on-Metal is given the whole store again, under the name the buffer already
+        // has. glBufferData on a name the GPU may still be reading gives the name a new store and
+        // leaves the old one to the draws already queued, so nothing waits. glBufferSubData into
+        // that store makes the CPU wait for those draws, and frames slow with it. A new name for
+        // each upload, as this path once made, waits for nothing either, but pays to make and
+        // delete names and keeps every old store the frames delete_buffers holds it. Keep
+        // GL_STATIC_DRAW: a store given again as GL_DYNAMIC_DRAW takes many times as long.
+        //
+        // Only the stores the map wrote are sent, and any GL has no buffer for yet, which it is
+        // given whatever they hold: a rebuild of the vertices alone leaves the indices as GL has
+        // them. Like the other path, a store not sent is not bound either.
+        STOP_GLERROR;
+        if (mMappedData && (mVerticesWritten || !mGLBuffer))
         {
-            glBindBuffer(GL_ARRAY_BUFFER, mGLBuffer);
-            sGLRenderBuffer = mGLBuffer;
+            if (!mGLBuffer)
+            {
+                mGLBuffer = gen_buffer();
+            }
+            if (mGLBuffer != sGLRenderBuffer)
+            {
+                glBindBuffer(GL_ARRAY_BUFFER, mGLBuffer);
+                sGLRenderBuffer = mGLBuffer;
+            }
+            glBufferData(GL_ARRAY_BUFFER, mSize, mMappedData, GL_STATIC_DRAW);
         }
+        mVerticesWritten = false;
+        STOP_GLERROR;
 
-        U32 start = 0;
-        U32 end = 0;
-
-        std::sort(mMappedVertexRegions.begin(), mMappedVertexRegions.end(), SortMappedRegion());
-
-        for (U32 i = 0; i < mMappedVertexRegions.size(); ++i)
+        if (mMappedIndexData && (mIndicesWritten || !mGLIndices))
         {
-            const MappedRegion& region = mMappedVertexRegions[i];
-            if (region.mStart == end + 1)
+            if (!mGLIndices)
             {
-                end = region.mEnd;
+                mGLIndices = gen_buffer();
             }
-            else
+            if (mGLIndices != sGLRenderIndices)
             {
-                flush_vbo(GL_ARRAY_BUFFER, start, end, (U8*)mMappedData + start);
-                start = region.mStart;
-                end = region.mEnd;
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mGLIndices);
+                sGLRenderIndices = mGLIndices;
             }
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, mIndicesSize, mMappedIndexData, GL_STATIC_DRAW);
         }
-
-        flush_vbo(GL_ARRAY_BUFFER, start, end, (U8*)mMappedData + start);
-
-        mMappedVertexRegions.clear();
+        mIndicesWritten = false;
+        STOP_GLERROR;
     }
-
-    if (!mMappedIndexRegions.empty())
+    else
+#endif // LL_DARWIN || LL_ARM64
     {
-        LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("unmapBuffer - index");
-
-        if (mGLIndices != sGLRenderIndices)
+        if (!mMappedVertexRegions.empty())
         {
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mGLIndices);
-            sGLRenderIndices = mGLIndices;
+            LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("unmapBuffer - vertex");
+
+            if (sGLRenderBuffer != mGLBuffer)
+            {
+                glBindBuffer(GL_ARRAY_BUFFER, mGLBuffer);
+                sGLRenderBuffer = mGLBuffer;
+            }
+
+            U32 start = 0;
+            U32 end = 0;
+
+            std::sort(mMappedVertexRegions.begin(), mMappedVertexRegions.end(), SortMappedRegion());
+
+            for (U32 i = 0; i < mMappedVertexRegions.size(); ++i)
+            {
+                const MappedRegion& region = mMappedVertexRegions[i];
+                if (region.mStart == end + 1)
+                {
+                    end = region.mEnd;
+                }
+                else
+                {
+                    flush_vbo(GL_ARRAY_BUFFER, start, end, (U8*)mMappedData + start, mMappedData);
+                    start = region.mStart;
+                    end = region.mEnd;
+                }
+            }
+
+            flush_vbo(GL_ARRAY_BUFFER, start, end, (U8*)mMappedData + start, mMappedData);
+            mMappedVertexRegions.clear();
         }
-        U32 start = 0;
-        U32 end = 0;
 
-        std::sort(mMappedIndexRegions.begin(), mMappedIndexRegions.end(), SortMappedRegion());
-
-        for (U32 i = 0; i < mMappedIndexRegions.size(); ++i)
+        if (!mMappedIndexRegions.empty())
         {
-            const MappedRegion& region = mMappedIndexRegions[i];
-            if (region.mStart == end + 1)
+            LL_PROFILE_ZONE_NAMED_CATEGORY_VERTEX("unmapBuffer - index");
+
+            if (mGLIndices != sGLRenderIndices)
             {
-                end = region.mEnd;
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mGLIndices);
+                sGLRenderIndices = mGLIndices;
             }
-            else
+            U32 start = 0;
+            U32 end = 0;
+
+            std::sort(mMappedIndexRegions.begin(), mMappedIndexRegions.end(), SortMappedRegion());
+
+            for (U32 i = 0; i < mMappedIndexRegions.size(); ++i)
             {
-                flush_vbo(GL_ELEMENT_ARRAY_BUFFER, start, end, (U8*)mMappedIndexData + start);
-                start = region.mStart;
-                end = region.mEnd;
+                const MappedRegion& region = mMappedIndexRegions[i];
+                if (region.mStart == end + 1)
+                {
+                    end = region.mEnd;
+                }
+                else
+                {
+                    flush_vbo(GL_ELEMENT_ARRAY_BUFFER, start, end, (U8*)mMappedIndexData + start, mMappedIndexData);
+                    start = region.mStart;
+                    end = region.mEnd;
+                }
             }
+
+            flush_vbo(GL_ELEMENT_ARRAY_BUFFER, start, end, (U8*)mMappedIndexData + start, mMappedIndexData);
+            mMappedIndexRegions.clear();
         }
-
-        flush_vbo(GL_ELEMENT_ARRAY_BUFFER, start, end, (U8*)mMappedIndexData + start);
-
-        mMappedIndexRegions.clear();
     }
 }
 
@@ -1359,7 +1913,7 @@ bool LLVertexBuffer::getNormalStrider(LLStrider<LLVector3>& strider, U32 index, 
 }
 bool LLVertexBuffer::getNormalStrider(LLStrider<LLVector4a>& strider, U32 index, S32 count)
 {
-    return VertexBufferStrider<LLVector4a,TYPE_NORMAL>::get(*this, strider, index, count);
+    return VertexBufferStrider<LLVector4a, TYPE_NORMAL>::get(*this, strider, index, count);
 }
 bool LLVertexBuffer::getTangentStrider(LLStrider<LLVector3>& strider, U32 index, S32 count)
 {
@@ -1382,14 +1936,14 @@ bool LLVertexBuffer::getWeightStrider(LLStrider<F32>& strider, U32 index, S32 co
     return VertexBufferStrider<F32,TYPE_WEIGHT>::get(*this, strider, index, count);
 }
 
-bool LLVertexBuffer::getWeight4Strider(LLStrider<LLVector4a>& strider, U32 index, S32 count)
+bool LLVertexBuffer::getWeight4Strider(LLStrider<LLVector4>& strider, U32 index, S32 count)
 {
-    return VertexBufferStrider<LLVector4a,TYPE_WEIGHT4>::get(*this, strider, index, count);
+    return VertexBufferStrider<LLVector4,TYPE_WEIGHT4>::get(*this, strider, index, count);
 }
 
-bool LLVertexBuffer::getClothWeightStrider(LLStrider<LLVector4a>& strider, U32 index, S32 count)
+bool LLVertexBuffer::getClothWeightStrider(LLStrider<LLVector4>& strider, U32 index, S32 count)
 {
-    return VertexBufferStrider<LLVector4a,TYPE_CLOTHWEIGHT>::get(*this, strider, index, count);
+    return VertexBufferStrider<LLVector4,TYPE_CLOTHWEIGHT>::get(*this, strider, index, count);
 }
 
 //----------------------------------------------------------------------------
@@ -1398,6 +1952,14 @@ bool LLVertexBuffer::getClothWeightStrider(LLStrider<LLVector4a>& strider, U32 i
 // Set for rendering
 void LLVertexBuffer::setBuffer()
 {
+    STOP_GLERROR;
+
+    if (mMapped)
+    {
+        LL_WARNS_ONCE() << "Missing call to unmapBuffer or flushBuffers" << LL_ENDL;
+        _unmapBuffer();
+    }
+
     // no data may be pending
     llassert(mMappedVertexRegions.empty());
     llassert(mMappedIndexRegions.empty());
@@ -1416,13 +1978,17 @@ void LLVertexBuffer::setBuffer()
     {
         glBindBuffer(GL_ARRAY_BUFFER, mGLBuffer);
         sGLRenderBuffer = mGLBuffer;
-
-        setupVertexBuffer();
     }
-    else if (sLastMask != data_mask)
+
+    // Bound is not set up (see sSetupBuffer): the pointers are set whenever they were last set
+    // for another buffer, another name of this one, or another program's attributes. Which arrays
+    // are enabled is setupClientArrays' to say, and sLastMask with it.
+    if (sSetupBuffer != this || sSetupGLBuffer != mGLBuffer || sSetupMask != data_mask)
     {
         setupVertexBuffer();
-        sLastMask = data_mask;
+        sSetupBuffer = this;
+        sSetupGLBuffer = mGLBuffer;
+        sSetupMask = data_mask;
     }
 
     if (mGLIndices != sGLRenderIndices)
@@ -1430,63 +1996,72 @@ void LLVertexBuffer::setBuffer()
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mGLIndices);
         sGLRenderIndices = mGLIndices;
     }
+
+    STOP_GLERROR;
 }
 
 
 // virtual (default)
+// An offset into the bound buffer, which GL takes as a pointer: made from the
+// integer, as an offset added to a null pointer is undefined.
+static void* buffer_offset(size_t offset)
+{
+    return reinterpret_cast<void*>(offset);
+}
+
 void LLVertexBuffer::setupVertexBuffer()
 {
-    U8* base = nullptr;
+    STOP_GLERROR;
 
     U32 data_mask = LLGLSLShader::sCurBoundShaderPtr->mAttributeMask;
 
     if (data_mask & MAP_NORMAL)
     {
         AttributeType loc = TYPE_NORMAL;
-        void* ptr = (void*)(base + mOffsets[TYPE_NORMAL]);
+        void* ptr = buffer_offset(mOffsets[TYPE_NORMAL]);
         glVertexAttribPointer(loc, 3, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_NORMAL], ptr);
     }
     if (data_mask & MAP_TEXCOORD3)
     {
         AttributeType loc = TYPE_TEXCOORD3;
-        void* ptr = (void*)(base + mOffsets[TYPE_TEXCOORD3]);
+        void* ptr = buffer_offset(mOffsets[TYPE_TEXCOORD3]);
         glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_TEXCOORD3], ptr);
     }
     if (data_mask & MAP_TEXCOORD2)
     {
         AttributeType loc = TYPE_TEXCOORD2;
-        void* ptr = (void*)(base + mOffsets[TYPE_TEXCOORD2]);
+        void* ptr = buffer_offset(mOffsets[TYPE_TEXCOORD2]);
         glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_TEXCOORD2], ptr);
     }
     if (data_mask & MAP_TEXCOORD1)
     {
         AttributeType loc = TYPE_TEXCOORD1;
-        void* ptr = (void*)(base + mOffsets[TYPE_TEXCOORD1]);
+        void* ptr = buffer_offset(mOffsets[TYPE_TEXCOORD1]);
         glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_TEXCOORD1], ptr);
     }
     if (data_mask & MAP_TANGENT)
     {
         AttributeType loc = TYPE_TANGENT;
-        void* ptr = (void*)(base + mOffsets[TYPE_TANGENT]);
+        void* ptr = buffer_offset(mOffsets[TYPE_TANGENT]);
         glVertexAttribPointer(loc, 4, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_TANGENT], ptr);
     }
     if (data_mask & MAP_TEXCOORD0)
     {
         AttributeType loc = TYPE_TEXCOORD0;
-        void* ptr = (void*)(base + mOffsets[TYPE_TEXCOORD0]);
+        void* ptr = buffer_offset(mOffsets[TYPE_TEXCOORD0]);
         glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_TEXCOORD0], ptr);
     }
     if (data_mask & MAP_COLOR)
     {
         AttributeType loc = TYPE_COLOR;
         //bind emissive instead of color pointer if emissive is present
-        void* ptr = (data_mask & MAP_EMISSIVE) ? (void*)(base + mOffsets[TYPE_EMISSIVE]) : (void*)(base + mOffsets[TYPE_COLOR]);
+        void* ptr = (data_mask & MAP_EMISSIVE) ? buffer_offset(mOffsets[TYPE_EMISSIVE]) : buffer_offset(mOffsets[TYPE_COLOR]);
         glVertexAttribPointer(loc, 4, GL_UNSIGNED_BYTE, GL_TRUE, LLVertexBuffer::sTypeSize[TYPE_COLOR], ptr);
     }
     if (data_mask & MAP_EMISSIVE)
     {
         AttributeType loc = TYPE_EMISSIVE;
-        void* ptr = (void*)(base + mOffsets[TYPE_EMISSIVE]);
+        void* ptr = buffer_offset(mOffsets[TYPE_EMISSIVE]);
         glVertexAttribPointer(loc, 4, GL_UNSIGNED_BYTE, GL_TRUE, LLVertexBuffer::sTypeSize[TYPE_EMISSIVE], ptr);
 
         if (!(data_mask & MAP_COLOR))
@@ -1498,86 +2073,157 @@ void LLVertexBuffer::setupVertexBuffer()
     if (data_mask & MAP_WEIGHT)
     {
         AttributeType loc = TYPE_WEIGHT;
-        void* ptr = (void*)(base + mOffsets[TYPE_WEIGHT]);
+        void* ptr = buffer_offset(mOffsets[TYPE_WEIGHT]);
         glVertexAttribPointer(loc, 1, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_WEIGHT], ptr);
     }
     if (data_mask & MAP_WEIGHT4)
     {
         AttributeType loc = TYPE_WEIGHT4;
-        void* ptr = (void*)(base + mOffsets[TYPE_WEIGHT4]);
+        void* ptr = buffer_offset(mOffsets[TYPE_WEIGHT4]);
         glVertexAttribPointer(loc, 4, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_WEIGHT4], ptr);
+    }
+    if (data_mask & MAP_JOINT)
+    {
+        AttributeType loc = TYPE_JOINT;
+        void* ptr = buffer_offset(mOffsets[TYPE_JOINT]);
+        glVertexAttribIPointer(loc, 4, GL_UNSIGNED_SHORT, LLVertexBuffer::sTypeSize[TYPE_JOINT], ptr);
     }
     if (data_mask & MAP_CLOTHWEIGHT)
     {
         AttributeType loc = TYPE_CLOTHWEIGHT;
-        void* ptr = (void*)(base + mOffsets[TYPE_CLOTHWEIGHT]);
+        void* ptr = buffer_offset(mOffsets[TYPE_CLOTHWEIGHT]);
         glVertexAttribPointer(loc, 4, GL_FLOAT, GL_TRUE, LLVertexBuffer::sTypeSize[TYPE_CLOTHWEIGHT], ptr);
     }
     if (data_mask & MAP_TEXTURE_INDEX)
     {
         AttributeType loc = TYPE_TEXTURE_INDEX;
-        void* ptr = (void*)(base + mOffsets[TYPE_VERTEX] + 12);
-        glVertexAttribIPointer(loc, 1, GL_UNSIGNED_INT, LLVertexBuffer::sTypeSize[TYPE_VERTEX], ptr);
+        void* ptr = buffer_offset(mOffsets[TYPE_VERTEX] + 12);
+        // GL_INT: the shaders declare `in int texture_index`, and GL defines a signed integer
+        // input only when it is sourced as BYTE, SHORT or INT. The indices are small, so the
+        // bits read the same either way.
+        glVertexAttribIPointer(loc, 1, GL_INT, LLVertexBuffer::sTypeSize[TYPE_VERTEX], ptr);
     }
     if (data_mask & MAP_VERTEX)
     {
         AttributeType loc = TYPE_VERTEX;
-        void* ptr = (void*)(base + mOffsets[TYPE_VERTEX]);
+        void* ptr = buffer_offset(mOffsets[TYPE_VERTEX]);
         glVertexAttribPointer(loc, 3, GL_FLOAT, GL_FALSE, LLVertexBuffer::sTypeSize[TYPE_VERTEX], ptr);
     }
+    STOP_GLERROR;
 }
 
 void LLVertexBuffer::setPositionData(const LLVector4a* data)
 {
-    llassert(sGLRenderBuffer == mGLBuffer);
-    flush_vbo(GL_ARRAY_BUFFER, 0, sizeof(LLVector4a) * getNumVerts()-1, (U8*) data);
+    flush_vbo(GL_ARRAY_BUFFER, 0, sizeof(LLVector4a) * getNumVerts()-1, (U8*) data, mMappedData);
 }
 
-void LLVertexBuffer::setTexCoordData(const LLVector2* data)
+void LLVertexBuffer::setTexCoord0Data(const LLVector2* data)
 {
-    llassert(sGLRenderBuffer == mGLBuffer);
-    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_TEXCOORD0], mOffsets[TYPE_TEXCOORD0] + sTypeSize[TYPE_TEXCOORD0] * getNumVerts() - 1, (U8*)data);
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_TEXCOORD0], mOffsets[TYPE_TEXCOORD0] + sTypeSize[TYPE_TEXCOORD0] * getNumVerts() - 1, (U8*)data, mMappedData);
+}
+
+void LLVertexBuffer::setTexCoord1Data(const LLVector2* data)
+{
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_TEXCOORD1], mOffsets[TYPE_TEXCOORD1] + sTypeSize[TYPE_TEXCOORD1] * getNumVerts() - 1, (U8*)data, mMappedData);
 }
 
 void LLVertexBuffer::setColorData(const LLColor4U* data)
 {
-    llassert(sGLRenderBuffer == mGLBuffer);
-    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_COLOR], mOffsets[TYPE_COLOR] + sTypeSize[TYPE_COLOR] * getNumVerts() - 1, (U8*) data);
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_COLOR], mOffsets[TYPE_COLOR] + sTypeSize[TYPE_COLOR] * getNumVerts() - 1, (U8*) data, mMappedData);
 }
 
 void LLVertexBuffer::setNormalData(const LLVector4a* data)
 {
-    llassert(sGLRenderBuffer == mGLBuffer);
-    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_NORMAL], mOffsets[TYPE_NORMAL] + sTypeSize[TYPE_NORMAL] * getNumVerts() - 1, (U8*) data);
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_NORMAL], mOffsets[TYPE_NORMAL] + sTypeSize[TYPE_NORMAL] * getNumVerts() - 1, (U8*) data, mMappedData);
 }
 
 void LLVertexBuffer::setTangentData(const LLVector4a* data)
 {
-    llassert(sGLRenderBuffer == mGLBuffer);
-    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_TANGENT], mOffsets[TYPE_TANGENT] + sTypeSize[TYPE_TANGENT] * getNumVerts() - 1, (U8*) data);
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_TANGENT], mOffsets[TYPE_TANGENT] + sTypeSize[TYPE_TANGENT] * getNumVerts() - 1, (U8*) data, mMappedData);
 }
 
 void LLVertexBuffer::setWeight4Data(const LLVector4a* data)
 {
-    llassert(sGLRenderBuffer == mGLBuffer);
-    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_WEIGHT4], mOffsets[TYPE_WEIGHT4] + sTypeSize[TYPE_WEIGHT4] * getNumVerts() - 1, (U8*) data);
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_WEIGHT4], mOffsets[TYPE_WEIGHT4] + sTypeSize[TYPE_WEIGHT4] * getNumVerts() - 1, (U8*) data, mMappedData);
+}
+
+void LLVertexBuffer::setJointData(const U64* data)
+{
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_JOINT], mOffsets[TYPE_JOINT] + sTypeSize[TYPE_JOINT] * getNumVerts() - 1, (U8*) data, mMappedData);
 }
 
 void LLVertexBuffer::setIndexData(const U16* data)
 {
-    llassert(sGLRenderIndices == mGLIndices);
-    flush_vbo(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(U16) * getNumIndices() - 1, (U8*) data);
+    flush_vbo(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(U16) * getNumIndices() - 1, (U8*) data, mMappedIndexData);
 }
 
 void LLVertexBuffer::setIndexData(const U32* data)
 {
-    llassert(sGLRenderIndices == mGLIndices);
     if (mIndicesType != GL_UNSIGNED_INT)
     { // HACK -- vertex buffers are initialized as 16-bit indices, but can be switched to 32-bit indices
         mIndicesType = GL_UNSIGNED_INT;
         mIndicesStride = 4;
         mNumIndices /= 2;
     }
-    flush_vbo(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(U32) * getNumIndices() - 1, (U8*)data);
+    flush_vbo(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(U32) * getNumIndices() - 1, (U8*)data, mMappedIndexData);
 }
+
+void LLVertexBuffer::setPositionData(const LLVector4a* data, U32 offset, U32 count)
+{
+    flush_vbo(GL_ARRAY_BUFFER, offset * sizeof(LLVector4a), (offset + count) * sizeof(LLVector4a) - 1, (U8*)data, mMappedData);
+}
+
+void LLVertexBuffer::setNormalData(const LLVector4a* data, U32 offset, U32 count)
+{
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_NORMAL] + offset * sTypeSize[TYPE_NORMAL], mOffsets[TYPE_NORMAL] + (offset + count) * sTypeSize[TYPE_NORMAL] - 1, (U8*)data, mMappedData);
+}
+
+void LLVertexBuffer::setTexCoord0Data(const LLVector2* data, U32 offset, U32 count)
+{
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_TEXCOORD0] + offset * sTypeSize[TYPE_TEXCOORD0], mOffsets[TYPE_TEXCOORD0] + (offset + count) * sTypeSize[TYPE_TEXCOORD0] - 1, (U8*)data, mMappedData);
+}
+
+void LLVertexBuffer::setTexCoord1Data(const LLVector2* data, U32 offset, U32 count)
+{
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_TEXCOORD1] + offset * sTypeSize[TYPE_TEXCOORD1], mOffsets[TYPE_TEXCOORD1] + (offset + count) * sTypeSize[TYPE_TEXCOORD1] - 1, (U8*)data, mMappedData);
+}
+
+void LLVertexBuffer::setColorData(const LLColor4U* data, U32 offset, U32 count)
+{
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_COLOR] + offset * sTypeSize[TYPE_COLOR], mOffsets[TYPE_COLOR] + (offset + count) * sTypeSize[TYPE_COLOR] - 1, (U8*)data, mMappedData);
+}
+
+void LLVertexBuffer::setTangentData(const LLVector4a* data, U32 offset, U32 count)
+{
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_TANGENT] + offset * sTypeSize[TYPE_TANGENT], mOffsets[TYPE_TANGENT] + (offset + count) * sTypeSize[TYPE_TANGENT] - 1, (U8*)data, mMappedData);
+}
+
+void LLVertexBuffer::setWeight4Data(const LLVector4a* data, U32 offset, U32 count)
+{
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_WEIGHT4] + offset * sTypeSize[TYPE_WEIGHT4], mOffsets[TYPE_WEIGHT4] + (offset + count) * sTypeSize[TYPE_WEIGHT4] - 1, (U8*)data, mMappedData);
+}
+
+void LLVertexBuffer::setJointData(const U64* data, U32 offset, U32 count)
+{
+    flush_vbo(GL_ARRAY_BUFFER, mOffsets[TYPE_JOINT] + offset * sTypeSize[TYPE_JOINT], mOffsets[TYPE_JOINT] + (offset + count) * sTypeSize[TYPE_JOINT] - 1, (U8*)data, mMappedData);
+}
+
+void LLVertexBuffer::setIndexData(const U16* data, U32 offset, U32 count)
+{
+    flush_vbo(GL_ELEMENT_ARRAY_BUFFER, offset * sizeof(U16), (offset + count) * sizeof(U16) - 1, (U8*)data, mMappedIndexData);
+}
+
+void LLVertexBuffer::setIndexData(const U32* data, U32 offset, U32 count)
+{
+    if (mIndicesType != GL_UNSIGNED_INT)
+    { // HACK -- vertex buffers are initialized as 16-bit indices, but can be switched to 32-bit indices
+        mIndicesType = GL_UNSIGNED_INT;
+        mIndicesStride = 4;
+        mNumIndices /= 2;
+    }
+    flush_vbo(GL_ELEMENT_ARRAY_BUFFER, offset * sizeof(U32), (offset + count) * sizeof(U32) - 1, (U8*)data, mMappedIndexData);
+}
+
+
+
 

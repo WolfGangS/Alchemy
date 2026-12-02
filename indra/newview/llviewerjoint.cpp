@@ -38,7 +38,7 @@
 #include "llvoavatar.h"
 #include "pipeline.h"
 
-static const S32 MIN_PIXEL_AREA_3PASS_HAIR = 64*64;
+static constexpr S32 MIN_PIXEL_AREA_3PASS_HAIR = 64*64;
 
 //-----------------------------------------------------------------------------
 // LLViewerJoint()
@@ -67,7 +67,7 @@ LLViewerJoint::~LLViewerJoint()
 //--------------------------------------------------------------------
 // render()
 //--------------------------------------------------------------------
-U32 LLViewerJoint::render( F32 pixelArea, BOOL first_pass, BOOL is_dummy )
+U32 LLViewerJoint::render( F32 pixelArea, bool first_pass, bool is_dummy )
 {
     stop_glerror();
 
@@ -88,11 +88,17 @@ U32 LLViewerJoint::render( F32 pixelArea, BOOL first_pass, BOOL is_dummy )
         {
             triangle_count += drawShape( pixelArea, first_pass, is_dummy );
         }
-        else if (LLPipeline::sShadowRender)
+        // A real shadow pass is depth-only, so one flat pass is all it wants. An impostor
+        // bake sets the same flag but draws these meshes for real (see LLVOAvatar::
+        // renderSkinned, which forces renderTransparent on for impostors) -- taking the
+        // shortcut there rendered hair and skirts single-pass and back-face culled, so their
+        // inside surfaces vanished and the silhouette visibly changed the moment an avatar
+        // became an impostor.
+        else if (LLPipeline::sShadowRender && !LLPipeline::sImpostorRender)
         {
             triangle_count += drawShape(pixelArea, first_pass, is_dummy );
         }
-        else if ( isTransparent() && !LLPipeline::sReflectionRender)
+        else if ( isTransparent() )
         {
             // Hair and Skirt
             if ((pixelArea > MIN_PIXEL_AREA_3PASS_HAIR))
@@ -105,29 +111,33 @@ U32 LLViewerJoint::render( F32 pixelArea, BOOL first_pass, BOOL is_dummy )
                     triangle_count += drawShape( pixelArea, first_pass, is_dummy );
                 }
                 // second pass writes to z buffer only
-                gGL.setColorMask(false, false);
+                //
+                // Scoped, not set-and-put-back: the old form restored a hardcoded
+                // (colour on, alpha off), which is the post-deferred convention but NOT the
+                // G-buffer's -- and this path now runs there too, where it would have masked
+                // alpha off for every avatar draw after it in the bake.
                 {
-                    triangle_count += drawShape( pixelArea, FALSE, is_dummy  );
+                    LLGLSColorMask depth_only(false, false);
+                    triangle_count += drawShape( pixelArea, false, is_dummy  );
                 }
                 // third past respects z buffer and writes color
-                gGL.setColorMask(true, false);
                 {
                     LLGLDepthTest gls_depth(GL_TRUE, GL_FALSE);
-                    triangle_count += drawShape( pixelArea, FALSE, is_dummy  );
+                    triangle_count += drawShape( pixelArea, false, is_dummy  );
                 }
             }
             else
             {
                 // Render Inside (no Z buffer write)
-                glCullFace(GL_FRONT);
+                gGL.setCullFace(GL_FRONT);
                 {
                     LLGLDepthTest gls_depth(GL_TRUE, GL_FALSE);
                     triangle_count += drawShape( pixelArea, first_pass, is_dummy  );
                 }
                 // Render Outside (write to the Z buffer)
-                glCullFace(GL_BACK);
+                gGL.setCullFace(GL_BACK);
                 {
-                    triangle_count += drawShape( pixelArea, FALSE, is_dummy  );
+                    triangle_count += drawShape( pixelArea, false, is_dummy  );
                 }
             }
         }
@@ -145,11 +155,12 @@ U32 LLViewerJoint::render( F32 pixelArea, BOOL first_pass, BOOL is_dummy )
     {
         // LLViewerJoint is derived from LLAvatarJoint,
         // all children of LLAvatarJoint are assumed to be LLAvatarJoint
+        // LLJoint is not used directly and is always LLAvatarJoint
         LLAvatarJoint* joint = static_cast<LLAvatarJoint*>(j);
         F32 jointLOD = joint->getLOD();
         if (pixelArea >= jointLOD || sDisableLOD)
         {
-            triangle_count += joint->render( pixelArea, TRUE, is_dummy );
+            triangle_count += joint->render( pixelArea, true, is_dummy );
 
             if (jointLOD != DEFAULT_AVATAR_JOINT_LOD)
             {
@@ -164,7 +175,7 @@ U32 LLViewerJoint::render( F32 pixelArea, BOOL first_pass, BOOL is_dummy )
 //--------------------------------------------------------------------
 // drawShape()
 //--------------------------------------------------------------------
-U32 LLViewerJoint::drawShape( F32 pixelArea, BOOL first_pass, BOOL is_dummy )
+U32 LLViewerJoint::drawShape( F32 pixelArea, bool first_pass, bool is_dummy )
 {
     return 0;
 }

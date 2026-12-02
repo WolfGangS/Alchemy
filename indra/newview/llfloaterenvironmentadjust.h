@@ -45,11 +45,13 @@ class LLFloaterEnvironmentAdjust final : public LLFloater
     LOG_CLASS(LLFloaterEnvironmentAdjust);
 
 public:
+    AL_VIEW_TYPE(LLFloaterEnvironmentAdjust, LLFloater);
+
                                 LLFloaterEnvironmentAdjust(const LLSD &key);
     virtual                     ~LLFloaterEnvironmentAdjust();
 
 
-    virtual BOOL                postBuild() override;
+    virtual bool                postBuild() override;
     virtual void                onOpen(const LLSD& key) override;
     virtual void                onClose(bool app_quitting) override;
 

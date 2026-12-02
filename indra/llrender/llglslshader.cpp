@@ -28,16 +28,21 @@
 
 #include "llglslshader.h"
 
+#include "algpubuffer.h"
 #include "llshadermgr.h"
 #include "llfile.h"
+#include "alsamplerstate.h"
 #include "llrender.h"
 #include "llvertexbuffer.h"
 #include "llrendertarget.h"
-
-#include "lldir.h"
+#include "llthread.h"
 
 #include "hbxxh.h"
 #include "llsdserialize.h"
+
+#include <algorithm>
+#include <bit>
+#include <string_view>
 
 #if LL_DARWIN
 #include "OpenGL/OpenGL.h"
@@ -56,54 +61,368 @@ using std::string;
 GLuint LLGLSLShader::sCurBoundShader = 0;
 LLGLSLShader* LLGLSLShader::sCurBoundShaderPtr = NULL;
 S32 LLGLSLShader::sIndexedTextureChannels = 0;
+U32 LLGLSLShader::sCompareSamplerUnits = 0;
+S32 LLGLSLShader::sIndexedGLTFChannels = 0;
+bool LLGLSLShader::sIndexedLegacyMaterials = false;
+U32 LLGLSLShader::sMaxGLTFMaterials = 0;
+U32 LLGLSLShader::sMaxGLTFNodes = 0;
 bool LLGLSLShader::sProfileEnabled = false;
-std::set<LLGLSLShader*> LLGLSLShader::sInstances;
+std::set<LLGLSLShader*>& LLGLSLShader::sInstances = *(new std::set<LLGLSLShader*>());
+std::set<LLGLSLShader*>& LLGLSLShader::sConfigured = *(new std::set<LLGLSLShader*>());
+U32 LLGLSLShader::sLoadGeneration = 0;
+U32 LLGLSLShader::sLinked = 0;
+U32 LLGLSLShader::sKept = 0;
+LLUUID LLGLSLShader::sSharedObjectsKey;
 LLGLSLShader::defines_map_t LLGLSLShader::sGlobalDefines;
+// Starts at 1, and a default-constructed program starts level with it (see the member's
+// initialiser) rather than behind: a program must not apply the environment uniform set before
+// there is an environment. Wrapping is harmless -- this is only ever compared for equality.
+U32 LLGLSLShader::sEnvironmentGeneration = 1;
 U64 LLGLSLShader::sTotalTimeElapsed = 0;
 U32 LLGLSLShader::sTotalTrianglesDrawn = 0;
 U64 LLGLSLShader::sTotalSamplesDrawn = 0;
 U32 LLGLSLShader::sTotalBinds = 0;
+LLSD LLGLSLShader::sDefaultStats;
+
+namespace
+{
+    // One bind of a profile: the program's time and counts over the draws until the next bind, from gGL's pool, read
+    // when the profile finishes.
+    struct ProfileRecord
+    {
+        LLGLSLShader* mShader = nullptr; // null once the program has gone
+        ALQuerySpan   mTime;
+        ALQueryTicket mStatistics;       // the pipeline statistics, where the profile counts them
+        ALQueryTicket mSamples;          // samples passed, elsewhere
+        ALQueryTicket mPrimitives;       // primitives generated, elsewhere
+        bool          mBind = true;      // false for the rest of a bind, after a render pass ended its first record
+    };
+
+    // Leaked, as sInstances is: a program destroyed at static destruction, in whatever translation unit, still
+    // forgets its records here.
+    std::vector<ProfileRecord>& profile_records()
+    {
+        static std::vector<ProfileRecord>* records = new std::vector<ProfileRecord>();
+        return *records;
+    }
+
+    constexpr size_t NO_RECORD   = size_t(-1);
+    size_t           sOpenRecord = NO_RECORD;
+
+    // What this profile counts: the pipeline statistics, where the context has them and its caller did not ask for
+    // samples. The occlusion targets and the primitives target stay free to the frame's own queries then.
+    bool sProfileStatistics = false;
+
+    // Holds the targets the profile counts with for its whole length, since each bind opens them again: the frame's
+    // other queries of the same targets are refused until it finishes. Or gives them back.
+    void reserve_profile_targets(bool reserved)
+    {
+        ALQueryPool& queries = gGL.queries();
+        if (sProfileStatistics)
+        {
+            queries.reserve(ALQueryKind::Statistics, reserved);
+        }
+        else
+        {
+            queries.reserve(ALQueryKind::Samples, reserved);
+            queries.reserve(ALQueryKind::Primitives, reserved);
+        }
+    }
+
+    void open_profile_record(LLGLSLShader& shader, bool bind)
+    {
+        ALQueryPool& queries = gGL.queries();
+        ProfileRecord record;
+        record.mShader = &shader;
+        record.mBind   = bind;
+        record.mTime   = queries.beginSpan();
+        if (sProfileStatistics)
+        {
+            record.mStatistics = queries.beginReserved(ALQueryKind::Statistics);
+        }
+        else
+        {
+            record.mSamples = queries.beginReserved(ALQueryKind::Samples);
+            if (gGLManager.canQueryPrimitives(shader.isTessellated()))
+            {
+                record.mPrimitives = queries.beginReserved(ALQueryKind::Primitives);
+            }
+        }
+        sOpenRecord = profile_records().size();
+        profile_records().push_back(record);
+    }
+
+    void forget_profile_records(const LLGLSLShader* shader)
+    {
+        for (ProfileRecord& record : profile_records())
+        {
+            if (record.mShader == shader)
+            {
+                record.mShader = nullptr;
+            }
+        }
+    }
+}
 
 //UI shader -- declared here so llui_libtest will link properly
 LLGLSLShader    gUIProgram;
 LLGLSLShader    gSolidColorProgram;
 
-// NOTE: Keep gShaderConsts* and LLGLSLShader::ShaderConsts_e in sync!
-const std::string gShaderConstsKey[LLGLSLShader::NUM_SHADER_CONSTS] =
+namespace
 {
-      "LL_SHADER_CONST_CLOUD_MOON_DEPTH"
-    , "LL_SHADER_CONST_STAR_DEPTH"
-};
+    // The bits a component is uploaded as, which is what the uniform value cache compares: an int or a uint as
+    // itself, a float by its bits, never by value.
+    inline U32 uniform_bits(GLint v)   { return std::bit_cast<U32>(v); }
+    inline U32 uniform_bits(GLuint v)  { return v; }
+    inline U32 uniform_bits(GLfloat v) { return std::bit_cast<U32>(v); }
 
-// NOTE: Keep gShaderConsts* and LLGLSLShader::ShaderConsts_e in sync!
-const std::string gShaderConstsVal[LLGLSLShader::NUM_SHADER_CONSTS] =
-{
-      "0.99998" // SHADER_CONST_CLOUD_MOON_DEPTH // SL-14113
-    , "0.99999" // SHADER_CONST_STAR_DEPTH       // SL-14113
-};
+#if LL_WINDOWS
+    // A value as GL takes it for a bool: false at zero, -0 included, and true anywhere else, NaN included. A float is
+    // tested by its bits, since /fp:fast leaves a NaN's comparison with zero to the compiler.
+    inline GLint bool_value(GLfloat v) { return (std::bit_cast<U32>(v) & 0x7fffffffu) != 0; }
+    inline GLint bool_value(GLuint v)  { return v != 0u; }
+#endif
 
+    // Every sampler type GL has: the float ones, shadow included, and the int and unsigned forms of each dimension.
+    bool is_sampler_type(GLenum type)
+    {
+        switch (type)
+        {
+        case GL_SAMPLER_1D:
+        case GL_SAMPLER_2D:
+        case GL_SAMPLER_3D:
+        case GL_SAMPLER_CUBE:
+        case GL_SAMPLER_1D_SHADOW:
+        case GL_SAMPLER_2D_SHADOW:
+        case GL_SAMPLER_1D_ARRAY:
+        case GL_SAMPLER_2D_ARRAY:
+        case GL_SAMPLER_1D_ARRAY_SHADOW:
+        case GL_SAMPLER_2D_ARRAY_SHADOW:
+        case GL_SAMPLER_2D_MULTISAMPLE:
+        case GL_SAMPLER_2D_MULTISAMPLE_ARRAY:
+        case GL_SAMPLER_CUBE_SHADOW:
+        case GL_SAMPLER_BUFFER:
+        case GL_SAMPLER_2D_RECT:
+        case GL_SAMPLER_2D_RECT_SHADOW:
+        case GL_SAMPLER_CUBE_MAP_ARRAY:
+        case GL_SAMPLER_CUBE_MAP_ARRAY_SHADOW:
+        case GL_INT_SAMPLER_1D:
+        case GL_INT_SAMPLER_2D:
+        case GL_INT_SAMPLER_3D:
+        case GL_INT_SAMPLER_CUBE:
+        case GL_INT_SAMPLER_1D_ARRAY:
+        case GL_INT_SAMPLER_2D_ARRAY:
+        case GL_INT_SAMPLER_2D_MULTISAMPLE:
+        case GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
+        case GL_INT_SAMPLER_BUFFER:
+        case GL_INT_SAMPLER_2D_RECT:
+        case GL_INT_SAMPLER_CUBE_MAP_ARRAY:
+        case GL_UNSIGNED_INT_SAMPLER_1D:
+        case GL_UNSIGNED_INT_SAMPLER_2D:
+        case GL_UNSIGNED_INT_SAMPLER_3D:
+        case GL_UNSIGNED_INT_SAMPLER_CUBE:
+        case GL_UNSIGNED_INT_SAMPLER_1D_ARRAY:
+        case GL_UNSIGNED_INT_SAMPLER_2D_ARRAY:
+        case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE:
+        case GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY:
+        case GL_UNSIGNED_INT_SAMPLER_BUFFER:
+        case GL_UNSIGNED_INT_SAMPLER_2D_RECT:
+        case GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY:
+            return true;
+        default:
+            return false;
+        }
+    }
 
-BOOL shouldChange(const LLVector4& v1, const LLVector4& v2)
-{
-    return v1 != v2;
+    // Every image type GL has, float, int and unsigned.
+    bool is_image_type(GLenum type)
+    {
+        switch (type)
+        {
+        case GL_IMAGE_1D:
+        case GL_IMAGE_2D:
+        case GL_IMAGE_3D:
+        case GL_IMAGE_2D_RECT:
+        case GL_IMAGE_CUBE:
+        case GL_IMAGE_BUFFER:
+        case GL_IMAGE_1D_ARRAY:
+        case GL_IMAGE_2D_ARRAY:
+        case GL_IMAGE_CUBE_MAP_ARRAY:
+        case GL_IMAGE_2D_MULTISAMPLE:
+        case GL_IMAGE_2D_MULTISAMPLE_ARRAY:
+        case GL_INT_IMAGE_1D:
+        case GL_INT_IMAGE_2D:
+        case GL_INT_IMAGE_3D:
+        case GL_INT_IMAGE_2D_RECT:
+        case GL_INT_IMAGE_CUBE:
+        case GL_INT_IMAGE_BUFFER:
+        case GL_INT_IMAGE_1D_ARRAY:
+        case GL_INT_IMAGE_2D_ARRAY:
+        case GL_INT_IMAGE_CUBE_MAP_ARRAY:
+        case GL_INT_IMAGE_2D_MULTISAMPLE:
+        case GL_INT_IMAGE_2D_MULTISAMPLE_ARRAY:
+        case GL_UNSIGNED_INT_IMAGE_1D:
+        case GL_UNSIGNED_INT_IMAGE_2D:
+        case GL_UNSIGNED_INT_IMAGE_3D:
+        case GL_UNSIGNED_INT_IMAGE_2D_RECT:
+        case GL_UNSIGNED_INT_IMAGE_CUBE:
+        case GL_UNSIGNED_INT_IMAGE_BUFFER:
+        case GL_UNSIGNED_INT_IMAGE_1D_ARRAY:
+        case GL_UNSIGNED_INT_IMAGE_2D_ARRAY:
+        case GL_UNSIGNED_INT_IMAGE_CUBE_MAP_ARRAY:
+        case GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE:
+        case GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE_ARRAY:
+            return true;
+        default:
+            return false;
+        }
+    }
 }
+
+#if !LL_RELEASE_FOR_DOWNLOAD
+namespace
+{
+    // Expected engine-block layouts, registered by the modules that own the C++ mirror
+    // structs (offsetof-derived -- see registerEngineBlockLayout in llglslshader.h).
+    // Construct-on-first-use so cross-TU static-initializer registration is order-safe.
+    std::map<std::string, std::vector<LLGLSLShader::EngineBlockLayoutMember>>& engine_block_layouts()
+    {
+        static std::map<std::string, std::vector<LLGLSLShader::EngineBlockLayoutMember>> s_layouts;
+        return s_layouts;
+    }
+}
+
+// static
+void LLGLSLShader::registerEngineBlockLayout(const char* block_name, std::vector<EngineBlockLayoutMember> members)
+{
+    engine_block_layouts()[block_name] = std::move(members);
+}
+
+// Debug-only: assert the driver laid each registered engine block out at the std140 byte
+// offsets the C++ upload expects and, where flagged, that matrix members introspect
+// row-major (a pack that uploads transposed to match a row-major block would silently
+// transpose every lookup against a column-major one). Expected offsets come from
+// registerEngineBlockLayout -- offsetof() on the very structs the pack code writes -- so
+// there is no hand-copied table here to drift. A mismatch means std140 drift (a member
+// reordered in one of the C++/GLSL mirrors) or a driver packing bug -- classically Apple
+// with vec3 members -- and is caught at shader load instead of surfacing as silently wrong
+// shading.
+//
+// Blocks and members are matched by NAME: GLSL is compiled from source here, so the names
+// the shader declares are the names GL introspection reports.
+static void validateEngineBlockLayouts(GLuint program)
+{
+    const auto& reserved = LLShaderMgr::instance()->mReservedUniforms;
+    const auto& layouts = engine_block_layouts();
+
+    GLint block_count = 0;
+    glGetProgramiv(program, GL_ACTIVE_UNIFORM_BLOCKS, &block_count);
+    for (GLint b = 0; b < block_count; ++b)
+    {
+        char block_name_buf[256] = {0};
+        glGetActiveUniformBlockName(program, (GLuint)b, sizeof(block_name_buf) - 1, nullptr, block_name_buf);
+
+        auto it = layouts.find(block_name_buf);
+        if (it == layouts.end())
+        {
+            continue; // engine block with no registered C++ mirror (probes, GLTF*), or not one
+        }
+        const std::string& block_name = it->first;
+        const auto& members = it->second;
+
+        // Walk the block's ACTIVE members (a member GL eliminated keeps its std140 offset,
+        // so skipping it loses nothing) and validate every one we can identify.
+        GLint member_count = 0;
+        glGetActiveUniformBlockiv(program, (GLuint)b, GL_UNIFORM_BLOCK_ACTIVE_UNIFORMS, &member_count);
+        std::vector<GLint> indices((size_t)llmax(member_count, 0));
+        if (indices.empty())
+        {
+            continue;
+        }
+        glGetActiveUniformBlockiv(program, (GLuint)b, GL_UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES, indices.data());
+
+        for (GLint raw_idx : indices)
+        {
+            GLuint idx = (GLuint)raw_idx;
+            char name_buf[256] = {0};
+            GLint size = 0;
+            GLenum type = 0;
+            glGetActiveUniform(program, idx, sizeof(name_buf) - 1, nullptr, &size, &type, name_buf);
+            const std::string name = name_buf;
+
+            const LLGLSLShader::EngineBlockLayoutMember* expected = nullptr;
+            for (const auto& m : members)
+            {
+                const char* nm = m.mName;
+                if (!nm)
+                {
+                    if (m.mReservedUniform < 0 || m.mReservedUniform >= (S32)reserved.size())
+                    {
+                        continue;
+                    }
+                    nm = reserved[m.mReservedUniform].c_str();
+                }
+                if (name == nm)
+                {
+                    expected = &m;
+                    break;
+                }
+            }
+            if (!expected)
+            {
+                continue; // member this block's registration doesn't track
+            }
+
+            GLint off = -1;
+            glGetActiveUniformsiv(program, 1, &idx, GL_UNIFORM_OFFSET, &off);
+            if (off != (GLint)expected->mOffset)
+            {
+                LL_ERRS() << block_name << " UBO std140 layout mismatch: '" << name
+                          << "' at offset " << off << ", expected " << expected->mOffset
+                          << " -- C++ mirror struct drift or driver std140 packing bug." << LL_ENDL;
+            }
+            if (expected->mMatrix)
+            {
+                GLint row_major = 0;
+                glGetActiveUniformsiv(program, 1, &idx, GL_UNIFORM_IS_ROW_MAJOR, &row_major);
+                if (row_major)
+                {
+                    LL_ERRS() << block_name << " UBO matrix '" << name
+                              << "' introspects row-major; the C++ upload writes column-major"
+                              << " (std140's default), so every read would transpose." << LL_ENDL;
+                }
+            }
+        }
+    }
+}
+#endif // !LL_RELEASE_FOR_DOWNLOAD
 
 //===============================
 // LLGLSL Shader implementation
 //===============================
 
 //static
-void LLGLSLShader::initProfile()
+void LLGLSLShader::initProfile(bool count_samples)
 {
+    // One still open would leave its queries counting, and its targets held, for the rest of the session.
+    if (sProfileEnabled)
+    {
+        abandonProfile();
+    }
+    sProfileStatistics = !count_samples && ALQueryPool::supports(ALQueryKind::Statistics);
+    reserve_profile_targets(true);
+    profile_records().clear();
+    sOpenRecord = NO_RECORD;
+
     sProfileEnabled = true;
     sTotalTimeElapsed = 0;
     sTotalTrianglesDrawn = 0;
     sTotalSamplesDrawn = 0;
     sTotalBinds = 0;
 
-    for (std::set<LLGLSLShader*>::iterator iter = sInstances.begin(); iter != sInstances.end(); ++iter)
+    for (auto ptr : sInstances)
     {
-        (*iter)->clearStats();
+        ptr->clearStats();
     }
 }
 
@@ -117,45 +436,101 @@ struct LLGLSLShaderCompareTimeElapsed
 };
 
 //static
-void LLGLSLShader::finishProfile(bool emit_report)
+void LLGLSLShader::finishProfile(LLSD& stats)
 {
+    // The bind still open ends here, then every bind's queries are read: the first wait is for the GPU to finish the
+    // profile's draws, and the rest are in by then.
+    endProfileQuery();
+    ALQueryPool& queries = gGL.queries();
+    for (const ProfileRecord& record : profile_records())
+    {
+        if (!record.mShader)
+        {
+            continue;
+        }
+        U64 time       = 0;
+        U64 fragments  = 0;
+        U64 primitives = 0;
+        queries.wait(record.mTime, time);
+        ALStatistics statistics;
+        if (queries.wait(record.mStatistics, statistics))
+        {
+            fragments  = statistics[ALStatistic::FragmentInvocations];
+            primitives = statistics[ALStatistic::ClippingPrimitives];
+        }
+        queries.wait(record.mSamples, fragments);
+        queries.wait(record.mPrimitives, primitives);
+
+        LLGLSLShader& shader = *record.mShader;
+        shader.mTimeElapsed += time;
+        sTotalTimeElapsed += time;
+        shader.mSamplesDrawn += fragments;
+        sTotalSamplesDrawn += fragments;
+        shader.mTrianglesDrawn += (U32)primitives;
+        sTotalTrianglesDrawn += (U32)primitives;
+        if (record.mBind)
+        {
+            ++shader.mBinds;
+            ++sTotalBinds;
+        }
+    }
+    profile_records().clear();
+    reserve_profile_targets(false);
+
     sProfileEnabled = false;
 
-    if (emit_report)
+    if (stats.isDefined())
     {
-        std::vector<LLGLSLShader*> sorted;
+        // Which counters the samples and triangles are: they differ, invocations counting fragments a depth test or a
+        // discard then dropped.
+        stats["counters"] = sProfileStatistics ? "fragment shader invocations, clipping input primitives"
+                                                : "samples passed, primitives generated";
 
-        for (std::set<LLGLSLShader*>::iterator iter = sInstances.begin(); iter != sInstances.end(); ++iter)
-        {
-            sorted.push_back(*iter);
-        }
-
+        std::vector<LLGLSLShader*> sorted(sInstances.begin(), sInstances.end());
         std::sort(sorted.begin(), sorted.end(), LLGLSLShaderCompareTimeElapsed());
 
+        LLSD& shaders = stats["shaders"];
+        shaders = LLSD::emptyArray();
         bool unbound = false;
-        for (std::vector<LLGLSLShader*>::iterator iter = sorted.begin(); iter != sorted.end(); ++iter)
+        for (auto ptr : sorted)
         {
-            (*iter)->dumpStats();
-            if ((*iter)->mBinds == 0)
+            if (ptr->mBinds == 0)
             {
                 unbound = true;
             }
+            else
+            {
+                LLSD& shaderit = shaders.append(LLSD::emptyMap());
+                ptr->dumpStats(shaderit);
+            }
         }
 
+        constexpr float mega = 1'000'000.f;
+        float totalTimeMs = sTotalTimeElapsed / mega;
         LL_INFOS() << "-----------------------------------" << LL_ENDL;
-        LL_INFOS() << "Total rendering time: " << llformat("%.4f ms", sTotalTimeElapsed / 1000000.f) << LL_ENDL;
-        LL_INFOS() << "Total samples drawn: " << llformat("%.4f million", sTotalSamplesDrawn / 1000000.f) << LL_ENDL;
-        LL_INFOS() << "Total triangles drawn: " << llformat("%.3f million", sTotalTrianglesDrawn / 1000000.f) << LL_ENDL;
+        LL_INFOS() << "Total rendering time: " << llformat("%.4f ms", totalTimeMs) << LL_ENDL;
+        LL_INFOS() << "Total samples drawn: " << llformat("%.4f million", sTotalSamplesDrawn / mega) << LL_ENDL;
+        LL_INFOS() << "Total triangles drawn: " << llformat("%.3f million", sTotalTrianglesDrawn / mega) << LL_ENDL;
         LL_INFOS() << "-----------------------------------" << LL_ENDL;
+        LLSD& totals = stats["totals"];
+        totals = LLSD::emptyMap();
+        totals["time"] = totalTimeMs / 1000.0;
+        totals["binds"] = LLSD::Integer(sTotalBinds);
+        // sample counters are 64-bit; store as Real to avoid S32 overflow
+        totals["samples"] = F64(sTotalSamplesDrawn);
+        totals["triangles"] = LLSD::Integer(sTotalTrianglesDrawn);
 
+        LLSD& unused = stats["unused"];
+        unused = LLSD::emptyArray();
         if (unbound)
         {
             LL_INFOS() << "The following shaders were unused: " << LL_ENDL;
-            for (std::vector<LLGLSLShader*>::iterator iter = sorted.begin(); iter != sorted.end(); ++iter)
+            for (auto ptr : sorted)
             {
-                if ((*iter)->mBinds == 0)
+                if (ptr->mBinds == 0)
                 {
-                    LL_INFOS() << (*iter)->mName << LL_ENDL;
+                    LL_INFOS() << ptr->mName << LL_ENDL;
+                    unused.append(ptr->mName);
                 }
             }
         }
@@ -170,135 +545,107 @@ void LLGLSLShader::clearStats()
     mBinds = 0;
 }
 
-void LLGLSLShader::dumpStats()
+void LLGLSLShader::dumpStats(LLSD& stats)
 {
-    if (mBinds > 0)
+    stats["name"] = mName;
+    LLSD& files = stats["files"];
+    files = LLSD::emptyArray();
+    LL_INFOS() << "=============================================" << LL_ENDL;
+    LL_INFOS() << mName << LL_ENDL;
+    for (U32 i = 0; i < mShaderFiles.size(); ++i)
     {
-        LL_INFOS() << "=============================================" << LL_ENDL;
-        LL_INFOS() << mName << LL_ENDL;
-        for (U32 i = 0; i < mShaderFiles.size(); ++i)
-        {
-            LL_INFOS() << mShaderFiles[i].first << LL_ENDL;
-        }
-        LL_INFOS() << "=============================================" << LL_ENDL;
-
-        F32 ms = mTimeElapsed / 1000000.f;
-        F32 seconds = ms / 1000.f;
-
-        F32 pct_tris = (F32)mTrianglesDrawn / (F32)sTotalTrianglesDrawn * 100.f;
-        F32 tris_sec = (F32)(mTrianglesDrawn / 1000000.0);
-        tris_sec /= seconds;
-
-        F32 pct_samples = (F32)((F64)mSamplesDrawn / (F64)sTotalSamplesDrawn) * 100.f;
-        F32 samples_sec = (F32)mSamplesDrawn / 1000000000.0;
-        samples_sec /= seconds;
-
-        F32 pct_binds = (F32)mBinds / (F32)sTotalBinds * 100.f;
-
-        LL_INFOS() << "Triangles Drawn: " << mTrianglesDrawn << " " << llformat("(%.2f pct of total, %.3f million/sec)", pct_tris, tris_sec) << LL_ENDL;
-        LL_INFOS() << "Binds: " << mBinds << " " << llformat("(%.2f pct of total)", pct_binds) << LL_ENDL;
-        LL_INFOS() << "SamplesDrawn: " << mSamplesDrawn << " " << llformat("(%.2f pct of total, %.3f billion/sec)", pct_samples, samples_sec) << LL_ENDL;
-        LL_INFOS() << "Time Elapsed: " << mTimeElapsed << " " << llformat("(%.2f pct of total, %.5f ms)\n", (F32)((F64)mTimeElapsed / (F64)sTotalTimeElapsed) * 100.f, ms) << LL_ENDL;
+        LL_INFOS() << mShaderFiles[i].first << LL_ENDL;
+        files.append(mShaderFiles[i].first);
     }
+    LL_INFOS() << "=============================================" << LL_ENDL;
+
+    constexpr float  mega = 1'000'000.f;
+    constexpr double giga = 1'000'000'000.0;
+    F32 ms = mTimeElapsed / mega;
+    F32 seconds = ms / 1000.f;
+
+    F32 pct_tris = (F32)mTrianglesDrawn / (F32)sTotalTrianglesDrawn * 100.f;
+    F32 tris_sec = (F32)(mTrianglesDrawn / mega);
+    tris_sec /= seconds;
+
+    F32 pct_samples = (F32)((F64)mSamplesDrawn / (F64)sTotalSamplesDrawn) * 100.f;
+    F32 samples_sec = (F32)(mSamplesDrawn / giga);
+    samples_sec /= seconds;
+
+    F32 pct_binds = (F32)mBinds / (F32)sTotalBinds * 100.f;
+
+    LL_INFOS() << "Triangles Drawn: " << mTrianglesDrawn << " " << llformat("(%.2f pct of total, %.3f million/sec)", pct_tris, tris_sec) << LL_ENDL;
+    LL_INFOS() << "Binds: " << mBinds << " " << llformat("(%.2f pct of total)", pct_binds) << LL_ENDL;
+    LL_INFOS() << "SamplesDrawn: " << mSamplesDrawn << " " << llformat("(%.2f pct of total, %.3f billion/sec)", pct_samples, samples_sec) << LL_ENDL;
+    LL_INFOS() << "Time Elapsed: " << mTimeElapsed << " " << llformat("(%.2f pct of total, %.5f ms)\n", (F32)((F64)mTimeElapsed / (F64)sTotalTimeElapsed) * 100.f, ms) << LL_ENDL;
+    stats["time"] = seconds;
+    stats["binds"] = LLSD::Integer(mBinds);
+    // sample counters are 64-bit; store as Real to avoid S32 overflow
+    stats["samples"] = F64(mSamplesDrawn);
+    stats["triangles"] = LLSD::Integer(mTrianglesDrawn);
+}
+
+bool LLGLSLShader::isTessellated() const
+{
+    return std::any_of(mShaderFiles.begin(), mShaderFiles.end(), [](const auto& file)
+                       { return file.second == GL_TESS_CONTROL_SHADER || file.second == GL_TESS_EVALUATION_SHADER; });
 }
 
 //static
-void LLGLSLShader::startProfile()
+void LLGLSLShader::abandonProfile()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    if (sProfileEnabled && sCurBoundShaderPtr)
-    {
-        sCurBoundShaderPtr->placeProfileQuery();
-    }
+    endProfileQuery();
+    profile_records().clear();
+    reserve_profile_targets(false);
+    sProfileEnabled = false;
+}
 
+void LLGLSLShader::placeProfileQuery()
+{
+    // A profile is the main thread's: a worker's binds are on another context, with its own gGL and pool.
+    if (!sProfileEnabled || !on_main_thread())
+    {
+        return;
+    }
+    endProfileQuery();
+    open_profile_record(*this, true);
 }
 
 //static
-void LLGLSLShader::stopProfile()
+void LLGLSLShader::endProfileQuery()
 {
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-
-    if (sProfileEnabled && sCurBoundShaderPtr)
+    if (sOpenRecord == NO_RECORD || !on_main_thread())
     {
-        sCurBoundShaderPtr->unbind();
+        return;
     }
+    ProfileRecord& record = profile_records()[sOpenRecord];
+    sOpenRecord = NO_RECORD;
+    ALQueryPool& queries = gGL.queries();
+    queries.endSpan(record.mTime);
+    queries.end(record.mStatistics);
+    queries.end(record.mSamples);
+    queries.end(record.mPrimitives);
 }
 
-void LLGLSLShader::placeProfileQuery(bool for_runtime)
+//static
+LLGLSLShader* LLGLSLShader::suspendProfileQuery()
 {
-    if (sProfileEnabled || for_runtime)
+    if (sOpenRecord == NO_RECORD || !on_main_thread())
     {
-        if (mTimerQuery == 0)
-        {
-            glGenQueries(1, &mSamplesQuery);
-            glGenQueries(1, &mTimerQuery);
-            glGenQueries(1, &mPrimitivesQuery);
-        }
-
-        glBeginQuery(GL_TIME_ELAPSED, mTimerQuery);
-
-        if (!for_runtime)
-        {
-            glBeginQuery(GL_SAMPLES_PASSED, mSamplesQuery);
-            glBeginQuery(GL_PRIMITIVES_GENERATED, mPrimitivesQuery);
-        }
+        return nullptr;
     }
+    LLGLSLShader* shader = profile_records()[sOpenRecord].mShader;
+    endProfileQuery();
+    return shader;
 }
 
-bool LLGLSLShader::readProfileQuery(bool for_runtime, bool force_read)
+//static
+void LLGLSLShader::resumeProfileQuery(LLGLSLShader* shader)
 {
-    if (sProfileEnabled || for_runtime)
+    if (shader && sProfileEnabled && sOpenRecord == NO_RECORD && on_main_thread())
     {
-        if (!mProfilePending)
-        {
-            glEndQuery(GL_TIME_ELAPSED);
-            if (!for_runtime)
-            {
-                glEndQuery(GL_SAMPLES_PASSED);
-                glEndQuery(GL_PRIMITIVES_GENERATED);
-            }
-            mProfilePending = for_runtime;
-        }
-
-        if (mProfilePending && for_runtime && !force_read)
-        {
-            GLuint64 result = 0;
-            glGetQueryObjectui64v(mTimerQuery, GL_QUERY_RESULT_AVAILABLE, &result);
-
-            if (result != GL_TRUE)
-            {
-                return false;
-            }
-        }
-
-        GLuint64 time_elapsed = 0;
-        glGetQueryObjectui64v(mTimerQuery, GL_QUERY_RESULT, &time_elapsed);
-        mTimeElapsed += time_elapsed;
-        mProfilePending = false;
-
-        if (!for_runtime)
-        {
-            GLuint64 samples_passed = 0;
-            glGetQueryObjectui64v(mSamplesQuery, GL_QUERY_RESULT, &samples_passed);
-
-            GLuint64 primitives_generated = 0;
-            glGetQueryObjectui64v(mPrimitivesQuery, GL_QUERY_RESULT, &primitives_generated);
-            sTotalTimeElapsed += time_elapsed;
-
-            sTotalSamplesDrawn += samples_passed;
-            mSamplesDrawn += samples_passed;
-
-            U32 tri_count = (U32)primitives_generated / 3;
-
-            mTrianglesDrawn += tri_count;
-            sTotalTrianglesDrawn += tri_count;
-
-            sTotalBinds++;
-            mBinds++;
-        }
+        open_profile_record(*shader, false);
     }
-
-    return true;
 }
 
 
@@ -310,100 +657,341 @@ LLGLSLShader::LLGLSLShader()
     mActiveTextureChannels(0),
     mShaderLevel(0),
     mShaderGroup(SG_DEFAULT),
-    mFeatures(),
-    mUniformsDirty(FALSE),
-    mTimerQuery(0),
-    mSamplesQuery(0),
-    mPrimitivesQuery(0)
+    mFeatures()
 {
 
 }
 
 LLGLSLShader::~LLGLSLShader()
 {
+    // Leave the registry, which needs no GL context. unloadInternal() is the usual way out of
+    // it, but a program can be destroyed without ever being unloaded -- and this one is about
+    // to delete its children the same way -- so every pointer sInstances holds would otherwise
+    // dangle. It is walked for name uniqueness, so a stale entry is a use-after-free rather
+    // than a leak. Recursion covers the subtree: each child erases itself on the way out.
+    sInstances.erase(this);
+    sConfigured.erase(this);
+    forget_profile_records(this);
+
+    // Nor may the bound-program statics name this object. They are cleared without a GL call,
+    // for the reason below.
+    if (sCurBoundShaderPtr == this)
+    {
+        sCurBoundShaderPtr = nullptr;
+        sCurBoundShader = 0;
+    }
+
+    // Free the owned subtree's OBJECTS, so a program destroyed without unload() does not leak
+    // them. Deliberately not unload(): a global program's destructor runs at static destruction
+    // with no GL context, where deleting program objects is undefined -- and the driver reclaims
+    // them with the context anyway. unload() remains the way to release GL.
+    for (LLGLSLShader** v : { &mRiggedVariant, &mClassicVariant, &mMirrorVariant })
+    {
+        if (*v && *v != this && (*v)->mOwnedVariant)
+        {
+            delete *v;  // recurses through the subtree; touches no GL
+        }
+        *v = nullptr;
+    }
+}
+
+// static
+// Invalidate the shared environment (sky/water) uniform set for EVERY program: each re-applies it
+// on its next bind, when it notices its own generation is behind. Bumping one counter keeps this
+// O(1) instead of walking every live program every frame, and it reaches programs that no list
+// happens to hold -- the indexed writers, avatar rigid and the deferred lighting programs were
+// never in mShaderList, so they never saw a change of sky at all. A program with no environment
+// uniforms resolves them to -1 and skips, so re-applying is cheap.
+void LLGLSLShader::dirtyEnvironmentUniforms()
+{
+    ++sEnvironmentGeneration;
+}
+
+void LLGLSLShader::freeVariant(LLGLSLShader*& variant)
+{
+    if (variant)
+    {
+        // Two things must never be freed through:
+        //  - a SELF-edge: a skinned program is its own rigged variant (see createShader), so
+        //    freeing here would recurse forever and delete this mid-unload;
+        //  - a pointer aimed at a global rather than a createShader() allocation, which would
+        //    free a static object (mOwnedVariant marks the ones we allocated).
+        if (variant != this && variant->mOwnedVariant)
+        {
+            variant->unload();
+            delete variant;
+        }
+        variant = nullptr;
+    }
+}
+
+void LLGLSLShader::freeOwnedVariants()
+{
+    freeVariant(mRiggedVariant);
+    freeVariant(mClassicVariant);
+    freeVariant(mMirrorVariant);
+}
+
+void LLGLSLShader::configureVariantClone(LLGLSLShader& dst, const std::string& name) const
+{
+    dst.mName        = name;
+    dst.mFeatures    = mFeatures;
+    dst.mDefines     = mDefines;    // NOTE: must come before the caller's addPermutation()s
+    dst.mShaderFiles = mShaderFiles;
+    dst.mShaderLevel = mShaderLevel;
+    dst.mShaderGroup = mShaderGroup;
+    dst.mOnLink      = mOnLink;
+}
+
+// Build one corner: this program's config plus the requested defines, compiled. Deriving every
+// corner from this program (rather than from a hand-configured sibling) is what makes
+// construction independent of the order a caller happens to build its programs in, and it puts
+// the axis defines after every addPermutation() the caller made -- the ordering that hand-wiring
+// got wrong whenever a define was added after the clone was configured.
+LLGLSLShader* LLGLSLShader::makeVariantCorner(const std::string& name, const char* perm_key,
+                                             bool add_classic, bool add_rigged) const
+{
+    LLGLSLShader* corner = new LLGLSLShader();
+    corner->mOwnedVariant = true;   // parent frees it in unload(); see freeVariant()
+    configureVariantClone(*corner, name);
+
+    if (perm_key)
+    {
+        corner->addPermutation(perm_key, "1");
+    }
+    if (add_classic)
+    {
+        corner->addPermutation("CLASSIC_MODE", "1");
+    }
+    if (add_rigged)
+    {   // HAS_SKIN=1 selects the skinned path in the vertex source; hasObjectSkinning is the
+        // matching feature flag, which is what attaches the objectSkin module.
+        corner->addPermutation("HAS_SKIN", "1");
+        corner->mFeatures.hasObjectSkinning = true;
+    }
+
+    if (corner->createShader())
+    {
+        return corner;
+    }
+    delete corner;
+    return nullptr;
+}
+
+// Build `axis`'s corner set into the matching member. RIGGED is the innermost axis: one corner,
+// nothing to compose over. Each per-PASS axis gets one corner per rigged x classic combination
+// already present, so a program asking for all three ends up with every corner reachable by
+// selectVariant()->bind(rigged). On any corner failure the partial subtree is dropped so the
+// base is used.
+bool LLGLSLShader::createVariant(EVariant axis)
+{
+    LLGLSLShader* LLGLSLShader::* member =
+        (axis == VARIANT_RIGGED)  ? &LLGLSLShader::mRiggedVariant  :
+        (axis == VARIANT_CLASSIC) ? &LLGLSLShader::mClassicVariant :
+                                    &LLGLSLShader::mMirrorVariant;
+    freeVariant(this->*member);
+
+    if (axis == VARIANT_RIGGED)
+    {
+        mRiggedVariant = makeVariantCorner(llformat("Skinned %s", mName.c_str()), nullptr, false, true);
+        return mRiggedVariant != nullptr;
+    }
+
+    const char* perm   = (axis == VARIANT_CLASSIC) ? "CLASSIC_MODE" : "MIRROR_CLIP";
+    const char* suffix = (axis == VARIANT_CLASSIC) ? "(Classic)"    : "(Mirror)";
+
+    // classic never composes over itself (the member was just cleared, and classic is built
+    // before mirror), so a classic sibling only exists when the axis being added is mirror.
+    const bool has_rigged  = mRiggedVariant  != nullptr;
+    const bool has_classic = mClassicVariant != nullptr;
+
+    LLGLSLShader* v = makeVariantCorner(llformat("%s %s", mName.c_str(), suffix), perm, false, false);
+    if (!v)
+    {
+        return false;
+    }
+
+    bool ok = true;
+    if (has_rigged)
+    {
+        v->mRiggedVariant = makeVariantCorner(llformat("Skinned %s %s", mName.c_str(), suffix), perm, false, true);
+        ok = ok && v->mRiggedVariant != nullptr;
+    }
+    if (ok && has_classic)
+    {
+        v->mClassicVariant = makeVariantCorner(llformat("%s (Classic) %s", mName.c_str(), suffix), perm, true, false);
+        ok = ok && v->mClassicVariant != nullptr;
+
+        if (ok && mClassicVariant->mRiggedVariant)
+        {
+            v->mClassicVariant->mRiggedVariant =
+                makeVariantCorner(llformat("Skinned %s (Classic) %s", mName.c_str(), suffix), perm, true, true);
+            ok = ok && v->mClassicVariant->mRiggedVariant != nullptr;
+        }
+    }
+
+    if (!ok)
+    {   // drop the partial subtree; selectVariant() falls back to this program
+        freeVariant(v);
+        return false;
+    }
+
+    this->*member = v;
+    return true;
 }
 
 void LLGLSLShader::unload()
 {
-    mShaderFiles.clear();
-    mDefines.clear();
-    mFeatures = LLShaderFeatures();
+    freeOwnedVariants();
 
     unloadInternal();
+
+    // After unloadInternal: unbinding a bound program ends its profile queries by the
+    // features they were begun with.
+    clearConfiguration();
+}
+
+void LLGLSLShader::clearConfiguration()
+{
+    mShaderFiles.clear();
+    mDefines.clear();
+    mPermutationsAdded = false;
+    mFeatures = LLShaderFeatures();
+    mOnLink = nullptr;
 }
 
 void LLGLSLShader::unloadInternal()
 {
     sInstances.erase(this);
 
+    // A bound program is unbound before it is deleted, so the bound-program statics never
+    // name a dead program, or an owned variant freed right after this.
+    if (sCurBoundShaderPtr == this || (mProgramObject != 0 && sCurBoundShader == mProgramObject))
+    {
+        unbind();
+    }
+    // Its profile binds, ended by the unbind, count for no program.
+    forget_profile_records(this);
+
     stop_glerror();
     mAttribute.clear();
     mTexture.clear();
+    mImage.clear();
+    mStorage.clear();
+    mActiveImageUnits = 0;
+    mIsCompute = false;
+    for (U32& size : mComputeLocalSize)
+    {
+        size = 0;
+    }
     mUniform.clear();
+#if LL_WINDOWS
+    mBoolLocations.clear();
+#endif
+    // program state is going away with the program
+    mUniformCache.clear();
+    mMinimumAlpha = MINIMUM_ALPHA_UNSET;
+
+    // A program that never linked still holds its objects, and its own are still to delete.
+    releaseObjects();
 
     if (mProgramObject)
     {
-        GLuint obj[1024];
-        GLsizei count = 0;
-        glGetAttachedShaders(mProgramObject, 1024, &count, obj);
-
-        for (GLsizei i = 0; i < count; i++)
-        {
-            glDetachShader(mProgramObject, obj[i]);
-        }
-
-        for (GLsizei i = 0; i < count; i++)
-        {
-            if (glIsShader(obj[i]))
-            {
-                glDeleteShader(obj[i]);
-            }
-        }
+        // GL may hand this name straight back out, and the debug validator's per-program
+        // sampler cache revalidates only on active-uniform count -- a recreated program
+        // matching both would be checked against this one's samplers.
+        forget_program_samplers(mProgramObject);
 
         glDeleteProgram(mProgramObject);
 
         mProgramObject = 0;
     }
-
-    if (mTimerQuery)
-    {
-        glDeleteQueries(1, &mTimerQuery);
-        mTimerQuery = 0;
-    }
-
-    if (mSamplesQuery)
-    {
-        glDeleteQueries(1, &mSamplesQuery);
-        mSamplesQuery = 0;
-    }
-
-    //hack to make apple not complain
-    glGetError();
+    mLinkedHash.setNull();
+    mLinkedVariants = 0;
 
     stop_glerror();
 }
 
-BOOL LLGLSLShader::createShader(std::vector<LLStaticHashedString>* attributes,
-    std::vector<LLStaticHashedString>* uniforms,
-    U32 varying_count,
-    const char** varyings)
+void LLGLSLShader::releaseObjects()
+{
+    if (mProgramObject)
+    {
+        GLuint obj[1024];
+        GLsizei count = 0;
+        glGetAttachedShaders(mProgramObject, 1024, &count, obj);
+        for (GLsizei i = 0; i < count; i++)
+        {
+            glDetachShader(mProgramObject, obj[i]);
+        }
+    }
+
+    // Only this program's own objects are deleted. A shared one is LLShaderMgr's: programs built later attach it by
+    // name.
+    for (GLuint object : mOwnObjects)
+    {
+        LLShaderMgr::deleteShaderObject(object);
+    }
+    mOwnObjects.clear();
+}
+
+bool LLGLSLShader::createShader(U32 variants)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+
+    sConfigured.insert(this);
+    mLoadGeneration = sLoadGeneration;
+
+    // Linked as configured, its variants with it: nothing to build. The level is the one it linked at, which a
+    // fallback may have taken below the one asked for.
+    const LLUUID configured = hash();
+    if (mProgramObject != 0 && configured == mLinkedHash && variants == mLinkedVariants)
+    {
+        mShaderLevel       = mLinkedLevel;
+        mPermutationsAdded = false;
+        forEachVariant([](LLGLSLShader&) { ++sKept; });
+        return true;
+    }
+
+    if (!linkProgram(variants))
+    {
+        return false;
+    }
+    mLinkedHash     = configured;
+    mLinkedVariants = variants;
+    return true;
+}
+
+bool LLGLSLShader::linkProgram(U32 variants)
+{
+    // Recreating the program invalidates any variants built from the previous configuration.
+    freeOwnedVariants();
 
     unloadInternal();
 
     sInstances.insert(this);
 
-    //reloading, reset matrix hash values
-    for (U32 i = 0; i < LLRender::NUM_MATRIX_MODES; ++i)
-    {
-        mMatHash[i] = 0xFFFFFFFF;
-    }
+    //reloading, reset light hash value
     mLightHash = 0xFFFFFFFF;
+
+    // Derived, never hand-set: the LINEAR_DIFFUSE permutation is what the shader source
+    // itself keys its colour-space behaviour on, so deriving the engine-side flag from the
+    // same define means the two cannot disagree -- the same reason rigged-ness is expressed
+    // as the HAS_SKIN permutation rather than a parallel bool.
+    mLinearDiffuse = mDefines.contains("LINEAR_DIFFUSE");
 
     llassert_always(!mShaderFiles.empty());
 
+    // GL links a compute shader with nothing else, so a program with a compute file is all compute files.
+    mIsCompute = std::any_of(mShaderFiles.begin(), mShaderFiles.end(),
+                             [](const auto& file) { return file.second == GL_COMPUTE_SHADER; });
+    llassert(!mIsCompute || std::all_of(mShaderFiles.begin(), mShaderFiles.end(),
+                                        [](const auto& file) { return file.second == GL_COMPUTE_SHADER; }));
+
     mShaderHash = hash();
+
+    // this program's configuration is settled; a permutation added after this point belongs to
+    // the NEXT build, and clearPermutations() will say so if one is then discarded
+    mPermutationsAdded = false;
 
     // Create program
     mProgramObject = glCreateProgram();
@@ -412,10 +1000,10 @@ BOOL LLGLSLShader::createShader(std::vector<LLStaticHashedString>* attributes,
         // Shouldn't happen if shader related extensions, like ARB_vertex_shader, exist.
         LL_SHADER_LOADING_WARNS() << "Failed to create handle for shader: " << mName << LL_ENDL;
         unloadInternal();
-        return FALSE;
+        return false;
     }
 
-    BOOL success = TRUE;
+    bool success = true;
 
     mUsingBinaryProgram =  LLShaderMgr::instance()->loadCachedProgramBinary(this);
 
@@ -425,19 +1013,20 @@ BOOL LLGLSLShader::createShader(std::vector<LLStaticHashedString>* attributes,
         fprintf(stderr, "--- %s ---\n", mName.c_str());
 #endif // DEBUG_SHADER_INCLUDES
 
-        //compile new source
+        //compile new source, into objects this program owns
         vector< pair<string, GLenum> >::iterator fileIter = mShaderFiles.begin();
         for (; fileIter != mShaderFiles.end(); fileIter++)
         {
-            GLuint shaderhandle = LLShaderMgr::instance()->loadShaderFile((*fileIter).first, mShaderLevel, (*fileIter).second, &mDefines, mFeatures.mIndexedTextureChannels);
+            GLuint shaderhandle = LLShaderMgr::instance()->compileShaderFile((*fileIter).first, mShaderLevel, (*fileIter).second, &mDefines, mFeatures.mIndexedTextureChannels, mFeatures.mMinGLSLVersion);
             LL_DEBUGS("ShaderLoading") << "SHADER FILE: " << (*fileIter).first << " mShaderLevel=" << mShaderLevel << LL_ENDL;
             if (shaderhandle)
             {
                 attachObject(shaderhandle);
+                mOwnObjects.push_back(shaderhandle);
             }
             else
             {
-                success = FALSE;
+                success = false;
             }
         }
     }
@@ -446,16 +1035,21 @@ BOOL LLGLSLShader::createShader(std::vector<LLStaticHashedString>* attributes,
     if (!LLShaderMgr::instance()->attachShaderFeatures(this))
     {
         unloadInternal();
-        return FALSE;
+        return false;
     }
     // Map attributes and uniforms
     if (success)
     {
-        success = mapAttributes(attributes);
+        success = mapAttributes();
     }
     if (success)
     {
-        success = mapUniforms(uniforms);
+        success = mapUniforms();
+    }
+    if (success)
+    {
+        // Linked, and saved to the binary cache where that is on: the objects have nothing left to give it.
+        releaseObjects();
     }
     if (!success)
     {
@@ -466,7 +1060,11 @@ BOOL LLGLSLShader::createShader(std::vector<LLStaticHashedString>* attributes,
         {
             LL_SHADER_LOADING_WARNS() << "Failed to link using shader level " << mShaderLevel << " trying again using shader level " << (mShaderLevel - 1) << LL_ENDL;
             mShaderLevel--;
-            return createShader(attributes, uniforms);
+
+            // Drain error queue before trying again
+            log_glerror();
+
+            return linkProgram(variants);
         }
         else
         {
@@ -474,33 +1072,68 @@ BOOL LLGLSLShader::createShader(std::vector<LLStaticHashedString>* attributes,
             unloadInternal();
         }
     }
-    else if (mFeatures.mIndexedTextureChannels > 0)
-    { //override texture channels for indexed texture rendering
-        bind();
-        S32 channel_count = mFeatures.mIndexedTextureChannels;
+    // NOTE: indexed texture channels (tex0..texN) are assigned the first texture
+    // units directly in mapUniforms() via texunit_priority -- no post-pass needed.
 
-        for (S32 i = 0; i < channel_count; i++)
-        {
-            LLStaticHashedString uniName(llformat("tex%d", i));
-            uniform1i(uniName, i);
-        }
+    LL_DEBUGS("GLSLTextureChannels") << mName << " has " << mActiveTextureChannels << " active texture channels" << LL_ENDL;
 
-        S32 cur_tex = channel_count; //adjust any texture channels that might have been overwritten
-        for (U32 i = 0; i < mTexture.size(); i++)
+    for (U32 i = 0; i < mTexture.size(); i++)
+    {
+        if (mTexture[i] > -1)
         {
-            if (mTexture[i] > -1 && mTexture[i] < channel_count)
-            {
-                llassert(cur_tex < gGLManager.mNumTextureImageUnits);
-                uniform1i(i, cur_tex);
-                mTexture[i] = cur_tex++;
-            }
+            LL_DEBUGS("GLSLTextureChannels") << "Texture " << LLShaderMgr::instance()->mReservedUniforms[i] << " assigned to channel " << mTexture[i] << LL_ENDL;
         }
-        unbind();
     }
 
-#ifdef LL_PROFILER_ENABLE_RENDER_DOC
+#if LL_PROFILER_ENABLE_RENDER_DOC
     setLabel(mName.c_str());
 #endif
+
+    // A skinned program IS its own rigged variant, so bind(true) on one returns itself rather
+    // than asserting. Set here rather than in attachShaderFeatures() so createShader() is the
+    // one owner of every mRiggedVariant edge. NB this makes mRiggedVariant a self-edge --
+    // freeVariant()/forEachVariant() must not traverse it -- and a program that also asks for
+    // VARIANT_RIGGED overwrites it with the real corner just below.
+    if (success && mFeatures.hasObjectSkinning)
+    {
+        mRiggedVariant = this;
+    }
+
+    if (success)
+    {
+        mLinkedLevel   = mShaderLevel;
+        mStandInWarned = false;
+        ++mLinkCount;
+        ++sLinked;
+        // Behind the current generation once every uniform is mapped, so the program's next bind applies the
+        // environment's uniform set: mapUniforms binds the program before it knows a location, and a set applied
+        // there would reach none of them. A program built during a frame is bound in it before the frame's
+        // environment update, the mirrors' pass among the first, and would otherwise draw with them unset. The
+        // viewer applies no environment before there is one (LLViewerShaderMgr::updateShaderUniforms):
+        // gpu_benchmark() builds and binds a program during feature detection, long before LLEnvironment exists.
+        mEnvUniformsGeneration = sEnvironmentGeneration - 1;
+        if (mOnLink)
+        {
+            mOnLink(*this);
+        }
+    }
+
+    for (EVariant axis : { VARIANT_RIGGED, VARIANT_CLASSIC, VARIANT_MIRROR })
+    {
+        if (success && (variants & axis))
+        {
+            success = createVariant(axis);
+        }
+    }
+
+    // A variant it was asked for that did not build fails the program with it. The passes bind the variants they draw
+    // with and set their uniforms through this program, so a base left built without one would draw skinned geometry
+    // unskinned, or set its uniforms on the stand-in bind(true) binds in the variant's place.
+    if (!success && mProgramObject != 0)
+    {
+        freeOwnedVariants();
+        unloadInternal();
+    }
 
     return success;
 }
@@ -526,47 +1159,25 @@ void dumpAttachObject(const char* func_name, GLuint program_object, const std::s
 }
 #endif // DEBUG_SHADER_INCLUDES
 
-BOOL LLGLSLShader::attachVertexObject(std::string_view object_path)
+bool LLGLSLShader::attachStageObject(GLenum stage, const std::string& object_path)
 {
-    auto vert_iter = LLShaderMgr::instance()->mVertexShaderObjects.find(object_path);
-    if (vert_iter != LLShaderMgr::instance()->mVertexShaderObjects.end())
-    {
-        stop_glerror();
-        glAttachShader(mProgramObject, vert_iter->second);
-#if DEBUG_SHADER_INCLUDES
-        dumpAttachObject("attachVertexObject", mProgramObject, object_path);
-#endif // DEBUG_SHADER_INCLUDES
-        stop_glerror();
-        return TRUE;
-    }
-    else
-    {
-        LL_SHADER_LOADING_WARNS() << "Attempting to attach shader object: '" << object_path << "' that hasn't been compiled." << LL_ENDL;
-        return FALSE;
-    }
-}
+    if (mUsingBinaryProgram)
+        return true;
 
-BOOL LLGLSLShader::attachFragmentObject(std::string_view object_path)
-{
-    if(mUsingBinaryProgram)
-        return TRUE;
-
-    auto frag_iter = LLShaderMgr::instance()->mFragmentShaderObjects.find(object_path);
-    if (frag_iter != LLShaderMgr::instance()->mFragmentShaderObjects.end())
+    const auto& objects = LLShaderMgr::instance()->mShaderObjects[LLShaderMgr::stageIndex(stage)];
+    const auto found = objects.find(object_path);
+    if (found == objects.end())
     {
-        stop_glerror();
-        glAttachShader(mProgramObject, frag_iter->second);
+        LL_SHADER_LOADING_WARNS() << "Attempting to attach shader object: '" << object_path << "' that hasn't been compiled for stage " << stage << LL_ENDL;
+        return false;
+    }
+    stop_glerror();
+    glAttachShader(mProgramObject, found->second);
 #if DEBUG_SHADER_INCLUDES
-        dumpAttachObject("attachFragmentObject", mProgramObject, object_path);
+    dumpAttachObject("attachStageObject", mProgramObject, object_path);
 #endif // DEBUG_SHADER_INCLUDES
-        stop_glerror();
-        return TRUE;
-    }
-    else
-    {
-        LL_SHADER_LOADING_WARNS() << "Attempting to attach shader object: '" << object_path << "' that hasn't been compiled." << LL_ENDL;
-        return FALSE;
-    }
+    stop_glerror();
+    return true;
 }
 
 void LLGLSLShader::attachObject(GLuint object)
@@ -601,11 +1212,11 @@ void LLGLSLShader::attachObjects(GLuint* objects, S32 count)
     }
 }
 
-BOOL LLGLSLShader::mapAttributes(const std::vector<LLStaticHashedString>* attributes)
+bool LLGLSLShader::mapAttributes()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
-    BOOL res = TRUE;
+    bool res = true;
     if (!mUsingBinaryProgram)
     {
         //before linking, make sure reserved attributes always have consistent locations
@@ -620,11 +1231,10 @@ BOOL LLGLSLShader::mapAttributes(const std::vector<LLStaticHashedString>* attrib
     }
 
     mAttribute.clear();
-    U32 numAttributes = (attributes == NULL) ? 0 : attributes->size();
-#if LL_RELEASE_WITH_DEBUG_INFO
-    mAttribute.resize(LLShaderMgr::instance()->mReservedAttribs.size() + numAttributes, { -1, NULL });
+#if LL_DEBUG || LL_RELEASE_WITH_DEBUG_INFO
+    mAttribute.resize(LLShaderMgr::instance()->mReservedAttribs.size(), { -1, NULL });
 #else
-    mAttribute.resize(LLShaderMgr::instance()->mReservedAttribs.size() + numAttributes, -1);
+    mAttribute.resize(LLShaderMgr::instance()->mReservedAttribs.size(), -1);
 #endif
 
     if (res)
@@ -639,7 +1249,7 @@ BOOL LLGLSLShader::mapAttributes(const std::vector<LLStaticHashedString>* attrib
             S32 index = glGetAttribLocation(mProgramObject, (const GLchar*)name);
             if (index != -1)
             {
-#if LL_RELEASE_WITH_DEBUG_INFO
+#if LL_DEBUG || LL_RELEASE_WITH_DEBUG_INFO
                 mAttribute[i] = { index, name };
 #else
                 mAttribute[i] = index;
@@ -648,43 +1258,23 @@ BOOL LLGLSLShader::mapAttributes(const std::vector<LLStaticHashedString>* attrib
                 LL_DEBUGS("ShaderUniform") << "Attribute " << name << " assigned to channel " << index << LL_ENDL;
             }
         }
-        if (attributes != NULL)
-        {
-            for (U32 i = 0; i < numAttributes; i++)
-            {
-                const char* name = (*attributes)[i].String().c_str();
-                S32 index = glGetAttribLocation(mProgramObject, name);
-                if (index != -1)
-                {
-                    mAttribute[LLShaderMgr::instance()->mReservedAttribs.size() + i] = index;
-                    LL_DEBUGS("ShaderUniform") << "Attribute " << name << " assigned to channel " << index << LL_ENDL;
-                }
-            }
-        }
 
-        return TRUE;
+        return true;
     }
 
-    return FALSE;
+    return false;
 }
 
-void LLGLSLShader::mapUniform(GLint index, const vector<LLStaticHashedString>* uniforms)
+void LLGLSLShader::mapUniform(const gl_uniform_data_t& gl_uniform)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
-    if (index == -1)
-    {
-        return;
-    }
-
-    GLenum type;
-    GLsizei length;
-    GLint size = -1;
+    GLenum type = gl_uniform.type;
+    GLint size = gl_uniform.size;
     char name[1024];        /* Flawfinder: ignore */
-    name[0] = 0;
+    strncpy(name, gl_uniform.name.c_str(), sizeof(name) - 1); /* Flawfinder: ignore */
+    name[sizeof(name) - 1] = 0;
 
-
-    glGetActiveUniform(mProgramObject, index, 1024, &length, &size, &type, (GLchar*)name);
     if (size > 0)
     {
         switch (type)
@@ -692,8 +1282,9 @@ void LLGLSLShader::mapUniform(GLint index, const vector<LLStaticHashedString>* u
         case GL_FLOAT_VEC2: size *= 2; break;
         case GL_FLOAT_VEC3: size *= 3; break;
         case GL_FLOAT_VEC4: size *= 4; break;
+        // Doubles occupy two 4-byte words per component (component_count * 2).
         case GL_DOUBLE: size *= 2; break;
-        case GL_DOUBLE_VEC2: size *= 2; break;
+        case GL_DOUBLE_VEC2: size *= 4; break;
         case GL_DOUBLE_VEC3: size *= 6; break;
         case GL_DOUBLE_VEC4: size *= 8; break;
         case GL_INT_VEC2: size *= 2; break;
@@ -702,6 +1293,17 @@ void LLGLSLShader::mapUniform(GLint index, const vector<LLStaticHashedString>* u
         case GL_UNSIGNED_INT_VEC2: size *= 2; break;
         case GL_UNSIGNED_INT_VEC3: size *= 3; break;
         case GL_UNSIGNED_INT_VEC4: size *= 4; break;
+        // 64-bit integers (ARB_gpu_shader_int64 / bindless texture handles) are two
+        // 4-byte words per component, same sizing as GL_DOUBLE. (NV enums alias the
+        // ARB values, so listing only the ARB names covers both.)
+        case GL_INT64_ARB: size *= 2; break;
+        case GL_INT64_VEC2_ARB: size *= 4; break;
+        case GL_INT64_VEC3_ARB: size *= 6; break;
+        case GL_INT64_VEC4_ARB: size *= 8; break;
+        case GL_UNSIGNED_INT64_ARB: size *= 2; break;
+        case GL_UNSIGNED_INT64_VEC2_ARB: size *= 4; break;
+        case GL_UNSIGNED_INT64_VEC3_ARB: size *= 6; break;
+        case GL_UNSIGNED_INT64_VEC4_ARB: size *= 8; break;
         case GL_BOOL_VEC2: size *= 2; break;
         case GL_BOOL_VEC3: size *= 3; break;
         case GL_BOOL_VEC4: size *= 4; break;
@@ -740,8 +1342,24 @@ void LLGLSLShader::mapUniform(GLint index, const vector<LLStaticHashedString>* u
 
         LLStaticHashedString hashedName(name);
         mUniformMap[hashedName] = location;
+#if LL_WINDOWS
+        if (type == GL_BOOL && gGLManager.mIsAMD)
+        {
+            mBoolLocations.push_back(location);
+        }
+#endif
 
         LL_DEBUGS("ShaderUniform") << "Uniform " << name << " is at location " << location << LL_ENDL;
+
+        // Indexed textures (tex0..texN) are referenced by hardcoded texture-unit
+        // index, not through a reserved-uniform enum. The priority sort in
+        // mapUniforms() guarantees they are mapped first, so just bind the
+        // texture-unit => sampler-location mapping here and skip mUniform/mTexture.
+        if (gl_uniform.texunit_priority < (U32)mFeatures.mIndexedTextureChannels)
+        {
+            mapUniformTextureChannel(location, type, size);
+            return;
+        }
 
         //find the index of this uniform
         for (S32 i = 0; i < (S32)LLShaderMgr::instance()->mReservedUniforms.size(); i++)
@@ -752,22 +1370,17 @@ void LLGLSLShader::mapUniform(GLint index, const vector<LLStaticHashedString>* u
                 //found it
                 mUniform[i] = location;
                 mTexture[i] = mapUniformTextureChannel(location, type, size);
-                return;
-            }
-        }
-
-        if (uniforms != NULL)
-        {
-            for (U32 i = 0; i < uniforms->size(); i++)
-            {
-                if ((mUniform[i + LLShaderMgr::instance()->mReservedUniforms.size()] == -1)
-                    && ((*uniforms)[i].String() == name))
+                if (mTexture[i] != -1)
                 {
-                    //found it
-                    mUniform[i + LLShaderMgr::instance()->mReservedUniforms.size()] = location;
-                    mTexture[i + LLShaderMgr::instance()->mReservedUniforms.size()] = mapUniformTextureChannel(location, type, size);
-                    return;
+                    LL_DEBUGS("GLSLTextureChannels") << name << " assigned to texture channel " << mTexture[i] << LL_ENDL;
                 }
+                const GLint image_unit = mapUniformImageUnit(location, type, size);
+                if (image_unit != -1)
+                {
+                    mImage[i] = { image_unit, llmax(size, 1) };
+                    LL_DEBUGS("GLSLTextureChannels") << name << " assigned to image unit " << image_unit << LL_ENDL;
+                }
+                return;
             }
         }
     }
@@ -775,17 +1388,22 @@ void LLGLSLShader::mapUniform(GLint index, const vector<LLStaticHashedString>* u
 
 void LLGLSLShader::clearPermutations()
 {
+    // Clearing permutations the caller just added silently drops them: the define never reaches
+    // the compiled program, and anything derived from it (mLinearDiffuse) reads false. Three
+    // programs lost LINEAR_DIFFUSE exactly this way. Configuration must clear first, then add.
+    if (mPermutationsAdded)
+    {
+        LL_WARNS("Shader") << "clearPermutations() on " << mName
+                           << " discarded permutations added since the last createShader()" << LL_ENDL;
+    }
     mDefines.clear();
+    mPermutationsAdded = false;
 }
 
 void LLGLSLShader::addPermutation(std::string name, std::string value)
 {
     mDefines[name] = value;
-}
-
-void LLGLSLShader::addConstant(const LLGLSLShader::eShaderConsts shader_const)
-{
-    addPermutation(gShaderConstsKey[shader_const], gShaderConstsVal[shader_const]);
+    mPermutationsAdded = true;
 }
 
 void LLGLSLShader::removePermutation(std::string name)
@@ -797,15 +1415,12 @@ GLint LLGLSLShader::mapUniformTextureChannel(GLint location, GLenum type, GLint 
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
-    if ((type >= GL_SAMPLER_1D && type <= GL_SAMPLER_2D_RECT_SHADOW) ||
-        type == GL_SAMPLER_2D_MULTISAMPLE ||
-        type == GL_SAMPLER_CUBE_MAP_ARRAY)
+    if (is_sampler_type(type))
     {   //this here is a texture
         GLint ret = mActiveTextureChannels;
         if (size == 1)
         {
             glUniform1i(location, mActiveTextureChannels);
-            LL_DEBUGS("ShaderUniform") << "Assigned to texture channel " << mActiveTextureChannels << LL_ENDL;
             mActiveTextureChannels++;
         }
         else
@@ -819,32 +1434,153 @@ GLint LLGLSLShader::mapUniformTextureChannel(GLint location, GLenum type, GLint 
                 channel[i] = mActiveTextureChannels++;
             }
             glUniform1iv(location, size, channel);
-            LL_DEBUGS("ShaderUniform") << "Assigned to texture channel " <<
-                (mActiveTextureChannels - size) << " through " << (mActiveTextureChannels - 1) << LL_ENDL;
         }
 
-        llassert(mActiveTextureChannels <= 32); // too many textures (probably)
         return ret;
     }
     return -1;
 }
 
-BOOL LLGLSLShader::mapUniforms(const vector<LLStaticHashedString>* uniforms)
+GLint LLGLSLShader::mapUniformImageUnit(GLint location, GLenum type, GLint size)
+{
+    if (!is_image_type(type))
+    {
+        return -1;
+    }
+
+    // Past the units LLRender tracks an image could not be bound through it, so it is given none: a program that
+    // needs more has outgrown AL_NUM_IMAGE_SLOTS, not the hardware.
+    const GLint count = llmax(size, 1);
+    if (mActiveImageUnits + count > (S32)AL_NUM_IMAGE_SLOTS)
+    {
+        LL_WARNS("Shader") << mName << " declares more than " << AL_NUM_IMAGE_SLOTS << " image units" << LL_ENDL;
+        llassert(false);
+        return -1;
+    }
+
+    const GLint first = mActiveImageUnits;
+    GLint units[AL_NUM_IMAGE_SLOTS];
+    for (GLint i = 0; i < count; ++i)
+    {
+        units[i] = mActiveImageUnits++;
+    }
+    glUniform1iv(location, count, units);
+    return first;
+}
+
+void LLGLSLShader::mapStorageBlocks()
+{
+    const LLShaderMgr* mgr = LLShaderMgr::instance();
+    const auto& table = mgr->mReservedStorageBlocks;
+    mStorage.assign(table.size(), false);
+
+    // The block interface is GL 4.3's, and a context without it has no storage blocks to map.
+    if (!gGLManager.mHasCompute)
+    {
+        return;
+    }
+
+    GLint block_count = 0;
+    glGetProgramInterfaceiv(mProgramObject, GL_SHADER_STORAGE_BLOCK, GL_ACTIVE_RESOURCES, &block_count);
+
+    // The table's points run from 0 to here; a block it does not name must be bound past them.
+    U32 reserved_points = 0;
+    for (const LLShaderMgr::ReservedStorageBlock& entry : table)
+    {
+        reserved_points += entry.mCount;
+    }
+
+    for (GLint b = 0; b < block_count; ++b)
+    {
+        // An array of blocks is one block per element, each named with its subscript, and an element the program
+        // never reads may not be among them.
+        char name[256] = { 0 };
+        GLsizei length = 0;
+        glGetProgramResourceName(mProgramObject, GL_SHADER_STORAGE_BLOCK, (GLuint)b, sizeof(name), &length, name);
+        if (length <= 0)
+        {
+            continue;
+        }
+        std::string block_name(name, (size_t)llmin(length, (GLsizei)sizeof(name) - 1));
+        U32 element = 0;
+        if (const size_t bracket = block_name.find('['); bracket != std::string::npos)
+        {
+            element = (U32)llmax(atoi(block_name.c_str() + bracket + 1), 0);
+            block_name.resize(bracket);
+        }
+
+        const auto it = std::find_if(table.begin(), table.end(),
+                                     [&block_name](const LLShaderMgr::ReservedStorageBlock& entry)
+                                     { return entry.mName == block_name; });
+        if (it == table.end())
+        {
+            const GLenum property = GL_BUFFER_BINDING;
+            GLint binding = 0;
+            glGetProgramResourceiv(mProgramObject, GL_SHADER_STORAGE_BLOCK, (GLuint)b, 1, &property, 1, nullptr,
+                                   &binding);
+            if ((U32)binding < reserved_points)
+            {
+                LL_WARNS("Shader") << mName << ": storage block " << name << " is not in the reserved table and binds at "
+                                   << binding << ", a point the table's blocks hold (0 to " << reserved_points - 1
+                                   << ")" << LL_ENDL;
+            }
+            continue;
+        }
+
+        const S32 block = (S32)std::distance(table.begin(), it);
+        const S32 binding = mgr->getStorageBlockBinding(block, element);
+        if (binding < 0)
+        {
+            LL_WARNS("Shader") << mName << ": storage block " << name << " is past the " << it->mCount
+                               << " elements the reserved table gives " << block_name << LL_ENDL;
+            continue;
+        }
+        glShaderStorageBlockBinding(mProgramObject, (GLuint)b, (GLuint)binding);
+        mStorage[block] = true;
+    }
+}
+
+bool LLGLSLShader::mapUniforms()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
-    BOOL res = TRUE;
+    bool res = true;
 
     mTotalUniformSize = 0;
     mActiveTextureChannels = 0;
+    mActiveImageUnits = 0;
     mUniform.clear();
     mUniformMap.clear();
+#if LL_WINDOWS
+    mBoolLocations.clear();
+#endif
     mTexture.clear();
-    mValue.clear();
+    mImage.clear();
+    mStorage.clear();
+    // Fresh mapping: GPU-side values are the defaults again. The cache stays empty while the samplers below are
+    // given their units, and is sized once every location is known.
+    mUniformCache.clear();
+    mMinimumAlpha = MINIMUM_ALPHA_UNSET;
     //initialize arrays
-    U32 numUniforms = (uniforms == NULL) ? 0 : uniforms->size();
-    mUniform.resize(numUniforms + LLShaderMgr::instance()->mReservedUniforms.size(), -1);
-    mTexture.resize(numUniforms + LLShaderMgr::instance()->mReservedUniforms.size(), -1);
+    mUniform.resize(LLShaderMgr::instance()->mReservedUniforms.size(), -1);
+    mTexture.resize(LLShaderMgr::instance()->mReservedUniforms.size(), -1);
+    mImage.resize(LLShaderMgr::instance()->mReservedUniforms.size());
+
+    // The work group size is the linked program's, so it is read here, where a program from the binary cache arrives
+    // too.
+    for (U32& size : mComputeLocalSize)
+    {
+        size = 0;
+    }
+    if (mIsCompute)
+    {
+        GLint local_size[3] = { 0, 0, 0 };
+        glGetProgramiv(mProgramObject, GL_COMPUTE_WORK_GROUP_SIZE, local_size);
+        for (U32 i = 0; i < 3; ++i)
+        {
+            mComputeLocalSize[i] = (U32)llmax(local_size[i], 0);
+        }
+    }
 
     bind();
 
@@ -852,159 +1588,165 @@ BOOL LLGLSLShader::mapUniforms(const vector<LLStaticHashedString>* uniforms)
     GLint activeCount;
     glGetProgramiv(mProgramObject, GL_ACTIVE_UNIFORMS, &activeCount);
 
-    //........................................................................................................................................
-    //........................................................................................
+    // Texture channels are assigned in the order samplers are mapped (see
+    // mapUniformTextureChannel / mActiveTextureChannels), and the engine is
+    // sensitive to that order -- e.g. "diffuseMap" must win channel 0 so the
+    // texture matrix is applied to the right unit. The GLSL compiler does not
+    // guarantee any particular ordering of glGetActiveUniform() indices, so the
+    // uniforms are sorted by texunit_priority before any is mapped, whatever
+    // order the source declares them in and whatever kind of sampler each is
+    // (float, int, unsigned, shadow, array, buffer):
+    //   [0, mIndexedTextureChannels)   -> tex0..texN, by index
+    //   [mIndexedTextureChannels, ...) -> reserved uniforms, in mReservedUniforms order
+    //   UINT_MAX                       -> everything else (order irrelevant; non-samplers)
+    const auto& reservedUniforms = LLShaderMgr::instance()->mReservedUniforms;
+    const U32 max_index = (U32)mFeatures.mIndexedTextureChannels;
+    llassert(max_index == 0 || mFeatures.mIndexedTextureChannels == LLGLSLShader::sIndexedTextureChannels);
 
-    /*
-    EXPLANATION:
-    This is part of code is temporary because as the final result the mapUniform() should be rewrited.
-    But it's a huge a volume of work which is need to be a more carefully performed for avoid possible
-    regression's (i.e. it should be formalized a separate ticket in JIRA).
+    std::vector<gl_uniform_data_t> gl_uniforms;
+    gl_uniforms.reserve(activeCount);
 
-    RESON:
-    The reason of this code is that SL engine is very sensitive to fact that "diffuseMap" should be appear
-    first as uniform parameter which is should get 0-"texture channel" index (see mapUniformTextureChannel() and mActiveTextureChannels)
-    it influence to which is texture matrix will be updated during rendering.
-
-    But, order of indexe's of uniform variables is not defined and GLSL compiler can change it as want
-    , even if the "diffuseMap" will be appear and use first in shader code.
-
-    As example where this situation appear see: "Deferred Material Shader 28/29/30/31"
-    And tickets: MAINT-4165, MAINT-4839, MAINT-3568, MAINT-6437
-
-    --- davep TODO -- pretty sure the entire block here is superstitious and that the uniform index has nothing to do with the texture channel
-                texture channel should follow the uniform VALUE
-    */
-
-
-    S32 diffuseMap = glGetUniformLocation(mProgramObject, "diffuseMap");
-    S32 specularMap = glGetUniformLocation(mProgramObject, "specularMap");
-    S32 bumpMap = glGetUniformLocation(mProgramObject, "bumpMap");
-    S32 altDiffuseMap = glGetUniformLocation(mProgramObject, "altDiffuseMap");
-    S32 environmentMap = glGetUniformLocation(mProgramObject, "environmentMap");
-    S32 reflectionMap = glGetUniformLocation(mProgramObject, "reflectionMap");
-
-    std::set<S32> skip_index;
-
-    if (-1 != diffuseMap && (-1 != specularMap || -1 != bumpMap || -1 != environmentMap || -1 != altDiffuseMap))
-    {
-        GLenum type;
-        GLsizei length;
-        GLint size = -1;
-        char name[1024];
-
-        diffuseMap = altDiffuseMap = specularMap = bumpMap = environmentMap = -1;
-
-        for (S32 i = 0; i < activeCount; i++)
-        {
-            name[0] = '\0';
-
-            glGetActiveUniform(mProgramObject, i, 1024, &length, &size, &type, (GLchar*)name);
-
-            if (-1 == diffuseMap && std::string(name) == "diffuseMap")
-            {
-                diffuseMap = i;
-                continue;
-            }
-
-            if (-1 == specularMap && std::string(name) == "specularMap")
-            {
-                specularMap = i;
-                continue;
-            }
-
-            if (-1 == bumpMap && std::string(name) == "bumpMap")
-            {
-                bumpMap = i;
-                continue;
-            }
-
-            if (-1 == environmentMap && std::string(name) == "environmentMap")
-            {
-                environmentMap = i;
-                continue;
-            }
-
-            if (-1 == reflectionMap && std::string(name) == "reflectionMap")
-            {
-                reflectionMap = i;
-                continue;
-            }
-
-            if (-1 == altDiffuseMap && std::string(name) == "altDiffuseMap")
-            {
-                altDiffuseMap = i;
-                continue;
-            }
-        }
-
-        bool specularDiff = specularMap < diffuseMap && -1 != specularMap;
-        bool bumpLessDiff = bumpMap < diffuseMap && -1 != bumpMap;
-        bool envLessDiff = environmentMap < diffuseMap && -1 != environmentMap;
-        bool refLessDiff = reflectionMap < diffuseMap && -1 != reflectionMap;
-
-        if (specularDiff || bumpLessDiff || envLessDiff || refLessDiff)
-        {
-            mapUniform(diffuseMap, uniforms);
-            skip_index.insert(diffuseMap);
-
-            if (-1 != specularMap) {
-                mapUniform(specularMap, uniforms);
-                skip_index.insert(specularMap);
-            }
-
-            if (-1 != bumpMap) {
-                mapUniform(bumpMap, uniforms);
-                skip_index.insert(bumpMap);
-            }
-
-            if (-1 != environmentMap) {
-                mapUniform(environmentMap, uniforms);
-                skip_index.insert(environmentMap);
-            }
-
-            if (-1 != reflectionMap) {
-                mapUniform(reflectionMap, uniforms);
-                skip_index.insert(reflectionMap);
-            }
-        }
-    }
-
-    //........................................................................................
-
+    bool has_diffuse = false;
     for (S32 i = 0; i < activeCount; i++)
     {
-        //........................................................................................
-        if (skip_index.end() != skip_index.find(i)) continue;
-        //........................................................................................
-
-        mapUniform(i, uniforms);
-    }
-    //........................................................................................................................................
-
-    if (mFeatures.hasReflectionProbes) // Set up block binding, in a way supported by Apple (rather than binding = 1 in .glsl).
-    {   // See slide 35 and more of https://docs.huihoo.com/apple/wwdc/2011/session_420__advances_in_opengl_for_mac_os_x_lion.pdf
-        static const GLuint BLOCKBINDING = 1; //picked by us
-        //Get the index, similar to a uniform location
-        GLuint UBOBlockIndex = glGetUniformBlockIndex(mProgramObject, "ReflectionProbes");
-        if (UBOBlockIndex != GL_INVALID_INDEX)
+        // Fetch name, type and size from OpenGL.
+        char name[1024];        /* Flawfinder: ignore */
+        gl_uniform_data_t gl_uniform;
+        GLsizei length = 0;
+        glGetActiveUniform(mProgramObject, i, sizeof(name), &length, &gl_uniform.size, &gl_uniform.type, (GLchar*)name);
+        if (length && name[length - 1] == '\0')
         {
-            //Set this index to a binding index
-            glUniformBlockBinding(mProgramObject, UBOBlockIndex, BLOCKBINDING);
+            --length; // some drivers include the null terminator in the length, some don't
+        }
+        if (gl_uniform.size < 0 || length <= 0)
+            continue;
+        gl_uniform.name.assign(name, length);
+
+        // Track whether diffuseMap is present so we can assert it is never mixed
+        // with indexed textures (they share texture channel 0).
+        has_diffuse |= gl_uniform.name == "diffuseMap";
+
+        // Reserved uniforms keep their relative order, offset past the indexed range. GL names an array by its first
+        // element, and the table names it bare, as mapUniform matches it.
+        std::string_view bare = gl_uniform.name;
+        if (bare.ends_with("[0]"))
+        {
+            bare.remove_suffix(3);
+        }
+        auto it = std::find(reservedUniforms.cbegin(), reservedUniforms.cend(), bare);
+        if (it != reservedUniforms.cend())
+        {
+            gl_uniform.texunit_priority = max_index + (U32)std::distance(reservedUniforms.cbegin(), it);
+        }
+        else
+        {
+            // Indexed textures tex0..texN must always take the first channels, so
+            // give tex<idx> priority <idx>. (Breaks if a tex# index is skipped.)
+            S32 idx;
+            if (sscanf(gl_uniform.name.c_str(), "tex%d", &idx) == 1 && idx >= 0 && idx < (S32)max_index)
+            {
+                gl_uniform.texunit_priority = (U32)idx;
+            }
+        }
+        gl_uniforms.push_back(std::move(gl_uniform));
+    }
+
+    // Stable sort so equal-priority (non-reserved) uniforms keep their GL order.
+    std::stable_sort(gl_uniforms.begin(), gl_uniforms.end(),
+        [](const gl_uniform_data_t& lhs, const gl_uniform_data_t& rhs)
+        {
+            return lhs.texunit_priority < rhs.texunit_priority;
+        });
+
+    // Indexed textures and diffuseMap both want texture channel 0 -- they must never coexist.
+    if (max_index > 0)
+    {
+        llassert_always_msg(!has_diffuse, "Indexed textures and diffuseMap are incompatible!");
+    }
+
+    for (const auto& gl_uniform : gl_uniforms)
+    {
+        mapUniform(gl_uniform);
+    }
+
+    // when indexed texture channels are used, enforce an upper limit of 32; this
+    // acts as a canary for adding textures and breaking machines limited to 32.
+    llassert(max_index == 0 || mActiveTextureChannels <= 32);
+
+    // Every location a setter can reach is an active uniform's, each one in mUniformMap by name, the reserved ones
+    // included; the cache covers all of them up to its cap.
+    size_t locations = 0;
+    for (const auto& named : mUniformMap)
+    {
+        if (named.second >= 0)
+        {
+            locations = llmax(locations, (size_t)named.second + 1);
         }
     }
+    if (locations > UniformCache::MAX_LOCATIONS)
+    {
+        LL_WARNS_ONCE("Shader") << mName << " has a uniform at location " << locations - 1
+                                << "; uniforms past " << UniformCache::MAX_LOCATIONS
+                                << " upload on every set" << LL_ENDL;
+    }
+    mUniformCache.reset(locations);
+
+    // Set up block binding, in a way supported by Apple (rather than binding = 1 in .glsl).
+    // See slide 35 and more of https://docs.huihoo.com/apple/wwdc/2011/session_420__advances_in_opengl_for_mac_os_x_lion.pdf
+    for (U32 i = 0; i < NUM_UNIFORM_BLOCKS; ++i)
+    {
+        GLuint UBOBlockIndex = glGetUniformBlockIndex(mProgramObject, UNIFORM_BLOCK_NAMES[i]);
+        if (UBOBlockIndex != GL_INVALID_INDEX)
+        {
+            glUniformBlockBinding(mProgramObject, UBOBlockIndex, i);
+        }
+    }
+
+    // Storage blocks the same way, at points per program rather than fixed ones.
+    mapStorageBlocks();
+
+#if !LL_RELEASE_FOR_DOWNLOAD
+    // Bindings are live now, so the block a mismatch would be reported against is the one
+    // the engine will actually upload to.
+    validateEngineBlockLayouts(mProgramObject);
+#endif
+
     unbind();
+
+    // Cached here rather than recomputed per bind: this is read on every program switch for as
+    // long as the shadow maps are bound, and mTexture only changes at link.
+    mDeclaresShadowSamplers = false;
+    if (mTexture.size() > (size_t)LLShaderMgr::DEFERRED_SHADOW5)
+    {
+        for (S32 i = LLShaderMgr::DEFERRED_SHADOW0; i <= LLShaderMgr::DEFERRED_SHADOW5; ++i)
+        {
+            if (mTexture[i] > -1)
+            {
+                mDeclaresShadowSamplers = true;
+                break;
+            }
+        }
+    }
 
     LL_DEBUGS("ShaderUniform") << "Total Uniform Size: " << mTotalUniformSize << LL_ENDL;
     return res;
 }
 
+bool LLGLSLShader::hasUniform(U32 index) const
+{
+    return (index < mUniform.size() && mUniform[index] >= 0);
+}
 
-BOOL LLGLSLShader::link(BOOL suppress_errors)
+bool LLGLSLShader::link(bool suppress_errors)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
-    BOOL success = LLShaderMgr::instance()->linkProgramObject(mProgramObject, suppress_errors);
+    bool success = LLShaderMgr::instance()->linkProgramObject(mProgramObject, suppress_errors, mName);
+
+    // A link resets every uniform to its initializer and may move its location; nothing cached for the old link
+    // holds. Sets upload uncached until mapUniforms sizes the cache for this one.
+    mUniformCache.clear();
+    mMinimumAlpha = MINIMUM_ALPHA_UNSET;
 
     if (!success && !suppress_errors)
     {
@@ -1019,40 +1761,197 @@ BOOL LLGLSLShader::link(BOOL suppress_errors)
     return success;
 }
 
+// static
+void LLGLSLShader::releaseCompareSamplerUnits()
+{
+    const U32 binds_before = ALTextureSlot::sSamplerBinds;
+    U32 units = sCompareSamplerUnits;
+    sCompareSamplerUnits = 0;
+    for (S32 unit = 0; units != 0; ++unit, units >>= 1)
+    {
+        if (units & 1u)
+        {
+            gGL.getTextureSlot(unit)->unbind();
+            gGL.getTextureSlot(unit)->bindSampler(0);
+        }
+    }
+    ALTextureSlot::sSamplerBindsShadowCycle += ALTextureSlot::sSamplerBinds - binds_before;
+}
+
+namespace
+{
+    // The program a program that did not build binds in its place. It reads no attribute and places every vertex at
+    // one point, so its draws cover nothing, and discards whatever might be left: a failed program draws nothing rather
+    // than taking the viewer down. Built on first need in each context (LLGLSLShader::releaseStandIn).
+    GLuint sStandIn = 0;
+
+    GLuint stand_in_stage(GLenum type, const char* source)
+    {
+        const GLuint stage = glCreateShader(type);
+        glShaderSource(stage, 1, &source, nullptr);
+        glCompileShader(stage);
+        return stage;
+    }
+
+    GLuint stand_in()
+    {
+        if (sStandIn == 0)
+        {
+            const GLuint vertex =
+                stand_in_stage(GL_VERTEX_SHADER, "#version 400\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n");
+            const GLuint fragment = stand_in_stage(GL_FRAGMENT_SHADER, "#version 400\nvoid main() { discard; }\n");
+            const GLuint program  = glCreateProgram();
+            glAttachShader(program, vertex);
+            glAttachShader(program, fragment);
+            glLinkProgram(program);
+            glDetachShader(program, vertex);
+            glDetachShader(program, fragment);
+            glDeleteShader(vertex);
+            glDeleteShader(fragment);
+
+            GLint linked = GL_FALSE;
+            glGetProgramiv(program, GL_LINK_STATUS, &linked);
+            if (linked == GL_TRUE)
+            {
+                sStandIn = program;
+            }
+            else
+            {
+                LL_WARNS("Shader") << "The stand-in for programs that did not build did not link either" << LL_ENDL;
+                glDeleteProgram(program);
+            }
+        }
+        return sStandIn;
+    }
+}
+
+// static
+void LLGLSLShader::releaseStandIn()
+{
+    if (sStandIn != 0)
+    {
+        if (sCurBoundShader == sStandIn)
+        {
+            unbind();
+        }
+        glDeleteProgram(sStandIn);
+        sStandIn = 0;
+    }
+}
+
+void LLGLSLShader::bindStandIn()
+{
+    gGL.flush();
+
+    const GLuint program = stand_in();
+    if (sCurBoundShader != program || sCurBoundShaderPtr != this)
+    {
+        endProfileQuery();
+        LLVertexBuffer::unbind();
+        glUseProgram(program);
+        sCurBoundShader    = program;
+        sCurBoundShaderPtr = this;
+        LLVertexBuffer::setupClientArrays(0);
+    }
+
+    if (!mStandInWarned)
+    {
+        LL_WARNS("Shader") << mName << " did not build: what it draws is not drawn" << LL_ENDL;
+        mStandInWarned = true;
+    }
+}
+
 void LLGLSLShader::bind()
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
-    llassert(mProgramObject != 0);
+    // A program that did not build draws nothing, and its uniform and texture calls set nothing.
+    if (mProgramObject == 0)
+    {
+        bindStandIn();
+        return;
+    }
 
     gGL.flush();
 
     if (sCurBoundShader != mProgramObject)  // Don't re-bind current shader
     {
-        if (sCurBoundShaderPtr)
+        endProfileQuery();
+        // A compute program reads no vertex arrays, so the ones the last draw set up stay for the next: the program
+        // bound for it sets up its own whatever this one did.
+        if (!mIsCompute)
         {
-            sCurBoundShaderPtr->readProfileQuery();
+            LLVertexBuffer::unbind();
         }
-        LLVertexBuffer::unbind();
         glUseProgram(mProgramObject);
         sCurBoundShader = mProgramObject;
         sCurBoundShaderPtr = this;
         placeProfileQuery();
-        LLVertexBuffer::setupClientArrays(mAttributeMask);
+        if (!mIsCompute)
+        {
+            LLVertexBuffer::setupClientArrays(mAttributeMask);
+        }
+
+        // Shadow maps ride compare samplers on units this program may map to ordinary
+        // sampler2Ds -- a pairing GL calls undefined even where the shader never reads the
+        // unit. Release them here, at the one place every program switch passes through,
+        // rather than by ritual unbind calls at each pass that interleaves shader families.
+        // Declaring programs skip this: bindShadowMaps relayouts their units itself.
+        if (sCompareSamplerUnits != 0 && !declaresShadowSamplers())
+        {
+            releaseCompareSamplerUnits();
+        }
     }
 
-    if (mUniformsDirty)
+    if (mEnvUniformsGeneration != sEnvironmentGeneration)
     {
         LLShaderMgr::instance()->updateShaderUniforms(this);
-        mUniformsDirty = FALSE;
+        mEnvUniformsGeneration = sEnvironmentGeneration;
+    }
+
+    warnIfVariantMissed();
+
+    llassert_always(sCurBoundShaderPtr != nullptr);
+    llassert_always(sCurBoundShader == mProgramObject);
+}
+
+// A per-PASS axis only applies if the caller routed through selectVariant() before binding.
+// Holding a variant for an axis that is ACTIVE means this program is the base and its corner was
+// never selected -- the pass silently runs at the wrong gamma, or stops clipping. Both are
+// invisible in a normal frame, so this names the program instead of leaving it to be noticed. A
+// corner has no variant of its own axis, so it passes. Gated on gDebugGL rather than SHOW_ASSERT:
+// the builds that ship are the ones where a missed site would go unseen.
+void LLGLSLShader::warnIfVariantMissed() const
+{
+    if (!gDebugGL) [[likely]]
+    {
+        return;
+    }
+
+    if (LLRender::sMirrorPass && mMirrorVariant)
+    {
+        LL_WARNS("Shader") << mName << " bound during the mirror pass without selectVariant()" << LL_ENDL;
+    }
+    if (LLRender::sClassicMode && mClassicVariant)
+    {
+        LL_WARNS("Shader") << mName << " bound under classic lighting without selectVariant()" << LL_ENDL;
     }
 }
 
 void LLGLSLShader::bind(bool rigged)
 {
-    if (rigged)
+    if (rigged && !mRiggedVariant)
     {
-        llassert(mRiggedVariant);
+        // This program did not build, or the skinned variant asked of it did not: a skinned draw draws nothing.
+        bindStandIn();
+    }
+    else if (rigged)
+    {
+        // Checked on THIS program, not on the corner about to be bound. A rigged corner carries
+        // no per-pass variants of its own, so the check inside its bind() can never fire -- which
+        // would let base.bind(true) skip a classic or mirror corner silently, the one route the
+        // check would otherwise miss entirely.
+        warnIfVariantMissed();
         mRiggedVariant->bind();
     }
     else
@@ -1067,33 +1966,25 @@ void LLGLSLShader::unbind(void)
     gGL.flush();
     LLVertexBuffer::unbind();
 
-    if (sCurBoundShaderPtr)
-    {
-        sCurBoundShaderPtr->readProfileQuery();
-    }
+    endProfileQuery();
 
     glUseProgram(0);
     sCurBoundShader = 0;
     sCurBoundShaderPtr = NULL;
 }
 
-S32 LLGLSLShader::bindTexture(const std::string& uniform, LLTexture* texture, LLTexUnit::eTextureType mode)
+S32 LLGLSLShader::bindTexture(S32 uniform, LLTexture* texture, ALSampler key)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
-    S32 channel = 0;
-    channel = getUniformLocation(uniform);
-
-    return bindTexture(channel, texture, mode);
-}
-
-S32 LLGLSLShader::bindTexture(S32 uniform, LLTexture* texture, LLTexUnit::eTextureType mode)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-
+    if (mTexture.empty())
+    {
+        return -1;
+    }
     if (uniform < 0 || uniform >= (S32)mTexture.size())
     {
-        LL_SHADER_UNIFORM_ERRS() << "Uniform out of range: " << uniform << LL_ENDL;
+        LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << uniform << LL_ENDL;
+        llassert(false);
         return -1;
     }
 
@@ -1101,18 +1992,24 @@ S32 LLGLSLShader::bindTexture(S32 uniform, LLTexture* texture, LLTexUnit::eTextu
 
     if (uniform > -1)
     {
-        gGL.getTexUnit(uniform)->bindFast(texture);
+        gGL.getTextureSlot(uniform)->bindFast(texture, key);
     }
 
     return uniform;
 }
 
-S32 LLGLSLShader::bindTexture(S32 uniform, LLRenderTarget* texture, bool depth, LLTexUnit::eTextureFilterOptions mode, U32 index)
+S32 LLGLSLShader::bindTexture(S32 uniform, LLRenderTarget* texture, ALSampler key, U32 index)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
+    if (mTexture.empty())
+    {
+        return -1;
+    }
     if (uniform < 0 || uniform >= (S32)mTexture.size())
     {
+        LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << uniform << LL_ENDL;
+        llassert(false);
         return -1;
     }
 
@@ -1120,47 +2017,67 @@ S32 LLGLSLShader::bindTexture(S32 uniform, LLRenderTarget* texture, bool depth, 
 
     if (uniform > -1)
     {
-        if (depth) {
-            gGL.getTexUnit(uniform)->bind(texture, true);
+        if (texture)
+        {
+            texture->bindTexture(index, uniform, key);
         }
-        else {
-            bool has_mips = mode == LLTexUnit::TFO_TRILINEAR || mode == LLTexUnit::TFO_ANISOTROPIC;
-            gGL.getTexUnit(uniform)->bindManual(texture->getUsage(), texture->getTexture(index), has_mips);
+        else
+        {
+            // No target binds nothing, and the unit is let go of what an earlier bind left there.
+            gGL.getTextureSlot(uniform)->unbind();
         }
-
-        gGL.getTexUnit(uniform)->setTextureFilteringOption(mode);
     }
 
     return uniform;
 }
 
-S32 LLGLSLShader::bindTexture(const std::string& uniform, LLRenderTarget* texture, bool depth, LLTexUnit::eTextureFilterOptions mode)
+S32 LLGLSLShader::bindDepthTexture(S32 uniform, LLRenderTarget* texture, ALSampler key)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
-    S32 channel = 0;
-    channel = getUniformLocation(uniform);
-
-    return bindTexture(channel, texture, depth, mode);
-}
-
-S32 LLGLSLShader::unbindTexture(const std::string& uniform, LLTexUnit::eTextureType mode)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-
-    S32 channel = 0;
-    channel = getUniformLocation(uniform);
-
-    return unbindTexture(channel);
-}
-
-S32 LLGLSLShader::unbindTexture(S32 uniform, LLTexUnit::eTextureType mode)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-
+    if (mTexture.empty())
+    {
+        return -1;
+    }
     if (uniform < 0 || uniform >= (S32)mTexture.size())
     {
-        LL_SHADER_UNIFORM_ERRS() << "Uniform out of range: " << uniform << LL_ENDL;
+        LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << uniform << LL_ENDL;
+        llassert(false);
+        return -1;
+    }
+
+    uniform = getTextureChannel(uniform);
+
+    if (uniform > -1 && !texture)
+    {
+        // No target binds nothing, and the unit is let go of what an earlier bind left there.
+        gGL.getTextureSlot(uniform)->unbind();
+    }
+    else if (uniform > -1)
+    {
+        // Clamp by default, and a shadow-compare sampler is never wanted here -- this is a
+        // plain depth fetch. A repeat wrap on depth returns the opposite edge of the screen
+        // for any fetch that strays outside [0,1], which is geometry from the wrong place
+        // rather than a merely inexact sample. These textures carried GL_REPEAT only because
+        // allocateDepth never set an address mode. See LLRenderTarget::getDefaultDepthSampler.
+        gGL.getTextureSlot(uniform)->bind(texture, true, gGL.getSampler(key));
+    }
+
+    return uniform;
+}
+
+S32 LLGLSLShader::unbindTexture(S32 uniform)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+
+    if (mTexture.empty())
+    {
+        return -1;
+    }
+    if (uniform < 0 || uniform >= (S32)mTexture.size())
+    {
+        LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << uniform << LL_ENDL;
+        llassert(false);
         return -1;
     }
 
@@ -1168,7 +2085,7 @@ S32 LLGLSLShader::unbindTexture(S32 uniform, LLTexUnit::eTextureType mode)
 
     if (uniform > -1)
     {
-        gGL.getTexUnit(uniform)->unbindFast(mode);
+        gGL.getTextureSlot(uniform)->unbindFast();
     }
 
     return uniform;
@@ -1176,56 +2093,268 @@ S32 LLGLSLShader::unbindTexture(S32 uniform, LLTexUnit::eTextureType mode)
 
 S32 LLGLSLShader::getTextureChannel(S32 uniform) const
 {
+    return uniform >= 0 && uniform < (S32)mTexture.size() ? mTexture[uniform] : -1;
+}
+
+S32 LLGLSLShader::getImageUnit(S32 uniform, U32 element) const
+{
+    if (uniform < 0 || uniform >= (S32)mImage.size() || mImage[uniform].mFirst < 0)
+    {
+        return -1;
+    }
+    // An element past the array's end would name another image's unit.
+    llassert(element < (U32)mImage[uniform].mCount);
+    return element < (U32)mImage[uniform].mCount ? mImage[uniform].mFirst + (S32)element : -1;
+}
+
+S32 LLGLSLShader::bindImage(S32 uniform, LLRenderTarget* target, ALImageSlot::eAccess access, U32 attachment, U32 level,
+                            U32 element)
+{
+    const S32 unit = getImageUnit(uniform, element);
+    if (unit < 0 || !gGL.getImageSlot(unit)->bind(target, attachment, access, level))
+    {
+        return -1;
+    }
+    return unit;
+}
+
+S32 LLGLSLShader::bindImage(S32 uniform, LLImageGL* image, ALImageSlot::eAccess access, U32 level, U32 element)
+{
+    const S32 unit = getImageUnit(uniform, element);
+    if (unit < 0 || !gGL.getImageSlot(unit)->bind(image, access, level))
+    {
+        return -1;
+    }
+    return unit;
+}
+
+S32 LLGLSLShader::bindImage(S32 uniform, ALTexture3D* texture, ALImageSlot::eAccess access, U32 level, U32 element)
+{
+    const S32 unit = getImageUnit(uniform, element);
+    if (unit < 0 || !gGL.getImageSlot(unit)->bind(texture, access, level))
+    {
+        return -1;
+    }
+    return unit;
+}
+
+S32 LLGLSLShader::unbindImage(S32 uniform)
+{
+    const S32 unit = getImageUnit(uniform);
+    if (unit >= 0)
+    {
+        for (GLint i = 0; i < mImage[uniform].mCount; ++i)
+        {
+            gGL.getImageSlot(unit + i)->unbind();
+        }
+    }
+    return unit;
+}
+
+S32 LLGLSLShader::getStorageBinding(S32 block, U32 element) const
+{
+    if (block < 0 || block >= (S32)mStorage.size() || !mStorage[block])
+    {
+        return -1;
+    }
+    return LLShaderMgr::instance()->getStorageBlockBinding(block, element);
+}
+
+void LLGLSLShader::bindStorageBuffer(S32 block, const ALGPUBuffer& buffer, U32 element)
+{
+    const S32 binding = getStorageBinding(block, element);
+    if (binding >= 0)
+    {
+        gGL.bindStorageBuffer((U32)binding, buffer);
+    }
+}
+
+void LLGLSLShader::bindStorageBuffer(S32 block, const ALGPUBuffer& buffer, size_t offset, size_t bytes, U32 element)
+{
+    const S32 binding = getStorageBinding(block, element);
+    if (binding >= 0)
+    {
+        gGL.bindStorageBuffer((U32)binding, buffer, offset, bytes);
+    }
+}
+
+void LLGLSLShader::dispatch(U32 groups_x, U32 groups_y, U32 groups_z)
+{
+    if (mProgramObject == 0)
+    {
+        return;
+    }
+    llassert(sCurBoundShaderPtr == this && mIsCompute);
+    gGL.dispatchCompute(groups_x, groups_y, groups_z);
+}
+
+void LLGLSLShader::dispatchThreads(U32 x, U32 y, U32 z)
+{
+    if (mProgramObject == 0)
+    {
+        return;
+    }
+    llassert(mComputeLocalSize[0] > 0 && mComputeLocalSize[1] > 0 && mComputeLocalSize[2] > 0);
+    if (mComputeLocalSize[0] == 0 || mComputeLocalSize[1] == 0 || mComputeLocalSize[2] == 0)
+    {
+        return;
+    }
+    // Rounded up, in 64 bits so a count near the top of a U32 does not wrap to a handful of groups.
+    auto groups = [](U32 threads, U32 local) { return (U32)(((U64)threads + local - 1) / local); };
+    dispatch(groups(x, mComputeLocalSize[0]), groups(y, mComputeLocalSize[1]), groups(z, mComputeLocalSize[2]));
+}
+
+void LLGLSLShader::dispatchIndirect(const ALGPUBuffer& buffer, size_t offset)
+{
+    if (mProgramObject == 0)
+    {
+        return;
+    }
+    llassert(sCurBoundShaderPtr == this && mIsCompute);
+    gGL.dispatchComputeIndirect(buffer, offset);
+}
+
+// Resolve the texture channel a uniform is bound to. Nothing more: this used to also activate
+// the slot and stamp the expected target onto it, which existed only so disableTexture's check
+// below had something to compare against. A slot learns its target from whatever actually gets
+// bound, and reads TT_NONE when nothing was -- so the prediction is both unnecessary and less
+// truthful than the thing it was predicting.
+//
+// NO MODE PARAMETER for the same reason. disableTexture keeps its one, because there it names
+// the caller's expectation and is checked rather than written.
+S32 LLGLSLShader::enableTexture(S32 uniform)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+
+    if (mTexture.empty())
+    {
+        return -1;
+    }
+    if (uniform < 0 || uniform >= (S32)mTexture.size())
+    {
+        LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << uniform << LL_ENDL;
+        llassert(false);
+        return -1;
+    }
+
     return mTexture[uniform];
 }
 
-S32 LLGLSLShader::enableTexture(S32 uniform, LLTexUnit::eTextureType mode)
+S32 LLGLSLShader::disableTexture(S32 uniform, ALTextureSlot::eTextureType mode)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
 
+    if (mTexture.empty())
+    {
+        return -1;
+    }
     if (uniform < 0 || uniform >= (S32)mTexture.size())
     {
-        LL_SHADER_UNIFORM_ERRS() << "Uniform out of range: " << uniform << LL_ENDL;
+        LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << uniform << LL_ENDL;
+        llassert(false);
         return -1;
     }
 
-
     S32 index = mTexture[uniform];
-    if (index != -1)
+    if (index < 0)
     {
-        gGL.getTexUnit(index)->activate();
-        gGL.getTexUnit(index)->enable(mode);
+        // Invalid texture index - nothing to disable
+        return index;
     }
-    return index;
-}
 
-S32 LLGLSLShader::disableTexture(S32 uniform, LLTexUnit::eTextureType mode)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-
-    if (uniform < 0 || uniform >= (S32)mTexture.size())
+    ALTextureSlot* tex_unit = gGL.getTextureSlot(index);
+    if (!tex_unit)
     {
-        LL_SHADER_UNIFORM_ERRS() << "Uniform out of range: " << uniform << LL_ENDL;
-        return -1;
+        // Invalid texture unit
+        LL_WARNS_ONCE("Shader") << "Invalid texture unit at index: " << index << LL_ENDL;
+        return index;
     }
-    S32 index = mTexture[uniform];
-    if (index != -1 && gGL.getTexUnit(index)->getCurrType() != LLTexUnit::TT_NONE)
+
+    // TT_NONE means nothing was ever bound here (or it has already been released), so there is
+    // no target to disagree with `mode`. Everything else was put there by an actual bind, which
+    // makes this comparison a real check on what the shader is about to read rather than a
+    // check on bookkeeping the channel setup wrote itself.
+    ALTextureSlot::eTextureType curr_type = tex_unit->getCurrType();
+    if (curr_type != ALTextureSlot::TT_NONE)
     {
-        if (gDebugGL && gGL.getTexUnit(index)->getCurrType() != mode)
+        if (gDebugGL && curr_type != mode)
         {
             if (gDebugSession)
             {
-                gFailLog << "Texture channel " << index << " texture type corrupted." << std::endl;
+                gFailLog << "Texture channel " << index << " texture type corrupted. Expected: " << mode << ", Found: " << curr_type << std::endl;
                 ll_fail("LLGLSLShader::disableTexture failed");
             }
             else
             {
-                LL_ERRS() << "Texture channel " << index << " texture type corrupted." << LL_ENDL;
+                LL_ERRS() << "Texture channel " << index << " texture type corrupted. Expected: " << mode << ", Found: " << curr_type << LL_ENDL;
             }
         }
-        gGL.getTexUnit(index)->disable();
+        tex_unit->unbind();
     }
+
     return index;
+}
+
+#if LL_WINDOWS
+// A plain loop: MSVC's std::find over ints calls its vectorized search out of line, an empty range included, and a
+// program has few bools.
+bool LLGLSLShader::isBoolLocation(GLint location) const
+{
+    for (GLint bool_location : mBoolLocations)
+    {
+        if (bool_location == location)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+void LLGLSLShader::uploadFloat(GLint location, GLfloat x) const
+{
+#if LL_WINDOWS
+    if (isBoolLocation(location))
+    {
+        glUniform1i(location, bool_value(x));
+        return;
+    }
+#endif
+    glUniform1f(location, x);
+}
+
+void LLGLSLShader::uploadFloats(GLint location, U32 count, const GLfloat* v) const
+{
+#if LL_WINDOWS
+    if (isBoolLocation(location))
+    {
+        // Converted on the stack, the heap only for an array longer than a bool array is in practice.
+        GLint stack_bools[16];
+        std::vector<GLint> heap_bools;
+        GLint* bools = stack_bools;
+        if (count > std::size(stack_bools))
+        {
+            heap_bools.resize(count);
+            bools = heap_bools.data();
+        }
+        std::transform(v, v + count, bools, [](GLfloat x) { return bool_value(x); });
+        glUniform1iv(location, count, bools);
+        return;
+    }
+#endif
+    glUniform1fv(location, count, v);
+}
+
+void LLGLSLShader::uploadUInt(GLint location, GLuint x) const
+{
+#if LL_WINDOWS
+    if (isBoolLocation(location))
+    {
+        glUniform1i(location, bool_value(x));
+        return;
+    }
+#endif
+    glUniform1ui(location, x);
 }
 
 void LLGLSLShader::uniform1i(U32 index, GLint x)
@@ -1236,18 +2365,15 @@ void LLGLSLShader::uniform1i(U32 index, GLint x)
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
-        if (mUniform[index] >= 0)
+        const GLint location = mUniform[index];
+        if (location >= 0 && mUniformCache.changed(location, UniformCache::Kind::Int, uniform_bits(x)))
         {
-            const auto& iter = mValue.find(mUniform[index]);
-            if (iter == mValue.end() || iter->second.mV[0] != x)
-            {
-                glUniform1i(mUniform[index], x);
-                mValue[mUniform[index]] = LLVector4(x, 0.f, 0.f, 0.f);
-            }
+            glUniform1i(location, x);
         }
     }
 }
@@ -1261,30 +2387,52 @@ void LLGLSLShader::uniform1f(U32 index, GLfloat x)
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
-        if (mUniform[index] >= 0)
+        const GLint location = mUniform[index];
+        if (location >= 0 && mUniformCache.changed(location, UniformCache::Kind::Float, uniform_bits(x)))
         {
-            const auto& iter = mValue.find(mUniform[index]);
-            if (iter == mValue.end() || iter->second.mV[0] != x)
-            {
-                glUniform1f(mUniform[index], x);
-                mValue[mUniform[index]] = LLVector4(x, 0.f, 0.f, 0.f);
-            }
+            uploadFloat(location, x);
         }
     }
 }
 
+// Uploads without comparing, and records what it uploaded: a cached setter writing the same location afterwards
+// compares against what GL holds.
 void LLGLSLShader::fastUniform1f(U32 index, GLfloat x)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
     llassert(sCurBoundShaderPtr == this);
     llassert(mProgramObject);
-    llassert(mUniform.size() <= index);
+    llassert(index < mUniform.size());
     llassert(mUniform[index] >= 0);
-    glUniform1f(mUniform[index], x);
+    const GLint location = mUniform[index];
+    uploadFloat(location, x);
+    mUniformCache.uploaded(location, UniformCache::Kind::Float, uniform_bits(x));
+}
+
+void LLGLSLShader::uniform1ui(U32 index, GLuint x)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    llassert(sCurBoundShaderPtr == this);
+    if (mProgramObject)
+    {
+        if (mUniform.size() <= index)
+        {
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
+            return;
+        }
+
+        const GLint location = mUniform[index];
+        if (location >= 0 && mUniformCache.changed(location, UniformCache::Kind::UInt, uniform_bits(x)))
+        {
+            uploadUInt(location, x);
+        }
+    }
 }
 
 void LLGLSLShader::uniform2f(U32 index, GLfloat x, GLfloat y)
@@ -1296,19 +2444,15 @@ void LLGLSLShader::uniform2f(U32 index, GLfloat x, GLfloat y)
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
-        if (mUniform[index] >= 0)
+        const GLint location = mUniform[index];
+        if (location >= 0 && mUniformCache.changed(location, UniformCache::Kind::Vec2, uniform_bits(x), uniform_bits(y)))
         {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(x, y, 0.f, 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec))
-            {
-                glUniform2f(mUniform[index], x, y);
-                mValue[mUniform[index]] = vec;
-            }
+            glUniform2f(location, x, y);
         }
     }
 }
@@ -1322,19 +2466,16 @@ void LLGLSLShader::uniform3f(U32 index, GLfloat x, GLfloat y, GLfloat z)
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
-        if (mUniform[index] >= 0)
+        const GLint location = mUniform[index];
+        if (location >= 0
+            && mUniformCache.changed(location, UniformCache::Kind::Vec3, uniform_bits(x), uniform_bits(y), uniform_bits(z)))
         {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(x, y, z, 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec))
-            {
-                glUniform3f(mUniform[index], x, y, z);
-                mValue[mUniform[index]] = vec;
-            }
+            glUniform3f(location, x, y, z);
         }
     }
 }
@@ -1348,19 +2489,17 @@ void LLGLSLShader::uniform4f(U32 index, GLfloat x, GLfloat y, GLfloat z, GLfloat
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
-        if (mUniform[index] >= 0)
+        const GLint location = mUniform[index];
+        if (location >= 0
+            && mUniformCache.changed(location, UniformCache::Kind::Vec4,
+                                     uniform_bits(x), uniform_bits(y), uniform_bits(z), uniform_bits(w)))
         {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(x, y, z, w);
-            if (iter == mValue.end() || shouldChange(iter->second, vec))
-            {
-                glUniform4f(mUniform[index], x, y, z, w);
-                mValue[mUniform[index]] = vec;
-            }
+            glUniform4f(location, x, y, z, w);
         }
     }
 }
@@ -1374,19 +2513,24 @@ void LLGLSLShader::uniform1iv(U32 index, U32 count, const GLint* v)
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
-        if (mUniform[index] >= 0)
+        const GLint location = mUniform[index];
+        if (location < 0)
         {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(v[0], 0.f, 0.f, 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                glUniform1iv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
+            return;
+        }
+        if (count != 1)
+        {
+            mUniformCache.forget(location);
+            glUniform1iv(location, count, v);
+        }
+        else if (mUniformCache.changed(location, UniformCache::Kind::Int, uniform_bits(v[0])))
+        {
+            glUniform1iv(location, 1, v);
         }
     }
 }
@@ -1400,48 +2544,29 @@ void LLGLSLShader::uniform4iv(U32 index, U32 count, const GLint* v)
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
-        if (mUniform[index] >= 0)
+        const GLint location = mUniform[index];
+        if (location < 0)
         {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(v[0], v[1], v[2], v[3]);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                glUniform1iv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
+            return;
+        }
+        if (count != 1)
+        {
+            mUniformCache.forget(location);
+            glUniform4iv(location, count, v);
+        }
+        else if (mUniformCache.changed(location, UniformCache::Kind::IVec4,
+                                       uniform_bits(v[0]), uniform_bits(v[1]), uniform_bits(v[2]), uniform_bits(v[3])))
+        {
+            glUniform4iv(location, 1, v);
         }
     }
 }
 
-void LLGLSLShader::uniform4uiv(U32 index, U32 count, const GLuint* v)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    llassert(sCurBoundShaderPtr == this);
-
-    if (mProgramObject)
-    {
-        if (mUniform.size() <= index)
-        {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
-            return;
-        }
-
-        if (mUniform[index] >= 0)
-        {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(v[0], v[1], v[2], v[3]);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                glUniform1uiv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
-        }
-    }
-}
 
 void LLGLSLShader::uniform1fv(U32 index, U32 count, const GLfloat* v)
 {
@@ -1452,19 +2577,24 @@ void LLGLSLShader::uniform1fv(U32 index, U32 count, const GLfloat* v)
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
-        if (mUniform[index] >= 0)
+        const GLint location = mUniform[index];
+        if (location < 0)
         {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(v[0], 0.f, 0.f, 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                glUniform1fv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
+            return;
+        }
+        if (count != 1)
+        {
+            mUniformCache.forget(location);
+            uploadFloats(location, count, v);
+        }
+        else if (mUniformCache.changed(location, UniformCache::Kind::Float, uniform_bits(v[0])))
+        {
+            uploadFloats(location, 1, v);
         }
     }
 }
@@ -1478,19 +2608,24 @@ void LLGLSLShader::uniform2fv(U32 index, U32 count, const GLfloat* v)
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
-        if (mUniform[index] >= 0)
+        const GLint location = mUniform[index];
+        if (location < 0)
         {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(v[0], v[1], 0.f, 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                glUniform2fv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
+            return;
+        }
+        if (count != 1)
+        {
+            mUniformCache.forget(location);
+            glUniform2fv(location, count, v);
+        }
+        else if (mUniformCache.changed(location, UniformCache::Kind::Vec2, uniform_bits(v[0]), uniform_bits(v[1])))
+        {
+            glUniform2fv(location, 1, v);
         }
     }
 }
@@ -1504,19 +2639,25 @@ void LLGLSLShader::uniform3fv(U32 index, U32 count, const GLfloat* v)
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
-        if (mUniform[index] >= 0)
+        const GLint location = mUniform[index];
+        if (location < 0)
         {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(v[0], v[1], v[2], 0.f);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                glUniform3fv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
+            return;
+        }
+        if (count != 1)
+        {
+            mUniformCache.forget(location);
+            glUniform3fv(location, count, v);
+        }
+        else if (mUniformCache.changed(location, UniformCache::Kind::Vec3,
+                                       uniform_bits(v[0]), uniform_bits(v[1]), uniform_bits(v[2])))
+        {
+            glUniform3fv(location, 1, v);
         }
     }
 }
@@ -1530,20 +2671,82 @@ void LLGLSLShader::uniform4fv(U32 index, U32 count, const GLfloat* v)
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
-        if (mUniform[index] >= 0)
+        const GLint location = mUniform[index];
+        if (location < 0)
         {
-            const auto& iter = mValue.find(mUniform[index]);
-            LLVector4 vec(v[0], v[1], v[2], v[3]);
-            if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-            {
-                LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-                glUniform4fv(mUniform[index], count, v);
-                mValue[mUniform[index]] = vec;
-            }
+            return;
+        }
+        if (count != 1)
+        {
+            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+            mUniformCache.forget(location);
+            glUniform4fv(location, count, v);
+        }
+        else if (mUniformCache.changed(location, UniformCache::Kind::Vec4,
+                                       uniform_bits(v[0]), uniform_bits(v[1]), uniform_bits(v[2]), uniform_bits(v[3])))
+        {
+            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+            glUniform4fv(location, 1, v);
+        }
+    }
+}
+
+// Uploads without comparing, and records what it uploaded; see fastUniform1f.
+void LLGLSLShader::fastUniform4fv(U32 index, U32 count, const GLfloat* v)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    llassert(sCurBoundShaderPtr == this);
+    llassert(mProgramObject);
+    llassert(index < mUniform.size());
+    llassert(mUniform[index] >= 0);
+    const GLint location = mUniform[index];
+    glUniform4fv(location, count, v);
+    if (count == 1)
+    {
+        mUniformCache.uploaded(location, UniformCache::Kind::Vec4,
+                               uniform_bits(v[0]), uniform_bits(v[1]), uniform_bits(v[2]), uniform_bits(v[3]));
+    }
+    else
+    {
+        mUniformCache.forget(location);
+    }
+}
+
+void LLGLSLShader::uniform4uiv(U32 index, U32 count, const GLuint* v)
+{
+    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    llassert(sCurBoundShaderPtr == this);
+
+    if (mProgramObject)
+    {
+        if (mUniform.size() <= index)
+        {
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
+            return;
+        }
+
+        const GLint location = mUniform[index];
+        if (location < 0)
+        {
+            return;
+        }
+        if (count != 1)
+        {
+            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+            mUniformCache.forget(location);
+            glUniform4uiv(location, count, v);
+        }
+        else if (mUniformCache.changed(location, UniformCache::Kind::UVec4,
+                                       uniform_bits(v[0]), uniform_bits(v[1]), uniform_bits(v[2]), uniform_bits(v[3])))
+        {
+            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+            glUniform4uiv(location, 1, v);
         }
     }
 }
@@ -1557,7 +2760,8 @@ void LLGLSLShader::uniformMatrix2fv(U32 index, U32 count, GLboolean transpose, c
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
@@ -1577,7 +2781,8 @@ void LLGLSLShader::uniformMatrix3fv(U32 index, U32 count, GLboolean transpose, c
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
@@ -1597,7 +2802,8 @@ void LLGLSLShader::uniformMatrix3x4fv(U32 index, U32 count, GLboolean transpose,
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
@@ -1617,7 +2823,8 @@ void LLGLSLShader::uniformMatrix4fv(U32 index, U32 count, GLboolean transpose, c
     {
         if (mUniform.size() <= index)
         {
-            LL_SHADER_UNIFORM_ERRS() << "Uniform index out of bounds." << LL_ENDL;
+            LL_WARNS_ONCE("Shader") << "Uniform index out of bounds. Size: " << (S32)mUniform.size() << " index: " << index << LL_ENDL;
+            llassert(false);
             return;
         }
 
@@ -1626,6 +2833,23 @@ void LLGLSLShader::uniformMatrix4fv(U32 index, U32 count, GLboolean transpose, c
             glUniformMatrix4fv(mUniform[index], count, transpose, v);
         }
     }
+}
+
+void LLGLSLShader::uniformMatrix4fv(U32 index, const LLMatrix4a& m)
+{
+    uniformMatrix4fv(index, 1, GL_FALSE, m.getF32ptr());
+}
+
+void LLGLSLShader::uniformMatrix3fv(U32 index, const LLMatrix3a& m)
+{
+    F32 packed[9];
+    const F32* r0 = m.getRow<0>().getF32ptr();
+    const F32* r1 = m.getRow<1>().getF32ptr();
+    const F32* r2 = m.getRow<2>().getF32ptr();
+    packed[0] = r0[0]; packed[1] = r0[1]; packed[2] = r0[2];
+    packed[3] = r1[0]; packed[4] = r1[1]; packed[5] = r1[2];
+    packed[6] = r2[0]; packed[7] = r2[1]; packed[8] = r2[2];
+    uniformMatrix3fv(index, 1, GL_FALSE, packed);
 }
 
 GLint LLGLSLShader::getUniformLocation(const LLStaticHashedString& uniform)
@@ -1691,228 +2915,16 @@ void LLGLSLShader::uniform1i(const LLStaticHashedString& uniform, GLint v)
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
     GLint location = getUniformLocation(uniform);
 
-    if (location >= 0)
+    // The slot a location has is shared with the reserved-index setters, so a name and an index for one uniform
+    // never disagree about what it holds.
+    if (location >= 0 && mUniformCache.changed(location, UniformCache::Kind::Int, uniform_bits(v)))
     {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(v, 0.f, 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec))
-        {
-            glUniform1i(location, v);
-            mValue[location] = vec;
-        }
+        glUniform1i(location, v);
     }
 }
-
-void LLGLSLShader::uniform1iv(const LLStaticHashedString& uniform, U32 count, const GLint* v)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        LLVector4 vec(v[0], 0, 0, 0);
-        const auto& iter = mValue.find(location);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-            glUniform1iv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
-}
-
-void LLGLSLShader::uniform4iv(const LLStaticHashedString& uniform, U32 count, const GLint* v)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        LLVector4 vec(v[0], v[1], v[2], v[3]);
-        const auto& iter = mValue.find(location);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-            glUniform4iv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
-}
-
-void LLGLSLShader::uniform4uiv(const LLStaticHashedString& uniform, U32 count, const GLuint* v)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        LLVector4 vec(v[0], v[1], v[2], v[3]);
-        const auto& iter = mValue.find(location);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-            glUniform4uiv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
-}
-
-void LLGLSLShader::uniform2i(const LLStaticHashedString& uniform, GLint i, GLint j)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(i, j, 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec))
-        {
-            glUniform2i(location, i, j);
-            mValue[location] = vec;
-        }
-    }
-}
-
-
-void LLGLSLShader::uniform1f(const LLStaticHashedString& uniform, GLfloat v)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(v, 0.f, 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec))
-        {
-            glUniform1f(location, v);
-            mValue[location] = vec;
-        }
-    }
-}
-
-void LLGLSLShader::uniform2f(const LLStaticHashedString& uniform, GLfloat x, GLfloat y)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(x, y, 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec))
-        {
-            glUniform2f(location, x, y);
-            mValue[location] = vec;
-        }
-    }
-
-}
-
-void LLGLSLShader::uniform3f(const LLStaticHashedString& uniform, GLfloat x, GLfloat y, GLfloat z)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(x, y, z, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec))
-        {
-            glUniform3f(location, x, y, z);
-            mValue[location] = vec;
-        }
-    }
-}
-
-void LLGLSLShader::uniform1fv(const LLStaticHashedString& uniform, U32 count, const GLfloat* v)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(v[0], 0.f, 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            glUniform1fv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
-}
-
-void LLGLSLShader::uniform2fv(const LLStaticHashedString& uniform, U32 count, const GLfloat* v)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(v[0], v[1], 0.f, 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            glUniform2fv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
-}
-
-void LLGLSLShader::uniform3fv(const LLStaticHashedString& uniform, U32 count, const GLfloat* v)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        const auto& iter = mValue.find(location);
-        LLVector4 vec(v[0], v[1], v[2], 0.f);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            glUniform3fv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
-}
-
-void LLGLSLShader::uniform4fv(const LLStaticHashedString& uniform, U32 count, const GLfloat* v)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        LLVector4 vec(v);
-        const auto& iter = mValue.find(location);
-        if (iter == mValue.end() || shouldChange(iter->second, vec) || count != 1)
-        {
-            LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-            glUniform4fv(location, count, v);
-            mValue[location] = vec;
-        }
-    }
-}
-
-void LLGLSLShader::uniformMatrix4fv(const LLStaticHashedString& uniform, U32 count, GLboolean transpose, const GLfloat* v)
-{
-    LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
-    GLint location = getUniformLocation(uniform);
-
-    if (location >= 0)
-    {
-        stop_glerror();
-        glUniformMatrix4fv(location, count, transpose, v);
-        stop_glerror();
-    }
-}
-
-
 void LLGLSLShader::vertexAttrib4f(U32 index, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-    if (mAttribute[index] > 0)
+    if (index < mAttribute.size() && mAttribute[index] > 0)
     {
         glVertexAttrib4f(mAttribute[index], x, y, z, w);
     }
@@ -1920,7 +2932,7 @@ void LLGLSLShader::vertexAttrib4f(U32 index, GLfloat x, GLfloat y, GLfloat z, GL
 
 void LLGLSLShader::vertexAttrib4fv(U32 index, GLfloat* v)
 {
-    if (mAttribute[index] > 0)
+    if (index < mAttribute.size() && mAttribute[index] > 0)
     {
         glVertexAttrib4fv(mAttribute[index], v);
     }
@@ -1929,8 +2941,17 @@ void LLGLSLShader::vertexAttrib4fv(U32 index, GLfloat* v)
 void LLGLSLShader::setMinimumAlpha(F32 minimum)
 {
     LL_PROFILE_ZONE_SCOPED_CATEGORY_SHADER;
+    if (mMinimumAlpha == minimum)
+    {
+        // Unchanged: skip the immediate-mode flush (which would pointlessly split any
+        // pending batch) and the whole uniform routing below. mMinimumAlpha is the
+        // single authority because every writer of MINIMUM_ALPHA comes through here
+        // (see its declaration).
+        return;
+    }
     gGL.flush();
     uniform1f(LLShaderMgr::MINIMUM_ALPHA, minimum);
+    mMinimumAlpha = minimum;
 }
 
 void LLShaderUniforms::apply(LLGLSLShader* shader)
@@ -1980,14 +3001,22 @@ LLUUID LLGLSLShader::hash()
         hash_obj.update(define_pair.second);
 
     }
+    // Injected by loadShaderFile() rather than carried in either defines map, so they have to be
+    // folded in by hand -- otherwise a reverse-Z or HDR toggle would hand back binaries compiled
+    // under the other depth convention, or unpacking the other normal attachment layout
+    // (GBUFFER_NORM_HDR).
+    hash_obj.update(&LLRender::sReverseZ, sizeof(LLRender::sReverseZ));
+    hash_obj.update(&LLRender::sGBufferNormHDR, sizeof(LLRender::sGBufferNormHDR));
+    // The shared objects every program links against, which sGlobalDefines alone need not describe.
+    hash_obj.update(sSharedObjectsKey.mData, UUID_BYTES);
     hash_obj.update(&mFeatures, sizeof(LLShaderFeatures));
-    hash_obj.update(gGLManager.mGLVendor);
-    hash_obj.update(gGLManager.mGLRenderer);
-    hash_obj.update(gGLManager.mGLVersionString);
+    // Not the raw renderer: radeonsi's carries the kernel release, and a kernel update would
+    // orphan every binary.
+    hash_obj.update(gGLManager.mGLIdentity);
     return hash_obj.digest();
 }
 
-#ifdef LL_PROFILER_ENABLE_RENDER_DOC
+#if LL_PROFILER_ENABLE_RENDER_DOC
 void LLGLSLShader::setLabel(const char* label) {
     LL_LABEL_OBJECT_GL(GL_PROGRAM, mProgramObject, strlen(label), label);
 }

@@ -30,23 +30,27 @@
 #include "lllistcontextmenu.h"
 
 class LLCharacter;
+class LLCheckBoxCtrl;
 class LLNameListCtrl;
+class LLTextBox;
 
-class LLFloaterPerformance : public LLFloater
+class LLFloaterPerformance final : public LLFloater
 {
 public:
+    AL_VIEW_TYPE(LLFloaterPerformance, LLFloater);
+
     LLFloaterPerformance(const LLSD& key);
     virtual ~LLFloaterPerformance();
 
-    /*virtual*/ BOOL postBuild();
-    /*virtual*/ void draw();
+    /*virtual*/ bool postBuild() override;
+    /*virtual*/ void draw() override;
 
     void showSelectedPanel(LLPanel* selected_panel);
     void showMainPanel();
     void hidePanels();
     void showAutoadjustmentsPanel();
 
-    void detachItem(const LLUUID& item_id);
+    void detachObject(const LLUUID& obj_id);
 
     void onAvatarListRightClick(LLUICtrl* ctrl, S32 x, S32 y);
 
@@ -66,6 +70,7 @@ private:
     void onClickHideAvatars();
     void onClickExceptions();
     void onClickShadows();
+    void onClickAdvancedLighting();
 
     void startAutotune();
     void stopAutotune();
@@ -88,6 +93,13 @@ private:
 
     LLButton* mStartAutotuneBtn;
     LLButton* mStopAutotuneBtn;
+
+    LLTextBox* mTextWIPDesc = nullptr;
+    LLTextBox* mTextDisplayDesc = nullptr;
+    LLTextBox* mTextFPSLabel = nullptr;
+    LLTextBox* mTextFPSValue = nullptr;
+
+    LLCheckBoxCtrl* mCheckTuneContinous = nullptr;
 
     LLListContextMenu* mContextMenu;
 

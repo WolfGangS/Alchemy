@@ -29,11 +29,16 @@
 
 // newview
 #include "alavataractions.h"
-#include "alcinematicmode.h"
+//#include "alcinematicmode.h"
+#include "alderenderlist.h"
+#include "alfeedback.h"
+#include "alfloaterblocked.h"
 #include "alfloaterparticleeditor.h"
 #include "llagent.h"
+#include "llagentcamera.h"
 #include "llappviewer.h"
 #include "llavatarpropertiesprocessor.h"
+#include "llfetchedgltfmaterial.h"
 #include "llhudobject.h"
 #include "llnotifications.h"
 #include "llnotificationsutil.h"
@@ -44,8 +49,14 @@
 #include "llviewerobject.h"
 #include "llviewerobjectlist.h"
 #include "llviewerregion.h"
+#include "llviewertexturelist.h"
 #include "llvoavatar.h"
 #include "llvoavatarself.h"
+
+#include <fmt/format.h>
+
+// llviewermenu.cpp
+LLVOAvatar* find_avatar_from_object(LLViewerObject* object);
 
 namespace
 {
@@ -92,7 +103,7 @@ namespace
                 {
                     for (const auto& playpair : avatarp->mPlayingAnimations)
                     {
-                        avatarp->stopMotion(playpair.first, TRUE);
+                        avatarp->stopMotion(playpair.first, true);
                         avatarp->startMotion(playpair.first);
                     }
                 }
@@ -109,7 +120,7 @@ namespace
         LLVOAvatar* avatarp = find_avatar_from_object(objectp);
         if (avatarp)
         {
-            ALAvatarActions::copyData(avatarp->getID(), userdata);
+            ALAvatarActions::copyDataUI(avatarp->getID(), userdata);
         }
     }
 
@@ -126,16 +137,16 @@ namespace
         msg->addUUIDFast(_PREHASH_SessionID, gAgent.getSessionID());
         msg->nextBlockFast(_PREHASH_AnimationList);
         msg->addUUIDFast(_PREHASH_AnimID, LLUUID("e5afcabe-1601-934b-7e89-b0c78cac373a"));
-        msg->addBOOLFast(_PREHASH_StartAnim, TRUE);
+        msg->addBOOLFast(_PREHASH_StartAnim, true);
         msg->nextBlockFast(_PREHASH_AnimationList);
         msg->addUUIDFast(_PREHASH_AnimID, LLUUID("d307c056-636e-dda6-4a3c-b3a43c431ca8"));
-        msg->addBOOLFast(_PREHASH_StartAnim, TRUE);
+        msg->addBOOLFast(_PREHASH_StartAnim, true);
         msg->nextBlockFast(_PREHASH_AnimationList);
         msg->addUUIDFast(_PREHASH_AnimID, LLUUID("319b4e7a-18fc-1f9e-6411-dd10326c0c7e"));
-        msg->addBOOLFast(_PREHASH_StartAnim, TRUE);
+        msg->addBOOLFast(_PREHASH_StartAnim, true);
         msg->nextBlockFast(_PREHASH_AnimationList);
         msg->addUUIDFast(_PREHASH_AnimID, LLUUID("f05d765d-0e01-5f9a-bfc2-fdc054757e55"));
-        msg->addBOOLFast(_PREHASH_StartAnim, TRUE);
+        msg->addBOOLFast(_PREHASH_StartAnim, true);
         msg->nextBlockFast(_PREHASH_PhysicalAvatarEventList);
         msg->addBinaryDataFast(_PREHASH_TypeData, nullptr, 0);
         msg->sendReliable(gAgent.getRegion()->getHost());
@@ -147,9 +158,14 @@ namespace
         if (!objectp)
             return;
 
-        const LLUUID& object_id = objectp->getID();
-        LLWString idwstr = utf8string_to_wstring(object_id.asString());
-        LLClipboard::instance().copyToClipboard(idwstr,0, idwstr.size());
+        // Copy the linkset root's key while building unless editing individual prims.
+        if (LLFloaterReg::instanceVisible("build") && !gSavedSettings.getBOOL("EditLinkedParts"))
+        {
+            objectp = objectp->getRootEdit();
+        }
+
+        const std::string id_str = objectp->getID().asString();
+        LLClipboard::instance().copyToClipboard(id_str, 0, narrow(id_str.size()));
     }
 
     bool can_teleport_to()
@@ -202,33 +218,33 @@ namespace
         }
     }
 
-    void confirm_cinematic_mode(const LLSD& notification, const LLSD& response)
-    {
-        S32 option = LLNotificationsUtil::getSelectedOption(notification, response);
-        if (option == 0) // OK
-        {
-            ALCinematicMode::toggle();
-        }
-    }
+    //void confirm_cinematic_mode(const LLSD& notification, const LLSD& response)
+    //{
+    //    S32 option = LLNotificationsUtil::getSelectedOption(notification, response);
+    //    if (option == 0) // OK
+    //    {
+    //        ALCinematicMode::toggle();
+    //    }
+    //}
 
-    bool toggle_cinematic_mode()
-    {
-        LLNotification::Params params("CinematicConfirmHideUI");
-        params.functor.function(boost::bind(&confirm_cinematic_mode, _1, _2));
-        LLSD substitutions;
-        substitutions["SHORTCUT"] = "Alt+Shift+C";
-        params.substitutions = substitutions;
-        if (!ALCinematicMode::isEnabled())
-        {
-            // hiding, so show notification
-            LLNotifications::instance().add(params);
-        }
-        else
-        {
-            LLNotifications::instance().forceResponse(params, 0);
-        }
-        return true;
-    }
+    //bool toggle_cinematic_mode()
+    //{
+    //    LLNotification::Params params("CinematicConfirmHideUI");
+    //    params.functor.function(boost::bind(&confirm_cinematic_mode, _1, _2));
+    //    LLSD substitutions;
+    //    substitutions["SHORTCUT"] = "Alt+Shift+C";
+    //    params.substitutions = substitutions;
+    //    if (!ALCinematicMode::isEnabled())
+    //    {
+    //        // hiding, so show notification
+    //        LLNotifications::instance().add(params);
+    //    }
+    //    else
+    //    {
+    //        LLNotifications::instance().forceResponse(params, 0);
+    //    }
+    //    return true;
+    //}
 
     bool get_saved_setting(const LLSD& userdata)
     {
@@ -326,12 +342,50 @@ namespace
         }
     }
 
+    // A report with the system information and this session's log, to see
+    // the way to the server work end to end. Tagged as a test, to be told
+    // apart from what users send.
+    void send_test_feedback()
+    {
+        if (!ALFeedback::available() || ALFeedback::sending())
+        {
+            return;
+        }
+        LLNotificationsUtil::add(
+            "AlchemyFeedbackSendTest", LLSD(), LLSD(),
+            [](const LLSD& notification, const LLSD& response)
+            {
+                if (LLNotificationsUtil::getSelectedOption(notification, response) != 0)
+                {
+                    return;
+                }
+                ALFeedback::Report report;
+                report.message.kind = ALFeedback::Kind::Other;
+                report.message.text = "Test feedback from Develop > Send Test Feedback.";
+                report.includeUser = isAgentAvatarValid() && gSavedSettings.getBOOL("AlchemyFeedbackIncludeAvatar");
+                report.systemInfo = true;
+                report.sessionLog = true;
+                report.test = true;
+                ALFeedback::send(std::move(report),
+                                 [](const ALFeedback::Result& result)
+                                 {
+                                     LLSD args;
+                                     args["MESSAGE"] = fmt::format("Test feedback {}: {}{}", result.eventId,
+                                                                   ALFeedback::outcomeName(result.outcome),
+                                                                   result.queued ? ", kept to send later" : "");
+                                     LLNotificationsUtil::add("SystemMessageTip", args);
+                                 });
+            });
+    }
+
     void destroy_texture(const LLUUID& id)
     {
         if (id.isNull() || id == IMG_DEFAULT
             || id == IMG_TRANSPARENT|| id == "8dcd4a48-2d37-4909-9f78-f7a9eb4ef903")
             return;
-        LLViewerFetchedTexture* texture = LLViewerTextureManager::getFetchedTexture(id);
+        // Looked up, not created: an ID no fetched texture has, such as a dynamic texture's, has
+        // nothing to clear, and creating one would start a download nothing draws
+        LLViewerFetchedTexture* texture = gTextureList.findImage(id, TEX_LIST_STANDARD);
         if (texture)
             texture->clearFetchedResults();
         LLAppViewer::getTextureCache()->removeFromCache(id);
@@ -339,6 +393,9 @@ namespace
 
     void object_texture_refresh()
     {
+        // A full update brings an object's glTF overrides, where a cache hit brings none, so the regions are asked again
+        // for the selected objects with a glTF material on a selected face, as the derender list asks for what it lets go.
+        std::map<LLViewerRegion*, std::vector<U32>> ask_again;
         for (LLObjectSelection::valid_iterator iter = LLSelectMgr::getInstance()->getSelection()->valid_begin();
              iter != LLSelectMgr::getInstance()->getSelection()->valid_end();
              ++iter)
@@ -346,6 +403,18 @@ namespace
             LLSelectNode* node = *iter;
             if (!node)
                 continue;
+            LLViewerObject* objectp = node->getObject();
+            if (objectp && objectp->getRegion() && !objectp->isLocalOnly() && !objectp->isAvatar())
+            {
+                for (U8 i = 0; i < objectp->getNumTEs(); ++i)
+                {
+                    if (node->isTESelected(i) && objectp->getRenderMaterialID(i).notNull())
+                    {
+                        ask_again[objectp->getRegion()].push_back(objectp->getLocalID());
+                        break;
+                    }
+                }
+            }
             std::map<LLUUID, std::vector<U8>> faces_per_tex;
             for (U8 i = 0; i < node->getObject()->getNumTEs(); ++i)
             {
@@ -362,12 +431,16 @@ namespace
                 faces_per_tex[spec_img->getID()].push_back(i);
                 }
 
-                LLPointer<LLGLTFMaterial> mat = node->getObject()->getTE(i)->getGLTFRenderMaterial();
-                if (mat.notNull())
+                // What each slot draws, as getTEImage is for the image: a bake proxy's bake, not the
+                // proxy's own ID. A copy of the material not yet built since it was made
+                // (initRenderMaterial) draws nothing yet, and its slots' own IDs are what it will draw
+                const auto* mat = static_cast<const LLFetchedGLTFMaterial*>(node->getObject()->getTE(i)->getGLTFRenderMaterial());
+                if (mat)
                 {
                     for (U32 j = 0; j < LLGLTFMaterial::GLTF_TEXTURE_INFO_COUNT; ++j)
                     {
-                        faces_per_tex[mat->mTextureId[j]].push_back(i);
+                        const LLViewerTexture* tex = mat->getRenderTexture((LLGLTFMaterial::TextureInfo)j);
+                        faces_per_tex[tex ? tex->getID() : mat->mTextureId[j]].push_back(i);
                     }
                 }
             }
@@ -379,7 +452,7 @@ namespace
 
             if (node->getObject()->isSculpted() && !node->getObject()->isMesh())
             {
-                const LLSculptParams* sculpt_params = node->getObject()->getSculptParams();
+                const LLSculptParams* sculpt_params = (LLSculptParams*)node->getObject()->getSculptParams();
                 if (sculpt_params)
                 {
                 LLUUID                  sculptie = sculpt_params->getSculptTexture();
@@ -397,6 +470,17 @@ namespace
                 }
                 }
             }
+        }
+
+        for (const auto& [regionp, local_ids] : ask_again)
+        {
+            for (U32 local_id : local_ids)
+            {
+                regionp->addCacheMissFull(local_id);
+            }
+            regionp->requestCacheMisses();
+            regionp->gltfOverrideCounts().mAskedAgain += (U32)local_ids.size();
+            LL_DEBUGS("GLTF") << "Asked " << regionp->getName() << " again for " << local_ids.size() << " objects for their overrides" << LL_ENDL;
         }
     }
 
@@ -434,6 +518,152 @@ namespace
             return userdata.asInteger() == (S32)gSavedSettings.getU32("NavigationBarStyle");
         }
     };
+
+    class LLCommunicateSetRejectTeleportOffers : public view_listener_t
+    {
+        bool handleEvent(const LLSD& userdata)
+        {
+            bool is_rejecting_offers = gSavedPerAccountSettings.getBOOL("ALRejectTeleportOffersMode");
+            if (is_rejecting_offers)
+            {
+                gSavedPerAccountSettings.setBOOL("ALRejectTeleportOffersMode", false);
+            }
+            else
+            {
+                gSavedPerAccountSettings.setBOOL("ALRejectTeleportOffersMode", true);
+                LLNotificationsUtil::add("RejectTeleportOffersModeSet");
+            }
+            return true;
+        }
+    };
+
+    class LLCommunicateGetRejectTeleportOffers : public view_listener_t
+    {
+        bool handleEvent(const LLSD& userdata)
+        {
+            bool is_rejecting_offers = gSavedPerAccountSettings.getBOOL("ALRejectTeleportOffersMode");
+
+            return is_rejecting_offers;
+        }
+    };
+
+    class LLCommunicateSetRejectFriendshipRequests : public view_listener_t
+    {
+        bool handleEvent(const LLSD& userdata)
+        {
+            bool is_rejecting_offers = gSavedPerAccountSettings.getBOOL("ALRejectFriendshipRequestsMode");
+            if (is_rejecting_offers)
+            {
+                gSavedPerAccountSettings.setBOOL("ALRejectFriendshipRequestsMode", false);
+            }
+            else
+            {
+                gSavedPerAccountSettings.setBOOL("ALRejectFriendshipRequestsMode", true);
+                LLNotificationsUtil::add("RejectFriendshipRequestsModeSet");
+            }
+            return true;
+        }
+    };
+
+    class LLCommunicateGetRejectFriendshipRequests : public view_listener_t
+    {
+        bool handleEvent(const LLSD& userdata)
+        {
+            bool is_rejecting_offers = gSavedPerAccountSettings.getBOOL("ALRejectFriendshipRequestsMode");
+
+            return is_rejecting_offers;
+        }
+    };
+
+    class LLCommunicateSetAutoRespond : public view_listener_t
+    {
+        bool handleEvent(const LLSD& userdata)
+        {
+            bool is_autorespond_set = gSavedPerAccountSettings.getBOOL("AlchemyAutoresponseEnable");
+            if (is_autorespond_set)
+            {
+                gSavedPerAccountSettings.setBOOL("AlchemyAutoresponseEnable", false);
+            }
+            else
+            {
+                gSavedPerAccountSettings.setBOOL("AlchemyAutoresponseEnable", true);
+                LLNotificationsUtil::add("AutoRespondModeSet");
+            }
+            return true;
+        }
+    };
+
+    class LLCommunicateCheckAutoRespond : public view_listener_t
+    {
+        bool handleEvent(const LLSD& userdata)
+        {
+            bool is_autorespond_set = gSavedPerAccountSettings.getBOOL("AlchemyAutoresponseEnable");
+            return is_autorespond_set;
+        }
+    };
+
+    class LLCommunicateSetAutoRespondNonFriends : public view_listener_t
+    {
+        bool handleEvent(const LLSD& userdata)
+        {
+            bool is_autorespond_nonfriends_set = gSavedPerAccountSettings.getBOOL("AlchemyAutoresponseNotFriendEnable");
+            if (is_autorespond_nonfriends_set)
+            {
+                gSavedPerAccountSettings.setBOOL("AlchemyAutoresponseNotFriendEnable", false);
+            }
+            else
+            {
+                gSavedPerAccountSettings.setBOOL("AlchemyAutoresponseNotFriendEnable", true);
+                LLNotificationsUtil::add("AutoRespondNonFriendsModeSet");
+            }
+            return true;
+        }
+    };
+
+    class LLCommunicateCheckAutoRespondNonFriends : public view_listener_t
+    {
+        bool handleEvent(const LLSD& userdata)
+        {
+            bool is_autorespond_nonfriends_set = gSavedPerAccountSettings.getBOOL("AlchemyAutoresponseNotFriendEnable");
+            return is_autorespond_nonfriends_set;
+        }
+    };
+
+// [SL:KB] - Patch: World-Derender | Checked: 2012-06-08 (Catznip-3.3)
+    void handle_view_blocked(const LLSD& sdParam)
+    {
+        if (LLVOAvatar* pAvatar = find_avatar_from_object(LLSelectMgr::getInstance()->getSelection()->getPrimaryObject()))
+        {
+            std::string strParam = sdParam.asString();
+            if (BLOCKED_TAB_NAME == strParam)
+                strParam = BLOCKED_PARAM_NAME;
+            else if (DERENDER_TAB_NAME == strParam)
+                strParam = DERENDER_PARAM_NAME;
+            else if (EXCEPTION_TAB_NAME == strParam)
+                strParam = EXCEPTION_PARAM_NAME;
+
+            LLFloaterReg::showInstance("blocked", LLSD().with(strParam, pAvatar->getID()));
+        }
+        else
+        {
+            LLFloaterReg::showInstance("blocked", sdParam);
+        }
+    }
+
+    void handle_object_derender(const LLSD& sdParam)
+    {
+        std::vector<LLUUID> idList;
+        if (ALDerenderList::instance().addSelection("persistent" == sdParam.asString(), &idList))
+        {
+            LLFloaterReg::showInstance("blocked", LLSD().with("derender_to_select", idList.front()));
+        }
+    }
+
+    bool enable_object_derender()
+    {
+        return ALDerenderList::canAddSelection();
+    }
+// [/SL:KB]
 }
 
 ////////////////////////////////////////////////////////
@@ -446,6 +676,8 @@ void ALViewerMenu::initialize_menus()
     enable.add("Avatar.EnableTeleportTo", [](LLUICtrl* ctrl, const LLSD& param) { return can_teleport_to(); });
     enable.add("Object.EnableEditParticles", [](LLUICtrl* ctrl, const LLSD& param) { return enable_edit_particle_source(); });
     enable.add("SavedSetting", [](LLUICtrl* ctrl, const LLSD& param) { return get_saved_setting(param); });
+    enable.add("Feedback.CanSend",
+               [](LLUICtrl* ctrl, const LLSD& param) { return ALFeedback::available() && !ALFeedback::sending(); });
 
     LLUICtrl::CommitCallbackRegistry::Registrar& commit = LLUICtrl::CommitCallbackRegistry::currentRegistrar();
     commit.add("Avatar.CopyData",       [](LLUICtrl* ctrl, const LLSD& param) { avatar_copy_data(param); });
@@ -454,6 +686,19 @@ void ALViewerMenu::initialize_menus()
     commit.add("Avatar.RefreshTexture", [](LLUICtrl* ctrl, const LLSD& param) { avatar_texture_refresh(); });
 
     commit.add("Advanced.DebugSimFeatures", [](LLUICtrl* ctrl, const LLSD& param) { spawn_debug_simfeatures(); });
+    commit.add("Advanced.SendTestFeedback", [](LLUICtrl* ctrl, const LLSD& param) { send_test_feedback(); });
+
+    commit.add("Camera.SavePosition", [](LLUICtrl* ctrl, const LLSD& param) { gAgentCamera.storeCameraPosition(); });
+    commit.add("Camera.RestorePosition", [](LLUICtrl* ctrl, const LLSD& param) { gAgentCamera.loadCameraPosition(); });
+
+    view_listener_t::addMenu(new LLCommunicateSetRejectTeleportOffers(), "Communicate.SetRejectTeleportOffers");
+    view_listener_t::addMenu(new LLCommunicateGetRejectTeleportOffers(), "Communicate.GetRejectTeleportOffers");
+    view_listener_t::addMenu(new LLCommunicateSetRejectFriendshipRequests(), "Communicate.SetRejectFriendshipRequests");
+    view_listener_t::addMenu(new LLCommunicateGetRejectFriendshipRequests(), "Communicate.GetRejectFriendshipRequests");
+    view_listener_t::addMenu(new LLCommunicateSetAutoRespond(), "Communicate.SetAutoRespond");
+    view_listener_t::addMenu(new LLCommunicateSetAutoRespondNonFriends(), "Communicate.SetAutoRespondNonFriends");
+    view_listener_t::addMenu(new LLCommunicateCheckAutoRespond(), "Communicate.GetAutoRespond");
+    view_listener_t::addMenu(new LLCommunicateCheckAutoRespondNonFriends(), "Communicate.GetAutoRespondNonFriends");
 
     commit.add("Object.CopyID", [](LLUICtrl* ctrl, const LLSD& param) { object_copy_key(); });
     commit.add("Object.EditParticles",  [](LLUICtrl* ctrl, const LLSD& param) { edit_particle_source(); });
@@ -462,12 +707,21 @@ void ALViewerMenu::initialize_menus()
     commit.add("Object.AlchemyForceDelete", [](LLUICtrl* ctrl, const LLSD& param) { object_force_delete(); });
     commit.add("Object.RefreshTexture", [](LLUICtrl* ctrl, const LLSD& param) { object_texture_refresh(); });
 
+// [SL:KB] - Patch: World-Derender | Checked: 2011-12-15 (Catznip-3.2)
+    commit.add("Object.Derender", boost::bind(&handle_object_derender, _2));
+    enable.add("Object.EnableDerender", boost::bind(&enable_object_derender));
+    // [/SL:KB]
+
+    // [SL:KB] - Patch: World-RenderExceptions | Checked: Catznip-5.2
+    commit.add("View.Blocked", boost::bind(&handle_view_blocked, _2));
+    // [/SL:KB]
+
     commit.add("Tools.UndeformSelf", [](LLUICtrl* ctrl, const LLSD& param) { avatar_undeform_self(); });
 
     commit.add("World.ClearEffects",    [](LLUICtrl* ctrl, const LLSD& param) { world_clear_effects(); });
     commit.add("World.SyncAnimations",  [](LLUICtrl* ctrl, const LLSD& param) { world_sync_animations(); });
 
-    commit.add("View.ToggleCinematicMode", [](LLUICtrl* ctrl, const LLSD& param) { toggle_cinematic_mode(); });
+    //commit.add("View.ToggleCinematicMode", [](LLUICtrl* ctrl, const LLSD& param) { toggle_cinematic_mode(); });
 
     view_listener_t::addMenu(new ALToggleLocationBar(), "ToggleLocationBar");
     view_listener_t::addMenu(new ALCheckLocationBar(), "CheckLocationBar");

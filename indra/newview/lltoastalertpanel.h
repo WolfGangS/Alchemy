@@ -45,25 +45,27 @@ class LLLineEditor;
  * https://wiki.lindenlab.com/mediawiki/index.php?title=LLAlertDialog&oldid=81388
  */
 
-class LLToastAlertPanel
+class LLToastAlertPanel final
     : public LLCheckBoxToastPanel
 {
     LOG_CLASS(LLToastAlertPanel);
 public:
+    AL_VIEW_TYPE(LLToastAlertPanel, LLCheckBoxToastPanel);
+
     typedef bool (*display_callback_t)(S32 modal);
 
 public:
     // User's responsibility to call show() after creating these.
     LLToastAlertPanel( LLNotificationPtr notep, bool is_modal );
 
-    virtual BOOL    handleKeyHere(KEY key, MASK mask );
+    virtual bool    handleKeyHere(KEY key, MASK mask ) override;
 
-    virtual void    draw();
-    virtual void    setVisible( BOOL visible );
+    virtual void    draw() override;
+    virtual void    setVisible( bool visible ) override;
 
-    void            setCaution(BOOL val = TRUE) { mCaution = val; }
-    // If mUnique==TRUE only one copy of this message should exist
-    void            setUnique(BOOL val = TRUE) { mUnique = val; }
+    void            setCaution(bool val = true) { mCaution = val; }
+    // If mUnique==true only one copy of this message should exist
+    void            setUnique(bool val = true) { mUnique = val; }
     void            setEditTextArgs(const LLSD& edit_args);
 
     void onButtonPressed(const LLSD& data, S32 button);
@@ -75,7 +77,7 @@ private:
     // No you can't kill it.  It can only kill itself.
 
     // Does it have a readable title label, or minimize or close buttons?
-    BOOL hasTitleBar() const;
+    bool hasTitleBar() const;
 
 private:
     static LLControlGroup* sSettings;
@@ -86,16 +88,16 @@ private:
         : mWidth(0)
         {}
 
-        LLButton* mButton = nullptr;
+        LLButton* mButton;
         std::string mURL;
-        U32 mURLExternal = 0;
-        S32 mWidth = 0;
+        U32 mURLExternal;
+        S32 mWidth;
     };
     std::vector<ButtonData> mButtonData;
 
     S32             mDefaultOption;
-    BOOL            mCaution;
-    BOOL            mUnique;
+    bool            mCaution;
+    bool            mUnique;
     LLUIString      mLabel;
     LLFrameTimer    mDefaultBtnTimer;
     // For Dialogs that take a line as text as input:

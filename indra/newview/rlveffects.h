@@ -1,5 +1,6 @@
 /**
  *
+ * $LicenseInfo:firstyear=2021&license=viewerlgpl$
  * Copyright (c) 2021, Kitty Barnett
  *
  * The source code in this file is provided to you under the terms of the
@@ -16,6 +17,7 @@
 
 #pragma once
 
+#include "altextureboost.h"
 #include "llvisualeffect.h"
 #include "rlvhelper.h"
 
@@ -29,7 +31,7 @@ class LLViewerFetchedTexture;
 // RlvOverlayEffect class
 //
 
-class RlvOverlayEffect final : public LLVisualEffect
+class RlvOverlayEffect : public LLVisualEffect
 {
 public:
     RlvOverlayEffect(const LLUUID& idRlvObj);
@@ -38,7 +40,7 @@ public:
     static const EVisualEffect EffectCode = EVisualEffect::RlvOverlay;
 public:
     bool hitTest(const LLCoordGL& ptMouse) const;
-    void run(const LLVisualEffectParams*) override;
+    void run(LLVisualEffectParams*) override;
     void setBlockTouch(bool block_touch)                { m_fBlockTouch = block_touch; }
     void tweenAlpha(float endAlpha, double duration)    { m_nAlpha.start(endAlpha, duration); }
     void tweenColor(LLColor3 endColor, double duration) { m_Color.start(endColor, duration); }
@@ -58,14 +60,14 @@ protected:
     LLTweenableValueLerp<LLColor3> m_Color;
 
     LLPointer<LLViewerFetchedTexture> m_pImage = nullptr;
-    int      m_nImageOrigBoost = 0;
+    ALTextureBoost m_ImageBoost;
 };
 
 // ====================================================================================
 // RlvSphereEffect class
 //
 
-class RlvSphereEffect final : public LLVisualEffect
+class RlvSphereEffect : public LLVisualEffect
 {
 public:
     RlvSphereEffect(const LLUUID& idRlvObj);
@@ -73,7 +75,7 @@ public:
 
     static const EVisualEffect EffectCode = EVisualEffect::RlvSphere;
 public:
-    void run(const LLVisualEffectParams* pParams) override;
+    void run(LLVisualEffectParams* pParams) override;
     static ERlvCmdRet onModeChanged(const LLUUID& idRlvObj, const boost::optional<RlvBehaviourModifierValue> newValue);
     static ERlvCmdRet onOriginChanged(const LLUUID& idRlvObj, const boost::optional<RlvBehaviourModifierValue> newValue);
     static ERlvCmdRet onColorChanged(const LLUUID& idRlvObj, const boost::optional<RlvBehaviourModifierValue> newValue);

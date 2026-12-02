@@ -47,7 +47,8 @@ LLBlockList::LLBlockList(const Params& p)
 {
 
     LLMuteList::getInstance()->addObserver(this);
-    mMuteListSize = LLMuteList::getInstance()->getMutes().size();
+    mMuteListSize = static_cast<U32>(LLMuteList::getInstance()->getMutes().size());
+    updateNoItemsCommentText();
 
     // Set up context menu.
     LLUICtrl::CommitCallbackRegistry::ScopedRegistrar registrar;
@@ -92,7 +93,7 @@ void LLBlockList::createList()
 BlockListActionType LLBlockList::getCurrentMuteListActionType()
 {
     BlockListActionType type = NONE;
-    U32 curSize = LLMuteList::getInstance()->getMutes().size();
+    U32 curSize = static_cast<U32>(LLMuteList::getInstance()->getMutes().size());
     if( curSize > mMuteListSize)
         type = ADD;
     else if(curSize < mMuteListSize)
@@ -101,8 +102,35 @@ BlockListActionType LLBlockList::getCurrentMuteListActionType()
     return type;
 }
 
+void LLBlockList::updateNoItemsCommentText()
+{
+    const LLMuteList* mute_list = LLMuteList::getInstance();
+    if (!mute_list->isLoaded() && !mute_list->isFailed())
+    {
+        setNoItemsCommentText(mLoadingItemsMsg);
+    }
+    else if (mute_list->isFailed())
+    {
+        setNoItemsCommentText(mFailedItemsMsg);
+    }
+    else
+    {
+        updateNoItemsMessage(mNameFilter);
+    }
+}
+
+void LLBlockList::onChange()
+{
+    // Something changed, not sure what so force a refresh.
+    mShouldAddAll = true;
+    mActionType = NONE;
+    updateNoItemsCommentText();
+    setDirty();
+}
+
 void LLBlockList::onChangeDetailed(const LLMute &mute)
 {
+    updateNoItemsCommentText();
     mActionType = getCurrentMuteListActionType();
 
     mCurItemId = mute.mID;
@@ -113,9 +141,9 @@ void LLBlockList::onChangeDetailed(const LLMute &mute)
     refresh();
 }
 
-BOOL LLBlockList::handleRightMouseDown(S32 x, S32 y, MASK mask)
+bool LLBlockList::handleRightMouseDown(S32 x, S32 y, MASK mask)
 {
-    BOOL handled = LLUICtrl::handleRightMouseDown(x, y, mask);
+    bool handled = LLUICtrl::handleRightMouseDown(x, y, mask);
 
     LLToggleableMenu* context_menu = mContextMenu.get();
     if (context_menu && size())
@@ -197,6 +225,7 @@ void LLBlockList::addNewItem(const LLMute* mute)
 
 void LLBlockList::refresh()
 {
+    updateNoItemsCommentText();
     bool have_filter = !mNameFilter.empty();
 
     // save selection to restore it after list rebuilt
@@ -208,6 +237,8 @@ void LLBlockList::refresh()
         clear();
         createList();
         mShouldAddAll = false;
+        // Full rebuild supersedes any queued incremental action. This ensures list consistency.
+        mActionType = NONE;
     }
     else
     {
@@ -244,9 +275,11 @@ void LLBlockList::refresh()
 
         for(; it != allItems.end() ; ++it)
         {
-            LLBlockedListItem * curItem = dynamic_cast<LLBlockedListItem *> (*it);
+            LLBlockedListItem * curItem = (*it)->as<LLBlockedListItem>();
             if(curItem)
-    {
+            {
+                // Refresh item text styling each pass so filtering keeps highlight in sync.
+                curItem->highlightName(mNameFilter);
                 hideListItem(curItem, findInsensitive(curItem->getName(), mNameFilter));
             }
         }
@@ -266,7 +299,7 @@ void LLBlockList::refresh()
             selectItemPair(getItemPair(next_selected), true);
         }
     }
-    mMuteListSize = LLMuteList::getInstance()->getMutes().size();
+    mMuteListSize = static_cast<U32>(LLMuteList::getInstance()->getMutes().size());
 
     // Sort the list.
     sort();
@@ -283,7 +316,7 @@ bool LLBlockList::findInsensitive(std::string haystack, const std::string& needl
 LLBlockedListItem* LLBlockList::getBlockedItem() const
 {
     LLPanel* panel = LLFlatListView::getSelectedItem();
-    LLBlockedListItem* item = dynamic_cast<LLBlockedListItem*>(panel);
+    LLBlockedListItem* item = ALViewType::as<LLBlockedListItem>(panel);
     return item;
 }
 
@@ -323,7 +356,7 @@ void LLBlockList::onCustomAction(const LLSD& userdata)
 
     if ("unblock_item" == command_name)
     {
-        LLMute mute(item->getUUID(), item->getName());
+        LLMute mute(item->getUUID(), item->getName(), item->getType());
         LLMuteList::getInstance()->remove(mute);
     }
     else if ("profile_item" == command_name)
@@ -420,8 +453,8 @@ void LLBlockList::toggleMute(U32 flags)
 
 bool LLBlockListItemComparator::compare(const LLPanel* item1, const LLPanel* item2) const
 {
-    const LLBlockedListItem* blocked_item1 = dynamic_cast<const LLBlockedListItem*>(item1);
-    const LLBlockedListItem* blocked_item2 = dynamic_cast<const LLBlockedListItem*>(item2);
+    const LLBlockedListItem* blocked_item1 = ALViewType::as<LLBlockedListItem>(item1);
+    const LLBlockedListItem* blocked_item2 = ALViewType::as<LLBlockedListItem>(item2);
 
     if (!blocked_item1 || !blocked_item2)
     {
